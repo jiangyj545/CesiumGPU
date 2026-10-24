@@ -223,6 +223,11 @@ export type { FloodWaterOptions, HeightGridData } from './effect/FloodWater';
 export { OceanFFTWater, OCEAN_FFT_SIZE } from './effect/OceanFFTWater';
 export type { OceanFFTWaterOptions } from './effect/OceanFFTWater';
 
+// R8 船体平面倒影（镜像相机把船体渲进独立 RT，海面 OceanFFTWater.
+// bindBoatReflection 消费其 textureMatrix + alpha mask）
+export { BoatReflection } from './effect/BoatReflection';
+export type { BoatReflectionOptions, BoatReflectionMeshOptions } from './effect/BoatReflection';
+
 // Track C 体积云层（全屏云场 + 逐帧云影烘焙：地形 LightingPass 组 3 /
 // 海面 OceanFFTWater.bindCloudShadow 双通道消费）
 export { CloudLayer } from './effect/CloudLayer';
