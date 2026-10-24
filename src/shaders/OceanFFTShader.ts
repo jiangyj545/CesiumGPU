@@ -548,7 +548,7 @@ struct OceanRenderParams {
   lookTrans   : vec4<f32>,  // T-TROPICAL yzw 透射色（线性 RGB） / x sparkle 太阳增益
   lookParamsA : vec4<f32>,  // T-TROPICAL x fresnelPower / y sparklePower / z sparkleIntensity / w foamScale
   lookParamsB : vec4<f32>,  // T-TROPICAL x sssIntensity / y sssPower / z depthOffset(m) / w depthFalloff(m)
-  lookParamsC : vec4<f32>,  // T-TROPICAL x hazeScale（俯视雾压制）/ y rippleStrength（波痕明暗）/ z 海面圆盘半径(m，0=旧方格) / w 保留
+  lookParamsC : vec4<f32>,  // T-TROPICAL x hazeScale（俯视雾压制）/ y rippleStrength（波痕明暗）/ z 海面圆盘半径(m，0=旧方格) / w 细丝泡沫贴图开（L96，bindFoamFilaments；w 旧「保留」位启用）
 }
 
 @group(0) @binding(0) var<uniform> camera : CameraUniforms;
@@ -561,6 +561,12 @@ struct OceanRenderParams {
 @group(0) @binding(7) var wakeTex : texture_2d<f32>;        // A4 船迹波场（VS 采样高度）
 @group(0) @binding(8) var sceneHistTex : texture_2d<f32>;   // 场景颜色历史（折射）
 @group(0) @binding(9) var clampSmp : sampler;               // 非平铺纹理用 clamp 采样
+
+// ── L96 细丝泡沫贴图（rgba8unorm，R = 覆盖率；FoamFilamentsTexture 装载）──
+// 未绑定时 CPU 侧挂 1×1 黑占位 + lookParamsC.w=0 → 调制段整体短路（零回归）。
+// 采样复用 binding 4 smp（repeat + linear + mip）。参数表单一来源
+// FoamFilamentsTexture.FOAM_FILAMENTS_PARAMS（WGSL 内联同值，测试防漂移）。
+@group(0) @binding(24) var foamFilTex : texture_2d<f32>;
 
 // ── A1 CSSM 级联阴影接收（L3：组 0 内 10-12，布局同 LightingPass 组 2）──────
 // ShadowUniforms 布局（256B，单一来源 ShadowMap._rxData 写入端）：
@@ -1126,6 +1132,33 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
     foamErode = select( 1.0,
       smoothstep( 0.30, 0.72, p.r * 0.6 + p.g * 0.4 ) * 0.85 + 0.15,
       renderParams.lookShallow.x > 0.5 );
+  }
+
+  // ── L96 细丝泡沫贴图调制（96 页「细丝泡沫」checkbox / bindFoamFilaments）──
+  // lookParamsC.w=0（未绑定/关闭）整体短路 → 旧程序化泡沫零回归。调制语义
+  // （参考 vue3-threejs foam.ts foamCoverage，参数单一来源
+  // FoamFilamentsTexture.FOAM_FILAMENTS_PARAMS）：
+  //   pattern = filaments * mix(0.85, 1, detail) —— 只乘不加：minified detail
+  //   不得在透明孔隙引入常数灰底（不填孔隙）；最终泡沫 alpha = 原程序化
+  //   foamMask × pattern，白沫颜色路径不变。
+  // 漂移对齐：风向角取 ocean.sysA[0].y（谱峰方向 dTheta=theta-sysA.y → 波向
+  // = (cos,sin) 作用于 (x,z) 平面，与 Jacobian 泡沫所在波场同向）；采样坐标
+  // 逆风波向退 = 细丝随风向漂移，速度 0.42 m/s 对齐参考 uWind(12)*0.035；
+  // advXZ 与 A3 同款 dispXZ*0.85（细丝钉在变形后波面上，不滑移）。
+  // textureSample 隐式导数自动 mip：远处孔隙平均成薄纱（资产先提取透明覆盖
+  // 再 mip 的红利），近景全分辨率细丝气泡壁。
+  if ( renderParams.lookParamsC.w > 0.5 ) {
+    let windRad = ocean.sysA[ 0 ].y;
+    let windDir2 = vec2<f32>( cos( windRad ), sin( windRad ) );
+    let filPos = input.planeXZ + input.dispXZ * 0.85 - windDir2 * ( ocean.time * 0.42 );
+    let foamUV = vec2<f32>(
+      dot( filPos, windDir2 ),
+      dot( filPos, vec2<f32>( -windDir2.y, windDir2.x ) )
+    );
+    let filaments = textureSample( foamFilTex, smp, foamUV * vec2<f32>( 0.055, 0.038 ) ).r;
+    let detail = textureSample( foamFilTex, smp,
+      mat2x2<f32>( 0.8, -0.6, 0.6, 0.8 ) * foamUV * vec2<f32>( 0.17, 0.13 ) + vec2<f32>( 0.37 ) ).r;
+    foamMask *= filaments * mix( 0.85, 1.0, detail );
   }
 
   // R7-R2 T-TROPICAL 白冠重做：检查员实锤「灰色半透明奶膜 4.8-13.9%、均值仅

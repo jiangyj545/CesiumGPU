@@ -240,6 +240,8 @@ export { SwashField } from './effect/SwashField';
 export type { SwashFieldOptions } from './effect/SwashField';
 export { FoamPatternTexture } from './effect/FoamPatternTexture';
 export type { FoamPatternTextureOptions } from './effect/FoamPatternTexture';
+// L96 细丝泡沫贴图（PNG 装载 + 参数表/URL 纯函数，OceanFFTWater.bindFoamFilaments 消费）
+export { FoamFilamentsTexture, FOAM_FILAMENTS_PARAMS, resolveTextureUrl } from './effect/FoamFilamentsTexture';
 export { WakeField } from './effect/WakeField';
 export type { WakeFieldOptions, WakeSource } from './effect/WakeField';
 // L4 海洋地基：程序化沙洲高度场（岸线泡沫/湿沙线消费）

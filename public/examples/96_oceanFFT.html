@@ -62,6 +62,7 @@
       <label class="checkline"><input id="refractionToggle" type="checkbox" checked /> 水面折射</label>
       <label class="checkline"><input id="shadowToggle" type="checkbox" checked /> 船体阴影</label>
       <label class="checkline"><input id="shoreFoamToggle" type="checkbox" checked /> 岸线泡沫</label>
+      <label class="checkline"><input id="filamentsFoamToggle" type="checkbox" checked /> 细丝泡沫</label>
       <label class="checkline"><input id="wetSandToggle" type="checkbox" checked /> 湿沙线</label>
       <label class="checkline"><input id="sprayToggle" type="checkbox" checked /> 船首喷雾</label>
       <label class="checkline"><input id="skyReflectToggle" type="checkbox" checked /> 大气反射</label>
@@ -183,6 +184,17 @@
       // ── 4. 海面本体（FFTDataSource + A3/A4/折射接线）─────────────────
       const foamPattern = new engine.FoamPatternTexture(context, { size: 512 });
       foamPattern.generate();
+      // L96 细丝泡沫贴图：页面加载后异步装载（PNG → 全 mip 链 GPUTexture）。
+      // 加载完成前 / 失败时保持 null → bindFoamFilaments(null) → lookParamsC.w=0
+      // → WGSL 调制段短路，海面走旧程序化泡沫路径（零回归）。
+      let foamFilaments = null;   // 异步就绪后非 null
+      let filamentsOn = true;     // checkbox 状态（贴图未就绪时先记账，就绪即绑）
+      engine.FoamFilamentsTexture.load(context, '../images/foam-filaments.png')
+        .then((tex) => {
+          foamFilaments = tex;
+          ocean.bindFoamFilaments(filamentsOn ? tex : null);
+        })
+        .catch((err) => console.warn('[96] 细丝泡沫贴图加载失败，回退程序化泡沫:', err));
       const ocean = new engine.OceanFFTWater(context, {
         center: [CEN_LON, CEN_LAT],
         // R7：tropical 档改用 40km 极坐标圆盘网格（horizonRadiusKm），extentKm
@@ -651,6 +663,11 @@
       document.getElementById('shoreFoamToggle').addEventListener('change', (e) => {
         ocean.setShoreStrength(e.target.checked ? 1 : 0);
       });
+      // L96 开关：细丝泡沫（关 = 跳过细丝乘法，走旧程序化泡沫路径）
+      document.getElementById('filamentsFoamToggle').addEventListener('change', (e) => {
+        filamentsOn = e.target.checked;
+        ocean.bindFoamFilaments(filamentsOn && foamFilaments ? foamFilaments : null);
+      });
       document.getElementById('wetSandToggle').addEventListener('change', (e) => {
         floor.shoreStrength = e.target.checked ? 0.8 : 0;
       });
@@ -720,6 +737,12 @@
         setWake(b) { wakeField.show = b; ocean.bindWake(b ? wakeField : null); ck('wakeToggle', b); },
         setRefraction(b) { ocean.setRefraction(b); ck('refractionToggle', b); },
         setFoamPattern(b) { ocean.bindFoamPattern(b ? foamPattern : null); },
+        // ── L96 探针扩展：细丝泡沫（贴图未就绪时记账，就绪后生效）──────
+        setFoamFilaments(b) {
+          filamentsOn = b;
+          ocean.bindFoamFilaments(b && foamFilaments ? foamFilaments : null);
+          ck('filamentsFoamToggle', b);
+        },
         getBoat: () => ({ ...lastBoat }),
         // ── L3 探针扩展 ────────────────────────────────────────────────
         setShadow(b) { viewer.scene.shadow.enabled = b; ck('shadowToggle', b); },
