@@ -73,9 +73,9 @@ describe('resolveTextureUrl 相对路径拼接（纯函数）', () => {
 });
 
 describe('OCEAN_FFT_RENDER_SHADER 细丝泡沫 WGSL 结构', () => {
-  it('binding 24 细丝贴图声明存在（foamFilTex，texture_2d<f32>）', () => {
+  it('binding 26 细丝贴图声明存在（foamFilTex，texture_2d<f32>；24/25 为 R8 船体倒影）', () => {
     expect(OCEAN_FFT_RENDER_SHADER).toContain(
-      '@group(0) @binding(24) var foamFilTex : texture_2d<f32>',
+      '@group(0) @binding(26) var foamFilTex : texture_2d<f32>',
     );
   });
 

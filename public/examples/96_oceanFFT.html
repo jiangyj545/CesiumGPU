@@ -70,6 +70,7 @@
       <label class="checkline"><input id="skyReflectToggle" type="checkbox" checked /> 大气反射</label>
       <label class="checkline"><input id="sssToggle" type="checkbox" checked /> 波峰透光</label>
       <label class="checkline"><input id="sunTintToggle" type="checkbox" checked /> 太阳染色</label>
+      <label class="checkline"><input id="boatReflToggle" type="checkbox" checked /> 船体倒影</label>
       <label class="checkline"><input id="breakSprayToggle" type="checkbox" checked /> 破碎喷雾</label>
       <label class="checkline"><input id="cloudsToggle" type="checkbox" checked /> 体积云</label>
       <label class="checkline"><input id="cloudShadowToggle" type="checkbox" checked /> 云影</label>
@@ -270,6 +271,16 @@
       ocean.setOccluderView(() => viewer.scene.gbufferPass
         ? viewer.scene.gbufferPass.textures.worldPosView
         : null);
+      // R8 船体平面倒影：镜像相机把船体渲到独立 512² RT（rgb 船色 / a mask），
+      // 海面 FS 用 textureMatrix 投影水面 worldPos 采样倒影。水面平面取海面
+      // 中心（水位 0）与 ENU up（enuBasis 为 function 声明已提升，此处可调）。
+      // mesh 在 section 8 船体建好后注册；effects 挂载在 ocean 之前（同帧纹理）。
+      const boatReflCenter = [0, 0, 0];
+      engine.ecefFromLonLatHeight(CEN_LON, CEN_LAT, 0, boatReflCenter);
+      const boatRefl = new engine.BoatReflection(context, {
+        planeCenter: boatReflCenter,
+        planeUp: enuBasis(CEN_LON, CEN_LAT).up,
+      });
 
       // ── 5. 浅滩沙洲焦散（A1）：海域中心西南 ~760 m（相机视野内）──────
       const sbLon = CEN_LON - 570 / (METERS_PER_DEG * Math.cos(CEN_LAT * Math.PI / 180));
@@ -405,6 +416,7 @@
       viewer.scene.effects.add(wakeField);
       viewer.scene.effects.add(sky);
       viewer.scene.effects.add(clouds); // Track C 体积云：sky 之后 ocean 之前
+      viewer.scene.effects.add(boatRefl); // R8 倒影 RT：ocean 之前（海面同帧采样）
       viewer.scene.effects.add(ocean);
       viewer.scene.effects.add(caustics);
       viewer.scene.effects.add(swashField); // Track W 冲刷模拟：floor 之前（floor 消费其 swashView）
@@ -581,6 +593,13 @@
       });
       viewer.scene.addPrimitive(hull);   // 预建入场（渲染中途动态 add 曾静默卡死）
       viewer.scene.addPrimitive(cabin);
+
+      // R8：倒影 mesh 注册（boxGeo 顶点布局 stride 32B，倒影 pass 只读 pos；
+      // 颜色与主场景 Primitive 的 unlit 色一致）+ 海面侧绑定（getter 每帧
+      // 惰性求值；checkbox 关 → boatRefl.show=false → binding=null 走原路径）。
+      boatRefl.addMesh({ vertices: hullGeo.vertices, indices: hullGeo.indices, color: [0.46, 0.31, 0.21] });
+      boatRefl.addMesh({ vertices: cabinGeo.vertices, indices: cabinGeo.indices, color: [0.72, 0.68, 0.60] });
+      ocean.bindBoatReflection(() => boatRefl.binding);
 
       // ── 8b. L3 CSSM 船体阴影：开启级联 + 双图元注册 caster ────────────
       viewer.scene.shadow.enabled = true;
@@ -759,6 +778,8 @@
         const m = boatMatrix(px, pz, heading, pitch, 0.8);
         hull.modelMatrix = m;
         cabin.modelMatrix = m;
+        boatRefl.setMeshMatrix(0, m); // R8：倒影侧同步（hull，镜像矩阵在 pass 内每帧算）
+        boatRefl.setMeshMatrix(1, m); // cabin 与 hull 同 modelMatrix
         lastBoat.planeX = px; lastBoat.planeZ = pz; lastBoat.heading = heading; lastBoat.speed = boatSpeed;
 
         // L3：相机模长 < 海面模长 → 水下（自动联动 UnderwaterFog + 海面双面视角，
@@ -828,6 +849,10 @@
       });
       document.getElementById('sunTintToggle').addEventListener('change', (e) => {
         ocean.setSunTint(e.target.checked);
+      });
+      // R8 船体倒影开关：show=false → binding 返回 null → 海面 reflEnable=0 短路
+      document.getElementById('boatReflToggle').addEventListener('change', (e) => {
+        boatRefl.show = e.target.checked;
       });
       document.getElementById('breakSprayToggle').addEventListener('change', (e) => {
         breakSpray.show = e.target.checked;
