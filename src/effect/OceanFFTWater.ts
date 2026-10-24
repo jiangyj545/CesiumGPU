@@ -23,6 +23,7 @@ import type { ShadowReceiverBinding } from '../shadow/ShadowMap';
 import { CLOUD_SHADOW_PARAMS_UBO_BYTES } from '../shaders/CloudShader';
 import type { CloudShadowInfo } from './CloudLayer';
 import type { FoamPatternTexture } from './FoamPatternTexture';
+import type { FoamFilamentsTexture } from './FoamFilamentsTexture';
 import type { WakeField } from './WakeField';
 import type { SeabedHeightField } from './SeabedHeightField';
 import type { FFTDataSource } from './OceanCaustics';
@@ -104,6 +105,8 @@ export interface OceanFFTWaterOptions {
   sunDirection?: [number, number, number];
   /** 泡沫图案纹理（A3）。绑定后 FS 用图案阈值化替代 hash 噪声调制；null 回退 hash 路径。 */
   foamPattern?: FoamPatternTexture;
+  /** 细丝泡沫贴图（L96，rgba8unorm R=覆盖率）。绑定后程序化泡沫乘细丝 pattern；null 走旧路径零回归。 */
+  foamFilaments?: FoamFilamentsTexture;
   /** 船迹波场（A4）。VS 位移叠加波高、FS 泡沫叠加；null 时不采样。须先于本效果 add 到 effects。 */
   wake?: WakeField;
   /** 折射：FS 扰动采样场景颜色历史混合进水色（需 Scene.sceneColorHistory 提供）。Default: `false` */
@@ -311,6 +314,8 @@ export class OceanFFTWater implements IPass {
   private readonly _sunDir: [number, number, number];
   /** B1 集成：泡沫图案 / 船迹 / 折射（均可空，空 = 原路径零回归）。 */
   private _foamPattern: FoamPatternTexture | null = null;
+  /** L96 细丝泡沫贴图（null = lookParamsC.w 恒 0 → WGSL 调制段短路零回归）。 */
+  private _foamFilaments: FoamFilamentsTexture | null = null;
   private _wake: WakeField | null = null;
   private _refraction: boolean;
   /** L4-A 岸线泡沫：海床高度场（null = 原路径零回归）。 */
@@ -383,6 +388,8 @@ export class OceanFFTWater implements IPass {
   private _bgShadow: GPUBuffer | null = null;
   /** L4-A 缓存键：seabed 高度场视图身份（bindSeabed 切换 / dispose 后换占位）。 */
   private _bgSeabed: GPUTextureView | null = null;
+  /** L96 缓存键：细丝泡沫贴图视图身份（异步 load 完成绑定 / destroy 后换占位）。 */
+  private _bgFil: GPUTextureView | null = null;
   /** L5：物理大气源 getter（`() => sky 四资源快照`）。null = 旧平色路径。 */
   private _atmoSource: (() => OceanAtmosphereBinding | null) | null = null;
   /** L5 特性开关：天空反射（bit0，须已 bindAtmosphere）/ 太阳染色（bit3）。 */
@@ -475,6 +482,7 @@ export class OceanFFTWater implements IPass {
     this._sunDir = OceanFFTWater._normalize(options.sunDirection ?? [0.4, 0.5, 0.77]);
     this._refraction = options.refraction ?? false;
     this._foamPattern = options.foamPattern ?? null;
+    this._foamFilaments = options.foamFilaments ?? null;
     this._wake = options.wake ?? null;
     this._renderParamsF32 = new Float32Array(OCEAN_RENDER_PARAMS_UBO_BYTES / 4);
 
@@ -626,6 +634,15 @@ export class OceanFFTWater implements IPass {
   /** 绑定/解绑泡沫图案（A3）。null 回退原 hash 噪声调制路径。 */
   bindFoamPattern(pattern: FoamPatternTexture | null): void {
     this._foamPattern = pattern;
+  }
+
+  /**
+   * 绑定/解绑细丝泡沫贴图（L96）。null 时 lookParamsC.w=0 → WGSL 调制段
+   * 整体短路，旧程序化泡沫零回归。bind group 缓存键含贴图视图身份，异步
+   * load 完成后绑定 / destroy 后解绑都会在下一帧自动重建 bind group。
+   */
+  bindFoamFilaments(texture: FoamFilamentsTexture | null): void {
+    this._foamFilaments = texture;
   }
 
   /** 绑定/解绑船迹波场（A4）。null 时 VS 不叠加波高、FS 不叠加泡沫。 */
@@ -939,6 +956,8 @@ export class OceanFFTWater implements IPass {
     // ── 渲染参数动态段：flags + 船迹窗口 uv 映射（每帧写）────────────────
     const RP = this._renderParamsF32;
     RP[12] = this._foamPattern && this._foamPattern.view ? 1 : 0;
+    // L96 细丝泡沫开关（lookParamsC.w = RP[55]，UBO @220）：绑定了贴图才置 1
+    RP[55] = this._foamFilaments && this._foamFilaments.view ? 1 : 0;
     RP[13] = this._wake && this._wake.fieldView ? 1 : 0;
     RP[14] = this._refraction ? 1 : 0;
     RP[15] = 0.045; // 折射扰动强度（NDC 域，∝法线水平分量）
@@ -1024,6 +1043,8 @@ export class OceanFFTWater implements IPass {
 
     // ── bind group 缓存：视图身份变化才重建（wake ping-pong / history 就绪）──
     const foamView = this._foamPattern?.view ?? this._fallbackView!;
+    // L96：细丝泡沫贴图视图（未绑定 → 1×1 黑占位；flag RP[55]=0 采样短路）
+    const filView = this._foamFilaments?.view ?? this._fallbackView!;
     const wakeView = (this._wake && RP[13] > 0.5) ? this._wake.fieldView! : this._fallbackView!;
     const histView = this._refraction ? (this._sceneHistorySource?.() ?? this._fallbackView!) : this._fallbackView!;
     // L4-A：seabed 视图（场已 dispose → seabedTexture null → 占位 + flag=0）
@@ -1047,7 +1068,8 @@ export class OceanFFTWater implements IPass {
       || histView !== this._bgHist || shUbo !== this._bgShadow || seabedView !== this._bgSeabed
       || atmoSv !== this._bgAtmoSv || atmoTr !== this._bgAtmoTr
       || atmoUbA !== this._bgAtmoUboA || atmoUbS !== this._bgAtmoUboS
-      || cloudView !== this._bgCloudTex || occluderView !== this._bgOccluder) {
+      || cloudView !== this._bgCloudTex || occluderView !== this._bgOccluder
+      || filView !== this._bgFil) {
       this._renderBindGroup = this._context.device.createBindGroup({
         layout: this._renderBindGroupLayout,
         entries: [
@@ -1078,9 +1100,12 @@ export class OceanFFTWater implements IPass {
           { binding: 22, resource: this._clampSampler! },
           // T-TROPICAL：不透明场景遮挡（船体/地形入画；textureLoad，无采样器）
           { binding: 23, resource: occluderView },
+          // L96：细丝泡沫贴图（rgba8unorm，R=覆盖率；未绑定 1×1 黑占位）
+          { binding: 24, resource: filView },
         ],
       });
       this._bgFoam = foamView;
+      this._bgFil = filView;
       this._bgWake = wakeView;
       this._bgHist = histView;
       this._bgShadow = shUbo;
@@ -1150,6 +1175,7 @@ export class OceanFFTWater implements IPass {
     this._dispArrayView = null;
     this._renderBindGroupLayout = null;
     this._bgFoam = null;
+    this._bgFil = null;
     this._bgWake = null;
     this._bgHist = null;
     this._bgShadow = null;
@@ -1491,6 +1517,9 @@ export class OceanFFTWater implements IPass {
           // T-TROPICAL 不透明场景遮挡：GBuffer worldPos（rgba32float，不可过滤 →
           // FS 用 textureLoad 取最近 texel；未绑定时 1×1 零占位短路）
           { binding: 23, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'unfilterable-float' } },
+          // L96 细丝泡沫贴图：rgba8unorm 可过滤（sampleType 'float'），FRAGMENT
+          // textureSample 自动 mip；未绑定时 1×1 黑占位 + flag 短路
+          { binding: 24, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         ],
       });
 
