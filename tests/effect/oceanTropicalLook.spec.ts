@@ -212,7 +212,7 @@ describe( 'OceanFFTWater look=tropical UBO 注入', () => {
     ocean.execute( encoder, {} as GPUTextureView, 0.016 );
 
     const rp = rpAt( h, -1 );
-    expect( rp.length ).toBe( OCEAN_RENDER_PARAMS_UBO_BYTES / 4 ); // 56 f32
+    expect( rp.length ).toBe( OCEAN_RENDER_PARAMS_UBO_BYTES / 4 ); // 76 f32（R8 扩容后）
     expect( rp[RP_LOOK_ON] ).toBe( 1 );
     // shallow #3f97a4 线性
     expect( rp[RP_SHALLOW] ).toBeCloseTo( 0.0497, 3 );
@@ -280,8 +280,9 @@ describe( 'OceanFFTWater look=tropical UBO 注入', () => {
 
     const rp = rpAt( h, -1 );
     expect( rp.length ).toBe( OCEAN_RENDER_PARAMS_UBO_BYTES / 4 );
-    // 扩容段全零 → shader look 开关短路（零回归的关键前提）
-    for ( let i = 32; i < 56; i++ ) {
+    // 扩容段全零 → shader look/倒影开关短路（零回归的关键前提；
+    // R8 倒影段 RP[56..75] 未绑定时同样不写保持全零）
+    for ( let i = 32; i < 76; i++ ) {
       expect( rp[ i ] ).toBe( 0 );
     }
     // 旧布局静态段：sunDir（构造默认 [0.4,0.5,0.77] 归一化）/ deepColor / skyColor
@@ -306,7 +307,7 @@ describe( 'OCEAN_FFT_RENDER_SHADER T-TROPICAL 源串', () => {
   const s = OCEAN_FFT_RENDER_SHADER.replace( /\s+/g, '' );
 
   it( 'UBO 扩容 + struct 新字段（前 128B 布局字段全部保留）', () => {
-    expect( OCEAN_RENDER_PARAMS_UBO_BYTES ).toBe( 224 );
+    expect( OCEAN_RENDER_PARAMS_UBO_BYTES ).toBe( 304 );
     expect( s ).toContain( 'sunDir:vec4<f32>' );
     expect( s ).toContain( 'deepColor:vec4<f32>' );
     expect( s ).toContain( 'skyColor:vec4<f32>' );
@@ -373,7 +374,7 @@ describe( 'OCEAN_FFT_RENDER_SHADER T-TROPICAL 源串', () => {
 } );
 
 describe( 'render BGL binding 5（renderParams UBO）扩容同步', () => {
-  it( 'minBindingSize 引用 OCEAN_RENDER_PARAMS_UBO_BYTES（224）', () => {
+  it( 'minBindingSize 引用 OCEAN_RENDER_PARAMS_UBO_BYTES（304）', () => {
     const h = makeHarness();
     const ocean = makeOcean( h.ctx, 'tropical' );
     ocean.updateCamera( makeCamera() );

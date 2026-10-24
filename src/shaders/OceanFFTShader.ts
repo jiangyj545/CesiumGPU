@@ -531,9 +531,11 @@ struct CameraUniforms {
   nearFar         : vec2<f32>,     // @224 (8B)
 }
 
-// 224B 渲染侧参数（B1 flags/船迹 + L3 水下视角 + L4-A 岸线泡沫 + T-TROPICAL 观感档）
-// 旧 8 个 vec4（128B）偏移完全不变；lookShallow 起为 T-TROPICAL 扩容段——
-// look 开关（lookShallow.x）=0 时新字段全部不消费，default 档零回归。
+// 304B 渲染侧参数（B1 flags/船迹 + L3 水下视角 + L4-A 岸线泡沫 + T-TROPICAL
+// 观感档 + R8 船体平面倒影）。旧 8 个 vec4（128B）偏移完全不变；
+// lookShallow 起为 T-TROPICAL 扩容段——look 开关（lookShallow.x）=0 时新字段
+// 全部不消费，default 档零回归；reflMatrix 起为 R8 倒影扩容段——reflEnable.x
+// =0（未绑定倒影）时短路，两条合成路径逐字节零回归。
 struct OceanRenderParams {
   sunDir      : vec4<f32>,  // 指向太阳（归一化，归一化 ECEF 空间）
   deepColor   : vec4<f32>,  // 深水基色
@@ -549,6 +551,8 @@ struct OceanRenderParams {
   lookParamsA : vec4<f32>,  // T-TROPICAL x fresnelPower / y sparklePower / z sparkleIntensity / w foamScale
   lookParamsB : vec4<f32>,  // T-TROPICAL x sssIntensity / y sssPower / z depthOffset(m) / w depthFalloff(m)
   lookParamsC : vec4<f32>,  // T-TROPICAL x hazeScale（俯视雾压制）/ y rippleStrength（波痕明暗）/ z 海面圆盘半径(m，0=旧方格) / w 保留
+  reflMatrix  : mat4x4<f32>, // @224 (64B) R8 倒影 textureMatrix = projMirror·viewMirror（列主序，投影水面 worldPos 取倒影 uv）
+  reflEnable  : vec4<f32>,   // @288 (16B) R8 x 倒影开关（绑定 BoatReflection 且 show）/ yzw 保留
 }
 
 @group(0) @binding(0) var<uniform> camera : CameraUniforms;
@@ -716,6 +720,13 @@ ${cloudShadowReceiverModule(0, 21, 20, 22)}
 // 距相机」判定遮挡：只有明显近于本水面片元的不透明像素才 discard，天然绕开
 // 海面基准与球面共面（波谷）的深度冲突。未绑定时绑 1×1 零占位 + look 门短路。
 @group(0) @binding(23) var scenePosTex : texture_2d<f32>;
+
+// ── R8 船体平面倒影（BoatReflection 镜像相机 RT，rgba8unorm）───────────────
+// rgb = 船壳纯色 / a = 船体 mask（清屏 alpha=0 哨兵：无船体处采样 a=0 →
+// objectReflection=0 走纯天空反射，等价参考的 reflectionDepth 权重）。
+// 未绑定倒影时 CPU 侧挂 1×1 零占位 + reflEnable.x=0 短路（零回归）。
+@group(0) @binding(24) var boatReflTex : texture_2d<f32>;
+@group(0) @binding(25) var boatReflSmp : sampler;
 
 struct VSIn {
   @location(0) ecef : vec3<f32>,    // 归一化 ECEF 水面基准点（水位折入模长）
@@ -1199,6 +1210,29 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
       renderParams.underwater.y );
   }
 
+  // ── R8 船体平面倒影采样（BoatReflection 镜像相机 RT）─────────────────────
+  // 参考三 js waterpro oceanFragment：vMirror 投影 + 法线扰动 uv（.035+.18/dist
+  // 语义，dist 用米）+ clamp(.001,.999)。objectReflection = 倒影 RT alpha
+  // （哨兵清屏 a=0：无船体处 0 → 纯天空反射）。这里只产出 boatCol/objRefl，
+  // 与天空色的混合在两条合成路径各自做——default 用未染压的 skyRad、tropical
+  // 用染压后的（见下），保证倒影关闭时两路径逐字节零回归。
+  var boatCol = vec3<f32>( 0.0 );
+  var objRefl = 0.0;
+  if ( renderParams.reflEnable.x > 0.5 ) {
+    let mc = renderParams.reflMatrix * vec4<f32>( input.worldPos, 1.0 );
+    let invW = select( 0.0, 1.0 / mc.w, mc.w > 1e-6 );
+    // 扰动方向 = 视线系切向（参考 mat3(viewMatrix)*(normal-up).xy）；WebGPU
+    // 纹理 v 轴向下（GL 相反）→ y 取负
+    let tv = camera.viewMatrix * vec4<f32>( nLit - atmUp, 0.0 );
+    let perturb = vec2<f32>( tv.x, - tv.y ) * ( 0.035 + 0.18 / max( distM, 8.0 ) );
+    let reflUV = clamp(
+      mc.xy * invW * vec2<f32>( 0.5, -0.5 ) + vec2<f32>( 0.5 ) + perturb,
+      vec2<f32>( 0.001 ), vec2<f32>( 0.999 ) );
+    let rs = textureSampleLevel( boatReflTex, boatReflSmp, reflUV, 0.0 );
+    boatCol = rs.rgb;
+    objRefl = rs.a;
+  }
+
   // 2026-10-06 Round5 v2（iso2 全源关断实锤：六泡沫源全关后前景仍 white 46%/
   // dark 0%——残留亮源是天空云镜像反射 + 太阳镜面耀光柱，非泡沫）：群谷未破
   // 碎水面压近场镜像与耀光（近岸破碎带外侧波面糙度打碎镜像反射），谷处露出
@@ -1215,7 +1249,7 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
   // 全量不动（条带白亮节奏保留）；40-120m 过渡带同门渐变、120m 外零回归。
   let bandCalm = 1.0 - 0.92 * nearW * ( 1.0 - swellBand );
   var col = waterTint * ( 0.88 + 0.12 * clamp( 1.0 - divg * 0.5, 0.0, 1.0 ) ) * albedoJit
-    + skyRad * fresnel * 0.9 * bandCalm * shadowF * cloudF
+    + mix( skyRad, boatCol, objRefl ) * fresnel * 0.9 * bandCalm * shadowF * cloudF
     + vec3<f32>( spec ) * mix( vec3<f32>( 1.0 ), sunTint, flagSpecTint ) * bandCalm * shadowF * cloudF;
 
   // ── T-TROPICAL look 档（2026-10-22 复刻 threejswaterpro TROPICAL 观感）──
@@ -1300,8 +1334,14 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
       * smoothstep( 1.0, 30.0, distM ) * ( 1.0 - smoothstep( 400.0, 1200.0, distM ) )
       * ( 1.0 - foamMask * 0.7 );
     // T-C5 合成对齐 surfing：反射走 T1 skyView LUT 同源辐射（bandCalm 群谷压
-    // 镜像、阴影/云影同乘保留）。
-    col = mix( waterSSS, skyRad * bandCalm * shadowF * cloudF, fresnel )
+    // 镜像、阴影/云影同乘保留）。R8 船体倒影：反射色先混入倒影 RT 采样（染压
+    // 后 skyRad 与 boatCol 按 objRefl 权重），混合权重参考 oceanFragment 的
+    // max(fresnel, objectReflection*0.48*exp(-dist*0.002))——近处倒影压过
+    // fresnel（掠射不足也可见），远处 exp 衰减回纯菲涅尔。未绑定时 objRefl=0
+    // → 两项都退化回原式（逐字节零回归）。
+    let reflMix = mix( skyRad, boatCol, objRefl );
+    let reflW = max( fresnel, objRefl * 0.48 * exp( - distM * 0.002 ) );
+    col = mix( waterSSS, reflMix * bandCalm * shadowF * cloudF, reflW )
       + vec3<f32>( spark ) * mix( vec3<f32>( 1.0 ), sunTint, flagSpecTint ) * shadowF * cloudF;
   }
 
@@ -1607,6 +1647,6 @@ fn peel_fs( input : PeelVSOut ) -> @location(0) vec4<f32> {
 /** OceanParams uniform buffer 字节数（288B，见 struct 注释）。 */
 export const OCEAN_PARAMS_UBO_BYTES = 288;
 /** OceanRenderParams uniform buffer 字节数（224B：sunDir/deep/sky/flags/wakeUv/underwater/shoreParams/seabedUv + T-TROPICAL lookShallow/lookDeep/lookTrans/lookParamsA/lookParamsB/lookParamsC；前 128B 布局不变）。 */
-export const OCEAN_RENDER_PARAMS_UBO_BYTES = 224;
+export const OCEAN_RENDER_PARAMS_UBO_BYTES = 304; // 224 + R8 倒影段（reflMatrix 64B @224 + reflEnable 16B @288）
 /** BreakParams uniform buffer 字节数（96B：gain/band/peel 三 vec4）。 */
 export const OCEAN_BREAK_PARAMS_UBO_BYTES = 96;
