@@ -107,7 +107,7 @@ describe('OCEAN_FFT_RENDER_SHADER 细丝泡沫 WGSL 结构', () => {
     expect(OCEAN_FFT_RENDER_SHADER).toContain('- windDir2 * ( ocean.time * 0.42 )');
   });
 
-  it('渲染 UBO 总长 224B 不变（lookParamsC.w 为既有保留位启用，无布局位移）', () => {
-    expect(OCEAN_RENDER_PARAMS_UBO_BYTES).toBe(224);
+  it('渲染 UBO 总长 304B（R8 倒影扩容段 @224 起；lookParamsC.w 为既有保留位启用，前 224B 布局不变）', () => {
+    expect(OCEAN_RENDER_PARAMS_UBO_BYTES).toBe(304);
   });
 });

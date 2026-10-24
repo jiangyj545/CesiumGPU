@@ -271,7 +271,9 @@ describe('T4 OCEAN_FFT_RENDER_SHADER 云影源串', () => {
     expect(s).toContain('letcloudF=select(cloudShadowFactor(input.worldPos),1.0,uw)');
     // 2026-10-06 视觉迭代 Round6 V2：反射/高光项乘入 bandCalm（近场群谷压镜像
     // 反射与太阳耀光），前缀子串随公式更新（回归保护）
-    expect(s).toContain('+skyRad*fresnel*0.9*bandCalm*shadowF*cloudF');
+    // 2026-10-24 R8 船体倒影：default 反射项改 mix(skyRad,boatCol,objRefl)
+    // （objRefl=0 未绑定时逐字节退化回 skyRad —— 零回归）
+    expect(s).toContain('+mix(skyRad,boatCol,objRefl)*fresnel*0.9*bandCalm*shadowF*cloudF');
     expect(s).toContain('vec3<f32>(spec)*mix(vec3<f32>(1.0),sunTint,flagSpecTint)*bandCalm*shadowF*cloudF');
   });
 

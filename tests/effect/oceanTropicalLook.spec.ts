@@ -347,7 +347,9 @@ describe( 'OCEAN_FFT_RENDER_SHADER T-TROPICAL 源串', () => {
     expect( s ).toContain( 'fresnel=0.02+0.98*pow(1.0-ndv,renderParams.lookParamsA.x)' );
     expect( s ).toContain( 'spec=0.0' );
     // T-C5 合成对齐 surfing：mix(waterSSS, 天空反射, fresnel) → +sparkle
-    expect( s ).toContain( 'col=mix(waterSSS,skyRad*bandCalm*shadowF*cloudF,fresnel)' );
+    // 2026-10-24 R8 船体倒影：合成改 reflMix/reflW（objRefl=0 时 reflMix=skyRad、
+    // reflW=max(fresnel,0)=fresnel —— 逐字节退化回旧式，零回归）
+    expect( s ).toContain( 'col=mix(waterSSS,reflMix*bandCalm*shadowF*cloudF,reflW)' );
     expect( s ).toContain( '+vec3<f32>(spark)*mix(vec3<f32>(1.0),sunTint,flagSpecTint)*shadowF*cloudF' );
     // 泡沫 ×foamScale ×pattern 侵蚀（R4）
     expect( s ).toContain( 'letfoamScaleT=select(1.0,renderParams.lookParamsA.w,renderParams.lookShallow.x>0.5)' );
@@ -365,7 +367,7 @@ describe( 'OCEAN_FFT_RENDER_SHADER T-TROPICAL 源串', () => {
   it( 'default 档零回归：旧路径钉串全部保留 + T3 SSS tropical 短路门', () => {
     expect( s ).toContain( 'varfresnel=select(' );
     expect( s ).toContain( '0.02+0.98*pow(1.0-ndv,5.0)' );
-    expect( s ).toContain( '+skyRad*fresnel*0.9*bandCalm*shadowF*cloudF' );
+    expect( s ).toContain( '+mix(skyRad,boatCol,objRefl)*fresnel*0.9*bandCalm*shadowF*cloudF' );
     expect( s ).toContain( 'vec3<f32>(spec)*mix(vec3<f32>(1.0),sunTint,flagSpecTint)*bandCalm*shadowF*cloudF' );
     // T3 SSS 块体不动（oceanSkyReflection 钉串），条件追加热带短路
     expect( s ).toContain( 'flagSss>0.5&&renderParams.underwater.z>0.0&&renderParams.lookShallow.x<=0.5' );
@@ -384,7 +386,7 @@ describe( 'render BGL binding 5（renderParams UBO）扩容同步', () => {
     expect( renderBgl ).toBeDefined();
     const e5 = renderBgl!.entries.find( ( e ) => e.binding === 5 );
     expect( e5?.buffer?.type ).toBe( 'uniform' );
-    expect( e5?.buffer?.minBindingSize ).toBe( 224 );
+    expect( e5?.buffer?.minBindingSize ).toBe( 304 );
     expect( e5?.visibility ).toBe( STAGE_VERTEX | STAGE_FRAGMENT );
     expect( STAGE_FRAGMENT ).toBe( 2 );
   } );

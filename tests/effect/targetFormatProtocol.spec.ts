@@ -19,7 +19,7 @@ const EFFECT_ROOT = join(__dirname, '../../src/effect');
  * 管线格式与 targetFormat 无关（execute 忽略场景 target），不接协议是正确行为。
  * 加新豁免必须在对应源文件注释里写明"自持离屏目标"理由（OceanCaustics L70 同款）。
  */
-const SELF_OWNED_TARGET_EXEMPT = new Set(['OceanCaustics.ts']);
+const SELF_OWNED_TARGET_EXEMPT = new Set(['OceanCaustics.ts', 'BoatReflection.ts']);
 
 function collectTs(dir: string, out: string[] = []): string[] {
   for (const name of readdirSync(dir)) {
