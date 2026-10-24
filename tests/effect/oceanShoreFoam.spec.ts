@@ -318,10 +318,11 @@ describe('OCEAN_FFT_RENDER_SHADER 岸线泡沫源串', () => {
     expect(s).toContain('@binding(13)varseabedTex:texture_2d<f32>');
     expect(s).toContain('shoreParams:vec4<f32>');
     expect(s).toContain('seabedUv:vec4<f32>');
-    // 2026-10-22 T-TROPICAL 观感档扩容 128→224B（R2 208→R3 224 加 lookParamsC）：
-    // 前 128B（shoreParams@96 / seabedUv@112）偏移不变，尾部追加 lookShallow
-    // 等 6 个 vec4——行为等价更新。
-    expect(OCEAN_RENDER_PARAMS_UBO_BYTES).toBe(224);
+    // 2026-10-22 T-TROPICAL 观感档扩容 128→224B（R2 208→R3 224 加 lookParamsC）；
+    // 2026-10-24 R8 船体倒影再扩容 224→304B（reflMatrix@224 + reflEnable@288）：
+    // 前 128B（shoreParams@96 / seabedUv@112）偏移不变，尾部追加 vec4/mat4
+    // ——行为等价更新。
+    expect(OCEAN_RENDER_PARAMS_UBO_BYTES).toBe(304);
     expect(s).toContain('lookShallow:vec4<f32>');
   });
 

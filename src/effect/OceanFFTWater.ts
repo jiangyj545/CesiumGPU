@@ -196,6 +196,21 @@ export interface OceanAtmosphereBinding {
   skyParams: GPUBuffer | null;
 }
 
+/**
+ * R8 船体平面倒影绑定源（{@link BoatReflection} 单资源快照；结构兼容即可，
+ * 不要求 import 该类——页面以 `() => boatRefl.binding` 注入）。view 为倒影
+ * RT（rgba8unorm：rgb 船壳色 / a 船体 mask，清屏 alpha=0 哨兵），
+ * textureMatrix 为 projMirror·viewMirror 列主序 16 f32——海面 FS 用它投影
+ * 水面 worldPos 取倒影 uv。任一字段 null → 海面绑 1×1 零占位且
+ * reflEnable.x=0（倒影分支短路，零回归）。
+ */
+export interface OceanBoatReflectionBinding {
+  /** 倒影 RT 视图（未就绪 / show=false → null）。 */
+  view: GPUTextureView | null;
+  /** textureMatrix（列主序 16 f32；view 有效时才读）。 */
+  textureMatrix: Float32Array | null;
+}
+
 /** T4 深度感知破碎波参数（{@link OceanFFTWater.setBreakWave}）。 */
 export interface OceanBreakWaveConfig {
   /** 破碎带内振幅乘数（disp.y 缩放）。Default: `1.25` */
@@ -411,6 +426,10 @@ export class OceanFFTWater implements IPass {
   private _occluderSource: (() => GPUTextureView | null) | null = null;
   /** 遮挡视图缓存键（worldPos view 在 resize 后换身份）。 */
   private _bgOccluder: GPUTextureView | null = null;
+  /** R8：船体倒影源 getter（`() => boatRefl.binding`）。null = 原路径零回归。 */
+  private _boatReflSource: (() => OceanBoatReflectionBinding | null) | null = null;
+  /** R8 倒影视图缓存键（RT 身份 / 绑定切换时重建 bind group）。 */
+  private _bgBoatRefl: GPUTextureView | null = null;
   /** L3：阴影未激活时的占位资源（1×1 depth 2d-array + 全零 UBO + comparison）。 */
   private _shadowFallbackTex: GPUTexture | null = null;
   private _shadowFallbackView: GPUTextureView | null = null;
@@ -690,6 +709,17 @@ export class OceanFFTWater implements IPass {
   }
 
   /**
+   * 注入船体平面倒影源（R8：`() => boatRefl.binding`，BoatReflection 须在
+   * effects 中先于本效果执行——同帧纹理）。getter 每帧惰性求值——null
+   * （未绑定 / BoatReflection.show=false / 无 mesh / 初始化失败）时绑 1×1
+   * 零占位且 reflEnable.x=0：倒影采样分支与混合权重全部短路回原路径
+   * （reflCol=skyRad / reflW=fresnel，零回归）。
+   */
+  bindBoatReflection(source: (() => OceanBoatReflectionBinding | null) | null): void {
+    this._boatReflSource = source;
+  }
+
+  /**
    * 注入不透明场景遮挡源（T-TROPICAL 船体/地形入画；`() => GBuffer worldPos
    * 视图`，通常 `viewer.scene.gbufferPass.textures.worldPosView`）。
    *
@@ -964,6 +994,17 @@ export class OceanFFTWater implements IPass {
       RP[18] = 1 / winM;
       RP[19] = 1 / winM;
     }
+    // R8 船体倒影：RP[56..71] textureMatrix（@224 reflMatrix）+ RP[72] 开关
+    //（@288 reflEnable.x）。源每帧惰性求值（BoatReflection.execute 先于本
+    // pass——effects 挂载顺序 clouds 之后 ocean 之前）；未绑定/未就绪 →
+    // 占位 + 开关 0（倒影分支短路零回归）。RP[73..75] 保留恒 0。
+    const boatSrc = this._boatReflSource?.() ?? null;
+    const boatReady = !!(boatSrc && boatSrc.view && boatSrc.textureMatrix);
+    const boatView = boatReady ? boatSrc!.view! : this._fallbackView!;
+    RP[72] = boatReady ? 1 : 0;
+    if (boatReady) {
+      RP.set(boatSrc!.textureMatrix!.subarray(0, 16), 56);
+    }
     this._context.writeBuffer(this._renderParamsUBO!, 0, OceanFFTWater._asBytes(RP));
 
     // ── T4 破碎波 UBO：每帧整体写入（未启用全零 → gain.x=0 短路零回归）────
@@ -1031,7 +1072,8 @@ export class OceanFFTWater implements IPass {
       || histView !== this._bgHist || shUbo !== this._bgShadow || seabedView !== this._bgSeabed
       || atmoSv !== this._bgAtmoSv || atmoTr !== this._bgAtmoTr
       || atmoUbA !== this._bgAtmoUboA || atmoUbS !== this._bgAtmoUboS
-      || cloudView !== this._bgCloudTex || occluderView !== this._bgOccluder) {
+      || cloudView !== this._bgCloudTex || occluderView !== this._bgOccluder
+      || boatView !== this._bgBoatRefl) {
       this._renderBindGroup = this._context.device.createBindGroup({
         layout: this._renderBindGroupLayout,
         entries: [
@@ -1062,6 +1104,10 @@ export class OceanFFTWater implements IPass {
           { binding: 22, resource: this._clampSampler! },
           // T-TROPICAL：不透明场景遮挡（船体/地形入画；textureLoad，无采样器）
           { binding: 23, resource: occluderView },
+          // R8：船体平面倒影 RT（rgba8unorm，a=船体 mask）+ filtering 采样器
+          //（未绑定 → 1×1 零占位 + reflEnable.x=0 短路）
+          { binding: 24, resource: boatView },
+          { binding: 25, resource: this._clampSampler! },
         ],
       });
       this._bgFoam = foamView;
@@ -1075,6 +1121,7 @@ export class OceanFFTWater implements IPass {
       this._bgAtmoUboS = atmoUbS;
       this._bgCloudTex = cloudView;
       this._bgOccluder = occluderView;
+      this._bgBoatRefl = boatView;
     }
 
     const camData = new Float32Array(CAMERA_UBO_SIZE / 4);
@@ -1155,6 +1202,7 @@ export class OceanFFTWater implements IPass {
     this._cloudShadowUBO = null;
     this._bgCloudTex = null;
     this._bgOccluder = null;
+    this._bgBoatRefl = null;
     this._clampSampler = null;
     this._vertexBuffer = null;
     this._indexBuffer = null;
@@ -1475,6 +1523,10 @@ export class OceanFFTWater implements IPass {
           // T-TROPICAL 不透明场景遮挡：GBuffer worldPos（rgba32float，不可过滤 →
           // FS 用 textureLoad 取最近 texel；未绑定时 1×1 零占位短路）
           { binding: 23, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'unfilterable-float' } },
+          // R8 船体平面倒影：rgba8unorm RT（rgb 船色 / a mask）+ filtering
+          // 采样器（FRAGMENT 专用；未绑定时 1×1 零占位 + 开关短路）
+          { binding: 24, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+          { binding: 25, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
         ],
       });
 
