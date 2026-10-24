@@ -410,7 +410,8 @@ describe('OCEAN_FFT_RENDER_SHADER L5 源串', () => {
     expect(s).toContain('letrefl=reflect(-viewDir,nLit)');
     expect(s).toContain('varskyRad=renderParams.skyColor.rgb');
     // 2026-10-06 视觉迭代 Round6 V2：反射项乘入 bandCalm（近场群谷压镜像反射）
-    expect(s).toContain('+skyRad*fresnel*0.9*bandCalm*shadowF');
+    // 2026-10-24 R8 船体倒影：反射项改 mix(skyRad,boatCol,objRefl)（零回归）
+    expect(s).toContain('+mix(skyRad,boatCol,objRefl)*fresnel*0.9*bandCalm*shadowF');
     expect(s).toContain('renderParams.underwater.y)');
     // 同轮折射权重改 (1-f)²·0.75 + shoreDepth 门控（掠射视线采屏幕空间历史帧
     // 的天空亮色不再以 0.30 混入前景）

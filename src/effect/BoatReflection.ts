@@ -22,6 +22,10 @@ import { Matrix4 } from '../math/Matrix4';
  * 作为 IPass 挂进 scene.effects，执行顺序须在 OceanFFTWater **之前**
  * （同帧纹理；96 页挂载在 clouds 之后 ocean 之前）。show=false 时 execute
  * 跳过且 {@link binding} 返回 null → 海面 reflEnable=0 短路（零回归）。
+ *
+ * TargetFormatAware 协议豁免：渲染目标是**自持离屏纹理**（rgba8unorm 固定
+ * 格式 RT，execute 忽略 Scene 下发的场景 target）——管线格式与 targetFormat
+ * 无关，不接 setTargetFormat 是正确行为（OceanCaustics 同款豁免）。
  */
 
 /** 单个倒影图元（顶点布局与 96 页 boxGeo / 引擎 Primitive 一致）。 */
