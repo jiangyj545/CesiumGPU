@@ -128,7 +128,7 @@ export class AtmosphereSky implements IPass {
   private readonly _mieG: number;
   private readonly _ozoneScale: number;
   private readonly _groundAlbedo: number;
-  private readonly _starIntensity: number;
+  private _starIntensity: number;
   /** 太阳盘+Mie 光晕强度（SkyParams @32；tidewater 观感 1.5-2）。 */
   private readonly _sunDiskIntensity: number;
 
@@ -208,6 +208,28 @@ export class AtmosphereSky implements IPass {
     this._sunDir = this._normalize(d);
     const s = this._skyData;
     s[4] = this._sunDir[0]; s[5] = this._sunDir[1]; s[6] = this._sunDir[2];
+  }
+
+  /**
+   * 运行时更新月亮方向（归一化 ECEF；null 恢复占位 up）。
+   * 写 SkyParams UBO @0..2（moonDir）与 @7（moon 开关），下一帧渲染生效；
+   * 月亮不参与 skyView LUT 重算（星历方向直出），昼夜循环 96 页逐帧下发。
+   */
+  setMoonDirection(d: [number, number, number] | null): void {
+    this._moonDir = d ? this._normalize(d) : null;
+    const s = this._skyData;
+    if (this._moonDir) {
+      s[0] = this._moonDir[0]; s[1] = this._moonDir[1]; s[2] = this._moonDir[2];
+    } else {
+      s[0] = 0; s[1] = 1; s[2] = 0;
+    }
+    s[7] = this._moonDir ? 1 : 0;
+  }
+
+  /** 运行时更新星星强度（SkyParams @3；夜间 >0 如 1.2，白昼 0）。 */
+  setStarIntensity(v: number): void {
+    this._starIntensity = v;
+    this._skyData[3] = v;
   }
 
   /**
