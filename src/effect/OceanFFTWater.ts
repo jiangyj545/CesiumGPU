@@ -600,6 +600,22 @@ export class OceanFFTWater implements IPass {
     this._paramsF32[P_FOAM_BIAS] = v;
   }
 
+  /**
+   * 运行时更新太阳方向（归一化 ECEF，昼夜循环 96 页用）。
+   * 渲染 UBO（RP[0..2]）每帧从 _sunDir 重写，此处只更新成员，下一帧自动生效。
+   */
+  setSunDirection(d: [number, number, number]): void {
+    this._sunDir = OceanFFTWater._normalize(d);
+  }
+
+  /**
+   * 运行时更新太阳方向（归一化 ECEF，昼夜循环 96 页用）。
+   * 渲染 UBO（RP[0..2]）每帧从 _sunDir 重写，此处只更新成员，下一帧自动生效。
+   */
+  setSunDirection(d: [number, number, number]): void {
+    this._sunDir = OceanFFTWater._normalize(d);
+  }
+
   /** @inheritdoc IPass - 由 Scene 在 execute 前注入相机（IPass 可选协议）。 */
   updateCamera(camera: Camera): void {
     this._camera = camera;

@@ -83,7 +83,7 @@ export class CausticsFloor implements IPass {
   private readonly _centerLat: number;
   private readonly _sizeM: number;
   private readonly _depthM: number;
-  private readonly _sunLocal: [number, number, number];
+  private _sunLocal: [number, number, number];
   private readonly _upDir: [number, number, number];
   /** ENU east/north 基（每米归一化 ECEF 增量，构造期缓存，bindSeabed uv 仿射用）。 */
   private readonly _eastDir: [number, number, number];
@@ -154,6 +154,25 @@ export class CausticsFloor implements IPass {
   }
 
   // ── 公开 API ─────────────────────────────────────────────────────────────
+
+  /**
+   * 运行时更新太阳方向（归一化 ECEF，昼夜循环 96 页用）。
+   * 构造期缓存的 ENU 基同为「每米归一化增量」（点积前须归一化，见构造期
+   * 2026-09-30 注）；execute 每帧 P.set(_sunLocal, 0) 重写参数 UBO，
+   * 此处只更新成员，下一帧湿沙/沙面着色即用新方向。
+   */
+  setSunDirection(d: [number, number, number]): void {
+    const sun = CausticsFloor._normalize(d);
+    const nrm = (v: [number, number, number]): [number, number, number] => {
+      const m = Math.hypot(v[0], v[1], v[2]) || 1;
+      return [v[0] / m, v[1] / m, v[2] / m];
+    };
+    const dot = (a: [number, number, number], b: [number, number, number]): number =>
+      a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    this._sunLocal = [
+      dot(sun, nrm(this._eastDir)), dot(sun, nrm(this._upDir)), dot(sun, nrm(this._northDir)),
+    ];
+  }
 
   /**
    * 绑定海床高度场（海洋 L4-B 起伏几何）：立即 CPU 重建网格，顶点 ECEF 改为

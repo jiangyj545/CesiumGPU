@@ -41,8 +41,10 @@
     <!-- 2026-10-22 tropical 档：滑杆默认值与 OceanFFTWater 构造参数同步
          （windSpeed 11.5 / windDirection 17，bindSlider 初始化会用滑杆值回写，
          不同步会覆盖构造值）。R4：choppiness 1.12 波峰更尖。 -->
+    <!-- 昼夜预设（2026-10-24）：风速 max 15→30 容纳 Storm 28 / Black Flag 18 /
+         Sea of Thieves 17（参考 settings.ts 预设风速） -->
     <label>风速 <b id="windSpeedVal">12.0</b> m/s</label>
-    <input id="windSpeed" type="range" min="2" max="15" step="0.5" value="12" />
+    <input id="windSpeed" type="range" min="2" max="30" step="0.5" value="12" />
     <label>风向 <b id="windDirVal">17</b>°</label>
     <input id="windDir" type="range" min="0" max="360" step="5" value="17" />
     <label>choppiness 卷浪度 <b id="choppinessVal">1.2</b></label>
@@ -79,6 +81,30 @@
       <label class="checkline"><input id="swashSimToggle" type="checkbox" checked /> 冲刷模拟</label>
       <label class="checkline"><input id="aerialToggle" type="checkbox" checked /> 大气透视</label>
     </div>
+    <!-- ── 昼夜循环分组（2026-10-24）：9 环境预设（参考 threejswaterpro
+         settings.ts）+ 星历太阳/月亮（src/celestial/CelestialClock.ts，自写
+         天文算法、当地平均太阳时）。预设的 water 色板无运行时接口 → 跳过；
+         fog 密度映射到 scene.aerialPerspective（海面 hazeScale 仅构造期）。── -->
+    <label>环境预设</label>
+    <select id="presetSel" style="width:100%;padding:4px;cursor:pointer;background:#12395c;
+      color:#8ee6ff;border:1px solid rgba(120,180,255,.4);border-radius:6px;font-size:12px;">
+      <option>Three.js Sky Pro</option>
+      <option>Arctic</option>
+      <option>Black Flag</option>
+      <option>Dusk</option>
+      <option>Foggy</option>
+      <option>Moonlit</option>
+      <option>Sea of Thieves</option>
+      <option>Storm</option>
+      <option>Sunset</option>
+    </select>
+    <label>日期 <b id="dayOfYearVal">06/19</b>（dayOfYear <span id="dayOfYearRaw">170</span>）</label>
+    <input id="dayOfYear" type="range" min="1" max="365" step="1" value="170" />
+    <label>时刻 <b id="timeOfDayVal">15:00</b>（太阳仰角 <b id="sunElVal">--</b>°）</label>
+    <input id="timeOfDay" type="range" min="0" max="24" step="0.05" value="15" />
+    <label class="checkline"><input id="sunAnimToggle" type="checkbox" /> 太阳动画（跨日/跨年循环，可倒放）</label>
+    <label>太阳速度 <b id="sunSpeedVal">0.05</b>（0.05 ≈ 3 小时/真实秒）</label>
+    <input id="sunSpeed" type="range" min="-0.5" max="0.5" step="0.05" value="0.05" />
     <button id="diveBtn" style="margin-top:10px;width:100%;padding:6px 0;cursor:pointer;
       background:#12395c;color:#8ee6ff;border:1px solid rgba(120,180,255,.4);border-radius:6px;
       font-size:13px;">上浮（恢复水上机位）</button>
@@ -87,6 +113,8 @@
   <script src="./js/demo-utils.js"></script>
   <script type="module">
     import * as engine from '/src/index.ts';
+    // 昼夜循环星历（自写天文年历，无 npm 依赖）：太阳/月亮方向 + 昼光因子
+    import * as Celestial from '/src/celestial/CelestialClock.ts';
 
     // 控制面板默认收起（2026-10-06 检查差距1）：按钮切 #panelBody 显隐。
     // QA 钩子（ck()/checkbox 赋值）只操作 DOM 属性，折叠态下依然有效。
@@ -383,6 +411,109 @@
       viewer.scene.cloudShadowSource = () => clouds.cloudShadowSource;
       ocean.bindCloudShadow(() => clouds.cloudShadow);
 
+      // ── 6d. 昼夜循环（仿参考 WeatherSystem）：星历太阳/月亮 + 9 预设 ──
+      // 星历在 /src/celestial/CelestialClock.ts（自写天文年历，无 npm 依赖），
+      // 约定与参考一致：固定 2026 非闰年、当地平均太阳时（经度/15）、
+      // speed 以 60FPS 为基准——0.05 ≈ 每真实秒推进 3 小时（h/s = speed*60，
+      // 按真实 dt 积分），负速倒放，normalizeLocalDate 跨午夜/年末循环。
+      // 初始 day170 15:00 动画关（与参考默认一致）。
+      const sunClock = { dayOfYear: 170, timeOfDay: 15, animate: false, speed: 0.05 };
+      // 面板用户意图（昼夜循环按 daylight 仲裁实际 show / 强度）
+      let causticsUserOn = true;
+      let sunShaftOn = true;
+
+      // 星历重算 + 全链路下发（UI 改值 / 动画帧时调用，纯 CPU µs 级）
+      function refreshSun() {
+        const sun = Celestial.sunDirectionECEF(
+          sunClock.dayOfYear, sunClock.timeOfDay, CEN_LAT, CEN_LON);
+        const moon = Celestial.moonDirectionECEF(
+          sunClock.dayOfYear, sunClock.timeOfDay, CEN_LAT, CEN_LON);
+        const elDeg = Celestial.elevationDeg(sun, CEN_LAT, CEN_LON);
+        const daylight = Celestial.daylightFactor(sun, CEN_LAT, CEN_LON);
+        // 天空 + 月亮 + 星星（-6°~+2° 民用暮光带淡入，白天 0）
+        sky.setSunDirection(sun);
+        sky.setMoonDirection(moon);
+        sky.setStarIntensity(1.2 * (1 - Celestial.smoothstep(-6, 2, elDeg)));
+        // 云 / 海面 / 焦散 / 海床全部同源太阳
+        clouds.setSunDirection(sun);
+        ocean.setSunDirection(sun);
+        caustics.setSunDirection(sun);
+        floor.setSunDirection(sun); // floor 吃 sunLocal：湿沙/沙面随太阳自然明暗
+        // CSSM 船体阴影光源同源（DirectionalLight.direction = 光传播方向 = -sun）
+        viewer.scene.lights[0].direction = [-sun[0], -sun[1], -sun[2]];
+        // 夜间收敛：水下光柱随昼光衰减；焦散在民用暮光以下整体关闭
+        //（floor 保留——湿沙不受光随 sunLocal 翻到背光面自然变暗）
+        uwFog.setSunShaftIntensity(sunShaftOn ? 0.45 * daylight : 0);
+        caustics.show = causticsUserOn && daylight > 0.02;
+        const elEl = document.getElementById('sunElVal');
+        if (elEl) elEl.textContent = elDeg.toFixed(1);
+      }
+
+      // ── 6e. 昼夜 UI：预设 / 日期 / 时刻 / 太阳动画 ─────────────────────
+      // 预设来自参考 settings.ts，映射到本页现有可调参（无接口的量说明如下）：
+      // · wind → windSpeed 滑条（max 已放宽 15→30 容纳 Storm 28）
+      // · timeOfDay → 太阳时刻（并按参考语义停止太阳播放）
+      // · clouds → CloudLayer.setCoverage（云覆盖有现成运行时接口）
+      // · fog（参考消光系数 0.0007–0.011）→ scene.aerialPerspective.distM
+      //   （海面 hazeScale 仅构造期、水下雾密度无 setter，取最接近的透视档）
+      // · water 色板无运行时接口（look:'tropical' UBO 固定色板）→ 跳过
+      const PRESETS = {
+        'Three.js Sky Pro': { wind: 15, tod: 15, coverage: 0.37, fog: 0.0009 },
+        Arctic:             { wind: 8,  tod: 9,   coverage: 0.48, fog: 0.002 },
+        'Black Flag':       { wind: 18, tod: 16.5, coverage: 0.48, fog: 0.0012 },
+        Dusk:               { wind: 9,  tod: 19.5, coverage: 0.34, fog: 0.0018 },
+        Foggy:              { wind: 7,  tod: 11,  coverage: 0.88, fog: 0.011 },
+        Moonlit:            { wind: 8,  tod: 0,   coverage: 0.2,  fog: 0.0015 },
+        'Sea of Thieves':   { wind: 17, tod: 13,  coverage: 0.3,  fog: 0.0007 },
+        Storm:              { wind: 28, tod: 16,  coverage: 0.95, fog: 0.0045 },
+        Sunset:             { wind: 10, tod: 18.9, coverage: 0.4,  fog: 0.0014 },
+      };
+      function syncDayLabels() {
+        document.getElementById('dayOfYear').value = String(sunClock.dayOfYear);
+        document.getElementById('dayOfYearVal').textContent = Celestial.formatDayLabel(sunClock.dayOfYear);
+        document.getElementById('dayOfYearRaw').textContent = String(sunClock.dayOfYear);
+        document.getElementById('timeOfDay').value = String(sunClock.timeOfDay);
+        document.getElementById('timeOfDayVal').textContent = Celestial.formatTimeLabel(sunClock.timeOfDay);
+      }
+      function setTimeOfDay(tod) {
+        sunClock.timeOfDay = tod;
+        syncDayLabels();
+        refreshSun();
+      }
+      function applyPreset(name) {
+        const p = PRESETS[name];
+        if (!p) return;
+        document.getElementById('windSpeed').value = String(p.wind);
+        document.getElementById('windSpeedVal').textContent = p.wind.toFixed(1);
+        ocean.setWindSpeed(p.wind);
+        clouds.setCoverage(p.coverage);
+        viewer.scene.aerialPerspective = {
+          strength: 0.42,
+          distM: Math.min(60000, Math.max(4000, 25000 * 0.0009 / p.fog)),
+        };
+        // 参考语义：编辑日期/时刻或选预设 → 停止太阳播放
+        sunClock.animate = false;
+        document.getElementById('sunAnimToggle').checked = false;
+        setTimeOfDay(p.tod);
+      }
+      document.getElementById('presetSel').addEventListener('change', (e) => applyPreset(e.target.value));
+      document.getElementById('dayOfYear').addEventListener('input', (e) => {
+        sunClock.dayOfYear = Math.round(e.target.valueAsNumber);
+        syncDayLabels();
+        refreshSun();
+      });
+      document.getElementById('timeOfDay').addEventListener('input', (e) => setTimeOfDay(e.target.valueAsNumber));
+      document.getElementById('sunAnimToggle').addEventListener('change', (e) => {
+        sunClock.animate = e.target.checked;
+      });
+      document.getElementById('sunSpeed').addEventListener('input', (e) => {
+        sunClock.speed = e.target.valueAsNumber;
+        document.getElementById('sunSpeedVal').textContent = sunClock.speed.toFixed(2);
+      });
+      // 初始按 day170 15:00 全链路下发一次（昼光=1，与构造期常量一致零回归）
+      syncDayLabels();
+      refreshSun();
+
       // ── 7. 滑杆 → setter 联动 ─────────────────────────────────────────
       function bindSlider(sliderId, valId, fmt, apply) {
         const slider = document.getElementById(sliderId);
@@ -625,6 +756,18 @@
         uwFog.setUnderwater(under);
         ocean.setUnderwaterView(under);
         clouds.setShow(cloudsUserOn && !under);
+        // 昼夜推进（2026-10-24）：speed 以 60FPS 为基准（0.05 → 3 小时/真实秒
+        // = speed*60 h/s），按真实 dt 积分（dt 已 clamp 0.1s，后台恢复不跳变），
+        // 跨午夜/跨年由 normalizeLocalDate 循环，负速倒放。
+        if (sunClock.animate && sunClock.speed !== 0) {
+          const next = Celestial.normalizeLocalDate(
+            sunClock.dayOfYear, sunClock.timeOfDay + sunClock.speed * 60 * dt,
+          );
+          sunClock.dayOfYear = next.dayOfYear;
+          sunClock.timeOfDay = next.timeOfDay;
+          syncDayLabels();
+          refreshSun();
+        }
         requestAnimationFrame(tick);
       }
       requestAnimationFrame(tick);
@@ -633,6 +776,7 @@
       // ── 10. 面板开关 ──────────────────────────────────────────────────
       document.getElementById('showToggle').addEventListener('change', (e) => { ocean.show = e.target.checked; });
       document.getElementById('causticsToggle').addEventListener('change', (e) => {
+        causticsUserOn = e.target.checked; // 夜间实际 show 由 refreshSun 按 daylight 仲裁
         caustics.show = e.target.checked;
         floor.show = e.target.checked;
       });
@@ -690,7 +834,8 @@
         floor.setSwash(e.target.checked ? 0.85 : 0);
       });
       document.getElementById('sunShaftToggle').addEventListener('change', (e) => {
-        uwFog.setSunShaftIntensity(e.target.checked ? 1.2 : 0);
+        sunShaftOn = e.target.checked;
+        refreshSun(); // 统一按 0.45*daylight 下发（夜间自动归零）
       });
       // T-P/W/V/A 开关：卷唇破碎 / 卷云层 / 冲刷模拟 / 大气透视
       document.getElementById('peelToggle').addEventListener('change', (e) => {
@@ -742,7 +887,24 @@
         setGodRays(b) { viewer.scene.postProcess.godRays.enabled = b; ck('godRaysToggle', b); },
         setLensFlare(b) { viewer.scene.postProcess.lensFlare.enabled = b; ck('lensFlareToggle', b); },
         setSwash(b) { floor.setSwash(b ? 0.85 : 0); ck('swashToggle', b); },
-        setSunShaft(b) { uwFog.setSunShaftIntensity(b ? 0.45 : 0); ck('sunShaftToggle', b); },
+        setSunShaft(b) { sunShaftOn = b; refreshSun(); ck('sunShaftToggle', b); },
+        // ── 昼夜循环探针（2026-10-24）：星历时钟 + 全链路下发 ──────────
+        setSunClock(day, tod) {
+          const n = Celestial.normalizeLocalDate(day, tod);
+          sunClock.dayOfYear = n.dayOfYear;
+          sunClock.timeOfDay = n.timeOfDay;
+          syncDayLabels();
+          refreshSun();
+        },
+        sunInfo: () => ({
+          dayOfYear: sunClock.dayOfYear,
+          timeOfDay: sunClock.timeOfDay,
+          animate: sunClock.animate,
+          speed: sunClock.speed,
+          elevationDeg: Celestial.elevationDeg(sky.sunDirection, CEN_LAT, CEN_LON),
+          daylight: Celestial.daylightFactor(sky.sunDirection, CEN_LAT, CEN_LON),
+          causticsShow: caustics.show,
+        }),
         // ── T-P/W/V/A 探针扩展：卷唇破碎 / 卷云层 / 冲刷模拟 / 大气透视 ──
         setPeel(b) { ocean.setPeelWave(b ? PEEL : null); ck('peelToggle', b); },
         setCirrus(b) { clouds.setCirrus({ enable: b, coverage: 0.12, density: 0.55 }); ck('cirrusToggle', b); },

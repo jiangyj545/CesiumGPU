@@ -128,7 +128,8 @@ export class OceanCaustics implements IPass {
   private readonly _floorDepthM: number;
   private readonly _shallowD: number;
   private readonly _deepD: number;
-  private readonly _sunLocal: [number, number, number];
+  private readonly _center: [number, number];
+  private _sunLocal: [number, number, number];
 
   // ── GPU 资源 ──
   private _paramsUBO: GPUBuffer | null = null;
@@ -162,22 +163,11 @@ export class OceanCaustics implements IPass {
     this._floorDepthM = options.floorDepthM ?? 6;
     this._shallowD = options.shallowDepthM ?? 2.5;
     this._deepD = options.deepDepthM ?? options.floorDepthM ?? 6;
-
-    // 太阳方向 ECEF → 局部 ENU（x 东 / y 上 / z 北）。
-    // 2026-09-30 实锤修复：_enuBasis 返回「每米归一化增量」（模长 ~1.6e-7），
-    // 单位太阳向量与之点积 ≈ 1e-7 ≈ 0——sunLocal 全零使折射向量归零、焦散
-    // 生成四层全部画不出（纹理读回全 0）、水底自始全黑。点积前须归一化。
-    const sun = OceanCaustics._normalize(options.sunDirection ?? [0.4, 0.5, 0.77]);
-    const enu = OceanCaustics._enuBasis(lon, lat);
-    const nrm = (v: [number, number, number]): [number, number, number] => {
-      const m = Math.hypot(v[0], v[1], v[2]) || 1;
-      return [v[0] / m, v[1] / m, v[2] / m];
-    };
-    const dot = (a: [number, number, number], b: [number, number, number]): number =>
-      a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    this._sunLocal = [
-      dot(sun, nrm(enu.east)), dot(sun, nrm(enu.up)), dot(sun, nrm(enu.north)),
-    ];
+    this._center = [lon, lat];
+    // 太阳方向 ECEF → 局部 ENU（x 东 / y 上 / z 北）；setSunDirection 复用同一路径。
+    this._sunLocal = OceanCaustics._computeSunLocal(
+      options.sunDirection ?? [0.4, 0.5, 0.77], lon, lat,
+    );
 
     // 静态 uniform 段（tiles.x/y/w 依赖绑定 FFT，execute 时填）
     const P = this._paramsF32;
@@ -189,11 +179,46 @@ export class OceanCaustics implements IPass {
     P[11] = this._deepD * 2.25;
   }
 
+  /**
+   * 太阳方向 ECEF → 局部 ENU（x 东 / y 上 / z 北）投影。
+   * 2026-09-30 实锤修复：_enuBasis 返回「每米归一化增量」（模长 ~1.6e-7），
+   * 单位太阳向量与之点积 ≈ 1e-7 ≈ 0——sunLocal 全零使折射向量归零、焦散
+   * 生成四层全部画不出（纹理读回全 0）、水底自始全黑。点积前须归一化。
+   */
+  private static _computeSunLocal(
+    sunEcef: [number, number, number], lon: number, lat: number,
+  ): [number, number, number] {
+    const sun = OceanCaustics._normalize(sunEcef);
+    const enu = OceanCaustics._enuBasis(lon, lat);
+    const nrm = (v: [number, number, number]): [number, number, number] => {
+      const m = Math.hypot(v[0], v[1], v[2]) || 1;
+      return [v[0] / m, v[1] / m, v[2] / m];
+    };
+    const dot = (a: [number, number, number], b: [number, number, number]): number =>
+      a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    return [
+      dot(sun, nrm(enu.east)), dot(sun, nrm(enu.up)), dot(sun, nrm(enu.north)),
+    ];
+  }
+
   // ── 公开 API ─────────────────────────────────────────────────────────────
 
   /** 绑定 FFT 波场数据源（导数纹理 / 级联尺寸）。可重复调用。 */
   bindFFT(fft: FFTDataSource): void {
     this._fft = fft;
+  }
+
+  /**
+   * 运行时更新太阳方向（归一化 ECEF，昼夜循环 96 页用）。
+   * sunLocal 属 UBO 静态段（构造期 P.set 填入；execute 只重写 tiles 段后整块
+   * writeBuffer 上传），故此处同步回写 P[0..2]，下一帧焦散生成即用新方向。
+   */
+  setSunDirection(d: [number, number, number]): void {
+    this._sunLocal = OceanCaustics._computeSunLocal(d, this._center[0], this._center[1]);
+    const P = this._paramsF32;
+    P[0] = this._sunLocal[0];
+    P[1] = this._sunLocal[1];
+    P[2] = this._sunLocal[2];
   }
 
   /** 生成的双焦平面纹理（R=浅焦面 G=深焦面，rgba16float 2d），供外部水下着色采样。 */
