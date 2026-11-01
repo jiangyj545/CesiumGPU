@@ -86,12 +86,22 @@ export { CityBlockBuilder } from './geometry/CityBlockBuilder';
 export { WindArrowGeometry, WIND_ARROW_VERTEX_COUNT, WIND_ARROW_INDEX_COUNT } from './geometry/WindArrowGeometry';
 export type { CreateArrowOptions } from './geometry/WindArrowGeometry';
 export {
-  WindFieldBuilder, buildWindField,
+  WindFieldBuilder, buildWindField, windEnuToLonLatAlt, windPlaceLonLatAlt,
 } from './geometry/WindFieldBuilder';
 export type {
   WindFieldData, WindFieldOrigin, WindFieldArrow, WindFieldStats,
   WindFieldBucket, WindFieldBuilderOptions, WindFieldBuildOptions,
 } from './geometry/WindFieldBuilder';
+// B2 二期：风场动态粒子流 v1（CPU 平流 + 合批渲染，纯函数层可单测）
+export {
+  WindParticles,
+  mulberry32, createWindSampler, spawnEnu, initParticles,
+  advectParticle, stepParticles,
+} from './geometry/WindParticles';
+export type {
+  WindParticlesOptions, WindParticleState, WindParticleBucketGeometry,
+  WindBounds, WindSample, WindSampler, StepParticlesOptions, StepParticlesResult,
+} from './geometry/WindParticles';
 // P3 多图层逐瓦片合成（底图+注记双层渲染缺陷修复）
 export {
   CompositeImageryProvider,

@@ -30,7 +30,8 @@
       8..45 m），速度分 8 档配色（蓝→青→绿→黄→橙→红），每档一个
       Primitive 合批单 draw。URL 参数：<code>?field=&lt;url&gt;</code> 换
       风场、<code>?rtc=1</code> 开 RTC origin（实验，默认关——引擎多 RTC
-      图元组合空片元缺陷，见 90 页同款处置）。
+      图元组合空片元缺陷，见 90 页同款处置）、<code>?particles=1</code>
+      叠加动态粒子流（WindParticles：CPU 平流 + 每档合批丝带，默认关）。
     </div>
     <div id="result">加载中…</div>
     <div id="legend"></div>
@@ -45,6 +46,8 @@
     // RTC 实验开关：缺省关（引擎多 RTC 图元组合「全帧空片元」未定因缺陷，
     // 见下方 builder 注释与 90 页 :463-466）；?rtc=1 显式启用。
     const RTC_ON = qs.get('rtc') === '1';
+    // 动态粒子流开关：缺省关（零回归——静态箭头路径不受任何影响）。
+    const PARTICLES_ON = qs.get('particles') === '1';
 
     // 8 档色带（与引擎 BUCKET_COLORS 一致，图例同源渲染）
     const RAMP = engine.WindFieldBuilder.BUCKET_COLORS;
@@ -71,6 +74,25 @@
       const prims = builder.build(viewer.context);
       for (const p of prims) viewer.scene.addPrimitive(p);   // 必须经 addPrimitive（补 bind group）
 
+      // ── 动态粒子流叠加（?particles=1，默认关 = 零回归）──────────────
+      // WindParticles 复用同一 builder（origin/flattened/速度范围/档色严格
+      // 同源）：CPU 在 ENU 米制空间平流，每帧 updateVertices 原位上传 VBO
+      // （buffer/bind group 不重建）。RAF tick，dt clamp ≤ 50ms 防切页跳变。
+      let windParts = null;
+      if (PARTICLES_ON) {
+        windParts = new engine.WindParticles(builder, field, {});
+        const pprims = windParts.build(viewer.context);
+        for (const p of pprims) viewer.scene.addPrimitive(p);
+        let lastT = performance.now();
+        const tickParts = () => {
+          const now = performance.now();
+          windParts.tick(Math.min(0.05, (now - lastT) / 1000), viewer.context);
+          lastT = now;
+          requestAnimationFrame(tickParts);
+        };
+        requestAnimationFrame(tickParts);
+      }
+
       // ── 图例面板：8 档色带 + 速度范围（speed_max→45m 长度映射注记）──
       const legend = document.getElementById('legend');
       const sMin = builder.speedMin, sMax = builder.speedMax;
@@ -92,6 +114,9 @@
         `箭头: ${builder.arrowCount}（跳过 ${builder.skippedCount}）\n` +
         `速度: ${sMin.toFixed(2)} – ${sMax.toFixed(2)} m/s\n` +
         `Primitive: ${prims.length}（每速度档 1 个合批 draw）\n` +
+        (windParts
+          ? `粒子: ${windParts.particleCount}（重生 ${windParts.respawnCount}，sim ${windParts.simTimeS.toFixed(1)} s）\n`
+          : '') +
         `RTC origin: ${RTC_ON && builder.rtcOrigin ? '开（实验）' : '关（默认）'}`;
 
       // ── 相机飞到风场 origin 上空（压扁系 {lon,lat,height} 目的地）────
@@ -111,6 +136,14 @@
         speedMin: sMin, speedMax: sMax,
         bucketCount: prims.length,
         schema: field.schema || 'wind-field/v1',
+        // 粒子探针（?particles=1 时为可调用快照，headless 自验用）
+        particles: windParts
+          ? () => ({
+            count: windParts.particleCount,
+            respawned: windParts.respawnCount,
+            simS: windParts.simTimeS,
+          })
+          : null,
       };
     }
 

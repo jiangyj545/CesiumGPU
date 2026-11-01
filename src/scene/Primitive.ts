@@ -410,6 +410,19 @@ export class Primitive {
     pass.drawIndexed(this._indexCount);
   }
 
+  /**
+   * 每帧动态顶点更新（CPU 平流粒子等动态几何）：把 `data` 的字节原位写入
+   * 本 Primitive 的 VBO（`queue.writeBuffer`，buffer 对象不变 → 既有
+   * bind group / drawOpaque 路径零改动）。`data` 可为 subarray 视图
+   * （只上传视图自身范围，同构造器约定）。越界由 WebGPU 校验抛错。
+   * @param data       新顶点数据（8 float/顶点交错布局，同构造器；
+   *                   `Float32Array<ArrayBuffer>` —— 非 SAB 视图才可 writeBuffer）
+   * @param byteOffset VBO 内字节偏移（默认 0）
+   */
+  updateVertices(data: Float32Array<ArrayBuffer>, byteOffset = 0): void {
+    this._context.writeBuffer(this._vertexBuffer, byteOffset, data);
+  }
+
   destroy(): void {
     this._vertexBuffer.destroy();
     this._instanceIdBuffer?.destroy();
