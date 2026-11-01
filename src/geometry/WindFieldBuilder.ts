@@ -225,6 +225,9 @@ export class WindFieldBuilder {
   /** 速度档数。 */
   get bucketCount(): number { return this._buckets; }
 
+  /** 压扁世界放置（与放置映射 `_place` 一致，粒子等同源系统复用）。 */
+  get flattened(): boolean { return this._flattened; }
+
   /** 纳入渲染的箭头数（退化跳过不计）。 */
   get arrowCount(): number { return this._arrowCount; }
 
@@ -413,32 +416,53 @@ export class WindFieldBuilder {
 
   /** ENU 米制偏移（相对 origin）→ 经纬高（度/米，WGS84 局部精确系数）。 */
   private _enuToLonLatAlt(e: number, n: number, u: number): { latDeg: number; lonDeg: number; altM: number } {
-    const A = WindFieldBuilder.EARTH_A;
-    const B = WindFieldBuilder.EARTH_B;
-    const e2 = 1 - (B * B) / (A * A);
-    const lat0 = this._originLat * Math.PI / 180;
-    const s2 = 1 - e2 * Math.sin(lat0) * Math.sin(lat0);
-    const mPerDegLat = A * (1 - e2) / (s2 * Math.sqrt(s2)) * (Math.PI / 180);
-    const mPerDegLon = A / Math.sqrt(s2) * Math.cos(lat0) * (Math.PI / 180);
-    return {
-      lonDeg: this._originLon + e / mPerDegLon,
-      latDeg: this._originLat + n / mPerDegLat,
-      altM: this._originAltM + u,
-    };
+    return windEnuToLonLatAlt(this._originLon, this._originLat, this._originAltM, e, n, u);
   }
 
   /** 经纬高 → 归一化 ECEF 世界坐标 [x,y,z]（按 flattened 选映射）。 */
   private _place(lonDeg: number, latDeg: number, hM: number): [number, number, number] {
-    if (!this._flattened) {
-      const p = Cartesian3.fromDegreesNormalized(lonDeg, latDeg, hM);
-      return [p.x, p.y, p.z];
-    }
-    const rho = WindFieldBuilder.FLATTEN_RHO;
-    const lon = lonDeg * Math.PI / 180, lat = latDeg * Math.PI / 180;
-    const s = 1.0 + hM / WindFieldBuilder.EARTH_A;
-    const cLat = Math.cos(lat);
-    return [cLat * Math.cos(lon) * s, cLat * Math.sin(lon) * rho * s, Math.sin(lat) * rho * s];
+    return windPlaceLonLatAlt(lonDeg, latDeg, hM, this._flattened);
   }
+}
+
+/**
+ * ENU 米制偏移（相对 origin）→ 经纬高（度/米，WGS84 局部精确系数）。
+ * 导出供 `WindParticles` 等同源放置系统复用（勿在别处重写系数推导）。
+ */
+export function windEnuToLonLatAlt(
+  originLon: number, originLat: number, originAltM: number,
+  e: number, n: number, u: number,
+): { latDeg: number; lonDeg: number; altM: number } {
+  const A = WindFieldBuilder.EARTH_A;
+  const B = WindFieldBuilder.EARTH_B;
+  const e2 = 1 - (B * B) / (A * A);
+  const lat0 = originLat * Math.PI / 180;
+  const s2 = 1 - e2 * Math.sin(lat0) * Math.sin(lat0);
+  const mPerDegLat = A * (1 - e2) / (s2 * Math.sqrt(s2)) * (Math.PI / 180);
+  const mPerDegLon = A / Math.sqrt(s2) * Math.cos(lat0) * (Math.PI / 180);
+  return {
+    lonDeg: originLon + e / mPerDegLon,
+    latDeg: originLat + n / mPerDegLat,
+    altM: originAltM + u,
+  };
+}
+
+/**
+ * 经纬高 → 归一化 ECEF 世界坐标 [x,y,z]（flattened = 压扁世界线性映射，
+ * 语义同 `WindFieldBuilder` 选项）。导出供 `WindParticles` 复用。
+ */
+export function windPlaceLonLatAlt(
+  lonDeg: number, latDeg: number, hM: number, flattened: boolean,
+): [number, number, number] {
+  if (!flattened) {
+    const p = Cartesian3.fromDegreesNormalized(lonDeg, latDeg, hM);
+    return [p.x, p.y, p.z];
+  }
+  const rho = WindFieldBuilder.FLATTEN_RHO;
+  const lon = lonDeg * Math.PI / 180, lat = latDeg * Math.PI / 180;
+  const s = 1.0 + hM / WindFieldBuilder.EARTH_A;
+  const cLat = Math.cos(lat);
+  return [cLat * Math.cos(lon) * s, cLat * Math.sin(lon) * rho * s, Math.sin(lat) * rho * s];
 }
 
 /** 3 维叉积（局部工具，避免为几处叉积引入 Cartesian3 分配）。 */
