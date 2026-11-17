@@ -31,7 +31,10 @@
       Primitive 合批单 draw。URL 参数：<code>?field=&lt;url&gt;</code> 换
       风场、<code>?rtc=1</code> 开 RTC origin（实验，默认关——引擎多 RTC
       图元组合空片元缺陷，见 90 页同款处置）、<code>?particles=1</code>
-      叠加动态粒子流（WindParticles：CPU 平流 + 每档合批丝带，默认关）。
+      叠加动态粒子流（WindParticles v2：CPU 平流 + 真历史轨迹 15 段渐隐
+      丝带（宽 6 m、速度放大 ×3.5），默认开——<code>?particles=0</code>
+      显式关；本页静态箭头 arrowDim 0.35 暗化成背景参考层，机位 800 m
+      俯视场居中）。
     </div>
     <div id="result">加载中…</div>
     <div id="legend"></div>
@@ -46,8 +49,8 @@
     // RTC 实验开关：缺省关（引擎多 RTC 图元组合「全帧空片元」未定因缺陷，
     // 见下方 builder 注释与 90 页 :463-466）；?rtc=1 显式启用。
     const RTC_ON = qs.get('rtc') === '1';
-    // 动态粒子流开关：缺省关（零回归——静态箭头路径不受任何影响）。
-    const PARTICLES_ON = qs.get('particles') === '1';
+    // 动态粒子流开关：默认开（视觉主层），?particles=0 显式关。
+    const PARTICLES_ON = qs.get('particles') !== '0';
 
     // 8 档色带（与引擎 BUCKET_COLORS 一致，图例同源渲染）
     const RAMP = engine.WindFieldBuilder.BUCKET_COLORS;
@@ -69,12 +72,13 @@
       // 全部正确仍零片元，绝对坐标路径完美），故照 90 页先例实验开关化。
       const builder = new engine.WindFieldBuilder(field, {
         flattened: true,
+        arrowDim: 0.35,   // 静态箭头暗化成背景参考层（不透明暗色分层，粒子丝带突出）
         ...(RTC_ON ? {} : { rtcOrigin: null }),
       });
       const prims = builder.build(viewer.context);
       for (const p of prims) viewer.scene.addPrimitive(p);   // 必须经 addPrimitive（补 bind group）
 
-      // ── 动态粒子流叠加（?particles=1，默认关 = 零回归）──────────────
+      // ── 动态粒子流叠加（默认开；?particles=0 显式关）──────────────
       // WindParticles 复用同一 builder（origin/flattened/速度范围/档色严格
       // 同源）：CPU 在 ENU 米制空间平流，每帧 updateVertices 原位上传 VBO
       // （buffer/bind group 不重建）。RAF tick，dt clamp ≤ 50ms 防切页跳变。
@@ -119,12 +123,29 @@
           : '') +
         `RTC origin: ${RTC_ON && builder.rtcOrigin ? '开（实验）' : '关（默认）'}`;
 
+      // ── sim 计数器接线：上面的面板文本是一次性静态快照（建面板时 sim=0.0），
+      // 粒子每帧推进但数字从不更新。500ms 节流定时器按行替换「粒子」行为实时
+      // simTimeS/重生数（其余行与「sim X.X s」格式保持不变）────────────────
+      if (windParts) {
+        const updateSimLine = () => {
+          const lines = result.textContent.split('\n');
+          const i = lines.findIndex((l) => l.startsWith('粒子:'));
+          if (i >= 0) {
+            lines[i] = `粒子: ${windParts.particleCount}（重生 ${windParts.respawnCount}，sim ${windParts.simTimeS.toFixed(1)} s）`;
+            result.textContent = lines.join('\n');
+          }
+        };
+        updateSimLine();
+        setInterval(updateSimLine, 500);
+      }
+
       // ── 相机飞到风场 origin 上空（压扁系 {lon,lat,height} 目的地）────
-      // 南偏 ~700m 使 1.6km 场居中（pitch −60° 视心落在相机北方 ~1km 处）
-      const latOff = 700 / 111320;
+      // 800 m 俯视（1.6km 场占满画面，丝带清晰可辨），南偏 ~560m 使场居中
+      // （pitch −50° 视心落在相机北方 ~680m 处）
+      const latOff = 560 / 111320;
       viewer.camera.setView({
-        destination: { lon: builder.origin.lon, lat: builder.origin.lat - latOff, height: 1900 },
-        orientation: { heading: 0, pitch: engine.CesiumMath.toRadians(-60), roll: 0 },
+        destination: { lon: builder.origin.lon, lat: builder.origin.lat - latOff, height: 800 },
+        orientation: { heading: 0, pitch: engine.CesiumMath.toRadians(-50), roll: 0 },
       });
 
       // 探针钩子（headless 自验用）

@@ -177,7 +177,16 @@ describe('spawn/init/step 生命周期（确定性）', () => {
 });
 
 describe('WindParticles 渲染薄壳纯路径（bakeBuckets 色桶映射）', () => {
-  it('分桶数/桶色与 WindFieldBuilder 同源；quad 总数 = 粒子数；缓冲容量固定', () => {
+  it('视觉默认值钉扎：宽 6 m / 粒子 1200 / 速度放大 3.5 / 轨迹 15 段×16 点', () => {
+    expect(WindParticles.DEFAULT_RIBBON_WIDTH_M).toBe(6);
+    expect(WindParticles.DEFAULT_PARTICLE_COUNT).toBe(1200);
+    expect(WindParticles.DEFAULT_SPEED_FACTOR).toBe(3.5);
+    expect(WindParticles.TRAIL_SEGMENTS).toBe(15);
+    expect(WindParticles.TRAIL_POINTS).toBe(16);
+    expect(WindParticles.TRAIL_SAMPLE_DIST_M).toBe(5);
+  });
+
+  it('分桶数/桶色与 WindFieldBuilder 同源；容量 = 粒子×15 段；段数恒定', () => {
     const field = makeGrid2x2((e) => (e < 50 ? { vec: [1, 0, 0], speed: 1 } : { vec: [1, 0, 0], speed: 5 }));
     const builder = new WindFieldBuilder(field, { rtcOrigin: null });
     const parts = new WindParticles(builder, field, { particleCount: 12, seed: 42 });
@@ -188,13 +197,49 @@ describe('WindParticles 渲染薄壳纯路径（bakeBuckets 色桶映射）', ()
       expect(bk.bucket).toBe(i);
       expect(bk.color).toEqual(WindFieldBuilder.bucketColor(i));   // 色表复用
       expect(bk.quadCount).toBeGreaterThanOrEqual(0);
-      expect(bk.vertices).toHaveLength(12 * QUAD_FLOATS);          // 固定容量
+      expect(bk.vertices).toHaveLength(12 * 15 * QUAD_FLOATS);     // 固定容量（15 段/粒）
     });
+    // quadCount 单位 = 段（分档粒数 × 15，布局恒定；未攒齐历史段为退化零片元）
     const total = baked.reduce((s, bk) => s + bk.quadCount, 0);
-    expect(total).toBe(12);
+    expect(total).toBe(12 * 15);
     const hasSlow = baked[0]!.quadCount > 0;
     const hasFast = baked[baked.length - 1]!.quadCount > 0;
     expect(hasSlow && hasFast).toBe(true);                          // 两侧格点都有粒子落档
+  });
+
+  it('丝带生长 + uv 渐变：步进攒历史；uv.x 沿头(0)→尾(1)线性；speedFactor 生效', () => {
+    const field = makeGrid2x2(() => ({ vec: [4, 0, 0], speed: 5 }));
+    const builder = new WindFieldBuilder(field, { rtcOrigin: null });
+    const parts = new WindParticles(builder, field, { particleCount: 2, seed: 3, speedFactor: 3.5 });
+    // speedFactor 放大平流位移（同一 advect 纯函数通路）
+    expect(advectParticle([0, 0, 30], 1, createWindSampler(field), 3.5)).toEqual([14, 0, 30]);
+    // 初始历史全对齐出生点 → 段两端重合（零片元丝带）
+    const verts0 = parts.bakeBuckets().find((bk) => bk.quadCount > 0)!.vertices;
+    expect(verts0[0]).toBeCloseTo(verts0[16], 5);   // 段 0 的 v0 与 v2 位置 x（v2 顶点基址 2×STRIDE）；容差 5e-6 吸收头点实时位与历史快照的浮点舍入差（实测 <1e-6）
+    expect(verts0[1]).toBeCloseTo(verts0[17], 5);
+    expect(verts0[2]).toBeCloseTo(verts0[18], 5);
+    // 步进：5×3.5 = 17.5 m/s × 1s = 17.5 m ≫ 5 m 采样距 → 攒 ≥1 记录点
+    parts.step(1);
+    const bk1 = parts.bakeBuckets().find((bk) => bk.quadCount > 0)!;
+    const verts = bk1.vertices;   // 该档第 0 粒的 15 段从基址 0 开始
+    for (let k = 0; k < 15; k++) {
+      for (let v = 0; v < 4; v++) {
+        const expected = v < 2 ? k / 15 : (k + 1) / 15;
+        expect(verts[k * QUAD_FLOATS + v * STRIDE + 6]!).toBeCloseTo(expected, 7);   // uv.x（f32 顶点存储舍入 ~4e-9，精度 7=5e-8 容差足够）
+        expect(verts[k * QUAD_FLOATS + v * STRIDE + 7]!).toBe(0);                    // uv.y 恒 0
+      }
+    }
+  });
+
+  it('重生重置历史：maxAge 触发重生后丝带从头生长（段两端重合）', () => {
+    const field = makeGrid2x2(() => ({ vec: [4, 0, 0], speed: 5 }));
+    const builder = new WindFieldBuilder(field, { rtcOrigin: null });
+    const parts = new WindParticles(builder, field, { particleCount: 1, seed: 5, maxAgeS: 0.5 });
+    parts.step(1);   // 初始年龄错峰 <0.5 + 1 s > maxAge → 必重生 → 历史对齐出生点
+    const bk = parts.bakeBuckets().find((b) => b.quadCount > 0)!;
+    expect(bk.vertices[0]).toBeCloseTo(bk.vertices[16], 5);
+    expect(bk.vertices[1]).toBeCloseTo(bk.vertices[17], 5);
+    expect(bk.vertices[2]).toBeCloseTo(bk.vertices[18], 5);
   });
 
   it('step 后 simTime 累加、年龄受控；同 seed 两实例烘焙逐位一致', () => {
@@ -219,7 +264,7 @@ describe('WindParticles 渲染薄壳纯路径（bakeBuckets 色桶映射）', ()
     let checked = 0;
     for (let bk = 0; bk < bAbs.length; bk++) {
       const qa = bAbs[bk]!.quadCount, qr = bRtc[bk]!.quadCount;
-      expect(qr).toBe(qa);   // 同 seed 同群体 → 分桶一致
+      expect(qr).toBe(qa);   // 同 seed 同群体 → 分桶一致（单位 = 段）
       const rtcOrigin: [number, number, number] = [0.6, -0.7, 0.2];
       for (let q = 0; q < qa; q++) {
         // 每顶点：RTC 顶点 = 绝对顶点 − rtc 中心（bake 走同一 windPlace 通路）
@@ -233,7 +278,7 @@ describe('WindParticles 渲染薄壳纯路径（bakeBuckets 色桶映射）', ()
         checked++;
       }
     }
-    expect(checked).toBe(4);
+    expect(checked).toBe(4 * 15);   // 4 粒 × 15 段（段布局恒定）
     // 位置量级合理：归一化 ECEF ≈ 单位球（|pos| ≈ 1 ± 高度/半径）
     const v0 = bAbs[0]!.vertices;
     if (bAbs[0]!.quadCount > 0) {

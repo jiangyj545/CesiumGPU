@@ -2,6 +2,7 @@ import type { Context } from '../renderer/Context';
 import { Primitive } from '../scene/Primitive';
 import { Color } from '../math/Color';
 import { Cartesian3 } from '../math/Cartesian3';
+import { ecefFromLonLatHeight } from '../terrain/TerrainProvider';
 import {
   WindArrowGeometry, WIND_ARROW_VERTEX_COUNT, WIND_ARROW_INDEX_COUNT,
 } from './WindArrowGeometry';
@@ -67,9 +68,12 @@ export interface WindFieldBuilderOptions {
   origin?: WindFieldOrigin;
   /**
    * 压扁世界放置（默认 false = 未压扁 WGS84 系，fromDegreesNormalized）。
-   * true 时走引擎地表同款线性压扁映射（`ExtrudedGeometry.flattened` 同
-   * 语义）——页面带 Globe/影像底图时必须开，否则箭头场悬在影像上空
-   * ~13km（中纬度）。
+   * true 时走引擎地表同款 TRUE 椭球参数化（`ecefFromLonLatHeight`，
+   * `ExtrudedGeometry.flattened` 2026-10-22 起的同款语义——与 Globe/影像
+   * 瓦片共面）——页面带 Globe/影像底图时必须开。教训：本选项 v1 曾抄旧
+   * 线性压扁式（y/z×ρ、x 不缩），放置点向地心收缩 ~21.8 km 被地球体整体
+   * 遮挡（2026-11-03 实测 boundingSphere 模长 0.9971 ≈ 地底 18.5 km，
+   * v1 提交以来箭头场从未画出来过），已随本次修复废弃该式。
    */
   flattened?: boolean;
   /**
@@ -88,6 +92,14 @@ export interface WindFieldBuilderOptions {
   /** 速度范围覆盖（缺省用 field.stats / arrows 现算）。 */
   speedMin?: number;
   speedMax?: number;
+  /**
+   * 箭头暗化系数（默认 1.0 零回归）：build 时档色 RGB 整体乘该值、alpha
+   * 恒 1（**不透明 opaque 路径**——translucent 经 `Scene.addPrimitive`
+   * 会被静默拒收零像素，见 WindParticles 类注释定因）。叠加动态粒子流
+   * （WindParticles）时把静态箭头压暗成背景参考层（101 页传 0.35），
+   * 与提亮丝带形成对比度分层。
+   */
+  arrowDim?: number;
 }
 
 /** `buildWindField` 的选项：builder 选项 + 渲染上下文。 */
@@ -132,7 +144,12 @@ export class WindFieldBuilder {
   static readonly EARTH_A = 6378137.0;
   /** WGS84 极半径（米）。 */
   static readonly EARTH_B = 6356752.3142;
-  /** 压扁比 ρ = b/a（压扁世界 y/z 缩放，`ExtrudedGeometry` 同值）。 */
+  /**
+   * 压扁比 ρ = b/a——**已废弃**（旧线性压扁放置式 y/z×ρ 导致地底 19 km，
+   * 2026-11-03 改 TRUE 椭球 `ecefFromLonLatHeight`，见 `windPlaceLonLatAlt`）。
+   * 现仅剩米→归一化**偏移**的 y/z 微缩用途（_bakeArrow/WindParticles kScale，
+   * 45 m 箭头几何变形 <15 cm，不可见），无放置语义，待后续清理。
+   */
   static readonly FLATTEN_RHO = WindFieldBuilder.EARTH_B / WindFieldBuilder.EARTH_A;
 
   /** 默认速度档数。 */
@@ -169,6 +186,7 @@ export class WindFieldBuilder {
   private readonly _lenMax: number;
   private readonly _speedMin: number;
   private readonly _speedMax: number;
+  private readonly _arrowDim: number;
 
   private readonly _arrows: WindFieldArrow[];
 
@@ -207,6 +225,7 @@ export class WindFieldBuilder {
     if (sMax < sMin) [sMin, sMax] = [sMax, sMin];
     this._speedMin = sMin;
     this._speedMax = sMax;
+    this._arrowDim = Math.max(0, Math.min(1, options.arrowDim ?? 1.0));
 
     // RTC：显式 null = 绝对坐标；缺省自动 = origin 的世界坐标。
     this._rtc = options.rtcOrigin === undefined
@@ -332,6 +351,10 @@ export class WindFieldBuilder {
    * @param context WebGPU 上下文（`viewer.context`）
    */
   build(context: Context): Primitive[] {
+    // arrowDim 暗化分层（默认 1.0 零回归）：RGB × dim、alpha 恒 1，走
+    // opaque 路径——translucent 经 addPrimitive 静默零像素（WindParticles
+    // 类注释定因），暗色不透明即分层手段。
+    const dim = this._arrowDim;
     const out: Primitive[] = [];
     for (const b of this.buildBuckets()) {
       if (b.geometry.indexCount === 0 || b.geometry.vertices.byteLength === 0) continue;
@@ -339,7 +362,7 @@ export class WindFieldBuilder {
       out.push(new Primitive(context, {
         vertices: b.geometry.vertices,
         indices:  b.geometry.indices,
-        color:    new Color(r, g, bl, 1),
+        color:    new Color(r * dim, g * dim, bl * dim, 1),
         ...(this._rtc ? { origin: this._rtc } : {}),
       }));
     }
@@ -448,8 +471,14 @@ export function windEnuToLonLatAlt(
 }
 
 /**
- * 经纬高 → 归一化 ECEF 世界坐标 [x,y,z]（flattened = 压扁世界线性映射，
- * 语义同 `WindFieldBuilder` 选项）。导出供 `WindParticles` 复用。
+ * 经纬高 → 归一化 ECEF 世界坐标 [x,y,z]。flattened = 引擎地表同款 TRUE
+ * 椭球参数化（`ecefFromLonLatHeight`，与 Globe/影像瓦片及
+ * `ExtrudedGeometry.flattened` 逐字同款）。导出供 `WindParticles` 复用。
+ *
+ * 教训（2026-11-03）：本函数 flattened 分支 v1 曾用旧线性压扁式
+ * （y/z×ρ、x 不缩，ρ≈0.9966），放置点向地心收缩 (1−ρ)×EARTH_A ≈ 21.8 km
+ * ——实测 boundingSphere 模长 0.9971，箭头场整个在地底被地球体遮挡、
+ * 自 v1 提交以来从未画出来过。已改 TRUE 椭球，旧式勿再抄。
  */
 export function windPlaceLonLatAlt(
   lonDeg: number, latDeg: number, hM: number, flattened: boolean,
@@ -458,11 +487,11 @@ export function windPlaceLonLatAlt(
     const p = Cartesian3.fromDegreesNormalized(lonDeg, latDeg, hM);
     return [p.x, p.y, p.z];
   }
-  const rho = WindFieldBuilder.FLATTEN_RHO;
-  const lon = lonDeg * Math.PI / 180, lat = latDeg * Math.PI / 180;
-  const s = 1.0 + hM / WindFieldBuilder.EARTH_A;
-  const cLat = Math.cos(lat);
-  return [cLat * Math.cos(lon) * s, cLat * Math.sin(lon) * rho * s, Math.sin(lat) * rho * s];
+  // TRUE 椭球参数化（ExtrudedGeometry.flattened 同款，2026-10-22 坐标系
+  // 统一后的地表映射；旧线性压扁式已随坐标系统一淘汰——勿回抄）。
+  const tmp: [number, number, number] = [0, 0, 0];
+  ecefFromLonLatHeight(lonDeg, latDeg, hM, tmp);
+  return [tmp[0], tmp[1], tmp[2]];
 }
 
 /** 3 维叉积（局部工具，避免为几处叉积引入 Cartesian3 分配）。 */

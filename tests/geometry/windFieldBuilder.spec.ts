@@ -148,7 +148,6 @@ describe('WindFieldBuilder buildBuckets 汇总', () => {
 });
 
 describe('WindFieldBuilder 放置与 RTC', () => {
-  const RHO = WindFieldBuilder.FLATTEN_RHO;
   const R = WindFieldBuilder.EARTH_A;
 
   it('RTC 默认开启：顶点相对中心存储，加回 rtcOrigin 回世界系（boundingSphere 约定）', () => {
@@ -194,8 +193,8 @@ describe('WindFieldBuilder 放置与 RTC', () => {
     // 顶点相对中心的最大水平偏移（扣除 up 分量）应 ≈ lengthMax/R（尖端）
     const lat = ORIGIN.lat * Math.PI / 180, lon = ORIGIN.lon * Math.PI / 180;
     const up = [Math.cos(lat) * Math.cos(lon), Math.cos(lat) * Math.sin(lon), Math.sin(lat)] as const;
-    // 压扁系下的东向（真 ECEF 东向量过 diag(1,ρ,ρ)）
-    const eastFlat = [-Math.sin(lon), Math.cos(lon) * RHO, 0];
+    // TRUE 椭球放置（2026-11-03 起，旧线性压扁式 y/z×ρ 已废）下的真 ECEF 东向
+    const eastFlat = [-Math.sin(lon), Math.cos(lon), 0];
     const eastLen = Math.hypot(eastFlat[0], eastFlat[1], eastFlat[2]);
     let bestDot = -Infinity, bestMag = 0;
     for (let v = 0; v < bk.geometry.vertices.length; v += STRIDE) {
@@ -209,7 +208,7 @@ describe('WindFieldBuilder 放置与 RTC', () => {
       }
     }
     expect(bestMag).toBeGreaterThan(0);       // f32 下 45m ≈ 7.06e-6
-    // 压扁系 y/z×ρ 使水平模长比 45/R 小 <0.3%（合法缩放），相对容差 1%
+    // 偏移烘焙残留 y/z×ρ 微缩（_bakeArrow，<0.34%）落在相对容差 1% 内
     expect(Math.abs(bestMag - 45 / R)).toBeLessThan((45 / R) * 0.01);
     expect(bestDot).toBeGreaterThan(0.99);    // 最大水平偏移沿东 = 风向
   });
