@@ -498,6 +498,33 @@
     if (opts.fps !== false) createFPS();
     if (opts.title) showBadge(opts.title);
 
+    // ── 质量自动档 + bench 协议(Saltline 技巧 7/12)──────────────
+    // 动态 import(经典 script 兼容);检测失败保持默认 dpr,不阻塞页面。
+    try {
+      import('/src/core/QualityTier.ts')
+        .then(function (m) {
+          return m.detectQualityPreset();
+        })
+        .then(function (preset) {
+          global.__QUALITY = preset;
+          if (viewer && typeof viewer.setQualityDprCap === 'function') {
+            viewer.setQualityDprCap(preset.dprCap);
+          }
+        })
+        .catch(function (err) {
+          console.error('QualityTier 检测失败(保持默认 dpr)', err);
+        });
+    } catch (err) {
+      console.error('QualityTier 动态导入不可用', err);
+    }
+    // bench 模式:?bench=1 → 30s 后 window.__BENCH = {fps, medianMs, p99Ms, sampleCount}
+    if (new URLSearchParams(location.search).get('bench') === '1') {
+      setTimeout(function () {
+        global.__BENCH = viewer && typeof viewer.getFrameStats === 'function'
+          ? viewer.getFrameStats()
+          : null;
+      }, 30000);
+    }
     global.__ready = true; // harness 协议：引擎初始化全部成功（此后 demo 逻辑错误仍会进 __errors）
     return { viewer: viewer, engine: engine };
   }
