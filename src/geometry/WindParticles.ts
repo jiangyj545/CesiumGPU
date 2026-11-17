@@ -324,6 +324,24 @@ export interface WindParticlesOptions {
   speedFactor?: number;
   /** 丝带全宽（米，默认 6——真轨迹细丝，过宽会盖住静态箭头）。 */
   ribbonWidthM?: number;
+  /**
+   * 丝带宽度的屏幕恒定像素宽(设备像素;Saltline 技巧 5,源 :5814
+   * uPix=2·tan(fov/2)/resY)。设置后世界半宽按每粒相机距离缩放:
+   * half = pxW·dist·tan(fov/2)/viewportH,远端丝带投影宽度恒定;
+   * 钳制 [0.2, 8]×ribbonWidthM/2 防极端距离爆宽/消失。
+   * 未设(默认)= 世界恒宽(零回归)。需配合 setCameraProvider。
+   */
+  screenPxWidth?: number;
+}
+
+/** 屏幕恒宽的相机信息(setCameraProvider 注入)。 */
+export interface WindCameraInfo {
+  /** 相机位置(ECEF 米)。 */
+  camECEF: ArrayLike<number>;
+  /** 视口高度(设备像素)。 */
+  viewportH: number;
+  /** tan(垂直 fov / 2)。 */
+  tanHalfFov: number;
 }
 
 /** 每速度档的纯烘焙结果（无 GPU，可直接测试）。 */
@@ -385,6 +403,10 @@ export class WindParticles {
   private readonly _maxAgeS: number;
   private readonly _speedFactor: number;
   private readonly _halfW: number;
+  /** 屏幕恒宽像素宽(null=世界恒宽)。 */
+  private readonly _screenPxWidth: number | null;
+  /** 相机信息提供者(setCameraProvider 注入;屏幕恒宽依赖)。 */
+  private _camProvider: (() => WindCameraInfo | null) | null = null;
   private readonly _capacity: number;
   /** 真历史轨迹环形缓冲（ENU 米制 [e,n,u] × TRAIL_POINTS/粒）。 */
   private readonly _history: Float32Array;
@@ -416,6 +438,7 @@ export class WindParticles {
     this._maxAgeS = Math.max(0, options.maxAgeS ?? WindParticles.DEFAULT_MAX_AGE_S);
     this._speedFactor = Math.max(0, options.speedFactor ?? WindParticles.DEFAULT_SPEED_FACTOR);
     this._halfW = Math.max(0, (options.ribbonWidthM ?? WindParticles.DEFAULT_RIBBON_WIDTH_M) / 2);
+    this._screenPxWidth = options.screenPxWidth ?? null;
     this._capacity = Math.max(1, Math.floor(options.particleCount ?? WindParticles.DEFAULT_PARTICLE_COUNT));
     this._rng = mulberry32(options.seed ?? WindParticles.DEFAULT_SEED);
     this._particles = initParticles(this._capacity, this._rng, this._sampler.bounds, this._maxAgeS);
@@ -571,6 +594,21 @@ export class WindParticles {
         this._mapEnu(e, n, u, pw, k * 3);
       }
 
+      // 屏幕恒宽(Saltline 技巧 5):世界半宽=pxW·dist·tan(fov/2)/viewportH。
+      // 仅 option+provider 齐备时启用;距离按头点算(5m 弦内距离差可忽略)。
+      let wBase = this._halfW;
+      if (this._screenPxWidth !== null && this._camProvider) {
+        const cam = this._camProvider();
+        if (cam && cam.viewportH > 0 && cam.tanHalfFov > 0) {
+          const dx = pw[0]! - cam.camECEF[0]!;
+          const dy = pw[1]! - cam.camECEF[1]!;
+          const dz = pw[2]! - cam.camECEF[2]!;
+          const dist = Math.hypot(dx, dy, dz);
+          const half = (this._screenPxWidth * cam.tanHalfFov * dist) / cam.viewportH;
+          wBase = Math.min(8 * this._halfW, Math.max(0.2 * this._halfW, half));
+        }
+      }
+
       // 头点 ENU 框架（同 WindFieldBuilder._bakeArrow 的正交基构造）——
       // 5 m 弦内各点框架差异可忽略，全丝带共用。
       const { latDeg, lonDeg } = windEnuToLonLatAlt(originLon, originLat, originAlt, p.e, p.n, p.u);
@@ -590,7 +628,7 @@ export class WindParticles {
         const vh = Math.hypot(de, dn);
         // 锥形宽度：段中心参数 (k+0.5)/SEG，头 1.0× → 尾 0.5× halfW。
         const w = vh > WindFieldBuilder.SPEED_EPS
-          ? this._halfW * (1 - 0.5 * (k + 0.5) / SEG) * kScale
+          ? wBase * (1 - 0.5 * (k + 0.5) / SEG) * kScale
           : 0;   // 零位移段退化（四顶点两两重合，零片元）
         // 段方向（世界系）= east×de + north×dn 归一（ENU 米制差精确，
         // 避免归一化 ECEF 大数相减丢精度）；r = f×up 丝带横向。
@@ -633,6 +671,14 @@ export class WindParticles {
       out[b]!.quadCount = qc;
     }
     return out;
+  }
+
+  /**
+   * 注入相机信息提供者(屏幕恒宽模式必需;每帧 bake 时调用)。
+   * 返回 null 时该帧回退世界恒宽。
+   */
+  setCameraProvider(p: (() => WindCameraInfo | null) | null): void {
+    this._camProvider = p;
   }
 
   /**

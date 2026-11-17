@@ -84,7 +84,14 @@
       // （buffer/bind group 不重建）。RAF tick，dt clamp ≤ 50ms 防切页跳变。
       let windParts = null;
       if (PARTICLES_ON) {
-        windParts = new engine.WindParticles(builder, field, {});
+        // 屏幕恒宽(Saltline 技巧 5):丝带宽按每粒相机距离缩放,远端不缩没。
+        // viewportH 用画布设备像素,与 screenPxWidth 同单位。
+        windParts = new engine.WindParticles(builder, field, { screenPxWidth: 5 });
+        windParts.setCameraProvider(() => ({
+          camECEF: viewer.camera.position,
+          viewportH: viewer.canvas.height || 800,
+          tanHalfFov: Math.tan(viewer.camera.frustum.fov / 2),
+        }));
         const pprims = windParts.build(viewer.context);
         for (const p of pprims) viewer.scene.addPrimitive(p);
         let lastT = performance.now();
