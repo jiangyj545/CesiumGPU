@@ -300,7 +300,7 @@ describe('quantizedMeshDecoder', () => {
       expect(ratio).toBeCloseTo(1 - 1000 / 6378137, 5);
     });
 
-    it('近平瓦片使用最小裙深 50m', () => {
+    it('近平瓦片使用最小裙深 400m（2026-10-30 提升以盖过影像壳 300m 下沉）', () => {
       const tile: SyntheticTile = {
         center: [0, 0, 0],
         vertices: [
@@ -309,7 +309,7 @@ describe('quantizedMeshDecoder', () => {
         ],
         indices: [],
         minH: 0,
-        maxH: 10, // 跨度 10 < 50 → skirtDepth = 50
+        maxH: 10, // 跨度 10 < 400 → skirtDepth = 400
       };
       const mesh = decodeQuantizedMesh(packTile(tile), 10, 100, 200);
       const norm = (i: number): number =>
@@ -318,7 +318,7 @@ describe('quantizedMeshDecoder', () => {
           mesh.positions[i * 3 + 1],
           mesh.positions[i * 3 + 2]
         );
-      expect(norm(2) / norm(0)).toBeCloseTo(1 - 50 / 6378137, 5);
+      expect(norm(2) / norm(0)).toBeCloseTo(1 - 400 / 6378137, 5);
     });
   });
 

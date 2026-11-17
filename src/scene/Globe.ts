@@ -114,11 +114,6 @@ export class Globe {
   /** Last signature the skip-set was computed for ('' = never). */
   private _imagerySkipSig = '';
   /**
-   * Imagery cache that holds the live terrain pins (released on clear —
-   * pins outliving the terrain set would leak capacity exemption).
-   */
-  private _terrainPinCache: TileTextureCache | null = null;
-  /**
    * Retired tile primitives awaiting their in-flight grace window before
    * GPU destruction (see `_destroyTilePrimitive`: `Primitive.destroy()`
    * frees vertex/index buffers IMMEDIATELY, which invalidates still-
@@ -218,6 +213,15 @@ export class Globe {
         if (stale !== undefined) {
           this._destroyTilePrimitive(stale);
           this._terrainPrimitives.delete(`${z}/${x}/${y}`);
+        }
+        // 第十案：拆段条目 key 带 #n/#s 段后缀——真网格到达时与整块条目
+        // 同语义失效（parent-mesh fallback 几何必须重建）。
+        for (const segKey of [`${z}/${x}/${y}#n`, `${z}/${x}/${y}#s`]) {
+          const staleSeg = this._terrainPrimitives.get(segKey);
+          if (staleSeg !== undefined) {
+            this._destroyTilePrimitive(staleSeg);
+            this._terrainPrimitives.delete(segKey);
+          }
         }
       },
     });
@@ -529,15 +533,47 @@ export class Globe {
     for (const tile of selected) {
       const resolved = layer.resolveTexture(tile);
       if (resolved === null) {
-        // Nothing loaded (e.g. the tile's texture was just evicted and no
-        // ancestor is resident): drop any stale primitive so it cannot keep
-        // binding the evicted texture past its deferred-destroy deadline.
-        const stale = this._tilePrimitives.get(tile.key);
-        if (stale !== undefined) {
-          this._destroyTilePrimitive(stale);
+        // 2026-10-30 no-void-window invariant. The old rule (delete the
+        // stale primitive) exposed raw void — quadtree mode has no base
+        // sphere underneath, so CDP caught whole space-colour strips (e.g.
+        // a [0,0,13] region) for 2-12 s while the selected set swapped
+        // faster than textures loaded. Two-tier backstop instead:
+        // - keep-stale: the stale primitive STAYS bound. Eviction protection
+        //   (renderProtectionKeys) holds the selected∪ancestor chain
+        //   resident (0 evictions measured), so the binding is almost
+        //   always still valid — and while it is, the bound texture's cache
+        //   key is PINNED (TileTextureCache.pin) for the retention's whole
+        //   lifetime, so an LRU burst can never destroy a texture a live
+        //   primitive still draws ("Destroyed texture used in a submit").
+        //   A binding whose texture the cache already lost (evicted before
+        //   the pin landed, or replaced by a put() re-upload) is DOOMED —
+        //   it is retired immediately (v1 semantics for exactly that
+        //   extreme) and the 1×1 placeholder bottoms the region out instead.
+        // - create-fallback: nothing stale either → bottom out on the 1×1
+        //   earth-colour placeholder (full [0,1] UV, ancestorLevels 0) so
+        //   every selected region draws SOME surface every frame.
+        const keepStale =
+          tilePrimitiveAction(false, this._tilePrimitives.has(tile.key)) === 'keep-stale';
+        if (keepStale) {
+          const stale = this._tilePrimitives.get(tile.key);
+          if (stale !== undefined && staleTextureLive(stale.pinKey, stale.texture, layer.textureCache)) {
+            // Retention pin: idempotent Set membership, held until the entry
+            // retires / rebuilds (single unpin site: _destroyTilePrimitive).
+            if (stale.pinKey !== undefined) layer.textureCache.pin(stale.pinKey);
+            continue;
+          }
+          // Doomed binding: the cache no longer holds the bound texture for
+          // its key — the texture is queued for deferred destruction and must
+          // not be drawn. Retire the stale primitive and bottom out on the
+          // placeholder (never leave the region void NOR draw a dead texture).
+          if (stale !== undefined) this._destroyTilePrimitive(stale);
           this._tilePrimitives.delete(tile.key);
         }
-        continue; // base globe shows until something loads
+        this._tilePrimitives.set(
+          tile.key,
+          this._createTilePrimitive(tile, this._getTerrainFallbackTexture(), 0)
+        );
+        continue;
       }
 
       let entry = this._tilePrimitives.get(tile.key);
@@ -550,6 +586,11 @@ export class Globe {
       }
       if (entry === undefined) {
         entry = this._createTilePrimitive(tile, resolved.texture, resolved.ancestorLevels);
+        // Record the cache key of the bound texture (own key, or the ancestor
+        // the fallback chain picked): the keep-stale retention pins THIS key
+        // when the tile later hangs on this entry without a live resolution.
+        entry.pinKey = resolvedTextureKey(tile, resolved.ancestorLevels);
+        entry.pinCache = layer.textureCache;
         this._tilePrimitives.set(tile.key, entry);
       }
     }
@@ -842,86 +883,155 @@ export class Globe {
     if (terrainLayer === null) return;
 
     const keep = new Set<string>();
-    for (const tile of terrainLayer.renderTiles) keep.add(`${tile.z}/${tile.x}/${tile.y}`);
-
-    for (const [key, entry] of this._terrainPrimitives) {
-      if (!keep.has(key)) {
-        this._unpinTerrainTexture(entry);
-        this._destroyTilePrimitive(entry);
-        this._terrainPrimitives.delete(key);
+    // 第十案（按行拆段）：geographic 地形块跨 mercator 行界时拆 2 段
+    // sub-primitive，条目 key 带 `#n`/`#s` 段后缀。段的存在性由网格数学
+    // 决定（同 key 的块要么恒跨界、要么恒不跨），keep 集无条件放入两个段
+    // key 即可——不存在的 key 不匹配任何条目，零开销。
+    const geoSplit = layer !== null && terrainLayer.provider.tilingScheme === 'geographic';
+    for (const tile of terrainLayer.renderTiles) {
+      const baseKey = `${tile.z}/${tile.x}/${tile.y}`;
+      keep.add(baseKey);
+      if (geoSplit) {
+        keep.add(`${baseKey}#n`);
+        keep.add(`${baseKey}#s`);
       }
     }
 
+    for (const [key, entry] of this._terrainPrimitives) {
+      const action = terrainPrimitiveAction(keep.has(key), entry.staleFrames ?? 0, TERRAIN_STALE_GRACE_FRAMES);
+      if (action === 'keep') {
+        entry.staleFrames = 0;
+        continue;
+      }
+      if (action === 'keep-stale') {
+        entry.staleFrames = (entry.staleFrames ?? 0) + 1;
+        if (!staleTextureLive(entry.pinKey, entry.texture, entry.pinCache ??
+            (layer !== null ? layer.textureCache : null)))
+        {
+          // The cache slot for the pinned key no longer holds the bound
+          // texture — a put() re-upload (re-composite / refetch) REPLACES a
+          // key's texture regardless of pins, and the old texture is queued
+          // for deferred destruction. Retire now instead of drawing a dead
+          // texture; _destroyTilePrimitive releases the retention pin.
+          this._destroyTilePrimitive(entry);
+          this._terrainPrimitives.delete(key);
+          continue;
+        }
+        // Hold the last primitive through brief render-set membership flaps
+        // (mesh LRU evict→refetch rotations). Its texture stays pin-protected
+        // (re-asserted every grace frame — idempotent) and its region stays
+        // in the imagery skip set, so no hole renders.
+        if (entry.pinKey !== undefined && layer !== null) layer.textureCache.pin(entry.pinKey);
+        continue;
+      }
+      // Retire: _destroyTilePrimitive unpins the entry's texture key (single
+      // release site — grace retire and normal retire balance identically).
+      this._destroyTilePrimitive(entry);
+      this._terrainPrimitives.delete(key);
+    }
+
     for (const tile of terrainLayer.renderTiles) {
-      const key = `${tile.z}/${tile.x}/${tile.y}`;
       const mesh = terrainLayer.getMesh(tile.z, tile.x, tile.y);
       if (mesh === null) continue; // evicted between selection and sync
 
       // Textures: the webmercator terrain grid aligns 1:1 with imagery
       // TileKeys, so tile textures are reused there. Geographic terrain
-      // (EPSG:4326 TMS) resolves the covering WEB-MERCATOR imagery tile via
-      // its centre and maps vertex UVs through the mercator projection —
-      // a geographic tile is half a mercator tile wide at the same z, so it
-      // straddles at most two columns; clamp-to-edge sampling keeps the
-      // straddle error to the shared edge row (CesiumJS draping semantics,
-      // simplified to a single reference tile).
-      let texture: GPUTexture;
-      let textureLevels = -1; // -1 → fallback texture, full [0,1] uv
-      let refMerc: { z: number; x: number; y: number } | undefined;
-      let pinKey: string | undefined;
-      if (layer !== null && terrainLayer.provider.tilingScheme === 'webmercator') {
-        const resolved = layer.resolveTexture(new TileKey(tile.z, tile.x, tile.y));
-        if (resolved !== null) {
-          texture = resolved.texture;
-          textureLevels = resolved.ancestorLevels;
-          pinKey = `${tile.z - resolved.ancestorLevels}/${tile.x >> resolved.ancestorLevels}/${tile.y >> resolved.ancestorLevels}`;
+      // (EPSG:4326 TMS) drapes WEB-MERCATOR imagery through a reference
+      // tile: vertex UVs are the mercator projection of each vertex's
+      // lon/lat relative to that tile. The reference must FULLY contain the
+      // geographic block — a block spans several mercator ROWS at its own
+      // level (linear-latitude rows vs non-linear mercator rows: measured
+      // 58-88% straddle, up to ~0.28 row of overshoot), and clamping the
+      // overshoot to the texture edge smears the edge texel row into solid
+      // vertical bars (2026-10-30 stripe case: periodic texel-width stripes
+      // at mid/low altitude). mercatorDrapingRef walks up to the LOWEST
+      // fully-covering mercator ancestor (CesiumJS draping coverage
+      // semantics); blocks already covered at their own level keep it.
+      //
+      // 第十案（2026-11-01 根治淡绿色块）：跨行块的降级深度服从 ν₂ 网格
+      // 定律（drop = ν₂(b)+1，神农架 b=840 → 强制 z7，16 倍模糊=整行淡绿
+      // 带），单瓦片方案数学上无解。根治 = 按行拆 2 段：把块沿跨过的
+      // mercator 行界切成南/北两个子矩形，每段各自 mercatorDrapingRef——
+      // 每段在自己层级被单张瓦片完整覆盖（第九案闸门 6：|lat|≤60° 跨界
+      // ≤1 条），多数段回到自身层级零降级。几何按三角形重心纬度整片归
+      // 段（两段三角形集合互补、顶点位置共享），并集严格等于原面——拆
+      // 分零缝。条目 key 带 `#n`/`#s` 后缀，天然独立 keep-stale/pin/
+      // retire/destroy。webmercator 网格 1:1 对齐永不拆；跨 ≥2 行界（极
+      // 带）防御性退回单块现状。
+      // 稀疏网格不拆段：GDAL 对平坦区（河面/平原）把瓦片坍缩到 4~6 个角点
+      // （z12 湖北实测 vcount 4/6，面积高程跨度仅数米），这类瓦片的三角形
+      // 跨全瓦片——按段矩形 refMerc 归一 UV 时远角 UV 越界被钳到 0/1，影像
+      // 拖影成大暗楔（18 页河弯撕裂实证：4/6 顶点瓦片恰跨行界 → 拆段后河面
+      // 出现 4-5 个暗色大三角）。整块路径 refMerc 覆盖全瓦片，渲染正确。
+      // 阈值：真顶点数（裙边副本除外）≥ 8 才拆；密集瓦片不受影响。
+      const segments = geoSplit && shouldSplitTerrainSegments(mesh)
+        ? terrainDrapingSegments(tile.z, tile.x, tile.y)
+        : [];
+      for (const seg of segments.length === 0 ? NO_SEGMENT : segments) {
+        let texture: GPUTexture;
+        let textureLevels = -1; // -1 → fallback texture, full [0,1] uv
+        let refMerc: { z: number; x: number; y: number } | undefined;
+        let pinKey: string | undefined;
+        if (layer !== null && terrainLayer.provider.tilingScheme === 'webmercator') {
+          const resolved = layer.resolveTexture(new TileKey(tile.z, tile.x, tile.y));
+          if (resolved !== null) {
+            texture = resolved.texture;
+            textureLevels = resolved.ancestorLevels;
+            pinKey = `${tile.z - resolved.ancestorLevels}/${tile.x >> resolved.ancestorLevels}/${tile.y >> resolved.ancestorLevels}`;
+          } else {
+            texture = this._getTerrainFallbackTexture();
+          }
+        } else if (layer !== null) {
+          const rect = geographicTileBounds(tile.z, tile.x, tile.y);
+          const ref = seg === null
+            ? mercatorDrapingRef(tile.z, rect.west, rect.east, rect.south, rect.north)
+            : mercatorDrapingRef(tile.z, rect.west, rect.east, seg.south, seg.north);
+          const resolved = layer.resolveTexture(ref);
+          if (resolved !== null) {
+            texture = resolved.texture;
+            textureLevels = resolved.ancestorLevels;
+            refMerc = {
+              z: ref.level - resolved.ancestorLevels,
+              x: ref.x >> resolved.ancestorLevels,
+              y: ref.y >> resolved.ancestorLevels,
+            };
+            pinKey = `${refMerc.z}/${refMerc.x}/${refMerc.y}`;
+          } else {
+            texture = this._getTerrainFallbackTexture();
+          }
         } else {
           texture = this._getTerrainFallbackTexture();
         }
-      } else if (layer !== null) {
-        const rect = geographicTileBounds(tile.z, tile.x, tile.y);
-        const lonC = (rect.west + rect.east) / 2;
-        const latC = (rect.north + rect.south) / 2;
-        const ref = mercatorDrapingKey(tile.z, lonC, latC);
-        const resolved = layer.resolveTexture(ref);
-        if (resolved !== null) {
-          texture = resolved.texture;
-          textureLevels = resolved.ancestorLevels;
-          refMerc = {
-            z: ref.level - resolved.ancestorLevels,
-            x: ref.x >> resolved.ancestorLevels,
-            y: ref.y >> resolved.ancestorLevels,
-          };
-          pinKey = `${refMerc.z}/${refMerc.x}/${refMerc.y}`;
-        } else {
-          texture = this._getTerrainFallbackTexture();
-        }
-      } else {
-        texture = this._getTerrainFallbackTexture();
-      }
 
-      // The geometry cache key folds in the stitch signature: when the
-      // rendered neighbourhood changes (e.g. a coarse fallback neighbour is
-      // replaced by finer tiles) the stitched edge positions change and the
-      // primitive must rebuild even though its texture did not.
-      const geometryKey = this._terrainGeometryKey(tile, textureLevels, refMerc);
-      const entry = this._terrainPrimitives.get(key);
-      if (entry !== undefined && (entry.texture !== texture || entry.geometryKey !== geometryKey)) {
-        // Bound texture changed → rebuild with matching uv sub-rect geometry;
-        // stitch signature changed → rebuild with the re-stitched edges.
-        if (entry.pinKey !== undefined && entry.pinKey !== pinKey) this._unpinTerrainTexture(entry);
-        this._destroyTilePrimitive(entry);
-        this._terrainPrimitives.delete(key);
-      }
-      if (!this._terrainPrimitives.has(key)) {
-        if (pinKey !== undefined && layer !== null) {
-          layer.textureCache.pin(pinKey); // bind-time pin (flicker fix)
-          this._terrainPinCache = layer.textureCache;
-        }
-        this._terrainPrimitives.set(
-          key,
-          this._createTerrainPrimitive(tile, mesh, texture, textureLevels, geometryKey, refMerc, pinKey)
+        // The geometry cache key folds in the stitch signature: when the
+        // rendered neighbourhood changes (e.g. a coarse fallback neighbour is
+        // replaced by finer tiles) the stitched edge positions change and the
+        // primitive must rebuild even though its texture did not.
+        const geometryKey = this._terrainGeometryKey(tile, textureLevels, refMerc, seg?.id);
+        const key = seg === null ? `${tile.z}/${tile.x}/${tile.y}` : `${tile.z}/${tile.x}/${tile.y}#${seg.id}`;
+        const entry = this._terrainPrimitives.get(key);
+        const plan = terrainRebuildPlan(
+          entry !== undefined,
+          entry !== undefined && entry.texture === texture,
+          entry !== undefined && entry.geometryKey === geometryKey,
         );
+        if (plan !== 'keep') {
+          // 先建后拆（2026-11-04，无空洞帧——契约见 terrainRebuildPlan）：
+          // 新 primitive 完整构建后才换画，期间旧条目仍在 `_terrainPrimitives`
+          // 里持续入画；随后同帧原子换画（set 即刻新入画），旧条目推入既有
+          // `_retiredPrimitives` 通道延迟 RETIRE_GRACE_FRAMES 帧销毁 GPU 资源
+          // ——任何帧 `_terrainPrimitives` 里该 key 恰有一个可画条目，不存在
+          // 「重建完成前旧 primitive 已被毁」的空洞帧。texture 未变的 rebuild
+          // （stitch 签名变化场景）新条目先 pin、旧条目 unpin 对账时扫描到
+          // 同 pinKey 的新持有者 → 不真 unpin，纹理槽全程受保护。
+          const rebuilt = this._createTerrainPrimitive(tile, mesh, texture, textureLevels, geometryKey, refMerc, pinKey, seg ?? undefined);
+          if (rebuilt.pinKey !== undefined && layer !== null) {
+            layer.textureCache.pin(rebuilt.pinKey); // bind-time pin (flicker fix)
+            rebuilt.pinCache = layer.textureCache;
+          }
+          this._terrainPrimitives.set(key, rebuilt); // atomic swap: the new entry draws from this frame
+          if (entry !== undefined) this._destroyTilePrimitive(entry); // old leaves the draw set; GPU buffers die on the retire queue
+        }
       }
     }
 
@@ -930,48 +1040,71 @@ export class Globe {
     // skipped — at far view distances the two shells (tens of metres apart)
     // degenerate the depth test into frame-by-frame alternation. Tile-exact
     // means a mesh-free gap KEEPS its imagery (the union-rect variant was
-    // reverted for opening black holes); draping must also be fully resident
-    // or nothing is skipped. Signature-cached: rebuilt only when the terrain
-    // or imagery key set / readiness changes, never per stable frame.
-    const fallbackTex = this._terrainFallbackTexture;
-    let drapingReady = this._terrainPrimitives.size > 0;
-    if (drapingReady) {
-      for (const entry of this._terrainPrimitives.values()) {
-        if (entry.texture === fallbackTex || entry.texture.width <= 1) { drapingReady = false; break; }
-      }
-    }
-    const sig = (drapingReady
-      ? [...this._terrainPrimitives.keys()].sort().join('|')
-      : '-') + '#' + [...this._tilePrimitives.keys()].sort().join('|');
+    // reverted for opening black holes). 2026-10-30 per-tile readiness: the
+    // former GLOBAL drapingReady flag went false the moment ANY mesh draped
+    // the 1×1 fallback, emptying the whole skip set (measured 4↔73
+    // oscillation — every generation restored every flat tile for a frame or
+    // two, then re-skipped). Now only tiles with a REAL draping texture
+    // contribute coverage ({@link readyTerrainSkipKeys}); a fallback block
+    // merely leaves its own region's imagery unsuppressed, backstopped by
+    // that flat shell. Signature-cached: rebuilt only when the ready-key /
+    // imagery key sets change, never per stable frame.
+    const ready = readyTerrainSkipKeys(this._terrainPrimitives, this._terrainFallbackTexture);
+    const sig = [...ready].sort().join('|') + '#' + [...this._tilePrimitives.keys()].sort().join('|');
     if (sig !== this._imagerySkipSig) {
       this._imagerySkipSig = sig;
-      this._imagerySkipKeys = drapingReady
-        ? computeImagerySkipKeys(
-            new Set(this._terrainPrimitives.keys()),
-            this._tilePrimitives.keys())
-        : new Set();
+      this._imagerySkipKeys = computeImagerySkipKeys(ready, this._tilePrimitives.keys());
     }
   }
 
   /**
-   * Release a terrain entry's eviction pin (see TileTextureCache._pins).
-   * Pins are released on primitive destroy AND on rebuild-to-a-different-key;
-   * keeping a pin whose texture changed would leak capacity exemption.
+   * Release an entry's texture-eviction pin (see TileTextureCache._pins).
+   * Called from {@link _destroyTilePrimitive} — the SINGLE unpin site, so
+   * every retirement path (render-set retire, keep-stale grace retire,
+   * keep-stale doomed retire, rebuild, teardown) balances its pins by
+   * construction. No-op for entries that never pinned (fallback textures).
    */
-  private _unpinTerrainTexture(entry: TilePrimitiveEntry): void {
+  private _unpinEntryTexture(entry: TilePrimitiveEntry): void {
     if (entry.pinKey === undefined) return;
-    if (this._terrainPinCache !== null) this._terrainPinCache.unpin(entry.pinKey);
+    const key = entry.pinKey;
+    const cache = entry.pinCache;
+    // 第十案共享 pinKey 守卫：拆段后同块两段（加载期共同落到同一祖先）以及
+    // 地形/影像条目之间都可能绑同一缓存槽；_pins 是无引用计数的 Set
+    // （keep-stale 每宽限帧重申 pin 依赖其幂等性），故仅在最后一个持有者
+    // 退役时才真正 unpin——提前 unpin 会让仍在绘制的另一段失去逐出保护
+    // （"Destroyed texture used in a submit"）。早退时同样清空记录字段，
+    // 保证每条目最多参与一次对账。
+    let shared = false;
+    for (const other of this._terrainPrimitives.values()) {
+      if (other !== entry && other.pinKey === key) { shared = true; break; }
+    }
+    if (!shared) {
+      for (const other of this._tilePrimitives.values()) {
+        if (other !== entry && other.pinKey === key) { shared = true; break; }
+      }
+    }
+    if (shared) {
+      entry.pinKey = undefined;
+      entry.pinCache = undefined;
+      return;
+    }
+    cache?.unpin(key);
     entry.pinKey = undefined;
+    entry.pinCache = undefined;
   }
 
   /** Geometry cache key for a terrain render tile (includes the stitch signature). */
   private _terrainGeometryKey(
     tile: TerrainRenderTile,
     textureLevels: number,
-    refMerc?: { z: number; x: number; y: number }
+    refMerc?: { z: number; x: number; y: number },
+    segId?: string
   ): string {
+    // 段后缀编入 key：同块两段的三角形集合与 refMerc UV 互不相同，绝不可
+    // 共享缓存条目（即使两段解析到同一参考瓦片）。
     return `terrain:${tile.z}/${tile.x}/${tile.y}#${tile.ancestorLevels}#${textureLevels}` +
-      `#${refMerc ? `m${refMerc.z}/${refMerc.x}/${refMerc.y}` : 'l'}#${tile.stitchSignature}`;
+      `#${refMerc ? `m${refMerc.z}/${refMerc.x}/${refMerc.y}` : 'l'}#${tile.stitchSignature}` +
+      (segId !== undefined ? `#seg${segId}` : '');
   }
 
   /** Build one terrain primitive (displaced mesh geometry + tile texture). */
@@ -982,14 +1115,15 @@ export class Globe {
     textureLevels: number,
     geometryKey: string,
     refMerc?: { z: number; x: number; y: number },
-    pinKey?: string
+    pinKey?: string,
+    seg?: TerrainDrapingSegment
   ): TilePrimitiveEntry {
     // uvRect（线性子矩形）仅用于 webmercator 同网格路径；geographic 地形走
     // refMerc 的逐顶点 mercator 投影 UV（见 _getTerrainGeometry）。
     const uvRect = refMerc === undefined && textureLevels > 0
       ? this._tileUvRect(tile.x, tile.y, textureLevels)
       : undefined;
-    const geometry = this._getTerrainGeometry(tile, mesh, uvRect, textureLevels, refMerc);
+    const geometry = this._getTerrainGeometry(tile, mesh, uvRect, textureLevels, refMerc, seg);
     const primitive = new Primitive(this._context, {
       vertices:    geometry.vertices,
       indices:     geometry.indices,
@@ -1021,8 +1155,14 @@ export class Globe {
     mesh: TerrainMeshData,
     uvRect: { u0: number; v0: number; u1: number; v1: number } | undefined,
     textureLevels: number,
-    refMerc?: { z: number; x: number; y: number }
+    refMerc?: { z: number; x: number; y: number },
+    seg?: TerrainDrapingSegment
   ): CachedTileGeometry {
+    // 第十案拆段路径：按段生成独立几何（不同 refMerc → 不同 UV，必须
+    // 分开缓存/上传）；不拆段走原有整块路径，逐字节零变化。
+    if (seg !== undefined) {
+      return this._getSplitTerrainGeometry(tile, mesh, textureLevels, refMerc, seg);
+    }
     const cacheKey = this._terrainGeometryKey(tile, textureLevels, refMerc);
     const cached = this._terrainGeometryCache.get(cacheKey);
     if (cached) return cached;
@@ -1086,9 +1226,12 @@ export class Globe {
         u = ((lon + 180) / 360) * mn - refMerc.x;
         const m = (1 - Math.log(Math.tan(Math.PI / 4 + lat / rad / 2)) / Math.PI) / 2;
         v = m * mn - refMerc.y;
-        // A geographic tile straddles at most two mercator columns/rows —
-        // clamp straddling edge vertices to the reference tile's borders
-        // (sampler is clamp-to-edge; error confined to the shared edge row).
+        // The reference tile fully contains this block (mercatorDrapingRef),
+        // so u/v land in [0,1] by construction; the clamp only trims float
+        // epsilon (and the z0/z1 far-view centre fallback, where no covering
+        // root tile exists — see mercatorDrapingRef). Before that upgrade a
+        // straddling block clamped up to ~0.28 mercator row here, smearing
+        // the texture's edge texel row into solid vertical bars.
         if (u < 0) u = 0; else if (u > 1) u = 1;
         if (v < 0) v = 0; else if (v > 1) v = 1;
       } else {
@@ -1115,6 +1258,138 @@ export class Globe {
     }
 
     const geometry: CachedTileGeometry = { vertices, indices };
+    if (this._terrainGeometryCache.size >= TILE_GEOMETRY_CACHE_CAPACITY) {
+      this._terrainGeometryCache.clear();
+    }
+    this._terrainGeometryCache.set(cacheKey, geometry);
+    return geometry;
+  }
+
+  /**
+   * 第十案拆段几何（geographic 块跨 mercator 行界 → 每段一个 sub-primitive）。
+   *
+   * 三角形按**重心纬度**整片归段（`≥ splitLat` 归北段，否则南段）——两段
+   * 的三角形集合互补，顶点位置取自同一份（缝合后的）mesh，并集严格等于
+   * 原面，段界处相邻三角形共享顶点且法线来自同一份全网格面法线累积，故
+   * 拆分零缝、光照连续。顶点按段压缩（引用了才上传）：两段各自绑定不同
+   * 的 refMerc UV，必须独立顶点缓冲。UV 映射与整块路径同公式；refMerc
+   * 缺省（fallback 纹理）时线性映射按**段矩形**归一。
+   */
+  private _getSplitTerrainGeometry(
+    tile: TerrainRenderTile,
+    mesh: TerrainMeshData,
+    textureLevels: number,
+    refMerc: { z: number; x: number; y: number } | undefined,
+    seg: TerrainDrapingSegment
+  ): CachedTileGeometry {
+    const cacheKey = this._terrainGeometryKey(tile, textureLevels, refMerc, seg.id);
+    const cached = this._terrainGeometryCache.get(cacheKey);
+    if (cached) return cached;
+
+    const rect = geographicTileBounds(tile.z, tile.x, tile.y);
+    const positions = tile.stitchedPositions ?? mesh.positions;
+    const indices   = mesh.indices;
+    const vertexCount = positions.length / 3;
+    const rad = 180.0 / Math.PI;
+    const e2 = 1.0 - WGS84_POLAR_RATIO * WGS84_POLAR_RATIO;
+
+    // Pass 1: face-normal accumulation over the FULL mesh — boundary
+    // vertices keep their unsplit smooth normals (lighting continuous
+    // across the segment seam, identical to the whole-block path).
+    const normals = new Float32Array(vertexCount * 3);
+    for (let i = 0; i < indices.length; i += 3) {
+      const a = indices[i] * 3;
+      const b = indices[i + 1] * 3;
+      const c = indices[i + 2] * 3;
+      const e0x = positions[b]     - positions[a];
+      const e0y = positions[b + 1] - positions[a + 1];
+      const e0z = positions[b + 2] - positions[a + 2];
+      const e1x = positions[c]     - positions[a];
+      const e1y = positions[c + 1] - positions[a + 1];
+      const e1z = positions[c + 2] - positions[a + 2];
+      const nx = e0y * e1z - e0z * e1y;
+      const ny = e0z * e1x - e0x * e1z;
+      const nz = e0x * e1y - e0y * e1x;
+      normals[a] += nx; normals[a + 1] += ny; normals[a + 2] += nz;
+      normals[b] += nx; normals[b + 1] += ny; normals[b + 2] += nz;
+      normals[c] += nx; normals[c + 1] += ny; normals[c + 2] += nz;
+    }
+
+    // Pass 2: per-vertex lon/lat (same true-ellipsoid inverse as above).
+    const lons = new Float32Array(vertexCount);
+    const lats = new Float32Array(vertexCount);
+    for (let i = 0; i < vertexCount; i++) {
+      const x = positions[i * 3];
+      const y = positions[i * 3 + 1];
+      const z = positions[i * 3 + 2];
+      lons[i] = Math.atan2(y, x) * rad;
+      lats[i] = Math.atan2(z / (1.0 - e2), Math.hypot(x, y)) * rad;
+    }
+
+    // Pass 3: triangle assignment by centroid latitude; referenced-vertex mask.
+    const isNorth = seg.id === 'n';
+    const kept: number[] = [];
+    const used = new Uint8Array(vertexCount);
+    for (let i = 0; i < indices.length; i += 3) {
+      const a = indices[i];
+      const b = indices[i + 1];
+      const c = indices[i + 2];
+      const centroidLat = (lats[a] + lats[b] + lats[c]) / 3;
+      if ((centroidLat >= seg.splitLat) !== isNorth) continue;
+      kept.push(a, b, c);
+      used[a] = 1; used[b] = 1; used[c] = 1;
+    }
+
+    // Pass 4: compact referenced vertices with this segment's UV mapping.
+    const outCount = kept.length;
+    const outIndices = new Uint32Array(outCount);
+    let usedCount = 0;
+    for (let i = 0; i < vertexCount; i++) if (used[i]) usedCount++;
+    const vertices = new Float32Array(usedCount * 8); // [pos(3), normal(3), uv(2)]
+    const remap = new Int32Array(vertexCount).fill(-1);
+    let w = 0;
+    const lonSpan = rect.east - rect.west;
+    const segLatSpan = seg.north - seg.south;
+    let mn = 0;
+    if (refMerc !== undefined) mn = 2 ** refMerc.z;
+    for (let i = 0; i < vertexCount; i++) {
+      if (!used[i]) continue;
+      remap[i] = w++;
+      const vi = remap[i] * 8;
+      vertices[vi]     = positions[i * 3];
+      vertices[vi + 1] = positions[i * 3 + 1];
+      vertices[vi + 2] = positions[i * 3 + 2];
+
+      let nx = normals[i * 3];
+      let ny = normals[i * 3 + 1];
+      let nz = normals[i * 3 + 2];
+      const nLen = Math.hypot(nx, ny, nz);
+      if (nLen < 1e-12) { nx = positions[i * 3]; ny = positions[i * 3 + 1]; nz = positions[i * 3 + 2]; }
+      const invLen = 1.0 / (nLen < 1e-12 ? Math.hypot(positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]) : nLen);
+      vertices[vi + 3] = nx * invLen;
+      vertices[vi + 4] = ny * invLen;
+      vertices[vi + 5] = nz * invLen;
+
+      let u: number;
+      let v: number;
+      if (refMerc !== undefined) {
+        u = ((lons[i] + 180) / 360) * mn - refMerc.x;
+        const m = (1 - Math.log(Math.tan(Math.PI / 4 + lats[i] / rad / 2)) / Math.PI) / 2;
+        v = m * mn - refMerc.y;
+        if (u < 0) u = 0; else if (u > 1) u = 1;
+        if (v < 0) v = 0; else if (v > 1) v = 1;
+      } else {
+        // Fallback 1×1 texture: linear normalisation across the SEGMENT rect
+        // (uniform colour regardless, kept consistent with the whole path).
+        u = (lons[i] - rect.west) / lonSpan;
+        v = (seg.north - lats[i]) / segLatSpan;
+      }
+      vertices[vi + 6] = u;
+      vertices[vi + 7] = v;
+    }
+    for (let k = 0; k < outCount; k++) outIndices[k] = remap[kept[k]];
+
+    const geometry: CachedTileGeometry = { vertices, indices: outIndices };
     if (this._terrainGeometryCache.size >= TILE_GEOMETRY_CACHE_CAPACITY) {
       this._terrainGeometryCache.clear();
     }
@@ -1156,7 +1431,6 @@ export class Globe {
   private _clearTerrainPrimitives(): void {
     if (this._terrainPrimitives.size === 0) return;
     for (const entry of this._terrainPrimitives.values()) {
-      this._unpinTerrainTexture(entry);
       this._destroyTilePrimitive(entry);
     }
     this._terrainPrimitives.clear();
@@ -1184,6 +1458,9 @@ export class Globe {
    * (see {@link Globe._detachTexture}).
    */
   private _destroyTilePrimitive(entry: TilePrimitiveEntry): void {
+    // Release the entry's texture pin first — every retirement path funnels
+    // through here, so pin/unpin stay balanced by construction.
+    this._unpinEntryTexture(entry);
     if (this._detachTexture === null) {
       this._detachTexture = this._context.device.createTexture({
         label: 'Globe.TilePrimitiveDetach',
@@ -1271,11 +1548,25 @@ interface TilePrimitiveEntry {
    */
   geometryKey?: string;
   /**
-   * Terrain only: imagery cache key pinned against LRU eviction for the
-   * lifetime of this entry (see TileTextureCache.pin — evicting a bound
-   * texture triggers the clear↔blur rebuild flicker).
+   * Imagery cache key of the texture this entry binds (own tile key, or the
+   * ancestor the fallback chain resolved to). Terrain entries pin it at
+   * bind time (flicker fix); imagery entries pin it while a keep-stale
+   * retention draws the texture without a live resolution — evicting a
+   * bound texture destroys it under the live bind group ("Destroyed
+   * texture used in a submit"). Released by `_destroyTilePrimitive` (the
+   * single unpin site).
    */
   pinKey?: string;
+  /**
+   * The cache that holds this entry's pin — pins must be released against
+   * the same cache that took them (imagery vs composite caches differ).
+   */
+  pinCache?: TileTextureCache;
+  /**
+   * Terrain only: consecutive frames this entry spent outside the render set
+   * while held by the keep-stale grace (see {@link terrainPrimitiveAction}).
+   */
+  staleFrames?: number;
 }
 
 /** @internal Cached interleaved geometry for a tile (+ UV variant). */
@@ -1326,8 +1617,23 @@ function tileRadiusScale(_level: number): number {
  * terrain below −300 m (river gorges / lake beds) read as water and are
  * legitimately covered by imagery; terrain draping carries the texture
  * everywhere else. Polar fills share this offset (same function).
+ *
+ * 2026-11-04 下沉量公式化（防回归联动，不再允许裸魔法数）：下沉量按下限式
+ * lift = max(300, 10×Δz_design) 推导——保证设计视距内「影像壳比地形壳至少
+ * 低 10 个深度量化步长」。Δz = z²·2⁻²⁴/near 是标准 Z（depthCompare:'less'）
+ * depth32float 24bit 定点窗的量化步长：z_design=3 取全球机位（alt≈2、
+ * |p|=3）两壳竞争的壳深中值，near_cap=0.15 与 Camera._updateProjMatrix 的
+ * near 上限耦合（2026-11-04 同日由 0.005 抬升——正是为了把 Δz 压进本式
+ * 的十分之一预算）→ Δz_design ≈ 22.8 m → 10×Δz = 228 < 300，公式恰好落
+ * 在 300 m 原地板上，影像壳半径逐位不变、纯防回归固化。耦合规则：Camera
+ * near 上限若再调小，Δz_design 变大，本式自动要求更深的下沉；上限同时受
+ * 地形裙边 MIN_SKIRT_DEPTH=400 m（QuantizedMeshDecoder，noVoidWindow.spec
+ * 钉 skirt>300）覆盖约束，下沉量勿超 380。瓦片几何在构建期把半径烘焙进
+ * 缓存顶点，逐帧随视距联动需要 shader 径向偏移管线（未做）——故取
+ * 「near 上限×壳深设计值」的有界最坏情形，而非逐帧值。
  */
-const IMAGERY_LIFT = -300 / 6378137;
+const IMAGERY_LIFT_DZ_DESIGN_M = ((3.0 * 3.0 * 2 ** -24) / 0.15) * 6378137;
+const IMAGERY_LIFT = -Math.max(300, 10 * IMAGERY_LIFT_DZ_DESIGN_M) / 6378137;
 
 /**
  * tile 的 RTC 几何中心：tile 矩形中心点的真 WGS84 归一化 ECEF（与
@@ -1387,6 +1693,337 @@ export function mercatorDrapingKey(z: number, lonDeg: number, latDeg: number): T
   const mercN = (1 - Math.log(Math.tan(Math.PI / 4 + (latDeg * Math.PI / 180) / 2)) / Math.PI) / 2;
   const y = Math.min(n - 1, Math.max(0, Math.floor(mercN * n)));
   return new TileKey(rz, x, y);
+}
+
+/**
+ * Lowest FULLY-COVERING mercator draping reference for a geographic terrain
+ * block. {@link mercatorDrapingKey} pins the single mercator tile containing
+ * the block CENTRE, which only matches the block when one mercator tile
+ * covers it; vertices outside clamp to the texture edge and the edge texel
+ * row smears across the overshoot (2026-10-30 stripe case: periodic
+ * texel-width vertical bars at mid/low altitude — mercator v is non-linear
+ * in latitude, so a linear-latitude geographic row straddles 1+ mercator
+ * rows at its own level; measured 58-88% of blocks, up to ~0.28 row of
+ * overshoot).
+ *
+ * Coverage-first semantics (CesiumJS draping): starting from the query level
+ * `max(z, ROOT_LEVEL)` the block's lon/lat rectangle is tested in mercator
+ * tile units, keeping the FINEST level whose single tile contains it. The
+ * fit test is monotone in level — a block crossing a tile boundary at level
+ * L crosses a (scaled) boundary at every finer level — so the first miss
+ * ends the scan. Blocks covered at their own level keep it (zero resolution
+ * loss); straddlers bind the lowest covering ancestor instead (0-3 levels
+ * coarser around the Hubei set: slightly blurrier, never striped).
+ *
+ * EPS guards the float residue of the `(west+180)` round-trip — a true
+ * boundary lands within ~1e-9 tile units while a real straddle misses by
+ * ≥ 0.5 tile. A block wider than a root tile (z0/z1 far-view fallbacks,
+ * ≥ 90° lon span) has NO covering tile: falls back to the documented
+ * centre-tile clamp behaviour of {@link mercatorDrapingKey}.
+ *
+ * 第九案 (2026-10-31 神农架淡绿色块/条纹): the scan walks DOWN from the
+ * block's own level and returns the FIRST fit — the nearest covering
+ * ancestor by construction (fit is monotone: a tile boundary at level L
+ * still exists at every finer level, so fits(L) ⊆ fits(L+1)). The drop
+ * depth of a straddler is grid law, not scan order: a block crossing
+ * mercator row boundary index b at its own level keeps straddling while
+ * b/2^k stays integral, so drop = ν₂(b)+1 (b=840=2³·105 → 4 levels, the
+ * probe's z7 row-band; b=209 → 1 level). 57% of mid-latitude blocks
+ * straddle at their own level (measured 585-block scan, ≤1-row crossings
+ * only), so ~12% land ≥3 levels coarse — the row-wide pale patches.
+ * Closing that needs per-row sub-primitive splitting (each half then
+ * covers at its OWN level; `drapingStraddleRef.spec.ts` 第九案闸门 pins
+ * the ≤1-crossing precondition) — deliberately NOT relaxable here: any
+ * cross-row acceptance re-clamps up to half a block onto the texture
+ * edge (the eighth case's stripe bug at equal magnitude).
+ */
+export function mercatorDrapingRef(
+  z: number,
+  west: number,
+  east: number,
+  south: number,
+  north: number
+): TileKey {
+  const EPS = 1e-6;
+  const uMin = (west + 180) / 360;
+  const uMax = (east + 180) / 360;
+  const rad = Math.PI / 180;
+  const vTop = (1 - Math.log(Math.tan(Math.PI / 4 + (north * rad) / 2)) / Math.PI) / 2;
+  const vBot = (1 - Math.log(Math.tan(Math.PI / 4 + (south * rad) / 2)) / Math.PI) / 2;
+  const fitsAt = (L: number): boolean => {
+    const n = 2 ** L;
+    return Math.floor(uMin * n + EPS) === Math.floor(uMax * n - EPS) &&
+           Math.floor(vTop * n + EPS) === Math.floor(vBot * n - EPS);
+  };
+  if (!fitsAt(ImageryLayer.ROOT_LEVEL)) {
+    return mercatorDrapingKey(z, (west + east) / 2, (south + north) / 2);
+  }
+  const rz = Math.max(z, ImageryLayer.ROOT_LEVEL);
+  // Nearest-covering scan: own level downward, first fit wins (monotone —
+  // identical result to the old root-upward last-fit, one probe block 64/64).
+  for (let L = rz; L > ImageryLayer.ROOT_LEVEL; L--) {
+    if (fitsAt(L)) {
+      const n = 2 ** L;
+      return new TileKey(
+        L,
+        Math.min(n - 1, Math.max(0, Math.floor(uMin * n + EPS))),
+        Math.min(n - 1, Math.max(0, Math.floor(vTop * n + EPS)))
+      );
+    }
+  }
+  const n = 2 ** ImageryLayer.ROOT_LEVEL;
+  return new TileKey(
+    ImageryLayer.ROOT_LEVEL,
+    Math.min(n - 1, Math.max(0, Math.floor(uMin * n + EPS))),
+    Math.min(n - 1, Math.max(0, Math.floor(vTop * n + EPS)))
+  );
+}
+
+/**
+ * 第十案拆段子段描述：geographic 块跨 mercator 行界时沿该行界切成南/北
+ * 两个纬度子矩形，每段各自解析 draping 参考瓦片（{@link mercatorDrapingRef}）
+ * 并生成独立 sub-primitive（条目 key `${z}/${x}/${y}#${id}`）。
+ */
+export interface TerrainDrapingSegment {
+  /** 段号：'n' = 行界以北，'s' = 行界以南。 */
+  id: 'n' | 's';
+  /** 段纬度下界（度）。 */
+  south: number;
+  /** 段纬度上界（度）。 */
+  north: number;
+  /** 行界纬度：三角形重心纬度 ≥ splitLat 归北段（几何拆分判据）。 */
+  splitLat: number;
+}
+
+/**
+ * 拆段的最少真顶点数（裙边副本除外）。GDAL 对平坦区（河面/平原）会把
+ * 瓦片坍缩到 4~6 个角点，这类瓦片的三角形跨全瓦片——按段矩形 refMerc
+ * 归一 UV 时远角 UV 越界被钳到 0/1，影像拖影成大暗楔（18 页河弯撕裂
+ * 实证：4/6 顶点瓦片恰跨行界 → 拆段后河面出现 4-5 个暗色大三角）。
+ * 整块路径 refMerc 覆盖全瓦片，渲染正确；阈值 8 只排除坍缩瓦片。
+ */
+export const MIN_SPLIT_MESH_VERTICES = 8;
+
+/**
+ * 拆段闸门（18 页河弯撕裂根因修复的纯函数化）：真顶点数（`skirtVertexStart`
+ * 之前的顶点，裙边副本除外）≥ {@link MIN_SPLIT_MESH_VERTICES} 才允许按行
+ * 拆段。`skirtVertexStart` 缺省（无裙边 mesh）时回退到总顶点数。
+ */
+export function shouldSplitTerrainSegments(mesh: {
+  skirtVertexStart?: number;
+  positions: Float32Array;
+}): boolean {
+  return (mesh.skirtVertexStart ?? mesh.positions.length / 3) >= MIN_SPLIT_MESH_VERTICES;
+}
+
+/**
+ * 不拆段时的单元素迭代表（避免热路径每帧分配空数组字面量）。
+ */
+const NO_SEGMENT: readonly (TerrainDrapingSegment | null)[] = [null];
+
+/** mercator v（0=北极，1=南极）——与 mercatorDrapingRef 同式。 */
+function mercatorVOf(latDeg: number): number {
+  return (1 - Math.log(Math.tan(Math.PI / 4 + (latDeg * Math.PI / 180) / 2)) / Math.PI) / 2;
+}
+
+/**
+ * 第十案（按行拆段根治淡绿色降级块）：geographic 块在自己层级跨过的
+ * mercator 行界数 >0 且 ≤1 时（第九案闸门 6：|lat|≤60° 全层级成立），返回
+ * 南/北两段——每段在自己层级被单张 mercator 瓦片完整覆盖，draping 参考
+ * 回到自身层级，ν₂ 深降级（drop = ν₂(b)+1）消除。跨 ≥2 行界（极带纬向
+ * 拉伸域，现覆盖范围外）或未跨界的块返回空表 = 单块原路径（防御性回退，
+ * 行为与第十案之前逐字节一致）。
+ *
+ * 行界经纬由 v=(rTop+1)/2^z 反解：lat = 2·atan(exp(π(1−2v)))·180/π − 90。
+ */
+export function terrainDrapingSegments(
+  z: number,
+  x: number,
+  y: number
+): TerrainDrapingSegment[] {
+  const r = geographicTileBounds(z, x, y);
+  const n = 2 ** z;
+  const EPS = 1e-9;
+  const rTop = Math.floor(mercatorVOf(r.north) * n + EPS);
+  const rBot = Math.floor(mercatorVOf(r.south) * n - EPS);
+  if (rBot - rTop !== 1) return []; // 未跨界（含跨 ≥2 行的极带防御回退）
+  const vBoundary = (rTop + 1) / n;
+  const boundaryLat =
+    2 * Math.atan(Math.exp(Math.PI * (1 - 2 * vBoundary))) * (180 / Math.PI) - 90;
+  // 浮点边界防御：行界必须严格落在块内才有拆分意义。
+  if (!(boundaryLat > r.south && boundaryLat < r.north)) return [];
+  return [
+    { id: 'n', south: boundaryLat, north: r.north, splitLat: boundaryLat },
+    { id: 's', south: r.south, north: boundaryLat, splitLat: boundaryLat },
+  ];
+}
+
+/**
+ * Per-tile reconciliation policy for the imagery primitive sync
+ * (`Globe._syncTilePrimitives`) when `resolveTexture(tile)` returns null.
+ *
+ * 2026-10-30 渲染集无空窗不变量 (no-void-window invariant): the retired
+ * "delete the stale primitive on null" rule left the region with NO surface
+ * for one or more frames — quadtree mode has no base sphere, so this read
+ * as whole space-colour voids during zoom generations (CDP: [0,0,13] strip,
+ * 2-12 s). Instead:
+ * - 'keep-stale' — a stale entry exists: keep it bound. Its texture is
+ *   protected from eviction by renderProtectionKeys (selected ∪ ancestor
+ *   chain; 0 evictions measured), and the truly-evicted extreme is
+ *   backstopped by the RETIRE_GRACE_FRAMES retired queue until the next
+ *   generation replaces the entry.
+ * - 'create-fallback' — no stale entry: build a 1×1 earth-colour
+ *   placeholder (full [0,1] UV, ancestorLevels 0) so every selected region
+ *   draws SOME surface every frame.
+ * A non-null resolution always proceeds to the normal bind-or-rebuild path.
+ */
+export function tilePrimitiveAction(
+  resolved: boolean,
+  hasStale: boolean
+): 'keep-stale' | 'create-fallback' | 'bind-or-rebuild' {
+  if (!resolved) return hasStale ? 'keep-stale' : 'create-fallback';
+  return 'bind-or-rebuild';
+}
+
+/**
+ * Whether a keep-stale primitive may KEEP drawing its bound texture.
+ *
+ * 2026-10-30 "Destroyed texture [Imagery.Tile.*] used in a submit" fix: a
+ * retained stale primitive draws a texture the render-set protection no
+ * longer guarantees (its tile resolved null ⇒ nothing in the selected∪chain
+ * set vouches for that exact cache slot any more). The binding stays legal
+ * ONLY while the cache still holds the bound texture for its recorded key:
+ * - key evicted (LRU) or replaced (put() re-upload — replacement ignores
+ *   pins) ⇒ the OLD texture is queued for deferred destruction and will be
+ *   `destroy()`ed within DEFERRED_DESTROY_FRAMES ⇒ drawing it past that
+ *   point is an engine-level uncaptured error. Retire the entry instead.
+ * - `pinKey === undefined` ⇒ the entry binds a Globe-owned fallback texture
+ *   (1×1 placeholder / ice), which lives as long as the Globe — always keep.
+ * - no cache to ask (imagery layer gone while a stale terrain entry
+ *   lingers) ⇒ cannot vouch ⇒ retire (fail-closed; a 1-2 frame hole is
+ *   strictly better than a failed submit that blanks the WHOLE frame).
+ */
+export function staleTextureLive(
+  pinKey: string | undefined,
+  boundTexture: GPUTexture,
+  cache: { get(key: string): GPUTexture | null } | null
+): boolean {
+  if (pinKey === undefined) return true;
+  if (cache === null) return false;
+  return cache.get(pinKey) === boundTexture;
+}
+
+/**
+ * Cache key of the texture a resolved tile binds: the tile's own key at
+ * `ancestorLevels === 0`, otherwise the ancestor key the fallback chain
+ * walked to. Recorded on the entry at bind time so a later keep-stale
+ * retention can pin exactly the cache slot whose texture it draws (see
+ * {@link staleTextureLive}).
+ */
+export function resolvedTextureKey(tile: TileKey, ancestorLevels: number): string {
+  let key = tile;
+  for (let i = 0; i < ancestorLevels; i++) {
+    const parent = key.parent();
+    if (parent === null) break; // beyond the root: caller's liveness check retires safely
+    key = parent;
+  }
+  return key.key;
+}
+
+/**
+ * Terrain primitives allowed to contribute imagery-skip coverage: only
+ * tiles whose draping texture is REAL — not the lazily-created 1×1
+ * earth-colour fallback (matched by reference, plus a width ≤ 1 guard that
+ * also catches any other 1-px placeholder).
+ *
+ * 2026-10-30 per-tile readiness (replaces the global drapingReady flag):
+ * one fallback-draped mesh used to un-ready the ENTIRE planet, emptying the
+ * skip set and restoring every flat tile for a frame or two until the next
+ * mesh arrived — the measured 4↔73 skip-set oscillation. Excluding only the
+ * fallback block keeps its own region backstopped by the imagery shell
+ * while every real mesh keeps suppressing as before.
+ */
+export function readyTerrainSkipKeys(
+  terrainEntries: ReadonlyMap<string, { texture: GPUTexture | null }>,
+  fallbackTexture: GPUTexture | null
+): Set<string> {
+  const ready = new Set<string>();
+  // 第十案：拆段条目 key 带 `#n`/`#s` 段后缀，而 computeImagerySkipKeys 的
+  // 覆盖查询按整块 key（z/x/y）做 has() —— 聚合到剥掉 `#` 后缀的基 key，
+  // 且该块的**全部段**都 ready 才贡献覆盖（任一段挂 fallback → 整块退回
+  // 影像壳垫底，与逐瓦片就绪语义一致）。无后缀 key 行为不变（noVoidWindow
+  // 闸门 ② 回归点）。
+  const baseReady = new Map<string, boolean>();
+  for (const [key, entry] of terrainEntries) {
+    const texture = entry.texture;
+    const isReady = texture !== null &&
+      !(fallbackTexture !== null && texture === fallbackTexture) &&
+      texture.width > 1;
+    const hash = key.indexOf('#');
+    const base = hash === -1 ? key : key.slice(0, hash);
+    const prev = baseReady.get(base);
+    baseReady.set(base, prev === undefined ? isReady : prev && isReady);
+  }
+  for (const [base, ok] of baseReady) {
+    if (ok) ready.add(base);
+  }
+  return ready;
+}
+
+/**
+ * Per-frame reconciliation policy for a TERRAIN primitive against the current
+ * render set (`Globe._syncTerrainPrimitives`).
+ *
+ * 2026-10-30 no-void-window invariant, terrain half. The terrain mesh LRU can
+ * drop a render tile at frame rate under cache pressure — measured: a
+ * view-centre cluster rotated evict→refetch every ~3 frames because the
+ * render set touched nearest-first, making the NEAREST tiles the LRU-oldest
+ * and every mesh arrival evicted one of them. Destroying the primitive on the
+ * first frame out of the render set then opened clear-colour voids: the flat
+ * imagery shell sits hundreds of metres BELOW the elevated terrain and is
+ * occluded by the surrounding relief, so it cannot backstop a terrain hole
+ * (the imagery keep-stale rule from the same day does not reach here).
+ * - 'keep' — in the render set: reset the flap counter.
+ * - 'keep-stale' — briefly out: hold the last primitive. Its texture stays
+ *   pin-protected and its region stays in the imagery skip set, so a 1-3
+ *   frame residency flap renders no hole at all.
+ * - 'retire' — out for longer than `graceFrames`: free GPU resources as
+ *   before (a genuinely departed tile lingers at most a few frames).
+ */
+export function terrainPrimitiveAction(
+  inKeep: boolean,
+  staleFrames: number,
+  graceFrames: number
+): 'keep' | 'keep-stale' | 'retire' {
+  if (inKeep) return 'keep';
+  return staleFrames < graceFrames ? 'keep-stale' : 'retire';
+}
+
+/**
+ * Per-frame rebuild decision for one TERRAIN primitive in
+ * `Globe._syncTerrainPrimitives` (bound texture or stitch signature drift).
+ *
+ * 2026-11-04 no-void-window contract for rebuilds ("先建→换画→延迟拆"):
+ * 'rebuild' means the CALLER first fully constructs the replacement
+ * primitive (the old entry keeps drawing in `_terrainPrimitives` during
+ * construction), then atomically swaps (`map.set(key, rebuilt)` — the new
+ * entry draws from the same frame), and only then retires the old entry via
+ * `_destroyTilePrimitive`, which parks its GPU buffers on the
+ * `_retiredPrimitives` queue for RETIRE_GRACE_FRAMES. Therefore at every
+ * instant exactly one drawable entry exists under the key — there is no
+ * frame where the old primitive is already destroyed but the replacement is
+ * not built yet.
+ * - 'keep' — same texture AND same geometryKey: leave the entry untouched.
+ * - 'create' — no entry yet: build and insert (nothing to retire).
+ * - 'rebuild' — bound texture or geometryKey differs: build-then-swap above.
+ */
+export function terrainRebuildPlan(
+  hasEntry: boolean,
+  textureMatches: boolean,
+  geometryMatches: boolean
+): 'keep' | 'create' | 'rebuild' {
+  if (!hasEntry) return 'create';
+  return textureMatches && geometryMatches ? 'keep' : 'rebuild';
 }
 
 export function computeImagerySkipKeys(
@@ -1481,5 +2118,13 @@ const TILE_GEOMETRY_CACHE_CAPACITY = 1024;
  * invalidates the submit and the tile's region flashes black for a frame.
  */
 const RETIRE_GRACE_FRAMES = 2;
+
+/**
+ * Frames a terrain primitive survives outside the render set before retiring
+ * (see {@link terrainPrimitiveAction}). 6 covers the measured 3-frame
+ * mesh-LRU evict→refetch rotation plus scheduling jitter, while a genuinely
+ * departed tile lingers for only ~0.1 s.
+ */
+const TERRAIN_STALE_GRACE_FRAMES = 6;
 
 export default Globe;
