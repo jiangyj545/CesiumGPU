@@ -31,8 +31,8 @@ import { Matrix4 } from '../math/Matrix4';
 /** 单个倒影图元（顶点布局与 96 页 boxGeo / 引擎 Primitive 一致）。 */
 export interface BoatReflectionMeshOptions {
   /** 顶点数据，stride 32B：[pos3, normal3, uv2]（本 pass 只读 pos）。 */
-  vertices: Float32Array;
-  indices: Uint32Array;
+  vertices: Float32Array<ArrayBuffer>;
+  indices: Uint32Array<ArrayBuffer>;
   /** 船壳色（线性 rgb，倒影 RT 直写）。 */
   color: [number, number, number];
 }
@@ -56,7 +56,7 @@ interface ReflMesh {
   ubo: GPUBuffer;
   bindGroup: GPUBindGroup | null;
   /** 载荷 160B：mvp @0 / model @64 / plane @128 / color @144（f32 ×40）。 */
-  payload: Float32Array;
+  payload: Float32Array<ArrayBuffer>;
   model: Matrix4;
   color: [number, number, number];
 }

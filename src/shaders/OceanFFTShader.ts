@@ -1514,9 +1514,18 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
   // 透明天空（亮窗），窗外全反射暗带；alpha 同步降——此前海面 alpha 恒
   // ≈1，水下仰视是一堵不透明水墙（2026-09-29 用户"水下不透明"实测）。
   // 透出的背景是先画的天空 pass（水下相机向上射线的天空辐射）。
+  // 检查差距2（2026-11-01 重写）：① 过渡收窄 0.07-0.42 → 0.035-0.18——旧
+  // gateW 把临界带糊成 20°+ 软坡，窗缘无「边」；② RGB 色散——水折射率随
+  // 波长微增（R 1.331 / G 1.333 / B 1.343）→ 临界角蓝端略窄（cos√(1-1/n²)
+  // 0.6598/0.6615/0.6675），窗缘一圈细彩边；③ 窗外 TIR 暗区压深青（全反射
+  // 把上方能量折回水中，入眼亮度骤降），近边界 fringe（ndv≈0.61 高斯带）乘
+  // 波面斜率 = 亮带随浪起伏摆动——边界动态感来源。
   if ( uw ) {
-    let gateW = clamp( 0.07 + stepMPix * 1.2, 0.07, 0.42 );
-    let snell = smoothstep( 0.67 - gateW, 0.67 + gateW, ndv );
+    let gateW = clamp( 0.035 + stepMPix * 0.6, 0.035, 0.18 );
+    let snellR = smoothstep( 0.6598 - gateW, 0.6598 + gateW, ndv );
+    let snellG = smoothstep( 0.6615 - gateW, 0.6615 + gateW, ndv );
+    let snellB = smoothstep( 0.6675 - gateW, 0.6675 + gateW, ndv );
+    let snell = dot( vec3<f32>( snellR, snellG, snellB ), vec3<f32>( 0.3333 ) );
     // 2026-09-30 用户"水下天空效果不对"：旧版窗内填 CPU 平色 skyColor×1.1
     // ——无渐变无日盘，一堵假色墙。绑定物大气（flagSky）时改为真实折射：
     // 视线过水-气界面（水→空气 eta=1.33，TIR 区 refract 归零、snell 门同步
@@ -1532,7 +1541,18 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
           renderParams.underwater.y ) * 1.35;
       }
     }
-    col = mix( col, skyThrough, snell * 0.75 );
+    // 窗内提亮 0.75→0.92 + 逐通道色散权重（R 窗最宽 → 缘带 R-G-B 依次
+    // 收，读作窗缘细彩边而非硬边）。
+    col = mix( col, skyThrough, vec3<f32>( snellR, snellG, snellB ) * 0.92 );
+    // 窗外 TIR 暗区：压向深青（基色 ×(0.10,0.28,0.34) + 常量暗青底），
+    // tir 权重与窗权重互补——窗缘平滑、窗外沉暗。
+    let tir = 1.0 - snell;
+    col = mix( col, col * vec3<f32>( 0.10, 0.28, 0.34 ) + vec3<f32>( 0.020, 0.075, 0.095 ), tir * 0.85 );
+    // 近边界亮 fringe：全反射率在临界角附近陡升——掠射内带（ndv≈0.61）
+    // 最亮，乘波面斜率分量（slopeX/Z，FFT 法线）→ 亮带随浪起伏明暗摆动。
+    let fr = ( ndv - 0.61 ) / 0.045;
+    let fringe = exp( - fr * fr ) * tir * ( 0.5 + 0.5 * clamp( abs( slopeX ) + abs( slopeZ ), 0.0, 1.0 ) );
+    col += vec3<f32>( 0.10, 0.16, 0.17 ) * fringe;
     edgeFade = mix( edgeFade, edgeFade * 0.3, snell );
   }
 
