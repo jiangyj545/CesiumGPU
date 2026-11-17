@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<title>示例 103:程序化贴图 MRT 烘焙(ProceduralBaker)- CesiumGPU</title>
+<link rel="stylesheet" href="./css/examples.css" />
+</head>
+<body>
+<div id="cesiumContainer"></div>
+<script src="./js/demo-utils.js"></script>
+<script type="module">
+import * as engine from '/src/index.ts';
+import { ProceduralBaker, BAKE_FSOUT_SNIPPET } from '/src/effect/ProceduralBaker.ts';
+
+const q = new URLSearchParams(location.search);
+const SIZE = Number(q.get('size') || 256);
+
+const { viewer } = await DemoUtils.startup({
+  engine,
+  imagery: 'none', // 烘焙演示不需要底图(默认 tianditu 会被网络加载卡住)
+  view: { lon: 105, lat: 36, height: 12000000 },
+  title: '103 - MRT bake',
+});
+
+const frag = BAKE_FSOUT_SNIPPET + /* wgsl */ `
+fn hash21(p: vec2<f32>) -> f32 {
+  return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453);
+}
+fn vnoise(p: vec2<f32>) -> f32 {
+  let i = floor(p);
+  let f = fract(p);
+  let u = f * f * (3.0 - 2.0 * f);
+  let a = hash21(i);
+  let b = hash21(i + vec2<f32>(1.0, 0.0));
+  let c = hash21(i + vec2<f32>(0.0, 1.0));
+  let d = hash21(i + vec2<f32>(1.0, 1.0));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+fn fbm(p: vec2<f32>) -> f32 {
+  var s = 0.0;
+  var amp = 1.0;
+  var pp = p;
+  for (var i = 0; i < 4; i++) {
+    s += amp * vnoise(pp);
+    pp = pp * 2.03 + 11.7;
+    amp = amp * 0.5;
+  }
+  return s;
+}
+@fragment
+fn fs_main(in: VSOut) -> FSOut {
+  let p = in.uv * 8.0;
+  let e = 1.0 / 256.0;
+  let h0 = fbm(p);
+  let hx = fbm(p + vec2<f32>(e, 0.0));
+  let hy = fbm(p + vec2<f32>(0.0, e));
+  let n = normalize(vec3<f32>(h0 - hx, h0 - hy, 0.08));
+  let albedo = mix(vec3<f32>(0.30, 0.26, 0.22), vec3<f32>(0.86, 0.82, 0.74), h0);
+  return FSOut(
+    vec4<f32>(albedo, h0),
+    vec4<f32>(n.xy * 0.5 + 0.5, 0.0, 1.0),
+  );
+}
+`;
+
+window.__B = { done: false, errors: [] };
+try {
+  const baker = new ProceduralBaker(viewer.context, {
+    fragmentCode: frag,
+    size: SIZE,
+    label: 'P6.Demo',
+  });
+  const t0 = performance.now();
+  const out = baker.bake();
+  const ms = performance.now() - t0;
+  window.__B.done = true;
+  window.__B.ms = ms;
+  window.__B.size = SIZE;
+  window.__B.views = {
+    albedo: out.albedoView !== null,
+    normal: out.normalView !== null,
+  };
+} catch (err) {
+  window.__B.errors = [String(err).slice(0, 300)];
+}
+window.__READY_ALT = true;
+</script>
+</body>
+</html>
