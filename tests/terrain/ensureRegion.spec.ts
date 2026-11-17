@@ -161,34 +161,39 @@ describe('TerrainLayer.pinRegion / unpinAll', () => {
     const provider = new RecordingProvider('geographic');
     const layer = new TerrainLayer({ provider, maximumLevel: 14, cacheCapacity: 4 });
 
-    // z3 瓦片宽 22.5°；第 i 块 bounds 内缩 0.1° 恰覆盖瓦片 (8+i, 4)
+    // 案十一后 z≤6 是粗层层级豁免（不参与驱逐），驱逐候选须用 z>6 的层——
+    // 选 z8（分析 pin 上限 10 内）。z8 瓦片宽/高 W=0.703125°（cols=512,
+    // rows=256）；lon 0° 落在 x=180/W=256，故第 i 块为 (256+i, 4)。
+    const W = 360 / 512;
+    const X0 = 256;
     const tileIBounds = (i: number) => ({
-      west: i * 22.5 + 0.1, east: (i + 1) * 22.5 - 0.1, south: 0.1, north: 11.15,
+      west: i * W + 0.01, east: (i + 1) * W - 0.01,
+      south: -90 + 4 * W + 0.01, north: -90 + 5 * W - 0.01, // 恰瓦片 y=4
     });
     const load = async (i: number): Promise<void> => {
-      provider.meshes.set(`3/${8 + i}/4`, stubMesh());
-      await layer.ensureRegion(tileIBounds(i), 3);
+      provider.meshes.set(`8/${X0 + i}/4`, stubMesh());
+      await layer.ensureRegion(tileIBounds(i), 8);
     };
 
-    // ① 灌 4 块（=容量）后 pin 其中 2 块（8、9），10、11 留作驱逐候选
+    // ① 灌 4 块（=容量）后 pin 其中 2 块（256、257），258、259 留作驱逐候选
     for (let i = 0; i <= 3; i++) await load(i);
-    layer.pinRegion(tileIBounds(0), 3); // (8,4)
-    layer.pinRegion(tileIBounds(1), 3); // (9,4)
+    layer.pinRegion(tileIBounds(0), 8); // (256,4)
+    layer.pinRegion(tileIBounds(1), 8); // (257,4)
 
-    // ② 新块挤入：驱逐最老的未 pin 瓦片 (10,4)，pinned 的 8/9 存活
+    // ② 新块挤入：驱逐最老的未 pin 瓦片 (258,4)，pinned 的 256/257 存活
     await load(4);
-    expect(layer.getMesh(3, 10, 4)).toBeNull();          // 未 pin 被逐（驱逐在生效）
-    expect(layer.getMesh(3, 8, 4)).not.toBeNull();       // pinned 存活
-    expect(layer.getMesh(3, 9, 4)).not.toBeNull();
+    expect(layer.getMesh(8, X0, 4)).not.toBeNull();      // pinned 存活
+    expect(layer.getMesh(8, X0 + 1, 4)).not.toBeNull();
+    expect(layer.getMesh(8, X0 + 2, 4)).toBeNull();      // 未 pin 被逐（驱逐在生效）
 
     // ③ 全部 pinned 后再挤入：无未 pin 可逐 → 缓存超限放行（5 > 4）
-    layer.pinRegion(tileIBounds(2), 3);
-    layer.pinRegion(tileIBounds(3), 3);
-    layer.pinRegion(tileIBounds(4), 3);
+    layer.pinRegion(tileIBounds(2), 8);
+    layer.pinRegion(tileIBounds(3), 8);
+    layer.pinRegion(tileIBounds(4), 8);
     await load(5);
     expect(layer.stats.cachedMeshes).toBe(5);
-    expect(layer.getMesh(3, 11, 4)).not.toBeNull();
-    expect(layer.getMesh(3, 12, 4)).not.toBeNull();
+    expect(layer.getMesh(8, X0 + 3, 4)).not.toBeNull();
+    expect(layer.getMesh(8, X0 + 4, 4)).not.toBeNull();
 
     layer.unpinAll();
   });

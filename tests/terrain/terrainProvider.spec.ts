@@ -59,7 +59,14 @@ afterEach(() => {
 describe('terrainProvider', () => {
   describe('URL 模板替换', () => {
     it('LocalQuantizedMeshProvider 默认模板与参数', () => {
+      // 第十二案第四轮：构造即后台拉 layer.json——stub 掉避免测试内真实网络
+      // 调用（404 → 静默降级，与生产降级路径同语义）。
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => new Response('gone', { status: 404 }))
+      );
       const provider = new LocalQuantizedMeshProvider();
+      expect(provider.coverageReady).toBe(false); // 404 → 降级，探测口可用
       expect(provider.url).toBe(
         'http://localhost:8888/api/v1/terrain-3d/serve/terrain_hubei/{z}/{x}/{y}.terrain'
       );

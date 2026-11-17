@@ -5,6 +5,8 @@ import {
   type TerrainMeshData,
   geographicTileBounds,
   webmercatorTileBounds,
+  TERRAIN_FAILED_RETRY_MS,
+  terrainFailedExpiry,
 } from './TerrainProvider';
 
 /**
@@ -20,8 +22,11 @@ import {
  *    `maximumScreenSpaceError`, view-frustum + horizon culled.
  * 2. Bounded, distance-ordered `requestTileGeometry` fetches (deduped; the
  *    provider's own failure cache prevents re-requesting missing tiles).
- * 3. Ready meshes land in a ~64-entry LRU. Tiles whose own mesh is missing
- *    render with the nearest loaded ancestor mesh (parent fallback).
+ * 3. Ready meshes land in an LRU sized to the selection cap (default 1024 =
+ *    2×MAX_SELECTED_TILES). Tiles whose own mesh is missing render with the
+ *    nearest loaded ancestor mesh (parent fallback); the z≤PINNED_COARSE_LEVEL
+ *    ancestors of the selection are fetched proactively (coarse-shell round
+ *    in `_launchRequests`) so the fallback chain is never empty.
  * 4. `onTileReady` fires once per arrived mesh so the globe can rebuild the
  *    corresponding primitive.
  *
@@ -52,8 +57,22 @@ export class TerrainLayer {
   /** Keys with a fetch in progress (dedup guard). */
   private readonly _inflight = new Set<string>();
 
-  /** Keys whose fetch failed (transient or data-less) — session-scoped skip. */
-  private readonly _failed = new Set<string>();
+  /**
+   * 案十一（2026-11-01）：失败键 → 失败时间戳（ms），退避
+   * {@link TERRAIN_FAILED_RETRY_MS} 后可重试。此前是永久 Set——瞬态失败
+   * （并发限流/超时/连接中断）与真实无数据同等永久标死，`_failed` 随视角
+   * 切换单调累积（实测 351→1062），selected 需要的粗层 own-or-ancestor
+   * 全 miss → renderTiles 崩到 3 → 6 帧 grace 后地形壳消失（视角性地形
+   * 消失根因）。curl 反证：被标死块服务端全 200。语义对齐 ImageryLayer
+   * 的 `_failed: Map<key, 失败时间戳>` + FAILED_TILE_RETRY_MS。成功落地
+   * 即清账（见 `_launchRequests` / `ensureRegion`）。
+   *
+   * 第十二案（2026-11-08）：存储值语义改为「过期时刻」，经
+   * {@link terrainFailedExpiry} 写入（TTL × 0.75~1.25 抖动）——平退避下
+   * 同刻失败的 key 群会在同一时刻齐发重试（实测每 5s 一波→再 429，自持
+   * 风暴），抖动打散重试相位。读侧 `_isFailed` 同步改读过期时刻。
+   */
+  private readonly _failed = new Map<string, number>();
 
   /**
    * 分析用途的瓦片 pin 集合（{@link pinRegion} 登记）。LRU 驱逐会跳过
@@ -67,8 +86,49 @@ export class TerrainLayer {
   /** Selection result of the last update (sorted near → far). */
   private _selected: SelectedTerrainTile[] = [];
 
-  /** Render set derived from the selection: tiles with a usable mesh. */
+  /**
+   * Render set derived from the selection: tiles with a usable mesh.
+   */
   private _renderTiles: TerrainRenderTile[] = [];
+
+  /**
+   * Render-set membership (same keys as `_renderTiles`), consulted by
+   * `_putMesh`'s eviction scan. Root-cause fix for the stitch-signature
+   * oscillation (2026-11-04): with `_cacheCapacity` equal to the render-set
+   * size there is zero headroom, so EVERY mesh arrival evicted a rendered
+   * tile (farthest-first touch makes the far-edge members the LRU-oldest) —
+   * the tile flipped to ancestor fallback next frame, its neighbours'
+   * stitch signatures flipped with it, and Globe rebuilt the affected
+   * primitives at frame rate (measured: renderTiles flapping 28..64 per
+   * frame while selection / mesh count / camera / in-flight count all stayed
+   * constant). Exempting the current render set from eviction pins
+   * membership, so the neighbourhood decision in `_resolveStitchNeighbour`
+   * reads only stable state.
+   */
+  private readonly _renderKeys = new Set<string>();
+
+  /**
+   * Tiles with a mesh fetch in flight (or just landed): their meshes must not
+   * be evicted either. Without this exemption a mesh that lands between two
+   * frames is the ONLY non-member in the pool, so the next arrival's eviction
+   * scan picks it — the tile never reaches the render set, gets re-requested,
+   * lands again and is evicted again (self-sustaining evict→refetch loop).
+   */
+  private readonly _requestedKeys = new Set<string>();
+
+  /**
+   * Render-set membership hysteresis state (2026-11-04): the tiles that are
+   * actually rendered, plus how long each has been missing from the candidate
+   * set. Membership must hold for {@link RENDER_MEMBERSHIP_HYSTERESIS_FRAMES}
+   * consecutive frames before a tile enters or leaves the render set, so a
+   * one-frame flap (LRU eviction, a mesh landing one frame late, an SSE
+   * borderline) can no longer swap the rendered set back and forth. State is
+   * per tile, so one flapping tile never holds back its neighbours.
+   */
+  private readonly _membership = new Map<string, MembershipEntry>();
+
+  /** Consecutive frames a candidate has been waiting to enter the render set. */
+  private readonly _enterFrames = new Map<string, number>();
 
   /** CPU-side tile bounding volumes, keyed by tile key. */
   private readonly _volumes = new Map<string, TerrainTileVolume>();
@@ -165,6 +225,10 @@ export class TerrainLayer {
     this._failed.clear();
     this._pinnedTiles.clear();
     this._analysisInflight.clear();
+    this._renderKeys.clear();
+    this._requestedKeys.clear();
+    this._membership.clear();
+    this._enterFrames.clear();
     this._selected = [];
     this._renderTiles = [];
     this._volumes.clear();
@@ -207,9 +271,17 @@ export class TerrainLayer {
 
       const task = (async (): Promise<void> => {
         if (this._meshes.has(key)) return;
-        if (this._failed.has(key)) { missing.push(key); return; }
+        // 第十二案第三轮：冷却期静默跳过（missing，不发 HTTP、不标失败——
+        // 与 _launchRequests 的发射轮整体跳过同语义）。
+        if (this.provider.isRateLimited?.()) { missing.push(key); return; }
+        if (this._isFailed(key)) { missing.push(key); return; }
         if (!this.provider.getTileDataAvailable(tile.z, tile.x, tile.y)) {
-          this._failed.add(key);
+          // 第十二案第四轮：false 有两种来源——覆盖过滤（永久拒绝，60s 也
+          // 不会重查成功）与 provider 瞬态失败窗（5s 即恢复）。层侧 TTL 必须保持
+          // 5s：瞬态源在 provider 恢复后应尽快重发（第三案教训：瞬态失败被
+          // 长窗标死=切视角地形消失）；覆盖源只是每 5s 一次廉价内存复查同
+          // false，零 HTTP 代价。
+          this._failed.set(key, terrainFailedExpiry(TERRAIN_FAILED_RETRY_MS));
           missing.push(key);
           return;
         }
@@ -217,9 +289,11 @@ export class TerrainLayer {
           const mesh = await this.provider.requestTileGeometry(tile.z, tile.x, tile.y);
           if (this._destroyed) return;
           if (mesh !== null) {
+            this._failed.delete(key); // 案十一：成功落地清账
             this._putMesh(tile.z, tile.x, tile.y, mesh);
           } else {
-            this._failed.add(key); // provider 声明无数据，与渲染调度同语义
+            // 第十二案：TTL 写入含 ±25% 抖动（过期时刻语义），provider 声明无数据，与渲染调度同语义
+            this._failed.set(key, terrainFailedExpiry(TERRAIN_FAILED_RETRY_MS));
             missing.push(key);
           }
         } catch (error) {
@@ -370,6 +444,18 @@ export class TerrainLayer {
       const cosAngle  = Math.sqrt(Math.max(0.0, 1.0 - sinAngle * sinAngle));
       if (facingDot < horizonCos * cosAngle - horizonSin * sinAngle) continue;
 
+      // ── Coverage subtree pruning (Case 12, Round 5, selection level) ────────────────────
+      // Inserted after frustum/horizon culling, before SSE refinement: `=== false` three-valued
+      // determination——undefined (provider without coverage data) → no pruning, zero regression.
+      // available[] ranges nest by level (z6 Hubei box ⊂ z5 box), node out of coverage ⇒
+      // all descendants out of coverage, continue = pruning the entire subtree (children are never pushed onto the stack):
+      // out-of-province subtrees do not enter the selection set, do not occupy the MAX_SELECTED_TILES quota;
+      // near-camera off-province-boundary keys disappear from the selection source (streaming convergence).
+      // Deliberately do not use getTileDataAvailable: it mixes in the transient failure window (TTL), pruning a subtree
+      // would collapse terrain for 5s and pop back after a transient failure. Void-window invariant unaffected: with no coverage at all
+      // of viewport selection set is empty → imagery shell acts as base (existing semantics).
+      if (this.provider.isTileInCoverage?.(tile.z, tile.x, tile.y) === false) continue;
+
       // ── Screen-space error refinement ──────────────────────────────────
       const distance = Math.max(Cartesian3.distance(camPos, volume.center), 1e-3);
       const sse =
@@ -400,39 +486,130 @@ export class TerrainLayer {
   }
 
   /**
-   * Launch mesh fetches for selected tiles that have nothing cached: deduped
-   * against in-flight / failed sets, nearest-first, bounded in-flight count.
-   * The provider applies its own failure cache and concurrency cap on top.
+   * Launch mesh fetches in two rounds sharing one in-flight quota:
+   *
+   * 1. Coarse-shell round (2026-11-05): ancestors (`z≤PINNED_COARSE_LEVEL`)
+   *    of this frame's selection that have no mesh yet. Before this channel
+   *    existed, the engine never requested tiles below the selected level —
+   *    `_buildRenderSet`'s ancestor fallback only consumed already-cached
+   *    meshes (`_touch(key) === null` → miss), so a starved fine selection
+   *    had an empty fallback chain and the far field rendered as the flat
+   *    imagery shell only (the "distant terrain shows no relief" defect).
+   *    Coarse tiles are few (the view's z≤PINNED_COARSE_LEVEL ancestors
+   *    number in the dozens), small, and eviction-exempt
+   *    (`_isCoarseLevel`), so one fetch serves forever.
+   * 2. Detail round: the selection itself, nearest-first (the previous
+   *    logic). If the coarse round consumes the whole quota this frame, the
+   *    detail round simply continues next frame.
+   *
+   * Both rounds are deduped against cached / in-flight / failed sets (see
+   * {@link _launchBatch}); the provider applies its own failure cache and
+   * concurrency cap on top.
+   *
+   * 案十一：失败跳过条件是「距上次失败 < TERRAIN_FAILED_RETRY_MS 才跳过」
+   * （见 {@link _isFailed}）——瞬态失败（限流/超时）退避后自动重试，不再
+   * 会话级永久标死。第十二案：TTL 写入即含 ±25% 抖动（过期时刻语义，
+   * {@link terrainFailedExpiry}），同刻失败的 key 群不再齐发重试波。
+   * 第十二案第三轮：冷却状态上浮到发射轮——provider 处于限流冷却时本方法
+   * 首行整体返回（零标记、零 null、零重发射），替代「逐 key 冷却 null →
+   * 标失败 → 重发射」洪水；发送侧为共享桶保守份额（突发 120 + 3.0/s 涓流）。
    */
   private _launchRequests(): void {
+    // 第十二案第三轮：冷却期发射轮整体跳过——零标记、零 null、零重发射。
+    // 此前冷却期逐 key 静默 null 会被下方发送门逐 key 标 5s 失败 → 逐 key
+    // 重发射 → 再撞冷却闸的 null 洪水（实测 5826 次解析、恢复仅涓流）。
+    // isRateLimited 为接口可选方法：无冷却态的桩 provider 零改动。
+    if (this.provider.isRateLimited?.()) return;
+    // 收集本帧 selected 的祖先链（z/x/y 随 z 右移爬到 z0），只保留
+    // z≤PINNED_COARSE_LEVEL 的层，按 key 去重（多个 selected 共享祖先）。
+    // 祖先链集合每帧重算：O(selected×levels) ≈ 数千次整数移位，可忽略；
+    // 链路收敛性保证「某层 key 已收集 ⇒ 更浅祖先也已收集」，可提前停走。
+    const coarse: FetchCandidate[] = [];
+    const seen = new Set<string>();
     for (const entry of this._selected) {
+      let z = entry.z;
+      let x = entry.x;
+      let y = entry.y;
+      while (z > 0) {
+        z -= 1;
+        x >>= 1;
+        y >>= 1;
+        if (z > PINNED_COARSE_LEVEL) continue;
+        const key = `${z}/${x}/${y}`;
+        if (seen.has(key)) break;
+        seen.add(key);
+        coarse.push({ z, x, y, key });
+      }
+    }
+    this._launchBatch(coarse);         // 兜底轮先发（优先占配额）
+    this._launchBatch(this._selected); // 细节轮：用剩余配额，近→远
+  }
+
+  /**
+   * Fetch candidates in order, bounded by the in-flight cap: skip cached /
+   * in-flight / inside-failure-window keys; providers declaring no data are
+   * failed immediately (no request). On landing the mesh enters the LRU
+   * (`_putMesh`) and the tile stays eviction-exempt until it reaches the
+   * render set (`_requestedKeys`).
+   */
+  private _launchBatch(entries: readonly FetchCandidate[]): void {
+    for (const entry of entries) {
       if (this._inflight.size >= this._maxConcurrentRequests) break;
 
       const key = entry.key;
       if (this._meshes.has(key)) continue;
       if (this._inflight.has(key)) continue;
-      if (this._failed.has(key)) continue;
+      if (this._isFailed(key)) continue;
       if (!this.provider.getTileDataAvailable(entry.z, entry.x, entry.y)) {
-        this._failed.add(key);
+        // 第十二案：TTL 写入含 ±25% 抖动（过期时刻语义）。第四轮修正：false
+        // 有两种来源——覆盖过滤（永久拒绝）与 provider 瞬态失败窗（5s 恢复）；
+        // 层侧 TTL 保持 5s，让瞬态源恢复后尽快重发（第三案教训），覆盖源只是
+        // 每 5s 廉价内存复查同 false，零 HTTP 代价。
+        this._failed.set(key, terrainFailedExpiry(TERRAIN_FAILED_RETRY_MS));
         continue;
       }
 
       this._inflight.add(key);
+      // 豁免在途瓦片：mesh 落地后下一帧才进入 render set（豁免集），这个
+      // 窗口里它是缓存中唯一的非成员——下一个到达的 put 会把它当逐出候选，
+      // 「落地即被逐→重请求→再落地」自持循环（2026-11-04 复测残留振荡的
+      // 根因之一）。see _requestedKeys 注释。
+      this._requestedKeys.add(key);
       void this.provider.requestTileGeometry(entry.z, entry.x, entry.y).then(mesh => {
         this._inflight.delete(key);
         if (this._destroyed) return;
         if (mesh !== null) {
+          this._failed.delete(key); // 案十一：重试成功即清账
           this._putMesh(entry.z, entry.x, entry.y, mesh);
         } else {
-          // Provider has no data here; ancestor fallback renders instead.
-          this._failed.add(key);
+          // Provider has no data here (or provider-side failure window);
+          // ancestor fallback renders instead — retry after the TTL window.
+          // 第十二案：TTL 写入含 ±25% 抖动（过期时刻语义），打散重试相位。
+          this._failed.set(key, terrainFailedExpiry(TERRAIN_FAILED_RETRY_MS));
+          this._requestedKeys.delete(key);
         }
       }).catch((error: unknown) => {
         this._inflight.delete(key);
-        this._failed.add(key);
+        this._failed.set(key, terrainFailedExpiry(TERRAIN_FAILED_RETRY_MS));
+        this._requestedKeys.delete(key);
         console.warn(`TerrainLayer: request for tile ${key} failed`, error);
       });
     }
+  }
+
+  /**
+   * A key counts as failed only before its stored expiry (mirrors ImageryLayer;
+   * 第十二案：存储值是含 ±25% 抖动的「过期时刻」——经 terrainFailedExpiry
+   * 写入，读侧只比较 now > expiry，不再减去固定 RETRY_MS).
+   */
+  private _isFailed(key: string): boolean {
+    const expiry = this._failed.get(key);
+    if (expiry === undefined) return false;
+    if (performance.now() > expiry) {
+      this._failed.delete(key);
+      return false;
+    }
+    return true;
   }
 
 
@@ -442,14 +619,22 @@ export class TerrainLayer {
    * selected children render once (dedup by key).
    */
   private _buildRenderSet(): void {
-    const renderTiles: TerrainRenderTile[] = [];
+    const candidates: TerrainRenderTile[] = [];
     const seen = new Set<string>();
 
-    for (const entry of this._selected) {
+    // 2026-10-30 LRU touch order: `_selected` is nearest-first, and touching
+    // in that order made the NEAREST render tiles the LRU-oldest entries, so
+    // every mesh arrival evicted a near tile — a self-sustaining evict→refetch
+    // rotation over the view-centre cluster (measured: 6 tiles flap-resident
+    // on a ~3-frame cycle; each flap destroyed its primitive and opened a
+    // clear-colour void). Touch farthest-first so the most visible (near)
+    // tiles stay most-recently used and eviction eats periphery tiles first.
+    for (let i = this._selected.length - 1; i >= 0; i--) {
+      const entry = this._selected[i];
       if (this._touch(entry.key) !== null) {
         if (!seen.has(entry.key)) {
           seen.add(entry.key);
-          renderTiles.push(emptyRenderTile(entry.z, entry.x, entry.y, 0));
+          candidates.push(emptyRenderTile(entry.z, entry.x, entry.y, 0));
         }
         continue;
       }
@@ -465,14 +650,75 @@ export class TerrainLayer {
         if (this._touch(key) === null) continue;
         if (!seen.has(key)) {
           seen.add(key);
-          renderTiles.push(emptyRenderTile(z, x, y, levels));
+          candidates.push(emptyRenderTile(z, x, y, levels));
         }
         break;
       }
     }
 
+    // ── 成员资格滞回（2026-11-04）────────────────────────────────────────
+    // 候选集逐帧可能因「mesh 落地晚一帧 / LRU 逐出 / SSE 临界」而抖动，
+    // 渲染集随之换人（实测静止机位仍 90 次/s 互斥进出）。渲染集进与出都
+    // 需连续 RENDER_MEMBERSHIP_HYSTERESIS_FRAMES 帧一致才生效：
+    //   - 退出侧：候选集里缺席达 K 帧才真正离开渲染集（期间沿用旧条目，
+    //     几何与豁免都保持不变 → 像素零变化）；
+    //   - 进入侧：候选集里连续出现达 K 帧才进入渲染集（防止「进一帧出
+    //     一帧」的抖动把豁免资格反复翻转，也防止进入后立刻退出造成
+    //     豁免泄漏）。冷启动（渲染集为空）直接全量接受，避免开局空地形。
+    const candidateKeys = new Set<string>();
+    for (const tile of candidates) candidateKeys.add(renderTileKey(tile.z, tile.x, tile.y));
+
+    // 退出侧：缺席计数
+    for (const [key, member] of this._membership) {
+      if (candidateKeys.has(key)) {
+        member.missingFrames = 0;
+        continue;
+      }
+      member.missingFrames++;
+      if (member.missingFrames >= RENDER_MEMBERSHIP_HYSTERESIS_FRAMES) {
+        this._membership.delete(key);
+        this._enterFrames.delete(key);
+      }
+    }
+
+    // 进入侧：候选集里出现的瓦片
+    const coldStart = this._membership.size === 0;
+    for (const tile of candidates) {
+      const key = renderTileKey(tile.z, tile.x, tile.y);
+      const member = this._membership.get(key);
+      if (member !== undefined) {
+        // 已在渲染集：用本帧候选刷新（ancestorLevels 等可能变化），
+        // 缝合几何随后统一重算。
+        member.tile = tile;
+        this._enterFrames.delete(key);
+        continue;
+      }
+      const frames = coldStart
+        ? RENDER_MEMBERSHIP_HYSTERESIS_FRAMES
+        : (this._enterFrames.get(key) ?? 0) + 1;
+      if (frames >= RENDER_MEMBERSHIP_HYSTERESIS_FRAMES) {
+        this._membership.set(key, { tile, missingFrames: 0 });
+        this._enterFrames.delete(key);
+      } else {
+        this._enterFrames.set(key, frames);
+      }
+    }
+
+    const renderTiles: TerrainRenderTile[] = [];
+    for (const member of this._membership.values()) renderTiles.push(member.tile);
+
+    // 缝合邻域判定读「实际渲染集」（生效集），不是候选集——否则滞留成员
+    // 的邻居解析会与它当前绘制的内容不一致。
     this._stitchRenderSet(renderTiles);
     this._renderTiles = renderTiles;
+    // Publish membership BEFORE any later `_putMesh` (fetch callbacks fire
+    // between frames) so the eviction scan sees the set this frame decided.
+    this._renderKeys.clear();
+    for (const tile of renderTiles) this._renderKeys.add(renderTileKey(tile.z, tile.x, tile.y));
+    // 成员豁免已接管在途瓦片 → 清理在途豁免集（防无界增长）。
+    for (const key of [...this._requestedKeys]) {
+      if (this._renderKeys.has(key)) this._requestedKeys.delete(key);
+    }
   }
 
   // ── Crack stitching (T-junction removal across LOD borders) ───────────────
@@ -518,18 +764,42 @@ export class TerrainLayer {
       const signature = `${part(west)}|${part(east)}|${part(south)}|${part(north)}`;
 
       const cached = this._stitchCache.get(self.key);
-      if (cached !== undefined && cached.signature === signature) {
-        tile.stitchedPositions = cached.positions;
-        tile.stitchSignature = signature;
-        continue;
-      }
-
-      const positions = this._stitchTile(self, west, east, south, north);
+      const state: StitchHysteresisState = cached === undefined
+        ? { effective: null, pendingSignature: null, pendingFrames: 0 }
+        : {
+          effective: cached.signature,
+          pendingSignature: cached.pendingSignature,
+          pendingFrames: cached.pendingFrames,
+        };
+      // Hysteresis gate (2026-11-04): a CHANGED signature must hold for
+      // STITCH_HYSTERESIS_FRAMES consecutive frames before it replaces the
+      // effective one; until then the tile keeps reporting its effective
+      // signature and geometry, so Globe's geometryKey stays stable and the
+      // primitive is not rebuilt. The gate state is per tile, so one
+      // flapping tile never holds back its neighbours.
+      const step = stitchHysteresisStep(state, signature);
+      const positions = step.recompute
+        ? this._stitchTile(self, west, east, south, north)
+        : (cached === undefined ? null : cached.positions);
       tile.stitchedPositions = positions;
-      tile.stitchSignature = signature;
+      tile.stitchSignature = step.signature;
 
-      if (this._stitchCache.size >= STITCH_CACHE_CAPACITY) this._stitchCache.clear();
-      this._stitchCache.set(self.key, { signature, positions });
+      if (cached === undefined) {
+        if (this._stitchCache.size >= STITCH_CACHE_CAPACITY) this._stitchCache.clear();
+        this._stitchCache.set(self.key, {
+          signature: step.signature,
+          positions,
+          pendingSignature: step.state.pendingSignature,
+          pendingFrames: step.state.pendingFrames,
+        });
+      } else {
+        if (step.recompute) {
+          cached.signature = step.signature;
+          cached.positions = positions;
+        }
+        cached.pendingSignature = step.state.pendingSignature;
+        cached.pendingFrames = step.state.pendingFrames;
+      }
     }
   }
 
@@ -751,16 +1021,33 @@ export class TerrainLayer {
   private _putMesh(z: number, x: number, y: number, mesh: TerrainMeshData): void {
     const key = `${z}/${x}/${y}`;
     while (this._meshes.size >= this._cacheCapacity) {
-      // 分析 pin 的瓦片不参与驱逐（见 pinRegion）；全部驻留被 pin 时允许
-      // 缓存临时超限——分析数据的完整性优先于缓存上限。
+      // 分析 pin 的瓦片不参与驱逐（见 pinRegion）；z≤PINNED_COARSE_LEVEL 的
+      // 粗层兜底链同样容量豁免（案十一次修：z12 细节层曾把粗层挤出 LRU，
+      // 拉远/切视角时父级兜底链断裂放大 renderTiles 崩塌）；全部驻留被
+      // pin 时允许缓存临时超限——兜底链完整性优先于缓存上限。
+      // 2026-11-04 stitch 振荡断源：当前 render-set 成员同样豁免——容量恰
+      // 等于 render-set 大小时零余量，每个新 mesh 到达必逐出一个渲染成员
+      // （最远优先 touch 使远端成员成为 LRU 最旧），成员下一帧翻到祖先回退，
+      // 邻居 stitch 签名随之翻转 → Globe 按帧率毁+重建（实测 rt 28..64 逐帧
+      // 摆动而 sel/msh/cam/inflight 恒定）。豁免使邻域判定只读稳定状态；
+      // 超限容纳不设硬顶——增长上界由各豁免集自身界定（分析 pin≤
+      // MAX_PINNED_TILES、渲染成员≤MAX_SELECTED_TILES、粗层≤全局 z≤
+      // PINNED_COARSE_LEVEL 片数、在途≤并发上限）；强制硬顶去逐最旧成员
+      // 会重新打开 W5 振荡（被逐成员下一帧翻到祖先回退 → 缝合签名翻转）。
+      // 在途请求的瓦片同样豁免（_requestedKeys）：mesh 落地到进渲染集之间
+      // 有 1 帧窗口，它此时是缓存中唯一的非成员——不豁免就会「落地即被逐
+      // →重请求→再落地」自持循环（2026-11-04 复测残留振荡的第二根因）。
       let evicted = false;
       for (const candidate of this._meshes.keys()) {
         if (this._pinnedTiles.has(candidate)) continue;
+        if (this._isCoarseLevel(candidate)) continue;
+        if (this._renderKeys.has(candidate)) continue;
+        if (this._requestedKeys.has(candidate)) continue;
         this._meshes.delete(candidate);
         evicted = true;
         break;
       }
-      if (!evicted) break;
+      if (!evicted) break; // 全员 pin/粗层/渲染成员/在途 → 允许超限容纳
     }
     this._meshes.set(key, {
       key,
@@ -771,6 +1058,19 @@ export class TerrainLayer {
       edgeTris: null,  // built lazily by the stitch pass
     });
     this._onTileReady?.(z, x, y, mesh);
+  }
+
+  /**
+   * 粗层网格判定（key = "z/x/y"）：z≤PINNED_COARSE_LEVEL 的瓦片在 LRU 驱逐
+   * 中豁免。与第六案「最远优先 touch」协同：pin 层不依赖 touch 序——即使
+   * 粗层在 `_buildRenderSet` 里被最先 touch（最老），也照样不被逐。
+   * 参照 ImageryLayer TileTextureCache._isPinned 的 PIN_LEVEL=4 同款语义。
+   */
+  private _isCoarseLevel(key: string): boolean {
+    const slash = key.indexOf('/');
+    if (slash <= 0) return false;
+    const level = Number(key.slice(0, slash));
+    return Number.isFinite(level) && level <= PINNED_COARSE_LEVEL;
   }
 
   /** Barycentric height over the tile's triangles (0 when nothing covers the point). */
@@ -1026,6 +1326,14 @@ interface SelectedTerrainTile {
   distance: number;
 }
 
+/** @internal Fetch candidate (a selected tile or a coarse-shell ancestor). */
+interface FetchCandidate {
+  z: number;
+  x: number;
+  y: number;
+  key: string;
+}
+
 /** @internal Cached mesh plus the metadata height sampling needs. */
 interface TerrainCacheEntry {
   key: string;
@@ -1066,9 +1374,29 @@ interface StitchNeighbour {
 }
 
 /** @internal Per-tile stitch result, reused until the neighbour signature changes. */
+/**
+ * @internal Render-set membership entry (2026-11-04): a tile that is
+ * actually rendered, kept through RENDER_MEMBERSHIP_HYSTERESIS_FRAMES of
+ * candidate-set absence before it really leaves the render set.
+ */
+interface MembershipEntry {
+  /** The render tile last produced for this key (frozen while missing). */
+  tile: TerrainRenderTile;
+  /** Consecutive frames this tile has been absent from the candidate set. */
+  missingFrames: number;
+}
+
+/** @internal Per-tile stitch result, reused until the neighbour signature changes. */
 interface StitchCacheEntry {
   signature: string;
   positions: Float32Array | null;
+  /**
+   * Hysteresis gate state (2026-11-04): the signature currently being
+   * counted toward acceptance and how many consecutive frames it has held.
+   * Per-tile, so one flapping tile never holds back its neighbours.
+   */
+  pendingSignature: string | null;
+  pendingFrames: number;
 }
 
 /** @internal Per-boundary triangle start indices along a tile's four edges. */
@@ -1123,7 +1451,7 @@ export interface TerrainLayerOptions {
   maximumLevel?: number;
   /** Quadtree root level. Default: 1 */
   rootLevel?: number;
-  /** LRU mesh pool capacity. Default: 64 */
+  /** LRU mesh pool capacity. Default: 2×MAX_SELECTED_TILES (= 1024) */
   cacheCapacity?: number;
   /** Concurrent fetch cap for this layer. Default: 10 */
   maxConcurrentRequests?: number;
@@ -1140,7 +1468,7 @@ export interface TerrainLayerStats {
   cachedMeshes: number;
   /** Fetches currently in flight. */
   inFlightRequests: number;
-  /** Tiles the provider reported as unavailable (not retried). */
+  /** Tiles currently inside the failure retry window (TTL jittered, see terrainFailedExpiry). */
   failedTiles: number;
 }
 
@@ -1150,8 +1478,21 @@ export interface TerrainLayerStats {
  */
 const TERRAIN_TILE_SIZE = 65;
 
-/** Default LRU mesh pool capacity (~64 grids). */
-const DEFAULT_CACHE_CAPACITY = 64;
+/** Safety cap on the selected set (guards against SSE blowups). */
+const MAX_SELECTED_TILES = 512;
+
+/**
+ * Default LRU mesh pool capacity: 2× the selection cap (floor 1024). The old
+ * value (64) sat far below a full selection (measured: 413 selected tiles at
+ * a far camera), so fine tiles were evicted while still selected and
+ * re-downloaded — request starvation stretching the render-set climb into
+ * tens of seconds of mosaic/void after a camera move. Meshes are CPU vertex
+ * data (KB–tens of KB per tile): 1024 entries ≈ 10-50 MB. The working set is
+ * guarded by the eviction exemptions in `_putMesh` (render members, in-flight
+ * tiles, coarse shells, analysis pins), so raising capacity only widens the
+ * evictable tail and cannot reintroduce the 2026-11-04 eviction oscillation.
+ */
+const DEFAULT_CACHE_CAPACITY = Math.max(1024, 2 * MAX_SELECTED_TILES);
 
 /**
  * Default SSE refine threshold — same "screen pixels per texel" semantics as
@@ -1163,8 +1504,15 @@ const DEFAULT_MAXIMUM_SSE = 1.0;
 /** Ancestor levels walked for the parent-mesh fallback. */
 const MAX_FALLBACK_LEVELS = 6;
 
-/** Safety cap on the selected set (guards against SSE blowups). */
-const MAX_SELECTED_TILES = 512;
+/**
+ * 案十一（2026-11-01）粗层 mesh pin 层级：z≤6 的网格在 LRU 驱逐中容量豁免
+ * （见 `_putMesh`）。与 {@link MAX_FALLBACK_LEVELS} = 6 协调——数据源
+ * max_zoom=12，z12 细节层回退 6 级恰好到 z6，钉住 z≤6 即保证任意选中瓦片
+ * 的 own-or-ancestor 兜底链常驻（参照 ImageryLayer TileTextureCache 的
+ * PIN_LEVEL=4 语义）。粗层只占几格（视锥涉及的 z≤6 块为几十块内），豁免
+ * 成本可忽略。
+ */
+const PINNED_COARSE_LEVEL = 6;
 
 /** Cap on the CPU bounding-volume cache. */
 const MAX_VOLUMES = 8192;
@@ -1200,6 +1548,94 @@ const SAMPLE_BARYCENTRIC_EPSILON = -2e-3;
 
 /** Cap on the stitch-result cache. */
 const STITCH_CACHE_CAPACITY = 512;
+
+/**
+ * render-set 成员资格滞回帧数（2026-11-04 复测修复）。渲染集的进与出都
+ * 需连续 K 帧一致才生效：mesh 落地晚一帧 / LRU 逐出 / SSE 临界等单帧扰动
+ * 不再换人。与 {@link STITCH_HYSTERESIS_FRAMES} 同取 3（实测翻转周期
+ * 10-18 ms = 1-2 帧，K=3 覆盖 ≥2 个振荡周期）；真变化（LOD 升降/新瓦片）
+ * 只延迟 3 帧 ≈ 50 ms，无感。冷启动（渲染集为空）不滞回，避免开局空地形。
+ */
+const RENDER_MEMBERSHIP_HYSTERESIS_FRAMES = 3;
+
+/**
+ * 缝合签名滞回帧数（2026-11-04）。
+ *
+ * 一帧 = 一次 render-set 计算。实测（.omc/tmp/probe/framelog_B2.json，静止
+ * 机位）：签名在两态间以 10-18 ms 周期翻转，即 1-2 帧就完成一次
+ * 「有新候选 → 撤回」。K=3 意味着候选必须连续存活 3 帧才被接受——覆盖至少
+ * 2 个完整振荡周期，任何 1-2 帧的瞬态翻转都到不了「接受」这一步。
+ *
+ * 正常路径的代价：新瓦片到达 / LOD 真切换时签名稳定不变，滞回只延迟 3 帧
+ * ≈ 50 ms（60 fps），肉眼无感；首次进入 render-set 的瓦片不受滞回约束
+ * （无生效签名可沿用，直接生效）。
+ */
+const STITCH_HYSTERESIS_FRAMES = 3;
+
+/**
+ * 滞回门状态（每个瓦片一份，挂在 `_stitchCache` 条目上）。 */
+export interface StitchHysteresisState {
+  /** 当前生效的签名；`null` = 该瓦片尚无生效签名（首次进入渲染集）。 */
+  effective: string | null;
+  /** 正在累计等待接受的候选签名。 */
+  pendingSignature: string | null;
+  /** 该候选已连续命中的帧数。 */
+  pendingFrames: number;
+}
+
+/** 滞回门单步的结果。 */
+export interface StitchHysteresisStep {
+  /** 本帧应上报的生效签名（滞回期间 = 旧签名）。 */
+  signature: string;
+  /** 是否需要按新签名重算缝合几何。 */
+  recompute: boolean;
+  /** 更新后的门状态（供下一帧继续累计）。 */
+  state: StitchHysteresisState;
+}
+
+/**
+ * 缝合签名滞回门的一步判定（纯函数，生产路径与单测共用）。
+ *
+ * - 首次出现（无生效签名）→ 立即接受并要求重算；
+ * - 签名未变 → 维持生效签名，清空候选计数，不重算；
+ * - 签名变了 → 候选计数 +1；连续命中达到 `frames` 帧才接受（重算），
+ *   否则沿用旧生效签名（不重算 → Globe geometryKey 不变 → 不重建 primitive）。
+ *
+ * 状态由调用方持有（每瓦片一份），因此一个抖动的瓦片不会拖住其它瓦片。
+ */
+export function stitchHysteresisStep(
+  state: StitchHysteresisState,
+  frameSignature: string,
+  frames: number = STITCH_HYSTERESIS_FRAMES
+): StitchHysteresisStep {
+  if (state.effective === null) {
+    return {
+      signature: frameSignature,
+      recompute: true,
+      state: { effective: frameSignature, pendingSignature: null, pendingFrames: 0 },
+    };
+  }
+  if (state.effective === frameSignature) {
+    return {
+      signature: state.effective,
+      recompute: false,
+      state: { effective: state.effective, pendingSignature: null, pendingFrames: 0 },
+    };
+  }
+  const pendingFrames = state.pendingSignature === frameSignature ? state.pendingFrames + 1 : 1;
+  if (pendingFrames >= frames) {
+    return {
+      signature: frameSignature,
+      recompute: true,
+      state: { effective: frameSignature, pendingSignature: null, pendingFrames: 0 },
+    };
+  }
+  return {
+    signature: state.effective,
+    recompute: false,
+    state: { effective: state.effective, pendingSignature: frameSignature, pendingFrames },
+  };
+}
 
 /**
  * 分析 pin 允许的最高瓦片层级（pinRegion 前置校验）。粗层 pin 才不会把

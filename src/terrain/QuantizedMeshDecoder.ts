@@ -123,6 +123,9 @@ export function decodeQuantizedMesh(
   const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
 
   const heights = readHeightRange(view, z);
+  // MIN_SKIRT_DEPTH floor (400 m) must stay deeper than the imagery shell's
+  // 300 m IMAGERY_LIFT sink (Globe.ts) — coverage-boundary skirts otherwise
+  // leave a ~267 m gutter down to the shell (glancing black band).
   const skirtDepth = Math.max(MIN_SKIRT_DEPTH, heights.max - heights.min);
 
   // --- vertices (zigzag-delta u/v/h) --------------------------------------

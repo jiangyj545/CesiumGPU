@@ -66,6 +66,24 @@ export interface TerrainProvider {
   /** Cheap availability probe (no network). */
   getTileDataAvailable(z: number, x: number, y: number): boolean;
 
+  /**
+   * 第十二案第三轮（可选）：provider 是否处于限流冷却期。供 TerrainLayer
+   * 发射轮整体跳过（`if (provider.isRateLimited?.()) return`）——替代
+   * 「逐 key 冷却 null → 标失败 → 重发射」的 null 洪水（实测冷却期 5826 次
+   * null 解析、恢复仅涓流）。声明为可选方法：无冷却态的桩 provider 零改动。
+   */
+  isRateLimited?(): boolean;
+
+  /**
+   * 第十二案第五轮（可选）：纯数据覆盖判定（不含 maximumLevel/TTL/失败态）。
+   * 供 TerrainLayer 的 _selectTiles 在 SSE 细分前做**选择级子树剪枝**：
+   * available[] 范围按层级嵌套（z6 湖北盒 ⊂ z5 盒），节点无数据 ⇒ 全部后代
+   * 无数据，剪枝安全。与 {@link getTileDataAvailable} 刻意区分：后者混合
+   * 瞬态失败窗（TTL），若用于选择剪枝会把瞬态失败的子树剪掉——地形塌 5s
+   * 后又弹回。三值语义：undefined = provider 无覆盖数据（不剪，零回归）。
+   */
+  isTileInCoverage?(z: number, x: number, y: number): boolean;
+
   /** Release resources and abort in-flight requests. Idempotent. */
   destroy(): void;
 }
@@ -88,14 +106,102 @@ export interface HttpTerrainProviderOptions {
   headers?: Record<string, string>;
   /** Subdomains for `{s}` rotation. Default: `[]` (no rotation). */
   subdomains?: readonly string[];
+  /**
+   * 第十二案：客户端令牌桶容量（默认 {@link TERRAIN_REQUEST_BURST_CAPACITY}）。
+   * 仅供测试注入小桶；生产代码不传，走镜像服务端限流形状的默认值。
+   */
+  requestBurstCapacity?: number;
+  /**
+   * 第十二案：客户端令牌补充速率/秒（默认 {@link TERRAIN_REQUEST_REFILL_PER_SEC}）。
+   * 仅供测试注入快补充；生产代码不传。
+   */
+  requestRefillPerSec?: number;
 }
 
 /** WGS84 polar / equatorial semi-axis ratio (mirrors EllipsoidGeometry). */
 const WGS84_POLAR_RATIO = 6356752.3142 / 6378137.0;
 /** WGS84 semi-major axis (meters); meters → normalised scale factor. */
 const WGS84_SEMI_MAJOR = 6378137.0;
-/** Default skirt depth floor (meters) for near-flat tiles. */
-export const MIN_SKIRT_DEPTH = 50.0;
+
+/**
+ * 案十一（2026-11-01）：失败地形瓦片的退避重试窗口（ms）。HttpTerrainProviderBase
+ * 与 TerrainLayer 共用同一数值——两层任一永久标死都会让重试失效（provider 把
+ * 失败折叠成 null，layer 的重试要经 getTileDataAvailable 放行才发得出去）。
+ * 取 5s 而非 imagery 的 30s：地形块更粗更少、重试成本低，而视角切换后的地形
+ * 恢复延迟直接可见（复现视角 15s 内应恢复山体）。命名风格对齐 ImageryLayer
+ * 的 FAILED_TILE_RETRY_MS。
+ */
+export const TERRAIN_FAILED_RETRY_MS = 5_000;
+
+/**
+ * 第十二案（2026-11-08）：429 自持风暴——远机位 selected 301 块 z6-z8 全需请求，
+ * provider 4-slot × LAN 延迟 ≈130-260 req/s 突发 → 7777 服务端限流 429；429 被当
+ * 普通失败标 key 级失败 → TerrainLayer 发射门读 getTileDataAvailable=false 静默
+ * 否决 → 全 key 齐失败 + 平退避无抖动 → 每 5s 齐发重试波 → 再 429（自持）。
+ * 参照 ImageryLayer FAILED_TILE_RETRY_MS=30s 的既有结论「429 is not tile does
+ * not exist」——429 必须可重试且不等于无数据。
+ *
+ * 四件套（本文件 + TerrainLayer 共同实施）：
+ * 1. 429/503 不写 key 级失败（不污染 getTileDataAvailable），改触发 provider 级
+ *    全局冷却（Retry-After 优先，无头指数退避 + 抖动），冷却状态经
+ *    isRateLimited() 上浮到 TerrainLayer 发射轮（整体跳过）；
+ * 2. HTTP 404 = 真无数据，长退避（{@link TERRAIN_NO_DATA_RETRY_MS}）；
+ * 3. 客户端令牌桶（第三轮：突发 120 + 补充 3.0/s，共享桶保守份额），
+ *    突发吃桶、长会话被补充率封顶；
+ * 4. key 级 TTL 写入统一走 {@link terrainFailedExpiry}（含 ±25% 抖动），消除
+ *    同时刻齐失败的「重试波」相位对齐。
+ */
+
+/**
+ * 第十二案：HTTP 404 = 该瓦片真无数据（不是瞬态失败），退避窗口（ms）取
+ * 常规失败的 12 倍（60s）——真无数据块在视角不变时反复重试毫无收益。
+ * 实际过期时刻再乘 (0.75~1.25) 抖动（见 {@link terrainFailedExpiry}）。
+ */
+export const TERRAIN_NO_DATA_RETRY_MS = 60_000;
+
+/**
+ * 第十二案第三轮：429/503 触发的 provider 级全局冷却基数（ms）。无 Retry-After
+ * （跨域且服务端未发 Access-Control-Expose-Headers 时恒 null，走无头回退）时
+ * 的指数退避起点。取 15s：服务端限流窗口 ≈60s，连击指数 15/30/60/80s——无头
+ * 冷却必须超过服务端窗口才能让桶回满再突发（第二轮 3s 基数被连击推到 100s+
+ * 且桶从未回满）。优先级低于 Retry-After 头（同源部署/服务端补 Expose-Headers
+ * 时自动受益）。
+ */
+export const TERRAIN_RATE_LIMIT_COOLDOWN_BASE_MS = 15_000;
+
+/** 第十二案第三轮：无 Retry-After 时的指数回退冷却上限（ms，第 4 连击起封顶）。 */
+export const TERRAIN_RATE_LIMIT_COOLDOWN_MAX_MS = 80_000;
+
+/**
+ * 第十二案第三轮：客户端令牌桶——服务端限流桶是共享的（近机位 153 请求仍现
+ * 429，「镜像服务端形状」前提不成立），取保守份额：突发 120 + 补充 3.0/s
+ * （375 块近景 ≈ 120 突发 + 3/s 涓流，桶深红利只取 40%）。设计目标从「永不
+ * 429」转向「429 → 可预测恢复」。
+ */
+export const TERRAIN_REQUEST_BURST_CAPACITY = 120;
+export const TERRAIN_REQUEST_REFILL_PER_SEC = 3.0;
+
+/**
+ * 第十二案：失败 TTL 的单一来源——写入值为「过期时刻」而非「失败时刻」，
+ * = now + baseMs × (0.75 ~ 1.25)。±25% 抖动打散重试相位：平退避下同刻失败
+ * 的 key 群会在同一时刻齐发重试（实测每 5s 一波），这正是自持风暴的燃料。
+ * HttpTerrainProviderBase 与 TerrainLayer 的失败缓存都必须经此写入。
+ */
+export function terrainFailedExpiry(baseMs: number): number {
+  return performance.now() + baseMs * (0.75 + 0.5 * Math.random());
+}
+/**
+ * Skirt depth floor (meters) for near-flat tiles.
+ *
+ * 2026-10-30 raised 50 → 400: terrain coverage is bounded by the dataset,
+ * and the flat imagery shell sinks 300 m BELOW the ellipsoid (IMAGERY_LIFT,
+ * Globe.ts) for depth arbitration. At a coverage boundary (e.g. the edge of
+ * the 7777 Hubei set) a 50 m skirt left a ~267 m vertical gutter between
+ * the terrain skirt bottom and the imagery shell — a glancing-angle black
+ * band. 400 m keeps skirt material below the sunk imagery shell everywhere
+ * (100 m spare), the same order as CesiumJS's min(4×geometricError, 1000 m).
+ */
+export const MIN_SKIRT_DEPTH = 400.0;
 
 /**
  * Longitude bounds (degrees) of a geographic (EPSG:4326 TMS-style) tile.
@@ -198,7 +304,42 @@ export abstract class HttpTerrainProviderBase implements TerrainProvider {
   readonly headers: Record<string, string> | undefined;
 
   private readonly _maxConcurrent = 4;
-  private readonly _failedTiles = new Set<string>();
+  /**
+   * 案十一（2026-11-01）：失败键 → 失败时间戳（ms），TTL 退避后可重试。
+   * 此前是永久 Set——瞬态失败（429 限流/超时/连接中断）被会话级标死，
+   * 且 `requestTileGeometry` 把失败折叠成 `null` 返回，上游 TerrainLayer
+   * 即便自己退避到期也会被 {@link getTileDataAvailable} 挡死，重试永远
+   * 发不出去（curl 反证：被标死块服务端全 200）。对齐 ImageryLayer
+   * FAILED_TILE_RETRY_MS 语义。代价：真无数据块每窗口重试一次（与
+   * imagery 同款权衡）。
+   *
+   * 第十二案（2026-11-08）：存储值语义改为「过期时刻」（performance.now()
+   * 之上的 TTL 截止点），经 {@link terrainFailedExpiry} 写入——±25% 抖动
+   * 打散重试相位，消除「同刻失败→同刻齐发重试波→再限流」的自持循环。
+   */
+  private readonly _failedTiles = new Map<string, number>();
+
+  /**
+   * 第十二案：客户端令牌桶——镜像服务端「深桶 + 慢补充」限流形状。桶空时
+   * 请求在同步段预约最近的令牌时刻并 await（先预约后等待，JS 单线程保证
+   * 并发请求拿到互不重叠的时刻）。补充速率 {@link TERRAIN_REQUEST_REFILL_PER_SEC}
+   * 即长会话可持续速率（实测服务端 ≈5/s），容量对应服务端突发深度。
+   */
+  private readonly _burstCapacity: number;
+  private readonly _refillPerSec: number;
+  private _tokens: number;
+  private _lastRefillTime: number;
+
+  /**
+   * 第十二案：429/503 触发的 provider 级冷却截止时刻（ms 时间戳）。
+   * 冷却期内 requestTileGeometry 静默返回 null（不发 HTTP、不写 key 级
+   * 失败——限流不是无数据，不能污染 getTileDataAvailable）。
+   */
+  private _cooldownUntil = 0;
+
+  /** 第十二案：连续限流计数（冷却指数退避的指数：第 n 次连续 429 → 2^(n-1)）。 */
+  private _cooldownStrikes = 0;
+
   private readonly _abortController = new AbortController();
   private _activeRequests = 0;
   private _pendingQueue: Array<() => void> = [];
@@ -210,6 +351,11 @@ export abstract class HttpTerrainProviderBase implements TerrainProvider {
     this.maximumLevel = options.maximumLevel;
     this.subdomains   = options.subdomains ?? [];
     this.headers      = options.headers;
+    // 第十二案：令牌桶参数可注入（测试小桶；生产默认镜像服务端限流形状）
+    this._burstCapacity = options.requestBurstCapacity ?? TERRAIN_REQUEST_BURST_CAPACITY;
+    this._refillPerSec  = options.requestRefillPerSec ?? TERRAIN_REQUEST_REFILL_PER_SEC;
+    this._tokens        = this._burstCapacity;
+    this._lastRefillTime = performance.now();
   }
 
   /** HTTP template services need no metadata negotiation — ready at once. */
@@ -238,7 +384,32 @@ export abstract class HttpTerrainProviderBase implements TerrainProvider {
   }
 
   getTileDataAvailable(z: number, x: number, y: number): boolean {
-    return z <= this.maximumLevel && !this._failedTiles.has(`${z}/${x}/${y}`);
+    return z <= this.maximumLevel && !this._isFailedTile(`${z}/${x}/${y}`);
+  }
+
+  /**
+   * 第十二案第三轮：限流冷却态上浮——冷却期内为 true，TerrainLayer 发射轮
+   * 首行据此整轮跳过（零标记、零 null、零重发射），ensureRegion 的 fetchOne
+   * 同语义静默跳过。方法形态（非 getter）以匹配接口的可选方法签名与
+   * `provider.isRateLimited?.()` 调用点。
+   */
+  isRateLimited(): boolean {
+    return performance.now() < this._cooldownUntil;
+  }
+
+  /**
+   * A key counts as failed only before its stored expiry (case 11 retry
+   * window; case 12 stores the expiry directly with ±25% jitter — see
+   * {@link terrainFailedExpiry} and _failedTiles).
+   */
+  private _isFailedTile(key: string): boolean {
+    const expiry = this._failedTiles.get(key);
+    if (expiry === undefined) return false;
+    if (performance.now() > expiry) {
+      this._failedTiles.delete(key);
+      return false;
+    }
+    return true;
   }
 
   async requestTileGeometry(
@@ -248,13 +419,46 @@ export abstract class HttpTerrainProviderBase implements TerrainProvider {
   ): Promise<TerrainMeshData | null> {
     if (this._destroyed || z > this.maximumLevel) return null;
     const key = `${z}/${x}/${y}`;
-    // 会话内失败缓存：同瓦片不重试（含 HTTP 错误 / 解码失败 / null 结果）。
-    if (this._failedTiles.has(key)) return null;
+    // 失败退避窗内的同瓦片不重试（TTL 过期后自动放行，见 _failedTiles）。
+    if (this._isFailedTile(key)) return null;
+
+    // 第十二案·冷却闸（进 slot 前）：限流冷却期内静默返回 null——不发
+    // HTTP、不写 key 级失败。429≠无数据（ImageryLayer 既有结论），写
+    // _failedTiles 会让 TerrainLayer 的发送门在窗口内静默否决该 key，
+    // 且全 key 同刻失败 + 无抖动平退避会形成周期齐发重试波（自持风暴）。
+    if (performance.now() < this._cooldownUntil) return null;
 
     await this._acquireSlot();
     if (this._destroyed) {
       this._releaseSlot();
       return null;
+    }
+
+    // 第十二案·令牌桶闸（进 slot 后、fetch 前）：同步段先补充/消费令牌并
+    // 预约发送时刻，再 await 到预约时刻（先预约后等待，JS 单线程保证并发
+    // 请求拿到互不重叠的时刻——「先读旧值→睡→再写」会让同批微任务全部
+    // 读到旧桶值而零间隔齐发，实测相邻 fetch 间隔 0.2ms）。桶空时等待负
+    // 令牌按补充率回正的时长；突发最多消耗桶容量（镜像服务端深桶），长
+    // 会话持续速率被补充率封顶（≈4.5 req/s，镜像服务端 ~5/s 窗口预算）。
+    // destroy 时立即返回 null（放行 slot）。
+    const nowMs = performance.now();
+    this._tokens = Math.min(
+      this._burstCapacity,
+      this._tokens +
+        ((nowMs - this._lastRefillTime) / 1000) * this._refillPerSec
+    );
+    this._lastRefillTime = nowMs;
+    this._tokens -= 1;
+    const waitMs =
+      this._tokens < 0
+        ? (-this._tokens / this._refillPerSec) * 1000
+        : 0;
+    if (waitMs > 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
+      if (this._destroyed) {
+        this._releaseSlot();
+        return null;
+      }
     }
 
     try {
@@ -264,18 +468,63 @@ export abstract class HttpTerrainProviderBase implements TerrainProvider {
         headers: this.headers,
       });
       if (!response.ok) {
+        // 第十二案：429/503 = 服务端限流 → 全局冷却，优先采信服务端
+        // Retry-After（烧桶实验：302 请求 @78/s → 429 + Retry-After: 56，
+        // 响应体 retry_after 字段同源）；无头时回退指数退避 base×2^(n-1)。
+        // 第三轮补注：跨域且服务端未发 Access-Control-Expose-Headers 时
+        // headers.get('Retry-After') 恒 null（CORS 只暴露 safelist 头），
+        // 恒走无头回退——无头冷却基数须超过服务端窗口。
+        // 不写 key 级失败——限流不是无数据。冷却期内服务端桶自行补充，
+        // 冷却结束恰好可再突发（Retry-After 即桶回满的契约时刻）。
+        if (response.status === 429 || response.status === 503) {
+          this._cooldownStrikes++;
+          const retryAfterSec = Number(response.headers.get('Retry-After'));
+          const cooldownMs =
+            Number.isFinite(retryAfterSec) && retryAfterSec > 0
+              ? retryAfterSec * 1000
+              : Math.min(
+                  TERRAIN_RATE_LIMIT_COOLDOWN_BASE_MS *
+                    2 ** (this._cooldownStrikes - 1),
+                  TERRAIN_RATE_LIMIT_COOLDOWN_MAX_MS
+                );
+          this._cooldownUntil =
+            performance.now() + cooldownMs * (1.0 + 0.25 * Math.random());
+          console.warn(
+            `[${this.constructor.name}] tile ${key} HTTP ${response.status} ` +
+              `→ rate-limit cooldown ${Math.round(cooldownMs)}ms ` +
+              `(retryAfter=${retryAfterSec} strikes=${this._cooldownStrikes})`
+          );
+          return null;
+        }
         console.warn(
           `[${this.constructor.name}] tile ${key} HTTP ${response.status}`
         );
-        this._failedTiles.add(key);
+        // 第十二案：404 = 真无数据 → 长退避；其余状态码 = 常规退避。
+        // TTL 均含 ±25% 抖动（terrainFailedExpiry），打散重试相位。
+        this._failedTiles.set(
+          key,
+          terrainFailedExpiry(
+            response.status === 404
+              ? TERRAIN_NO_DATA_RETRY_MS
+              : TERRAIN_FAILED_RETRY_MS
+          )
+        );
         return null;
       }
       const mesh = await this.decodeTile(response, z, x, y);
-      if (mesh === null) this._failedTiles.add(key);
+      if (mesh === null) {
+        this._failedTiles.set(key, terrainFailedExpiry(TERRAIN_FAILED_RETRY_MS));
+      } else {
+        this._failedTiles.delete(key); // 案十一：真实成功清账
+        this._cooldownStrikes = 0; // 第十二案：任一 200 重置限流连击（衰减）
+      }
       return mesh;
     } catch (error) {
       console.warn(`[${this.constructor.name}] tile ${key} failed`, error);
-      this._failedTiles.add(key);
+      this._failedTiles.set(
+        key,
+        terrainFailedExpiry(TERRAIN_FAILED_RETRY_MS)
+      );
       return null;
     } finally {
       this._releaseSlot();
