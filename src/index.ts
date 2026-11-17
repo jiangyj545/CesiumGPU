@@ -11,6 +11,8 @@ export {
   QUALITY_PRESETS,
 } from './core/QualityTier';
 export type { QualityTierName, QualityPreset } from './core/QualityTier';
+export { ProceduralBaker } from './effect/ProceduralBaker';
+export type { ProceduralBakerOptions, BakeOutputs } from './effect/ProceduralBaker';
 export { Clock } from './core/Clock';
 export { CameraFlightPath } from './scene/CameraFlightPath';
 export { ScreenSpaceEventHandler } from './core/ScreenSpaceEventHandler';
