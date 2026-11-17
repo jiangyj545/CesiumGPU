@@ -14,6 +14,12 @@ export class ToneMappingPass {
   private _pipeline: GPURenderPipeline | null = null;
   private _layout: GPUBindGroupLayout | null = null;
   private _ubo: GPUBuffer | null = null;
+  private _ditherAmount = 0.4;         // 终帧 dither 强度（±1/255 的倍率），setDitherAmount 可调
+
+  // UBO 暂存（32B：u32[0]=mode，f32[4]=ditherAmount，余为 pad，与 WGSL 布局逐字节对应）
+  private _paramsBuf = new ArrayBuffer(32);
+  private _paramsU32 = new Uint32Array(this._paramsBuf);
+  private _paramsF32 = new Float32Array(this._paramsBuf);
 
   constructor(device: GPUDevice, format: GPUTextureFormat) {
     this._device = device;
@@ -44,7 +50,7 @@ export class ToneMappingPass {
 
     this._ubo = device.createBuffer({
       label: 'PostProcess.ToneMap.UBO',
-      size:  16, // mode(u32) + pad×3
+      size:  32, // mode(u32)+pad×3 + ditherAmount(f32)+pad×3（WGSL 侧 32B 布局对齐）
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
   }
@@ -61,6 +67,15 @@ export class ToneMappingPass {
   }
 
   /**
+   * 终帧 dither 强度（±1/255 的倍率）。0 = 关闭，默认 0.4。
+   * 只影响量化噪声幅度，不改 ACES 曲线（与 CPU 参考同步约定无关）。
+   */
+  setDitherAmount(v: number): void {
+    this._ditherAmount = Math.max(0, v);
+    // 负值截断为 0（clamp 而非报错，与 bloom 参数风格一致——运行期调参不抛异常）
+  }
+
+  /**
    * @param mode 0 = none（直通），1 = reinhard+gamma，2 = aces+gamma
    */
   execute(
@@ -72,9 +87,9 @@ export class ToneMappingPass {
     this.prepare();
     if (!this._pipeline || !this._ubo) return;
 
-    const data = new Uint32Array(4);
-    data[0] = mode;
-    this._device.queue.writeBuffer(this._ubo, 0, data);
+    this._paramsU32[0] = mode;
+    this._paramsF32[4] = this._ditherAmount;
+    this._device.queue.writeBuffer(this._ubo, 0, this._paramsBuf);
 
     const pass = encoder.beginRenderPass({
       label: this.label,

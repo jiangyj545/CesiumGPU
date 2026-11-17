@@ -46,6 +46,22 @@
  * DemoUtils.highlight(code) -> html           JS 语法高亮（门户与代码面板共用）
  * DemoUtils.IMAGERY_PRESETS                   底图预设参数表
  * DemoUtils.DEFAULT_VIEW                      默认初始视角 [105, 36, 12_000_000]
+ *
+ * ── 自动化 harness 协议（__ready / __errors） ─────────────────
+ * 供无头浏览器/自动化脚本判稳使用；与各示例页自设的 __DEMO_OK 并存，
+ * 两套信号互不读写：
+ *   window.__ready   进入 startup() 即置 false；Viewer 创建/底图挂载/初始视角
+ *                    全部成功后置 true，任一步抛错早退则保持 false。
+ *                    未调用 startup 的页面该值为 undefined。只反映「引擎初始化
+ *                    成功」，不代表示例 demo 逻辑已完成——后者仍由页面自设
+ *                    __DEMO_OK 表达。
+ *   window.__errors  所有走 showError 错误面板的错误（window error、
+ *                    unhandledrejection、GPU uncapturederror 兜底钩子均汇入），
+ *                    按发生顺序 push { msg, stack, time }；GPU 级联作废噪声
+ *                    不弹面板但也全量入列（首条即根因）；良性噪声
+ *                    （ResizeObserver loop 等 BENIGN_ERROR_RE 命中项）既不弹
+ *                    面板也不入列。
+ *                    自动化判据：__ready === true 且 __errors.length === 0。
  */
 (function (global) {
   'use strict';
@@ -230,14 +246,33 @@
     };
   }
 
+  // ── 自动化 harness 协议：错误收集（详见文件头协议说明） ─────────
+  /**
+   * 追加一条错误到 window.__errors（按发生顺序，供自动化脚本读取）。
+   * @param {string} msg
+   * @param {unknown} [err] 尽量取 stack；非 Error 对象退化为 String()
+   */
+  function recordHarnessError(msg, err) {
+    var list = global.__errors || (global.__errors = []);
+    list.push({
+      msg: String(msg || ''),
+      stack: err instanceof Error && err.stack
+        ? String(err.stack)
+        : (err === undefined || err === null ? '' : String(err)),
+      time: Date.now(),
+    });
+  }
+
   // ── 错误面板 ───────────────────────────────────────────────────
   /**
    * 显示错误面板（居中，红框，可关闭）。任何初始化/运行期错误都应走这里；
    * startup 同时注册了 window error / unhandledrejection 兜底。
+   * 同时作为 harness 协议收集口：面板每弹一次即向 window.__errors 追加一条。
    * @param {string} message
    * @param {unknown} [err]
    */
   function showError(message, err) {
+    recordHarnessError(message, err);
     injectStyleOnce();
     var detail = err
       ? (err instanceof Error && err.stack ? String(err.stack) : String(err))
@@ -365,8 +400,10 @@
    * @param {string} [options.title] 右下角示例名徽标
    * @returns {Promise<{viewer: object, engine: object}>}
    * @throws 初始化失败时显示错误面板并向上抛出原始错误
+   * 自动化协议：成功收尾置 window.__ready = true，失败早退保持 false（见文件头协议说明）。
    */
   async function startup(options) {
+    global.__ready = false; // harness 协议：初始化未完成；任一步失败早退保持 false（见文件头协议说明）
     var opts = options || {};
     var engine = opts.engine;
     if (!engine || typeof engine.Viewer !== 'function') {
@@ -429,6 +466,9 @@
           if (!gpuFirstErrShown) {
             gpuFirstErrShown = true;
             showError('WebGPU 校验错误（第 1 条 = 根因，后续为级联作废）', new Error(msg));
+          } else {
+            // 级联作废噪声不弹面板，但 harness 协议仍全量入列（首条即根因）
+            recordHarnessError('GPU uncaptured error #' + gpuErrCount + '（级联作废）', ev.error);
           }
         });
       }
@@ -458,6 +498,7 @@
     if (opts.fps !== false) createFPS();
     if (opts.title) showBadge(opts.title);
 
+    global.__ready = true; // harness 协议：引擎初始化全部成功（此后 demo 逻辑错误仍会进 __errors）
     return { viewer: viewer, engine: engine };
   }
 
