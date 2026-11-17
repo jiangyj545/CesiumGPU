@@ -307,6 +307,37 @@ export function stepParticles(
   return { respawned: respawnedList.length, respawnedList };
 }
 
+/**
+ * 群体步进(SoA 版,Saltline 技巧 4):与 {@link stepParticles} 数学/rng
+ * 消费序逐句同构——平行数组就地更新,Float64 存储保证与 AoS 版**逐位
+ * 一致**(同 seed 同 dt 序列同轨迹;降 Float32 会引入舍入漂移,不做)。
+ * GC 收益:1200 个小对象 → 4 个定长数组,零逐帧分配。
+ */
+export function stepParticlesSoA(
+  pE: Float64Array, pN: Float64Array, pU: Float64Array, pAge: Float64Array,
+  count: number, dtS: number, opts: StepParticlesOptions,
+): StepParticlesResult {
+  const respawnedList: number[] = [];
+  if (!(dtS > 0)) return { respawned: 0, respawnedList };
+  const { sampler, rng, maxAgeS } = opts;
+  const speedFactor = Math.max(0, opts.speedFactor ?? 1);
+  const b = sampler.bounds;
+  for (let i = 0; i < count; i++) {
+    const [e, n, u] = advectParticle([pE[i]!, pN[i]!, pU[i]!], dtS, sampler, speedFactor);
+    pE[i] = e; pN[i] = n; pU[i] = u;
+    pAge[i] = pAge[i]! + dtS;
+    const outside = !inBounds(e, b.minE, b.maxE) || !inBounds(n, b.minN, b.maxN)
+      || !inBounds(u, b.minU, b.maxU);
+    if (outside || pAge[i]! > maxAgeS) {
+      const [e2, n2, u2] = spawnEnu(rng, b);
+      pE[i] = e2; pN[i] = n2; pU[i] = u2;
+      pAge[i] = 0;
+      respawnedList.push(i);
+    }
+  }
+  return { respawned: respawnedList.length, respawnedList };
+}
+
 // ── 渲染薄壳 ─────────────────────────────────────────────────────────────
 
 export interface WindParticlesOptions {
@@ -398,7 +429,11 @@ export class WindParticles {
 
   private readonly _wind: WindFieldBuilder;
   private readonly _sampler: WindSampler;
-  private readonly _particles: WindParticleState[];
+  /** 粒子状态 SoA 平行数组(位置 ENU 米 + 年龄秒;Float64 与 AoS 版逐位一致)。 */
+  private readonly _pE: Float64Array;
+  private readonly _pN: Float64Array;
+  private readonly _pU: Float64Array;
+  private readonly _pAge: Float64Array;
   private readonly _rng: () => number;
   private readonly _maxAgeS: number;
   private readonly _speedFactor: number;
@@ -441,7 +476,18 @@ export class WindParticles {
     this._screenPxWidth = options.screenPxWidth ?? null;
     this._capacity = Math.max(1, Math.floor(options.particleCount ?? WindParticles.DEFAULT_PARTICLE_COUNT));
     this._rng = mulberry32(options.seed ?? WindParticles.DEFAULT_SEED);
-    this._particles = initParticles(this._capacity, this._rng, this._sampler.bounds, this._maxAgeS);
+    {
+      // 初始群体经 AoS 参考实现生成后摊入 SoA(初始化一次性分配,无逐帧 GC)。
+      const init = initParticles(this._capacity, this._rng, this._sampler.bounds, this._maxAgeS);
+      const pE = new Float64Array(this._capacity);
+      const pN = new Float64Array(this._capacity);
+      const pU = new Float64Array(this._capacity);
+      const pAge = new Float64Array(this._capacity);
+      for (let i = 0; i < this._capacity; i++) {
+        pE[i] = init[i]!.e; pN[i] = init[i]!.n; pU[i] = init[i]!.u; pAge[i] = init[i]!.ageS;
+      }
+      this._pE = pE; this._pN = pN; this._pU = pU; this._pAge = pAge;
+    }
     // 历史点初始全部对齐出生点（丝带零长，随平流从头生长）。
     this._history = new Float32Array(this._capacity * WindParticles.TRAIL_POINTS * 3);
     this._histHead = new Int32Array(this._capacity);
@@ -477,13 +523,19 @@ export class WindParticles {
   /** 累计模拟时间（秒，step 正累加）。 */
   get simTimeS(): number { return this._simTimeS; }
 
-  /** 当前粒子状态只读视图（确定性测试用）。 */
-  getParticles(): readonly WindParticleState[] { return this._particles; }
+  /** 当前粒子状态只读视图(确定性测试用;SoA 摊回 AoS,调试用非热路径)。 */
+  getParticles(): readonly WindParticleState[] {
+    const out: WindParticleState[] = [];
+    for (let i = 0; i < this._capacity; i++) {
+      out.push({ e: this._pE[i]!, n: this._pN[i]!, u: this._pU[i]!, ageS: this._pAge[i]! });
+    }
+    return out;
+  }
 
   /** 推进一步模拟（秒）。dt ≤ 0 no-op。 */
   step(dtS: number): void {
     if (!(dtS > 0)) return;
-    const { respawned, respawnedList } = stepParticles(this._particles, dtS, {
+    const { respawned, respawnedList } = stepParticlesSoA(this._pE, this._pN, this._pU, this._pAge, this._capacity, dtS, {
       sampler: this._sampler,
       rng: this._rng,
       maxAgeS: this._maxAgeS,
@@ -497,11 +549,11 @@ export class WindParticles {
 
   /** 重生重置：历史点全部对齐出生点（丝带从头生长，无断尾伪影）。 */
   private _resetHistory(i: number): void {
-    const p = this._particles[i]!;
+    const e = this._pE[i]!, n = this._pN[i]!, u = this._pU[i]!;
     const o3 = i * WindParticles.TRAIL_POINTS * 3;
     for (let k = 0; k < WindParticles.TRAIL_POINTS; k++) {
       const q = o3 + k * 3;
-      this._history[q] = p.e; this._history[q + 1] = p.n; this._history[q + 2] = p.u;
+      this._history[q] = e; this._history[q + 1] = n; this._history[q + 2] = u;
     }
     this._histHead[i] = 0;
   }
@@ -510,15 +562,15 @@ export class WindParticles {
   private _sampleTrail(): void {
     const NPT = WindParticles.TRAIL_POINTS;
     const d2Max = WindParticles.TRAIL_SAMPLE_DIST_M * WindParticles.TRAIL_SAMPLE_DIST_M;
-    for (let i = 0; i < this._particles.length; i++) {
-      const p = this._particles[i]!;
+    for (let i = 0; i < this._capacity; i++) {
+      const e = this._pE[i]!, n = this._pN[i]!, u = this._pU[i]!;
       const head = this._histHead[i]!;
       const o3 = (i * NPT + head) * 3;
-      const de = p.e - this._history[o3]!, dn = p.n - this._history[o3 + 1]!;
+      const de = e - this._history[o3]!, dn = n - this._history[o3 + 1]!;
       if (de * de + dn * dn > d2Max) {
         const nHead = (head + 1) % NPT;
         const q = (i * NPT + nHead) * 3;
-        this._history[q] = p.e; this._history[q + 1] = p.n; this._history[q + 2] = p.u;
+        this._history[q] = e; this._history[q + 1] = n; this._history[q + 2] = u;
         this._histHead[i] = nHead;
       }
     }
@@ -571,9 +623,9 @@ export class WindParticles {
 
     const hist = this._history;
     const pw = this._ptW;   // 16 点世界系暂存（点 k → pw[k*3..]）
-    for (let i = 0; i < this._particles.length; i++) {
-      const p = this._particles[i]!;
-      const s = this._sampler.sampleAt(p.e, p.n, p.u);
+    for (let i = 0; i < this._capacity; i++) {
+      const pEi = this._pE[i]!, pNi = this._pN[i]!, pUi = this._pU[i]!;
+      const s = this._sampler.sampleAt(pEi, pNi, pUi);
       const bucket = WindFieldBuilder.speedToBucket(s.speed, sMin, sMax, nb);
       const q = cursors[bucket]!;
       if (q >= this._capacity) continue;   // 容量守恒（正常 = capacity 不触发）
@@ -583,7 +635,7 @@ export class WindParticles {
       const hOff = i * NPT;
       const head = this._histHead[i]!;
       const enuAt = (k: number): [number, number, number] => {
-        if (k === 0) return [p.e, p.n, p.u];
+        if (k === 0) return [pEi, pNi, pUi];
         const rIdx = ((head - (k - 1)) % NPT + NPT) % NPT;
         const o3 = (hOff + rIdx) * 3;
         return [hist[o3]!, hist[o3 + 1]!, hist[o3 + 2]!];
@@ -611,7 +663,7 @@ export class WindParticles {
 
       // 头点 ENU 框架（同 WindFieldBuilder._bakeArrow 的正交基构造）——
       // 5 m 弦内各点框架差异可忽略，全丝带共用。
-      const { latDeg, lonDeg } = windEnuToLonLatAlt(originLon, originLat, originAlt, p.e, p.n, p.u);
+      const { latDeg, lonDeg } = windEnuToLonLatAlt(originLon, originLat, originAlt, pEi, pNi, pUi);
       const lonR = lonDeg * Math.PI / 180, latR = latDeg * Math.PI / 180;
       const cLo = Math.cos(lonR), sLo = Math.sin(lonR);
       const cLa = Math.cos(latR), sLa = Math.sin(latR);

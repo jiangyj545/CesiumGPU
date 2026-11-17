@@ -2,8 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { WindFieldBuilder, windEnuToLonLatAlt, windPlaceLonLatAlt } from '../../src/geometry/WindFieldBuilder';
 import {
   WindParticles, mulberry32, createWindSampler, spawnEnu, initParticles,
-  advectParticle, stepParticles,
+  advectParticle, stepParticles, stepParticlesSoA,
 } from '../../src/geometry/WindParticles';
+import type { WindParticleState } from '../../src/geometry/WindParticles';
 import { GeometryPipeline } from '../../src/geometry/GeometryPipeline';
 import type { WindFieldData, WindFieldArrow } from '../../src/geometry/WindFieldBuilder';
 
@@ -292,4 +293,36 @@ describe('WindParticles 渲染薄壳纯路径（bakeBuckets 色桶映射）', ()
     const world = windPlaceLonLatAlt(lonDeg, latDeg, ORIGIN.alt_m + p.u, true);
     expect(Number.isFinite(world[0])).toBe(true);
   });
+});
+
+describe('stepParticlesSoA 与 AoS 参考实现逐位对齐(Saltline 技巧 4)', () => {
+  const field = makeGrid2x2(() => ({ vec: [1, 0, 0], speed: 2 }));
+  const sampler = createWindSampler(field);
+  const b = sampler.bounds;
+
+  it('同 seed 同 dt 序列:SoA 与 AoS 群体轨迹/重生列表完全一致(Float64 零漂移)', () => {
+    // AoS 群体
+    const aos = initParticles(50, mulberry32(42), b, 30);
+    // SoA 群体(同 seed 初始化后摊平)
+    const init2 = initParticles(50, mulberry32(42), b, 30);
+    const pE = new Float64Array(50), pN = new Float64Array(50), pU = new Float64Array(50), pAge = new Float64Array(50);
+    for (let i = 0; i < 50; i++) {
+      pE[i] = init2[i]!.e; pN[i] = init2[i]!.n; pU[i] = init2[i]!.u; pAge[i] = init2[i]!.ageS;
+    }
+    // 60 步 dt=0.5 推进(每步新 rng 流,覆盖出域+超龄重生两路)
+    for (let s = 0; s < 60; s++) {
+      const rA = stepParticles(aos as WindParticleState[], 0.5, { sampler, rng: mulberry32(7 + s), maxAgeS: 12 });
+      const rB = stepParticlesSoA(pE, pN, pU, pAge, 50, 0.5, { sampler, rng: mulberry32(7 + s), maxAgeS: 12 });
+      expect(rB.respawned).toBe(rA.respawned);
+      expect(rB.respawnedList).toEqual(rA.respawnedList);
+    }
+    // 60 步后逐粒逐字段全等(Float64 存储保证逐位一致)
+    for (let i = 0; i < 50; i++) {
+      expect(pE[i]).toBe(aos[i]!.e);
+      expect(pN[i]).toBe(aos[i]!.n);
+      expect(pU[i]).toBe(aos[i]!.u);
+      expect(pAge[i]).toBe(aos[i]!.ageS);
+    }
+  });
+
 });
