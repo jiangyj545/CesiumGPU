@@ -87,11 +87,16 @@
         // 屏幕恒宽(Saltline 技巧 5):丝带宽按每粒相机距离缩放,远端不缩没。
         // viewportH 用画布设备像素,与 screenPxWidth 同单位。
         windParts = new engine.WindParticles(builder, field, { screenPxWidth: 5 });
-        windParts.setCameraProvider(() => ({
-          camECEF: viewer.camera.position,
-          viewportH: viewer.canvas.height || 800,
-          tanHalfFov: Math.tan(viewer.camera.frustum.fov / 2),
-        }));
+        windParts.setCameraProvider(() => {
+          // Cartesian3 是 {x,y,z} 属性对象,无下标器——必须展开成数组
+          // (check-p4 实证:直接传实例→索引 undefined→NaN→丝带静默全灭)。
+          const p = viewer.camera.position;
+          return {
+            camECEF: [p.x, p.y, p.z],
+            viewportH: viewer.canvas.height || 800,
+            tanHalfFov: Math.tan(viewer.camera.frustum.fov / 2),
+          };
+        });
         const pprims = windParts.build(viewer.context);
         for (const p of pprims) viewer.scene.addPrimitive(p);
         let lastT = performance.now();
