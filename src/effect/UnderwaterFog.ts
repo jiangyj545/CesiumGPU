@@ -34,7 +34,7 @@ import { UNDERWATER_FOG_SHADER } from '../shaders/UnderwaterFogShader';
  * ```ts
  * const uw = scene.effects.add(new UnderwaterFog(viewer.scene.context, {
  *   intensity: 1.0,
- *   waterColor: [0.05, 0.22, 0.30],
+ *   waterColor: [0.05, 0.33, 0.30],
  *   particleDensity: 0.5,
  * }));
  * uw.setUnderwater(true);   // B1 在相机入水判定后调用
@@ -46,7 +46,7 @@ import { UNDERWATER_FOG_SHADER } from '../shaders/UnderwaterFogShader';
 export interface UnderwaterFogOptions {
   /** 效果强度（乘到雾透明度与高光上）。Default: `1` */
   intensity?: number;
-  /** 水体染色（线性 RGB）。Default: `深青蓝 [0.05, 0.22, 0.30]` */
+  /** 水体染色（线性 RGB，青绿档：红光先被水吸收）。Default: `青绿 [0.05, 0.33, 0.30]` */
   waterColor?: [number, number, number];
   /** 浮游颗粒密度倍率。Default: `0.5` */
   particleDensity?: number;
@@ -64,7 +64,9 @@ export interface UnderwaterFogOptions {
 /** 参数 UBO：4 x vec4 = 64 字节（布局见 UnderwaterFogShader 的 UWParams）。 */
 const PARAMS_BYTES = 64;
 
-const DEFAULT_WATER_COLOR: [number, number, number] = [0.05, 0.22, 0.30];
+// 青绿档（2026-11-01 检查差距3：灰白→青绿——红光先被水吸收，G≥B 的
+// 碧透色相；旧深青蓝 [0.05,0.22,0.30] 偏蓝灰）。96 页同步传同值。
+const DEFAULT_WATER_COLOR: [number, number, number] = [0.05, 0.33, 0.30];
 
 export class UnderwaterFog implements IPass {
   readonly label = 'UnderwaterFog';
@@ -80,8 +82,21 @@ export class UnderwaterFog implements IPass {
   private _waterColor: [number, number, number];
   private _particleDensity: number;
   private _sunShaftIntensity: number;
+  /**
+   * 注入太阳方向（地球→太阳，归一化 ECEF；null = 墙钟 SunPosition 默认）。
+   * 检查四轮根因：墙钟与页面昼夜循环（CelestialClock）两套太阳脱钩时，
+   * godRay 瓣朝错误方向发光（实测全画面 dot(视线,墙钟太阳)=-0.6~-0.98 →
+   * cosA=0）。注入即归一化存储——execute 零分支开销、零向量入口即拒。
+   */
+  private _sunDirOverride: [number, number, number] | null = null;
   /** 参考海床深度（米；水下俯视背景像素的水路长基准，0 = 关闭全雾）。 */
   private _seabedDepthM: number;
+  /** 效果时间尺度（0 = 冻结动画；与 OceanFFTWater.setTimeScale 同语义）。 */
+  private _timeScale = 1;
+  /** 缩放后累积时钟（UBO params0.x 的唯一来源；增量累积避免滑杆拖动跳变）。 */
+  private _timeAccum = 0;
+  /** 上一帧绝对时钟（<0 = 未初始化；循环重启/暂停恢复的负增量钳 0）。 */
+  private _lastRaw = -1;
 
   private _pipeline: GPURenderPipeline | null = null;
   private _bindGroupLayout: GPUBindGroupLayout | null = null;
@@ -151,6 +166,43 @@ export class UnderwaterFog implements IPass {
   /** 当前水下太阳光柱强度。 */
   get sunShaftIntensity(): number {
     return this._sunShaftIntensity;
+  }
+
+  /**
+   * 效果时间尺度（0 = 冻结；≥0 有效，同 OceanFFTWater.setTimeScale 语义）。
+   * params0.x 是 shader 唯一时钟——雾 Beer 缓动、颗粒漂移、焦散 shimmer、
+   * 水下光柱条纹全用同一 t：冻结即全冻，A/B 差分纯瓣形态（检查三轮差距2）。
+   * 96 页时间尺度滑杆双喂（ocean + uwFog）。
+   */
+  setTimeScale(v: number): void {
+    if (!Number.isFinite(v) || v < 0) {
+      throw new Error(`UnderwaterFog.setTimeScale: 非法 ${v}`);
+    }
+    this._timeScale = v;
+  }
+
+  /**
+   * 注入太阳方向（检查四轮：太阳双时间源脱钩修复）。约定与 UBO p[12..14]
+   * 一致：**地球→太阳**（归一化 ECEF，指向太阳；与 PostProcessManager.projectSun
+   * / sky / caustics 同源约定，DirectionalLight 的「光传播方向」是其取反）。
+   * - 非 null：入口即校验并归一化存储（零向量/非有限值抛错，同 CloudLayer
+   *   setSunDirection 惯例），execute 每帧直写 UBO；
+   * - null：恢复墙钟 SunPosition.computeSunDirection 默认（零回归——未接线
+   *   的其它页面行为逐字节不变）。
+   */
+  setSunDirection(d: [number, number, number] | null): void {
+    if (d === null) {
+      this._sunDirOverride = null;
+      return;
+    }
+    if (!Array.isArray(d) || d.length !== 3 || d.some((c) => !Number.isFinite(c))) {
+      throw new Error(`UnderwaterFog.setSunDirection: 非法方向 ${d}`);
+    }
+    const len = Math.hypot(d[0], d[1], d[2]);
+    if (len < 1e-6) {
+      throw new Error('UnderwaterFog.setSunDirection: 零向量太阳方向');
+    }
+    this._sunDirOverride = [d[0] / len, d[1] / len, d[2] / len];
   }
 
   /** @inheritdoc IPass - 由 Scene 在 execute 前注入相机（IPass 可选协议）。 */
@@ -329,7 +381,15 @@ export class UnderwaterFog implements IPass {
     // seaR = 相机星下点海面球半径（归一化，Camera.surfaceRadius 压扁面公式，
     // 与 GBuffer 几何同系）——FS 背景像素用它做射线-海面求交（水下路径长）。
     const p = this._params;
-    p[0] = time;
+    // 时间时钟（检查三轮差距2）：EffectManager 传入的 time 是绝对未缩放
+    // 时钟，直接写入 params0.x 会让页面 setTimeScale(0) 冻不住 shimmer/
+    // 光柱条纹相位（A/B 差分被格点噪声污染）。UBO 只收缩放后累积时钟
+    // _timeAccum（dt×scale 增量累积，与 OceanFFTWater._timeAccum 同语义，
+    // 滑杆拖动无跳变）；单帧增量钳 0.5s 防暂停恢复相位爆冲，首帧只初始化。
+    if (this._lastRaw < 0) { this._lastRaw = time; }
+    this._timeAccum += Math.min(Math.max(time - this._lastRaw, 0), 0.5) * this._timeScale;
+    this._lastRaw = time;
+    p[0] = this._timeAccum;
     p[1] = this._intensity;
     p[2] = this._particleDensity;
     p[3] = hasScenePos;
@@ -341,10 +401,21 @@ export class UnderwaterFog implements IPass {
     p[9]  = this._waterColor[1];
     p[10] = this._waterColor[2];
     // 太阳方向（地球→太阳，归一化 ECEF；与 PostProcessManager.projectSun 同源约定）
-    const [dx, dy, dz] = SunPosition.computeSunDirection(JulianDate.now());
-    p[12] = -dx;
-    p[13] = -dy;
-    p[14] = -dz;
+    // 检查四轮：太阳双时间源脱钩修复——墙钟 SunPosition 与页面昼夜循环
+    //（CelestialClock timeOfDay/dayOfYear）是两套太阳，脱钩时 godRay 瓣朝
+    // 错误方向发光（实测全画面 dot(视线,墙钟太阳)=-0.6~-0.98 → cosA=0）。
+    // setSunDirection 注入（96 页 refreshSun 与 sky/caustics 同参同源）后
+    // 直写注入值（已在 setter 归一化）；null 恢复墙钟（零回归默认）。
+    if (this._sunDirOverride) {
+      p[12] = this._sunDirOverride[0];
+      p[13] = this._sunDirOverride[1];
+      p[14] = this._sunDirOverride[2];
+    } else {
+      const [dx, dy, dz] = SunPosition.computeSunDirection(JulianDate.now());
+      p[12] = -dx;
+      p[13] = -dy;
+      p[14] = -dz;
+    }
     p[15] = this._sunShaftIntensity;
     this._context.writeBuffer(this._paramsUBO, 0, p);
 

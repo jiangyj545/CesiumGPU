@@ -97,6 +97,11 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   let fwd    = fwdRaw / max(length(fwdRaw), 1e-6);
   let lookDown = clamp(-dot(fwd, up), 0.0, 1.0); // 1 = 低头看海床
   let lookUp   = clamp( dot(fwd, up), 0.0, 1.0); // 1 = 抬头看水面
+  // 相机深度（米，海面下正；upRaw = cameraPosition）：深部上方亮度衰减
+  //（检查差距3——同一条沙纹在 3m 与 10m 深不应同亮，0.10/m 指数，
+  //  3m ≈ 0.74、6m ≈ 0.55）
+  let camDepth = max( ( uw.viewport.z - length(upRaw) ) * 6378137.0, 0.0 );
+  let depthDim = exp( - camDepth * 0.10 );
 
   // ── 屏幕径向（暗角；uv 翻转对称，径向距离不受影响）────────────────
   let ndc  = in.uv * 2.0 - vec2<f32>(1.0);
@@ -114,6 +119,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   // 0.05、基底 0.30、cap 0.87，染色 ×1.25 与浓度解耦：Snell 窗（≤6m
   // 路径）仍透光，远景/环境保有明确青绿水色。未绑定场景位置
   // （params0.w=0）回退俯仰近似（零回归）。
+  var pathFade = 0.0;  // Beer 路长因子（0 近 → 1 远），供红光吸收用
   let fogBase = mix(0.22, 0.45, lookDown);
   var fog     = 0.0;
   if ( uw.params0.w > 0.5 ) {
@@ -143,7 +149,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
       // 2026-10-06 检查差距3（焦散网对比被压）：封顶 90→60 m——真焦散网
       //（CausticsFloor）在 30-60 m 沙面被 Beer 项压成均匀青罩（最终画面
       // p90/p10 仅 1.5:1 实锤），收顶让网纹带透出、开阔水与远景仍沉青。
-      let dSeabed = min( max( uw.viewport.w - camDepthM, 0.5 ) / ( - dn ), 60.0 );
+      let dSeabed = min( max( uw.viewport.w - camDepthM, 0.5 ) / ( - dn ), 50.0 );
       let dGeom = select( 1e9, length( wp - ro ) * 6378137.0, !isBg );
       distPx = min( dGeom, dSeabed );
     } else if ( isBg ) {
@@ -156,11 +162,12 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     } else {
       distPx = length( wp - ro ) * 6378137.0;
     }
-    // σ 0.016→0.011（检查差距3 三调）：0.016 时 60 m 沙面 Beer 项 0.62、
-    // 叠 fogBase 后 fog≈0.57——焦散网脊/网眼被均匀青罩摊平（最终画面
-    // p90/p10 仅 1.5:1 的主因之一）。0.011 下 30 m 清澈 0.28、60 m 封顶
-    // 0.48，网纹对比透出，远景仍渐沉青。
-    let fogDist = 1.0 - exp( - distPx * 0.011 );
+    // σ 0.011→0.015（检查差距3 四调 2026-11-01：能见度衰减不足——远处沙纹
+    // 仍清晰）。0.015 下 10m Beer 0.14、30m 0.36、50m 封顶 0.53——近清远浊
+    // 曲线明显化；配合焦散网增益上调（OceanCausticsShader 同轮），中近景
+    // 网纹对比不回吐。封顶 60→50 m 同步收（开阔水更早沉入青绿）。
+    let fogDist = 1.0 - exp( - distPx * 0.015 );
+    pathFade = fogDist;
     fog = clamp( ( fogBase * 0.22 + fogDist * 1.0 ) * intensity, 0.0, 0.92 );
   } else {
     fog = clamp( fogBase * ( 0.6 + 0.4 * vig ) * intensity, 0.0, 0.85 );
@@ -169,9 +176,16 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   // 轻微色偏青（绿/蓝通道略抬、红压暗）+ 边缘暗化。染色浓度 ×1.25 与
   // alpha 解耦（2026-09-30 用户"看不到水下效果"：α 降透明时水色也跟着
   // 变淡水下感消失——浓度独立保底）。
-  var tint = uw.waterColor.rgb * vec3<f32>(0.85, 1.06, 1.04) * 1.25;
+  // 检查差距3（2026-11-01 灰白→青绿）：通道重权 R 0.85→0.66 / G 1.06→1.12
+  // / B 1.04→1.08（红光先被水吸收，色相从灰青压向青绿）；远路像素再乘
+  // 路长红吸收（pathFade 0.55 下限），近清远浊带色相渐变；深部乘 depthDim
+  //（相机越深上方亮度越低，0.10/m）。页面侧 waterColor 同步青绿化（96 页
+  // [0.05,0.33,0.30]）。
+  var tint = uw.waterColor.rgb * vec3<f32>(0.66, 1.12, 1.08) * 1.30;
+  tint.r = tint.r * mix(1.0, 0.55, pathFade);
   tint = min(tint, vec3<f32>(1.0));
   tint = mix(tint, tint * 0.55, vig * 0.6);
+  tint = mix(tint, tint * depthDim, 0.35);
 
   // ── 2、浮动颗粒：两层 hash 点阵，密度受 particleDensity 调制 ───────
   let sp = vec2<f32>(in.uv.x * aspect, in.uv.y);
@@ -190,9 +204,20 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   let shafts  = shimmer * (0.04 + 0.66 * lookUp) * intensity;
 
   // ── 4、水下太阳光柱（Track G 联动，god rays 的水下侧近似）───────────
-  // 太阳方向投到屏幕（相机 + 无穷远点过 viewProj），视线→太阳夹角用
-  // 「像素到太阳屏幕位的距离」作屏幕空间代理；HG(g=0.7) 前向峰值近似
-  // 体积光各向异性，条纹沿径向角展开并乘已有 shimmer（波浪间隙漏光）。
+  // 检查差距1（2026-11-01 重写）：旧版只有屏幕空间 HG 中心亮斑（hg 随屏幕
+  // 距离 d 二阶即衰），无可见光束。改分析式双成分：
+  //   ① 屏幕空间 HG 眩光（原路径保留）：太阳亮斑透过 Snell 窗的中心 glare；
+  //   ② 世界射线分析瓣：视线 rdB 逐像素重建（in.uv→ndc→相机基×proj 对角，
+  //     与上方雾分支的 rd 同式同源），cosA = dot(rdB, sunDir)。三瓣结构
+  //     （2026-11-01 检查二轮：潜水机位低平 + 太阳高角 → 全帧 cosA≈0.35-0.55，
+  //     旧 pow5.5 瓣全帧塌到 <0.007，差分只剩 shimmer 正弦格点（规则椭圆
+  //     斑点网格的来源），故加宽照度穹顶瓣 pow2.2——太阳侧半屏平滑辐射梯度）：
+  //       锐日盘 glare pow36 ×1.15 + 光束体 pow7 ×0.55 + 照度穹顶 pow2.2 ×0.30；
+  //   ③ 波纹条纹调制：太阳轴正交基上的世界方位角/角距两层正弦（时间动画，
+  //     幂指数收窄到 2.4/2.8 提均值）× shimmer（波浪间隙漏光，降权升底
+  //     0.60+0.40·——格点只作闪不作主体）；浅水路径归一化 shallowK（3m 处
+  //     ×1.35，浅水不额外吃光柱，远水才让雾衰减）。
+  // sunShaftIntensity = 0 整块短路（零回归语义不变）。
   var sunBeam = vec3<f32>(0.0);
   let sInt = clamp(uw.sunShaft.w, 0.0, 4.0);
   if (sInt > 0.0) {
@@ -215,7 +240,41 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         // 条纹：径向角 + 距离的正弦条纹，随时间缓动；抬头方向权重更大
         let ang    = atan2(toSun.y, toSun.x);
         let streak = 0.55 + 0.45 * sin(ang * 9.0 + d * 14.0 - t * 0.7);
-        sunBeam = vec3<f32>(hg * streak * shimmer) * above * sInt * (0.35 + 0.65 * lookUp);
+        // ── ② 世界射线分析瓣（逐像素：ndc 每片元由 in.uv 重建）──
+        // 视线重建（与上方雾分支 rd 同式）：view 行 = 相机基，proj 对角
+        let camRB = vec3<f32>(cam.viewMatrix[0][0], cam.viewMatrix[1][0], cam.viewMatrix[2][0]);
+        let camUB = vec3<f32>(cam.viewMatrix[0][1], cam.viewMatrix[1][1], cam.viewMatrix[2][1]);
+        let camFB = vec3<f32>(-cam.viewMatrix[0][2], -cam.viewMatrix[1][2], -cam.viewMatrix[2][2]);
+        let rdB  = normalize(camRB * (ndc.x / cam.projMatrix[0][0])
+                           + camUB * (ndc.y / cam.projMatrix[1][1]) + camFB);
+        let cosA = clamp(dot(rdB, sunDir), 0.0, 1.0);
+        // 三瓣（量级标定 @cosA=0.45/0.65：0.054/0.143——检查二轮要求差分
+        // ≥8-15/255，链尾 ×sInt0.9×lookUp 权×0.85×lift0.5×色 0.85 后落位）
+        let lobe = pow(cosA, 36.0) * 1.15 + pow(cosA, 7.0) * 0.55 + pow(cosA, 2.2) * 0.30;
+        // ── ③ 波纹条纹：太阳轴正交基（cross 防简并）→ 方位角/角距 ──
+        let sRv  = cross(sunDir, up);
+        let sRn  = sRv / max(length(sRv), 1e-4);
+        let sUv  = cross(sRn, sunDir);
+        let perp = rdB - sunDir * cosA;
+        let angW = atan2(dot(perp, sUv), dot(perp, sRn));
+        let dAng = length(perp);
+        // 两层不同频率正弦条纹（空间 × 时间动画）；幂 2.4/2.8 均值 ~0.59，
+        // beamMod 均值 ~0.75（旧 3.0/3.5 均值 0.40 白费峰值增益）
+        let st1 = pow(0.5 + 0.5 * sin(angW * 11.0 + dAng * 8.0 + t * 0.55), 2.4);
+        let st2 = pow(0.5 + 0.5 * sin(angW * 23.0 - dAng * 19.0 - t * 0.85), 2.8);
+        let beamMod = 0.40 + 0.60 * (0.60 * st1 + 0.40 * st2);
+        // 浅水路径归一化（检查二轮差距2）：水柱越浅光柱衰减越少——
+        // 0m ×1.5 线性降到 10m ×1.0，3m 机位 ×1.35
+        let shallowK = 1.0 + 0.5 * (1.0 - clamp(camDepth * 0.1, 0.0, 1.0));
+        var godRay = lobe * beamMod * (0.60 + 0.40 * shimmer) * shallowK;
+        godRay = min(godRay, 2.2);  // 软顶：近太阳不进 bloom 爆区
+        // 检查三轮差距1：godRay 与 lookUp 解耦——光柱是水体中的悬浮散射，
+        // 朝任何方向看都存在（太阳侧强），潜水构图看水柱/沙面的像素
+        // lookUp≈0 时旧权 (0.30+0.70·lookUp) 把瓣整项压到 0.3 系数以下
+        //（实测 P1 全帧 0.34/255 的根因）。瓣项直接进合成，仅受软顶约束；
+        // lookUp 权只保留给 HG 眩光项（「朝上看穿透水面被眩光」语义）。
+        sunBeam = vec3<f32>(hg * streak * shimmer) * above * sInt * (0.35 + 0.65 * lookUp)
+                + vec3<f32>(godRay) * above * sInt * 0.85;
       }
     }
   }
@@ -224,7 +283,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   //    自然呈加性提亮；intensity = 0 且 sInt = 0 → rgb/alpha 全 0 →
   //    dst 原样保留（零贡献/零回归）──
   let lift   = (particles * 0.35 + shafts * 0.30) * vec3<f32>(0.55, 0.85, 0.90)
-             + sunBeam * 0.5 * vec3<f32>(0.55, 0.85, 0.90);
+             + sunBeam * 0.5 * vec3<f32>(0.55, 0.85, 0.90) * mix(1.0, depthDim, 0.5);
   let rgb    = tint * fog + lift;
   let alpha  = clamp(fog + (particles + shafts) * 0.25 + dot(sunBeam, vec3<f32>(0.3333)) * 0.4, 0.0, 1.0);
   return vec4<f32>(rgb, alpha);
