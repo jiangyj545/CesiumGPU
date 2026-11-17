@@ -260,6 +260,11 @@ export class Model {
       color,
       translucent: isTranslucent,
       alpha:       rgba[3],
+      // 矩阵 RTC（flag=2）：GLB 模型图元 = 「模型局部小面片 × ECEF 归一化
+      // 大平移矩阵」的典型亚米级几何，非 RTC 路径会被 f32 ULP(1.0)≈0.76m
+      // 量化网格打碎（102 页六足机体/腿碎片相实测）——走 encoded-camera
+      // 相对化路径保持 f32 无损。
+      transSplit:  true,
     });
 
     // Apply the combined model × node matrix

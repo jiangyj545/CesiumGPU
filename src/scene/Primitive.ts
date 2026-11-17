@@ -51,6 +51,14 @@ export interface PrimitiveOptions {
    * 语义已并入中心）。
    */
   origin?: [number, number, number];
+  /**
+   * 矩阵 RTC（flag=2）：顶点 = 模型局部小坐标，模型矩阵平移列在 UBO 尾段
+   * 做 f64→hi/lo 拆分，shader 内与 encoded camera 相减出相机相对坐标——
+   * 全程小量级运算，消除「世界坐标 ~1.0 的 f32 ULP(1.0)≈0.76m 网格」对
+   * 亚米级图元的灾难性量化（小尺度 Model/米级小图元 @ ECEF 归一化世界）。
+   * 与 origin（flag=1，顶点即中心相对偏移）互斥；缺省 false = 旧路径逐位兼容。
+   */
+  transSplit?: boolean;
 }
 
 /**
@@ -102,6 +110,8 @@ export class Primitive {
   private _screenHalfWidthDevicePx = 0;
   /** RTC 几何中心（顶点相对它存储）；null = 顶点即世界坐标（旧路径）。 */
   private readonly _origin: [number, number, number] | null;
+  /** 矩阵 RTC（flag=2）：矩阵平移列 hi/lo 拆分 + encoded camera 相对化（见 options 注释）。 */
+  private readonly _transSplit: boolean;
 
   private _modelUniformBuffer: GPUBuffer;
   private _materialUniformBuffer: GPUBuffer;
@@ -131,6 +141,7 @@ export class Primitive {
     this._alpha      = options.alpha ?? 1.0;
     this._screenHalfWidthCssPx = options.screenSpaceHalfWidthCssPx ?? 0;
     this._origin = options.origin ?? null;
+    this._transSplit = options.transSplit ?? false;
 
     // Allocate the 24-bit GPU pick id (0 = background / no hit)
     if (Primitive._nextPickId > 0xFFFFFF) {
@@ -500,6 +511,21 @@ export class Primitive {
       data[36] = o[0] - Math.fround(o[0]);
       data[37] = o[1] - Math.fround(o[1]);
       data[38] = o[2] - Math.fround(o[2]);
+      data[39] = 0.0;
+    } else if (this._transSplit) {
+      // 矩阵 RTC（flag=2）：平移列 f64→hi/lo 拆分入 UBO 尾段（槽位复用）。
+      // 线性部分仍在 model.modelMatrix 3×3 里（shader 端 mat3x3 取用）。
+      // 全程小量级：shader 内 local(~1e-7) + lo(~6e-8) + (hi−camHi)(~6e-6,
+      // Sterbenz 精确) − camLo(~6e-8) → 无 f32 抵消（详见 GBufferShader）。
+      const tx = m[12], ty = m[13], tz = m[14];
+      const ftx = Math.fround(tx), fty = Math.fround(ty), ftz = Math.fround(tz);
+      data[32] = ftx;
+      data[33] = fty;
+      data[34] = ftz;
+      data[35] = 2.0; // 矩阵 RTC flag
+      data[36] = tx - ftx;
+      data[37] = ty - fty;
+      data[38] = tz - ftz;
       data[39] = 0.0;
     }
     this._context.writeBuffer(this._modelUniformBuffer, 0, data);

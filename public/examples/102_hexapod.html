@@ -706,6 +706,7 @@
         vertices: unitBox.vertices, indices: unitBox.indices,
         color: new engineApi.Color(0.2, 0.85, 1.0, 1.0),   // 97 页长机青色同款
         unlit: true,
+        transSplit: true,   // 矩阵 RTC：0.73m 级机体盒 @ ECEF 归一化世界
       });
       bodyBox.show = false;
       viewer.scene.addPrimitive(bodyBox);
@@ -716,6 +717,7 @@
           vertices: unitBox.vertices, indices: unitBox.indices,
           color: new engineApi.Color(0.35, 0.75, 0.95, 1.0),
           unlit: true,
+          transSplit: true,   // 0.24m 腿盒：非 RTC 路径会被 0.76m f32 网格打碎
         });
         prim.show = false;
         viewer.scene.addPrimitive(prim);
@@ -730,6 +732,7 @@
             color: new engineApi.Color(0.9, 0.9, 0.95, 0.85),
             unlit: true,
             translucent: true,   // 透明通道必需（见障碍盒处注释）
+            transSplit: true,   // 1.1m 薄桨盘同受 f32 网格量化影响
           });
           prim.show = false;
           viewer.scene.addTransparentPrimitive(prim);   // 半透明桨盘
@@ -751,11 +754,12 @@
       }
       // 5e) 投放盒池（payload_dropped 事件驱动显形）
       for (let i = 0; i < 4; i++) {
-        const prim = new engineApi.Primitive(viewer.context, {
-          vertices: unitBox.vertices, indices: unitBox.indices,
-          color: new engineApi.Color(1.0, 0.55, 0.1, 1.0),
-          unlit: true,
-        });
+          const prim = new engineApi.Primitive(viewer.context, {
+            vertices: unitBox.vertices, indices: unitBox.indices,
+            color: new engineApi.Color(1.0, 0.55, 0.1, 1.0),
+            unlit: true,
+            transSplit: true,   // 0.4m 投放盒同受 f32 网格量化影响
+          });
         prim.show = false;
         viewer.scene.addPrimitive(prim);
         dropPrims.push(prim);
