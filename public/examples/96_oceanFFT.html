@@ -121,6 +121,7 @@
     import { AudioBus } from '/src/audio/AudioBus.ts';
     import { OceanSoundscape } from '/src/audio/OceanSoundscape.ts';
     import { Scheduler } from '/src/core/Scheduler.ts';
+    import { detectQualityPreset } from '/src/core/QualityTier.ts';
 
     // 控制面板默认收起（2026-10-06 检查差距1）：按钮切 #panelBody 显隐。
     // QA 钩子（ck()/checkbox 赋值）只操作 DOM 属性，折叠态下依然有效。
@@ -228,13 +229,15 @@
           ocean.bindFoamFilaments(filamentsOn ? tex : null);
         })
         .catch((err) => console.warn('[96] 细丝泡沫贴图加载失败，回退程序化泡沫:', err));
+      // 质量档(Saltline 技巧 7):ocean segments / 倒影 RT 按档缩放(?q= 覆盖)
+      const qPreset = await detectQualityPreset();
       const ocean = new engine.OceanFFTWater(context, {
         center: [CEN_LON, CEN_LAT],
         // R7：tropical 档改用 40km 极坐标圆盘网格（horizonRadiusKm），extentKm
         // 只对 default 档生效；圆盘内圈（≤2km）格距 ≤50m，外缘 500m alpha 收边。
         extentKm: 10,
         horizonRadiusKm: 40,
-        segments: 256,
+        segments: qPreset.oceanSegments,
         waterLevel: 0,
         // 2026-10-22 tropical 观感档（threejswaterpro TROPICAL preset）：
         // 三色水深混合 + wrap-lighting SSS + sparkle + 宽带 fresnel + 泡沫弱化。
@@ -284,6 +287,7 @@
       const boatRefl = new engine.BoatReflection(context, {
         planeCenter: boatReflCenter,
         planeUp: enuBasis(CEN_LON, CEN_LAT).up,
+        size: qPreset.reflectionRtSize,
       });
 
       // ── 5. 浅滩沙洲焦散（A1）：海域中心西南 ~760 m（相机视野内）──────

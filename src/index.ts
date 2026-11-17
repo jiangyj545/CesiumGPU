@@ -4,6 +4,13 @@
  * Mirrors Cesium's top-level namespace exports.
  */
 export { Viewer } from './core/Viewer';
+export {
+  detectQualityPreset,
+  tierFromAdapterInfo,
+  qualityFromUrl,
+  QUALITY_PRESETS,
+} from './core/QualityTier';
+export type { QualityTierName, QualityPreset } from './core/QualityTier';
 export { Clock } from './core/Clock';
 export { CameraFlightPath } from './scene/CameraFlightPath';
 export { ScreenSpaceEventHandler } from './core/ScreenSpaceEventHandler';

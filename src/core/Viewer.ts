@@ -93,6 +93,14 @@ export class Viewer {
   private _animFrameId: number | null = null;
   private _fps = 0;
   private _frameCount = 0;
+/** 帧时间环形采样(600 帧 ≈ 10s@60fps,bench 分位数统计源)。 */
+  private readonly _frameMs = new Float64Array(600);
+  private _frameMsIdx = 0;
+  private _frameMsCount = 0;
+  /** 上一帧时间戳(<0 = 首帧不采样)。 */
+  private _lastFrameNow = -1;
+  /** 质量档 dpr 上限(Infinity=不限制;QualityTier 消费)。 */
+  private _dprCap = Number.POSITIVE_INFINITY;
   private _fpsInterval = 0;
   private _fpsEl: HTMLElement | null = null;
   private _lastFrameTime: number | null = null;
@@ -358,11 +366,43 @@ export class Viewer {
     if (this._autoResizePaused) return; // 录制 4K 期间禁止把画布改回容器尺寸
     const w = this._container.clientWidth  || window.innerWidth;
     const h = this._container.clientHeight || window.innerHeight;
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = Math.min(window.devicePixelRatio || 1, this._dprCap);
     this._canvas.width  = Math.round(w * dpr);
     this._canvas.height = Math.round(h * dpr);
     this._scene.resize(this._canvas.width, this._canvas.height);
     this._scheduler.markDirty(); // P2-5：resize 即脏
+  }
+
+  /**
+   * 质量档 dpr 上限(QualityTier 技巧 7 的 Viewer 消费点)。
+   * 设定即重算画布尺寸;Infinity=不限制(默认,零行为变化)。
+   * clamp 0.5~4 防误值。
+   */
+  setQualityDprCap(v: number): void {
+    const c = Math.min(4, Math.max(0.5, v));
+    if (c !== this._dprCap) {
+      this._dprCap = c;
+      this._resizeCanvas();
+    }
+  }
+
+  /**
+   * 帧时间统计(bench 技巧 12)。环形缓冲(600 帧窗口)上算分位数:
+   * median 与 p99(毫秒)。sampleCount < 2 时 median/p99 返回 NaN。
+   */
+  getFrameStats(): { fps: number; medianMs: number; p99Ms: number; sampleCount: number } {
+    const n = this._frameMsCount;
+    if (n < 2) {
+      return { fps: this._fps, medianMs: NaN, p99Ms: NaN, sampleCount: n };
+    }
+    const arr = Array.from(this._frameMs.slice(0, n)).sort((a, b) => a - b);
+    const pick = (q: number) => arr[Math.min(arr.length - 1, Math.floor(arr.length * q))]!;
+    return {
+      fps: this._fps,
+      medianMs: pick(0.5)!,
+      p99Ms: pick(0.99)!,
+      sampleCount: n,
+    };
   }
 
   /** Cancel the pending animation frame so no further frames are rendered. */
@@ -428,6 +468,13 @@ export class Viewer {
       }
 
       this._scene.render();
+
+      // frame time ring sampling (bench percentile source)
+      const dtMs = this._lastFrameNow < 0 ? 0 : now - this._lastFrameNow;
+      this._lastFrameNow = now;
+      this._frameMs[this._frameMsIdx] = dtMs;
+      this._frameMsIdx = (this._frameMsIdx + 1) % 600;
+      if (this._frameMsCount < 600) this._frameMsCount++;
 
       // FPS counter
       this._frameCount++;
