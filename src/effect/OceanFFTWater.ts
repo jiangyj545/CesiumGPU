@@ -326,7 +326,7 @@ export class OceanFFTWater implements IPass {
   private readonly _waterLevel: number;
   private _choppiness: number;
   private _timeScale: number;
-  private readonly _sunDir: [number, number, number];
+  private _sunDir: [number, number, number];
   /** B1 集成：泡沫图案 / 船迹 / 折射（均可空，空 = 原路径零回归）。 */
   private _foamPattern: FoamPatternTexture | null = null;
   /** L96 细丝泡沫贴图（null = lookParamsC.w 恒 0 → WGSL 调制段短路零回归）。 */
@@ -625,14 +625,6 @@ export class OceanFFTWater implements IPass {
       throw new Error(`OceanFFTWater.setFoamBias: 非法 ${v}`);
     }
     this._paramsF32[P_FOAM_BIAS] = v;
-  }
-
-  /**
-   * 运行时更新太阳方向（归一化 ECEF，昼夜循环 96 页用）。
-   * 渲染 UBO（RP[0..2]）每帧从 _sunDir 重写，此处只更新成员，下一帧自动生效。
-   */
-  setSunDirection(d: [number, number, number]): void {
-    this._sunDir = OceanFFTWater._normalize(d);
   }
 
   /**

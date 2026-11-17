@@ -382,17 +382,20 @@
       //      → spray(船首喷雾粒子，GBuffer 深度测试) → uwFog(全屏罩)
       const uwFog = new engine.UnderwaterFog(context, {
         intensity: 0.85,
-        waterColor: [0.02, 0.14, 0.16],  // 青绿（2026-10-22 tropical 档：与水上
-                                         // look:'tropical' 水体观感一致——
-                                         // #0a3d47 量级青绿碧透；旧透蓝 [0.035,
-                                         // 0.19, 0.30] 与水上青绿不接续）
+        waterColor: [0.05, 0.33, 0.30],  // 青绿（2026-11-01 检查差距3：水体灰白
+                                         // →青绿——红光先被水吸收，G≥B 碧透；
+                                         // 与 UnderwaterFog 默认值同步。旧
+                                         // [0.02,0.14,0.16] 偏暗蓝绿、雾发灰）
         particleDensity: 0.28,           // 0.9→0.32→0.2（Round3 检查差距4：
                                          // 0.2 全隐没，回调 0.28 至隐约可见）
         seabedDepthM: 5,                 // 水下俯视参考海床深（沙洲周边 4-6 m）
       });
-      uwFog.setSunShaftIntensity(0.45); // Track G：水下太阳光柱（潜水观感）
-                                         // 1.6 过强：角向辐条 sin(ang·9) 在俯视构图里
-                                         // 铺满全屏成放射星芒（视觉模型实锤），压到微弱漏光
+      uwFog.setSunShaftIntensity(0.9); // Track G：水下太阳光柱（潜水观感）
+                                         // 0.45→0.9（2026-11-01 检查二轮差距2：
+                                         // 旧 pow5.5 瓣在低平潜水构图全帧塌到
+                                         // ~1/255；shader 改三瓣 + 穹顶 pow2.2 +
+                                         // 浅水归一化后按 0.9 标定差分 8-15+/255。
+                                         // 默认值保持 0 = godRays.spec 零回归钉）
       // 距离衰减雾（水下应该是透明的）：G-Buffer worldPos 重建水下路径长，
       // 近处海床/沙洲/焦散透出、远处渐蓝（未绑定为均匀俯仰近似）
       uwFog.setScenePosView(() => viewer.scene.gbufferPass
@@ -463,11 +466,16 @@
         ocean.setSunDirection(sun);
         caustics.setSunDirection(sun);
         floor.setSunDirection(sun); // floor 吃 sunLocal：湿沙/沙面随太阳自然明暗
+        // 检查四轮：水下雾/光柱太阳同源化——墙钟 SunPosition 与昼夜循环
+        //（CelestialClock）脱钩会让 godRay 瓣朝错误方向发光（实测全画面
+        // dot(视线,墙钟太阳)=-0.6~-0.98 → cosA=0）。同点同参下发（sun 为
+        // 地球→太阳 ECEF，与 UBO p[12..14] 约定一致，setter 内归一化）。
+        uwFog.setSunDirection(sun);
         // CSSM 船体阴影光源同源（DirectionalLight.direction = 光传播方向 = -sun）
         viewer.scene.lights[0].direction = [-sun[0], -sun[1], -sun[2]];
         // 夜间收敛：水下光柱随昼光衰减；焦散在民用暮光以下整体关闭
         //（floor 保留——湿沙不受光随 sunLocal 翻到背光面自然变暗）
-        uwFog.setSunShaftIntensity(sunShaftOn ? 0.45 * daylight : 0);
+        uwFog.setSunShaftIntensity(sunShaftOn ? 0.9 * daylight : 0);
         caustics.show = causticsUserOn && daylight > 0.02;
         const elEl = document.getElementById('sunElVal');
         if (elEl) elEl.textContent = elDeg.toFixed(1);
@@ -553,7 +561,7 @@
       bindSlider('windDir', 'windDirVal', (v) => String(Math.round(v)), (v) => ocean.setWindDirection(v));
       bindSlider('choppiness', 'choppinessVal', (v) => v.toFixed(2), (v) => ocean.setChoppiness(v));
       bindSlider('foamBias', 'foamBiasVal', (v) => v.toFixed(2), (v) => ocean.setFoamBias(v));
-      bindSlider('timeScale', 'timeScaleVal', (v) => v.toFixed(1), (v) => ocean.setTimeScale(v));
+      bindSlider('timeScale', 'timeScaleVal', (v) => v.toFixed(1), (v) => { ocean.setTimeScale(v); uwFog.setTimeScale(v); });
 
       // ── 8. 巡航船：程序化盒体（无外部模型），沿椭圆航线 arc-length 巡航 ─
       function boxGeo(sx, sy, sz, ox = 0, oy = 0, oz = 0) {
@@ -965,6 +973,7 @@
         }),
         setTimeScale(v) {
           ocean.setTimeScale(v);
+          uwFog.setTimeScale(v); // 检查三轮差距2：水下雾/光柱同钟冻结（A/B 纯瓣差分）
           const el = document.getElementById('timeScale');
           if (el) { el.value = String(v); document.getElementById('timeScaleVal').textContent = v.toFixed(1); }
         },

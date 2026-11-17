@@ -344,8 +344,11 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
   // 连续，无需重手补偿）。不走「解析雅可比逐像素重算」路线（实测排除，
   // 见生成端注释）。远场 lod=0 → kSharp=0 整块跳过，逐字节零回归。
   let causticTex = max( mix( c.r, c.g, wD ), 0.0 );
-  let t = clamp( ( causticTex - 0.28 ) / 0.75, 0.0, 1.0 );
-  var cNet = 0.02 + 4.2 * pow( t, 1.7 );
+  // 检查差距4（2026-11-01 对比度再抬）：阈值 0.28→0.31、动态域 0.75→0.69、
+  // pow 1.7→2.1、增益 4.2→4.9、基 0.02→0.015——网脊更亮更窄、网眼沉底；
+  // 同轮 uwFog σ 0.011→0.015 把远路对比让回本层（两改互补，最终画面净抬）。
+  let t = clamp( ( causticTex - 0.31 ) / 0.69, 0.0, 1.0 );
+  var cNet = 0.015 + 4.9 * pow( t, 2.1 );
   // kSharp 仅随放大分支（lodMag）斜坡——缩小区（lodMin）内容已足迹匹配
   // 滤波，再锐化只会放大残差（首验远场碎点实锤）。
   let kSharp = 2.2 * clamp( lodMag / 1.2, 0.0, 1.0 );
@@ -376,10 +379,13 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
     // 脊芯 crest 叠到 ~6（→222 白芯）——网脊内部梯度落在 tonemap 可见段
     //（实测可见段 cNet 0.5→2.5 ≈ 80→218），读作细亮灯丝而非平色带；
     // 随 kN 与远场原曲线（0.02+4.2·t^1.7）平滑混合，远场逐字节不变。
+    // 检查差距4（2026-11-01）：近场随远场同步收紧——tR 域 (sharp-0.24)/1.15
+    // → (sharp-0.27)/1.05、pow 1.5→1.8、增益 3.4→3.9、crest 叠加 2.3→2.6：
+    // 灯丝芯更白、半宽更细（能量仍在 tonemap 可见段，不过肩）。
     let kN = clamp( lodMag / 1.2, 0.0, 1.0 );
-    let tR = clamp( ( sharp - 0.24 ) / 1.15, 0.0, 1.0 );
+    let tR = clamp( ( sharp - 0.27 ) / 1.05, 0.0, 1.0 );
     let crestN = clamp( ( sharp - 1.0 ) / 0.75, 0.0, 1.3 );
-    let cNetNear = 0.02 + 3.4 * pow( tR, 1.5 ) + 2.3 * kN * pow( crestN, 2.0 );
+    let cNetNear = 0.015 + 3.9 * pow( tR, 1.8 ) + 2.6 * kN * pow( crestN, 2.0 );
     cNet = mix( cNet, cNetNear, min( kN * 1.4, 1.0 ) );
   }
 
