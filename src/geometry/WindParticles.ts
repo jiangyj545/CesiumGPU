@@ -442,6 +442,8 @@ export class WindParticles {
   private readonly _screenPxWidth: number | null;
   /** 相机信息提供者(setCameraProvider 注入;屏幕恒宽依赖)。 */
   private _camProvider: (() => WindCameraInfo | null) | null = null;
+  /** NaN 防御告警只发一次。 */
+  private _warnedBadCam = false;
   private readonly _capacity: number;
   /** 真历史轨迹环形缓冲（ENU 米制 [e,n,u] × TRAIL_POINTS/粒）。 */
   private readonly _history: Float32Array;
@@ -657,7 +659,15 @@ export class WindParticles {
           const dz = pw[2]! - cam.camECEF[2]!;
           const dist = Math.hypot(dx, dy, dz);
           const half = (this._screenPxWidth * cam.tanHalfFov * dist) / cam.viewportH;
-          wBase = Math.min(8 * this._halfW, Math.max(0.2 * this._halfW, half));
+          if (Number.isFinite(half)) {
+            wBase = Math.min(8 * this._halfW, Math.max(0.2 * this._halfW, half));
+          } else if (!this._warnedBadCam) {
+            // camECEF 数据异常(如误传 Cartesian3 实例:无下标器→NaN)——
+            // 回退世界恒宽并告警一次。静默吞掉会让丝带整体 NaN 消失,
+            // 且 WebGPU 丢弃 NaN 三角形零报错,极难排查(check-p4 实证)。
+            this._warnedBadCam = true;
+            console.error('WindParticles: setCameraProvider 返回了含 NaN 的相机信息,half 计算不可用——本帧起回退世界恒宽。请检查 camECEF 是否为数组(误传 Cartesian3 实例无下标器)。');
+          }
         }
       }
 
