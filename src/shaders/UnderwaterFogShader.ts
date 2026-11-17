@@ -46,7 +46,7 @@ struct UWParams {
   viewport   : vec4<f32>,   // @16  xy = 画布尺寸 (px), z = 海面球半径（归一化 ECEF）, w = 参考海床深（米，0=关）
   waterColor : vec4<f32>,   // @32  rgb = 水体染色, w = unused
   sunShaft   : vec4<f32>,   // @48  xyz = 太阳方向（归一化 ECEF，指向太阳）, w = sunShaftIntensity（默认 0 = 关）
-  hgLobes    : vec4<f32>,   // @64  x = 双叶 HG 前向强瓣 g1（默认 0.78）, y = 宽瓣 g2（默认 0.25）, z/w = 预留 pad 0
+  hgLobes    : vec4<f32>,   // @64  x = 双叶 HG 前向强瓣 g1（默认 0.85）, y = 宽瓣 g2（默认 0.25）, z/w = 预留 pad 0
 }
 
 @group(0) @binding(0) var<uniform> cam : CameraUniforms;
@@ -113,7 +113,14 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   let depthDim = exp( - camDepth * 0.10 );
 
   // ── 屏幕径向（暗角；uv 翻转对称，径向距离不受影响）────────────────
-  let ndc  = in.uv * 2.0 - vec2<f32>(1.0);
+  // 2026-11-17 残余2 根因修复：uv→NDC 重建竖直翻转——FULLSCREEN_VS 约定
+  // uv.y=1 在屏幕底、NDC +y 在屏幕顶，从 uv 反推必须取 1-2·uv.y（大气 pass
+  // 由 VS 直传 in.ndc 是正约定，本 pass 反推时写成了 uv·2-1）。逐像素射线
+  // 与真实视线镜像：画底像素评的是仰射线 → 出射距 3/sin ε 发散 → 朝日/
+  // 俯视构图底部出现饱和青带，且 dn=0 分支边界（俯视 dSeabed 50m 封顶 ↔
+  // 仰视出射发散）落在画面内成 1px 硬线（-25° 俯角 + 60° vfov 时在 y=636，
+  // 探针实测吻合）。翻正后画底评真实俯射线，近景沙面重新透出。
+  let ndc  = vec2<f32>(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0);
   let r    = length(ndc);
   let vig  = smoothstep(0.55, 1.45, r);
 
@@ -167,7 +174,12 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
       let b  = dot(ro, rd);
       let cc = dot(ro, ro) - uw.viewport.z * uw.viewport.z;
       let tExit = -cc / ( b + sqrt(max(b * b - cc, 0.0)) );
-      distPx = max(tExit, 0.0) * 6378137.0;
+      // 残余2 连续性配套（2026-11-17）：出射距在掠射向（ε→0⁺）按 1/sin ε
+      // 发散，与俯视分支 dSeabed 的 50m 封顶在 dn=0 处错配（0.53↔0.97 雾差
+      // =1px 硬线）。出射距同样封顶 50m：掠射带雾与俯视侧等值 C0 连续，
+      // 地平带成宽软平台（雾 ~0.63），沙洲辉光上缘软溶解；陡仰角（>6°，
+      // 出射 <50m）不受影响，抬头 3m 即透的既定观感不变。
+      distPx = min( max(tExit, 0.0) * 6378137.0, 50.0 );
     } else {
       distPx = length( wp - ro ) * 6378137.0;
     }
@@ -175,7 +187,13 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     // 仍清晰）。0.015 下 10m Beer 0.14、30m 0.36、50m 封顶 0.53——近清远浊
     // 曲线明显化；配合焦散网增益上调（OceanCausticsShader 同轮），中近景
     // 网纹对比不回吐。封顶 60→50 m 同步收（开阔水更早沉入青绿）。
-    let fogDist = 1.0 - exp( - distPx * 0.015 );
+    var fogDist = 1.0 - exp( - distPx * 0.015 );
+    // 残余3（2026-11-17 中水层次）：Beer 曲线中段（8-30m，fogDist 0.11-0.36）
+    // 向 smoothstep 弯 35%——中景雾量让 12-25%（8m 0.113→0.086、15m
+    // 0.202→0.168、25m 0.313→0.285），近/远端点不动（≤4m 与 ≥50m 处差 <2%），
+    // 近清→远浊的转折更陡：中水区（相机距 8-25m）层次感增强，能见度既定
+    // 观感（σ=0.015 本体密度）不变。
+    fogDist = mix( fogDist, fogDist * fogDist * ( 3.0 - 2.0 * fogDist ), 0.35 );
     pathFade = fogDist;
     fog = clamp( ( fogBase * 0.22 + fogDist * 1.0 ) * intensity, 0.0, 0.92 );
   } else {
@@ -249,11 +267,14 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         // 能量归一（检查二轮根因：照搬 Saltline 的 min 1.15 钳丢 42% 能量——
         // 1.15 是它 raymarch 积分尺度的参数，我们解析路径强度管线按旧瓣峰值
         // 1.5 调，见下方 godRay 合成的「P1 全帧 0.34/255」强度事故史）。旧单叶
-        // g=0.7 在 mu=0.8（典型朝日视角）处 ≈0.18，双叶混出 ≈0.104——乘 1.7
-        // 锚回旧瓣能量（0.104×1.7≈0.177）；mu=1 处 1.15×1.7=1.955 → 钳 1.5
-        //（旧实现无钳峰值），保 tone mapping 前能量一致。乘子/钳均为 shader
-        // 常量，与权重 0.55/0.45 同等地位（不动 UBO）。
-        let ph = min((hg(ct, uw.hgLobes.x) * 0.55 + hg(ct, uw.hgLobes.y) * 0.45) * 1.7, 1.5);
+        // g=0.7 在 mu=0.8（典型朝日视角）处 ≈0.18；双叶（g1=0.85 锐瓣化后）
+        // 混出 = 0.55·hg(0.8,0.85)+0.45·hg(0.8,0.25) = 0.55·0.1012+0.45·0.1384
+        // ≈0.118——乘 1.53 锚回旧瓣能量（0.118×1.53≈0.180）；mu=1 处
+        // 1.53×(0.55·6.544+0.45·0.177)≈5.63 → 钳 1.5（旧实现无钳峰值），保
+        // tone mapping 前能量一致。乘子/钳均为 shader 常量，与权重 0.55/0.45
+        // 同等地位（不动 UBO）。残余1（2026-11-17）：g1 0.78→0.85 瓣更窄，
+        // 强瓣光柱束更锐；宽瓣 g2=0.25 与权重不变——宽晕已验收成分保形。
+        let ph = min((hg(ct, uw.hgLobes.x) * 0.55 + hg(ct, uw.hgLobes.y) * 0.45) * 1.53, 1.5);
         // 条纹：径向角 + 距离的正弦条纹，随时间缓动；抬头方向权重更大
         let ang    = atan2(toSun.y, toSun.x);
         let streak = 0.55 + 0.45 * sin(ang * 9.0 + d * 14.0 - t * 0.7);
@@ -267,7 +288,11 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         let cosA = clamp(dot(rdB, sunDir), 0.0, 1.0);
         // 三瓣（量级标定 @cosA=0.45/0.65：0.054/0.143——检查二轮要求差分
         // ≥8-15/255，链尾 ×sInt0.9×lookUp 权×0.85×lift0.5×色 0.85 后落位）
-        let lobe = pow(cosA, 36.0) * 1.15 + pow(cosA, 7.0) * 0.55 + pow(cosA, 2.2) * 0.30;
+        // 残余1/3（2026-11-17 第二轮）：照度穹顶权重 0.30→0.36（@0.45/0.65
+        // 重标定 0.054→0.064、0.143→0.166，+17% 中角度束/穹能量）；锐日盘
+        // pow36×1.15 与束体 pow7×0.55 不变——离散光柱束更可辨、中水区光束
+        // 调制幅度加大增层次。
+        let lobe = pow(cosA, 36.0) * 1.15 + pow(cosA, 7.0) * 0.55 + pow(cosA, 2.2) * 0.36;
         // ── ③ 波纹条纹：太阳轴正交基（cross 防简并）→ 方位角/角距 ──
         let sRv  = cross(sunDir, up);
         let sRn  = sRv / max(length(sRv), 1e-4);
@@ -279,7 +304,10 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         // beamMod 均值 ~0.75（旧 3.0/3.5 均值 0.40 白费峰值增益）
         let st1 = pow(0.5 + 0.5 * sin(angW * 11.0 + dAng * 8.0 + t * 0.55), 2.4);
         let st2 = pow(0.5 + 0.5 * sin(angW * 23.0 - dAng * 19.0 - t * 0.85), 2.8);
-        let beamMod = 0.40 + 0.60 * (0.60 * st1 + 0.40 * st2);
+        // 残余1/3（2026-11-17 第二轮）：底 0.32→0.28、内标 0.80→0.95——
+        // 束/晕对比比再升（峰 1.23/谷 0.28 ≈ 4.4:1，首轮 3.5:1、原版 2.5:1），
+        // 均值 0.28+0.95·0.35≈0.61 能量中性。
+        let beamMod = 0.28 + 0.95 * (0.60 * st1 + 0.40 * st2);
         // 浅水路径归一化（检查二轮差距2）：水柱越浅光柱衰减越少——
         // 0m ×1.5 线性降到 10m ×1.0，3m 机位 ×1.35
         let shallowK = 1.0 + 0.5 * (1.0 - clamp(camDepth * 0.1, 0.0, 1.0));

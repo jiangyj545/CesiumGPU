@@ -9,7 +9,7 @@ import type { Context } from '../../src/renderer/Context';
  *   1. 总字节数 = 80 B（5 x vec4）：createBuffer / writeBuffer / minBindingSize
  *      三处一致（旧 64 B 布局既有 16 float 偏移不变，新字段尾部追加）
  */
-const HG_G1 = 0.78;
+const HG_G1 = 0.85;
 const HG_G2 = 0.25;
 
 /** GPUShaderStage / GPUBufferUsage 常量（mock 环境值，beforeAll 注入）。 */
@@ -127,7 +127,7 @@ describe( 'UnderwaterFog 参数 UBO 布局（双叶 HG 扩容 64→80 B）', () 
     expect( paramsBgl( h ).buffer!.minBindingSize ).toBe( 80 );
   } );
 
-  it( '新字段偏移：p[16]@64B=g1=0.78、p[17]@68B=g2=0.25、p[18]@72B=预留 0', () => {
+  it( '新字段偏移：p[16]@64B=g1=0.85、p[17]@68B=g2=0.25、p[18]@72B=预留 0', () => {
     const h = makeHarness();
     makeUw( h.ctx ).execute( encoder, {} as GPUTextureView, 0 );
 
@@ -156,7 +156,7 @@ describe( 'UnderwaterFog 参数 UBO 布局（双叶 HG 扩容 64→80 B）', () 
     expect( UNDERWATER_FOG_SHADER ).toContain( 'uw.hgLobes.y' );
     expect( UNDERWATER_FOG_SHADER ).toContain( 'fn hg(mu: f32, g: f32)' );
     expect( UNDERWATER_FOG_SHADER ).toContain(
-      'min((hg(ct, uw.hgLobes.x) * 0.55 + hg(ct, uw.hgLobes.y) * 0.45) * 1.7, 1.5)',
+      'min((hg(ct, uw.hgLobes.x) * 0.55 + hg(ct, uw.hgLobes.y) * 0.45) * 1.53, 1.5)',
     );
   } );
 } );
