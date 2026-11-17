@@ -48,13 +48,37 @@
       function log(text) { result.textContent = text; }
 
       // ── 1. 地形层：LocalQuantizedMeshProvider（内网 7777 地形服务）────────
+      // ?terrain=<datasetCode|URL模板> 切换地形源：
+      //   terrain_hubei  7777 湖北高清 z0-14（默认）
+      //   terrain_china  8899 本机服务 全国 450m quantized-mesh（GLO-30，z0-8）
+      //   arcgis         ArcGIS World Elevation3D（LERC，免 token，全球真起伏）
+      //   http(s)://…/{z}/{x}/{y}.terrain  完整 URL 模板（自定义服务）
+      const terrainParam = new URLSearchParams(location.search).get('terrain') || 'terrain_hubei';
+      const isFullUrl = /:\/\//.test(terrainParam);
+      const TERRAIN_BASE = 'http://192.168.0.200:7777/api/v1/terrain-3d/tiles';
+      const terrainCode = terrainParam;
+      const terrainMaxLevel = { terrain_hubei: 12, terrain_china: 8, terrain_china_qm: 9 }[terrainCode] ?? 10;
       let terrainOk = false;
       try {
-        const provider = new engine.LocalQuantizedMeshProvider({
-          // 默认 URL 即本地 terrain_hubei 服务，此处显式写出便于替换
-          url: 'http://192.168.0.200:7777/api/v1/terrain-3d/tiles/terrain_hubei/{z}/{x}/{y}.terrain',
-          maximumLevel: 12, // 构建范围 max_zoom=12;14 会请求 z13/14 触发服务 429 限流→地形周期闪
-        });
+        const provider = terrainCode === 'arcgis'
+          ? new engine.LercTerrainProvider({ maximumLevel: 12 })
+          : terrainCode === 'terrarium'
+            ? new engine.TerrariumProvider({ maximumLevel: 10 })
+            : terrainCode === 'terrain_china'
+              ? new engine.TerrariumProvider({
+                  // 本机 8899 静态服务：全国 450m DEM（GLO-30）自建 terrarium 金字塔 z0-9
+                  url: 'http://127.0.0.1:8899/tiles/terrain_china_tm/{z}/{x}/{y}.png',
+                  maximumLevel: 9,
+                })
+              : new engine.LocalQuantizedMeshProvider({
+                  url: isFullUrl ? terrainParam
+                    : terrainCode === 'terrain_china_qm'
+                      ? 'http://127.0.0.1:8899/tiles/terrain_china_qm/{z}/{x}/{y}.terrain'
+                      : `${TERRAIN_BASE}/${terrainCode}/{z}/{x}/{y}.terrain`,
+                  // hubei 构建范围 max_zoom=12（14 会触发服务 429 限流→地形周期闪）
+                  // terrain_china_qm 本机 ctb 构建 z0-9
+                  maximumLevel: isFullUrl ? 12 : terrainMaxLevel,
+                });
         // 经 setTerrainProvider 挂载（globe.terrainLayer 为只读 getter）；
         // sampleHeight(lonDeg, latDeg) → 米
         const globe = viewer.globe;

@@ -41,8 +41,15 @@ describe('SceneTransforms.worldToWindowCoordinates', () => {
     // Same camera geometry, doubled CSS viewport: coordinates double.
     const small = makeNadirScene({ width: 200, height: 200, clientWidth: 100, clientHeight: 100 });
     const large = makeNadirScene({ width: 400, height: 400, clientWidth: 200, clientHeight: 200 });
-    // A point offset east of the target moves off-centre.
-    const east = new Cartesian3(0, 0.001, 1);
+    // A point offset east of the target moves off-centre. Placed ON the
+    // surface ~51 km east of the nadir point (|p|=1, +y is east at lon 0),
+    // ≈0.157 from the camera — well inside the tightened dynamic far plane
+    // (alt≈0.157 → far = horizon 0.582×1.4 ≈ 0.814, 2026-11-04 flicker fix).
+    // The old point (0, 0.001, 1) sat ≈1.53 away and only projected because
+    // the legacy far=100 tolerated it; this test verifies DPR scaling, which
+    // is far-independent — keep the point within a sane view distance so
+    // future far-plane semantics cannot hit it again.
+    const east = new Cartesian3(Math.sqrt(1 - 0.008 * 0.008), 0.008, 0);
     const a = SceneTransforms.worldToWindowCoordinates(small.scene, east)!;
     const b = SceneTransforms.worldToWindowCoordinates(large.scene, east)!;
     expect(a.x).not.toBeCloseTo(50, 3);

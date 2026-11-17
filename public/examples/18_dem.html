@@ -44,18 +44,44 @@
       const result = document.getElementById('result');
 
       // ── 服务可用性探测（离线地形服务未启动时给出明确提示）──────────
-      fetch('http://192.168.0.200:7777/api/v1/terrain-3d/tiles/terrain_hubei/layer.json', { method: 'HEAD' })
-        .then(r => { if (!r.ok) throw new Error(r.status); })
-        .catch(() => {
-          result.insertAdjacentHTML('beforeend',
-            '\n⚠ 内网地形服务(192.168.0.200:7777)不可达');
-        });
+      // ?terrain=<datasetCode> 切换地形源：
+      //   terrain_hubei  7777 湖北高清 z0-14（默认）
+      //   terrain_china  8899 本机服务 全国 450m quantized-mesh（GLO-30，z0-8）
+      //   arcgis         ArcGIS World Elevation3D（LERC，免 token，全球真起伏）
+      const terrainCode = new URLSearchParams(location.search).get('terrain') || 'terrain_hubei';
+      const TERRAIN_BASE = 'http://192.168.0.200:7777/api/v1/terrain-3d/tiles';
+      const terrainMaxLevel = { terrain_hubei: 12, terrain_china: 8, terrain_china_qm: 9 }[terrainCode] ?? 10;
+      if (terrainCode !== 'arcgis' && terrainCode !== 'terrain_china') {
+        fetch(`${TERRAIN_BASE}/${terrainCode}/layer.json`, { method: 'HEAD' })
+          .then(r => { if (!r.ok) throw new Error(r.status); })
+          .catch(() => {
+            result.insertAdjacentHTML('beforeend',
+              '\n⚠ 内网地形服务(192.168.0.200:7777)不可达');
+          });
+      }
 
       // ── 1. 离线地形 provider（显式 URL 便于替换为自己的服务）────────
-      const provider = new engine.LocalQuantizedMeshProvider({
-        url: 'http://192.168.0.200:7777/api/v1/terrain-3d/tiles/terrain_hubei/{z}/{x}/{y}.terrain',
-        maximumLevel: 12, // 构建范围 max_zoom=12;14 会请求 z13/14 触发服务 429 限流→地形周期闪
-      });
+      const provider = terrainCode === 'arcgis'
+        ? new engine.LercTerrainProvider({ maximumLevel: 12 })
+        : terrainCode === 'terrarium'
+          ? new engine.TerrariumProvider({ maximumLevel: 10 })
+          : terrainCode === 'terrain_china'
+            ? new engine.TerrariumProvider({
+                // 本机 8899 静态服务：全国 450m DEM（GLO-30）自建 terrarium 金字塔 z0-9
+                url: 'http://127.0.0.1:8899/tiles/terrain_china_tm/{z}/{x}/{y}.png',
+                maximumLevel: 9,
+              })
+            : terrainCode === 'terrain_china_qm'
+              ? new engine.LocalQuantizedMeshProvider({
+                  // 本机 8899 静态服务：全国 450m DEM 的 ctb quantized-mesh 金字塔 z0-9
+                  url: 'http://127.0.0.1:8899/tiles/terrain_china_qm/{z}/{x}/{y}.terrain',
+                  maximumLevel: 9,
+                })
+            : new engine.LocalQuantizedMeshProvider({
+                url: `${TERRAIN_BASE}/${terrainCode}/{z}/{x}/{y}.terrain`,
+                // hubei 构建范围 max_zoom=12（14 会请求 z13/14 触发服务 429 限流→地形周期闪）
+                maximumLevel: terrainMaxLevel,
+              });
 
       // ── 2. 地形开/关对比 ────────────────────────────────────────────
       let terrainOn = false;
