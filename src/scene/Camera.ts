@@ -973,12 +973,14 @@ export class Camera {
   }
 
   private _updateProjMatrix(): void {
-    // Dynamic near/far: at high orbit keep the 0.005 near baseline (depth
-    // precision first); below ~32 km altitude shrink near proportionally so
-    // low-altitude roams (e.g. 4-8 km cruises) don't near-clip the ground in
-    // front of the camera. far is tightened alongside to keep the near/far
-    // ratio ≲ 2000 for depth-buffer precision. frustum.near/far are kept in
-    // sync so effect/pick passes reading them stay consistent with the matrix.
+    // Dynamic near/far: near scales with altitude (0.1×alt, floor 3e-7,
+    // ceiling 0.15 — 2026-11-04 raised from 0.005, see the near comment below
+    // for the terrain/imagery shell flicker math) so low-altitude roams
+    // (e.g. 4-8 km cruises) don't near-clip the ground in front of the
+    // camera. far is tightened to the visible horizon (see the far comment
+    // below) instead of the old loose near*2000 / 100 slop. frustum.near/far
+    // are kept in sync so effect/pick passes reading them stay consistent
+    // with the matrix.
     //
     // Altitude is the GEODETIC height above the WGS84 ellipsoid (normalised),
     // not `|position| - 1.0`: that shortcut equals the height only at the
@@ -1006,9 +1008,36 @@ export class Camera {
     // Near floor 3e-7（≈1.9 m）：贴水机位（~7 m）与潜水（~-3 m）要求近场
     // 水面/仰视水面进画——1e-6（6.4 m）地板会把 -3 m 相机正上方 3 m 处的
     // 水面近平面裁掉；无人机 6-40 m AGL 场景 altitude*0.1 ≥ 6e-7 量级仍受
-    // 地板保护（历史 1e-5 地板穿地实锤见上）。far 同步 ≥2000:1。
-    this.frustum.near = Math.min(0.005, Math.max(altitude * 0.1, 3e-7));
-    this.frustum.far = Math.max(this.frustum.near * 2000, Math.min(100.0, altitude * 150 + 0.02));
+    // 地板保护（历史 1e-5 地板穿地实锤见上）。
+    // Near ceiling 0.005 → 0.15（2026-11-04 地形/影像两壳持续闪烁修复）：
+    // 标准 Z（depthCompare:'less'）深度量化步长 Δz ≈ z²·2⁻²⁴/near
+    // （depth32float 24bit 定点窗），全球机位壳深 z≈2、旧上限 0.005 →
+    // Δz≈304 m——与影像壳 300 m 下沉量（Globe.ts IMAGERY_LIFT）同量级，
+    // 两壳逐帧深度平局交替=持续闪烁。上限抬到 0.15 后 Δz(z=2)≈10 m、
+    // Δz(z=3)≈23 m，比下沉量小一个数量级以上（下沉量的 10×Δz 公式推导见
+    // Globe.ts IMAGERY_LIFT，两处数值耦合）。低空分支数学不变：alt<1.5 时
+    // alt·0.1<0.15，near 逐位同旧值；仅 alt>1.5（>9,600 km 高轨）分支变化。
+    // alt>0 时 near=alt·0.1 ≤ alt（到最近地表的距离），近平面永不越过
+    // 最近表面，无近裁风险。
+    this.frustum.near = Math.min(0.15, Math.max(altitude * 0.1, 3e-7));
+    // far 收紧（2026-11-04）：旧 max(near·2000, min(100, …)) 在全球机位给出
+    // 100（≈63.8 万 km）——深度区间绝大部分浪费在不可见区，加深精度恶化。
+    // 改为三项取大：
+    //   ① 可见地平线 sqrt((1+alt)²−1)·1.4——1.4 裕量容纳地平线外露头的
+    //      山峰轮廓（√(2Rh) 推算 3 km 量级山峰仍完整在远平面内）；
+    //   ② 低空保底 alt·150+0.02 capped 0.05（≈318 km，与旧 min() 分支同
+    //      源）——alt<2.55 km 时此项即旧 far 值，近地行为不变；
+    //   ③ 硬下限 0.002（≈12.8 km）——alt→0 时地平线公式坍缩为 0，防
+    //      far≤near 的透视矩阵退化（除零/翻转）。
+    // 天空/大气是背景像素射线步进（AtmosphereSky 仅在 depth==1.0 的像素
+    // 写入，无实体几何），SkyboxShader 全仓库无挂载点，无星空顶点体——
+    // 没有绘制物依赖旧 far=100。near/far 比值：全球 3.96/0.15≈26:1。
+    const horizonNorm = Math.sqrt((1 + altitude) * (1 + altitude) - 1);
+    this.frustum.far = Math.max(
+      0.002,
+      horizonNorm * 1.4,
+      Math.min(altitude * 150 + 0.02, 0.05),
+    );
     // 位置快照：getter 据此判「海拔变了 → 投影失效」（见 _projPos 注释）
     this._projPos.x = this.position.x;
     this._projPos.y = this.position.y;

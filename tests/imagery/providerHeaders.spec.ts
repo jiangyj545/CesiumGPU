@@ -18,6 +18,12 @@ function stubFetch(body: string | ArrayBuffer = '{}'): FetchCall[] {
   const calls: FetchCall[] = [];
   const mock = vi.fn(async (url: string | URL, init?: RequestInit) => {
     calls.push({ url: String(url), init });
+    // 第十二案第四轮：LocalQuantizedMeshProvider 构造即后台拉 layer.json——
+    // 路由返回空 available（就绪后 z 查询全部 false，但 requestTileGeometry
+    // 不查覆盖门，瓦片照发）。
+    if (String(url).includes('layer.json')) {
+      return new Response('{"available":[]}', { status: 200 });
+    }
     return new Response(body, { status: 200 });
   });
   vi.stubGlobal('fetch', mock);
@@ -54,8 +60,11 @@ describe('HTTP terrain provider headers', () => {
     const calls = stubFetch(new Uint8Array(8).buffer);
     const provider = new LocalQuantizedMeshProvider({ headers: AUTH });
     await provider.requestTileGeometry(1, 0, 0); // 解码失败 → null，fetch 已发出
-    expect(calls).toHaveLength(1);
-    expect(calls[0].init?.headers).toEqual(AUTH);
+    // 第十二案第四轮：calls[0] 是构造期 layer.json 探测（带同款 headers），
+    // calls[1] 才是瓦片请求——headers 断言落在瓦片调用上。
+    expect(calls).toHaveLength(2);
+    expect(String(calls[1].url)).toContain('/1/0/0');
+    expect(calls[1].init?.headers).toEqual(AUTH);
     provider.destroy();
   });
 
