@@ -117,6 +117,10 @@
     import * as engine from '/src/index.ts';
     // 昼夜循环星历（自写天文年历，无 npm 依赖）：太阳/月亮方向 + 昼光因子
     import * as Celestial from '/src/celestial/CelestialClock.ts';
+    // 海面声景（Saltline 技巧 9/10/11）：WebAudio 总线 + 合成海浪/foghorn + 随机事件
+    import { AudioBus } from '/src/audio/AudioBus.ts';
+    import { OceanSoundscape } from '/src/audio/OceanSoundscape.ts';
+    import { Scheduler } from '/src/core/Scheduler.ts';
 
     // 控制面板默认收起（2026-10-06 检查差距1）：按钮切 #panelBody 显隐。
     // QA 钩子（ck()/checkbox 赋值）只操作 DOM 属性，折叠态下依然有效。
@@ -1005,6 +1009,45 @@
       });
       const diveBtn0 = document.getElementById('diveBtn');
       if (diveBtn0) diveBtn0.textContent = '潜水（海面下 3 m）';
+    }
+
+    // ── 海面声景接线(Saltline 技巧 9/10/11)─────────────────────────
+    // 首次用户手势 resume AudioContext(autoplay 策略);foghorn 走 Scheduler
+    // 25-50s 随机触发;tick 每 300ms 读风速滑杆与 uwMode 对齐声景。
+    {
+      const sfx = {
+        bus: new AudioBus(),
+        sc: null,
+        scheduler: new Scheduler(),
+        started: false,
+        uw: false, // 自持潜水开关:监听 diveBtn 取反(页面 uwMode 是函数作用域,外部不可见)
+      };
+      document.getElementById('diveBtn')?.addEventListener('click', () => {
+        sfx.uw = !sfx.uw;
+      });
+      const startSfx = () => {
+        if (sfx.started) return;
+        sfx.started = true;
+        Promise.resolve()
+          .then(() => sfx.bus.resume())
+          .then(() => {
+            sfx.sc = new OceanSoundscape(sfx.bus);
+            return sfx.sc.start();
+          })
+          .then(() => {
+            sfx.scheduler.schedule('foghorn', [25, 50], () => {
+              if (sfx.sc && !sfx.sc.underwater) sfx.sc.playFoghorn();
+            });
+            setInterval(() => {
+              if (!sfx.sc) return;
+              const w = Number(document.getElementById('windSpeed')?.value ?? 12);
+              sfx.sc.tick({ windSpeed: w, underwater: sfx.uw });
+            }, 300);
+          })
+          .catch((err) => console.error('96 声景启动失败(不影响渲染)', err));
+      };
+      window.addEventListener('pointerdown', startSfx, { once: true });
+      window.addEventListener('keydown', startSfx, { once: true });
     }
 
     // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return）────────
