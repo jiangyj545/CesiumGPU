@@ -250,11 +250,11 @@ describe('UnderwaterFog sunShaft（Track G 水下光柱联动）', () => {
     // UBO 第 4 个 vec4（默认强度 0 = 乘 0 零贡献）
     expect(UNDERWATER_FOG_SHADER).toContain('sunShaft');
     expect(UNDERWATER_FOG_SHADER).toContain('uw.sunShaft.w');
-    // HG(g=0.7)：4π 归一常数与前向峰值域
+    // HG 相位 4π 归一常数（双叶共用）
     expect(UNDERWATER_FOG_SHADER).toContain('12.566371');
     expect(UNDERWATER_FOG_SHADER).toContain('streak');
-    // 复用已有 shimmer（波浪间隙漏光观感）
-    expect(UNDERWATER_FOG_SHADER).toContain('hg * streak * shimmer');
+    // 复用已有 shimmer（波浪间隙漏光观感）+ Saltline 双叶混出的 ph 项
+    expect(UNDERWATER_FOG_SHADER).toContain('ph * streak * shimmer');
   });
 
   it('Composite 源串含 godRays 采样输入与强度参数', () => {

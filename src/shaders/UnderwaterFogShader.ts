@@ -25,7 +25,7 @@ import { FULLSCREEN_VS } from './postprocess/Fullscreen';
  *
  * Uniform 布局：
  *   binding 0 : CameraUniforms（256 B，布局单一来源 src/renderer/CameraUniforms.ts）
- *   binding 1 : UWParams（64 B = 4 x vec4）
+ *   binding 1 : UWParams（80 B = 5 x vec4；第 5 vec4 = 双叶 HG 瓣参数，尾部追加）
  *
  * 输出为 premultiplied 颜色（rgb 已乘覆盖权重），配合
  * { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' } 混合。
@@ -42,10 +42,11 @@ struct CameraUniforms {
 }
 
 struct UWParams {
-  params0    : vec4<f32>,   // x = time (s), y = intensity, z = particleDensity, w = hasScenePos(0/1)
-  viewport   : vec4<f32>,   // xy = 画布尺寸 (px), z = 海面球半径（归一化 ECEF）, w = 参考海床深（米，0=关）
-  waterColor : vec4<f32>,   // rgb = 水体染色, w = unused
-  sunShaft   : vec4<f32>,   // xyz = 太阳方向（归一化 ECEF，指向太阳）, w = sunShaftIntensity（默认 0 = 关）
+  params0    : vec4<f32>,   // @0   x = time (s), y = intensity, z = particleDensity, w = hasScenePos(0/1)
+  viewport   : vec4<f32>,   // @16  xy = 画布尺寸 (px), z = 海面球半径（归一化 ECEF）, w = 参考海床深（米，0=关）
+  waterColor : vec4<f32>,   // @32  rgb = 水体染色, w = unused
+  sunShaft   : vec4<f32>,   // @48  xyz = 太阳方向（归一化 ECEF，指向太阳）, w = sunShaftIntensity（默认 0 = 关）
+  hgLobes    : vec4<f32>,   // @64  x = 双叶 HG 前向强瓣 g1（默认 0.78）, y = 宽瓣 g2（默认 0.25）, z/w = 预留 pad 0
 }
 
 @group(0) @binding(0) var<uniform> cam : CameraUniforms;
@@ -59,6 +60,14 @@ struct UWParams {
 
 fn hash21(p: vec2<f32>) -> f32 {
   return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453);
+}
+
+// Henyey-Greenstein 相位（Saltline 技巧：双叶 HG——前向强瓣保光柱锐度，宽瓣补
+// 弥散底，相位值钳 1.15 防过曝；单叶 g=0.7 正对峰值 ~1.42，双叶混出 ~0.83）。
+// mu = cosθ，g = 非对称因子（g→1 前向尖峰，g→0 近各向同性）。
+fn hg(mu: f32, g: f32) -> f32 {
+  let g2 = g * g;
+  return (1.0 - g2) / (12.566371 * pow(max(1.0 + g2 - 2.0 * g * mu, 1e-4), 1.5));
 }
 
 // 单层屏幕空间浮游颗粒：cells x cells 网格，每格一枚慢速漂移的亮点，
@@ -232,11 +241,19 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         let sunUv = vec2<f32>(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
         let toSun = (sunUv - in.uv) * vec2<f32>(aspect, 1.0);
         let d     = length(toSun);
-        // HG(g≈0.7)：cosθ 用 1-d² 近似（小屏幕角 → 前向峰值）
-        let g   = 0.7;
-        let g2  = g * g;
-        let ct  = max(1.0 - d * d, 0.0);
-        let hg  = (1.0 - g2) / (12.566371 * pow(max(1.0 + g2 - 2.0 * g * ct, 1e-3), 1.5));
+        // HG 眩光相位（Saltline 双叶，替代旧单叶 g=0.7）：cosθ 用 1-d² 近似（小
+        // 屏幕角 → 前向峰值）。双叶 = 前向强瓣（g1 默认 0.78，UBO hgLobes.x）保
+        // 光柱锐度 + 宽瓣（g2 默认 0.25，UBO hgLobes.y）补弥散底；混合权重
+        // 0.55/0.45 是 shader 常量（瓣形固定不占 UBO；g1/g2 可调值走 UBO）。
+        let ct = max(1.0 - d * d, 0.0);
+        // 能量归一（检查二轮根因：照搬 Saltline 的 min 1.15 钳丢 42% 能量——
+        // 1.15 是它 raymarch 积分尺度的参数，我们解析路径强度管线按旧瓣峰值
+        // 1.5 调，见下方 godRay 合成的「P1 全帧 0.34/255」强度事故史）。旧单叶
+        // g=0.7 在 mu=0.8（典型朝日视角）处 ≈0.18，双叶混出 ≈0.104——乘 1.7
+        // 锚回旧瓣能量（0.104×1.7≈0.177）；mu=1 处 1.15×1.7=1.955 → 钳 1.5
+        //（旧实现无钳峰值），保 tone mapping 前能量一致。乘子/钳均为 shader
+        // 常量，与权重 0.55/0.45 同等地位（不动 UBO）。
+        let ph = min((hg(ct, uw.hgLobes.x) * 0.55 + hg(ct, uw.hgLobes.y) * 0.45) * 1.7, 1.5);
         // 条纹：径向角 + 距离的正弦条纹，随时间缓动；抬头方向权重更大
         let ang    = atan2(toSun.y, toSun.x);
         let streak = 0.55 + 0.45 * sin(ang * 9.0 + d * 14.0 - t * 0.7);
@@ -273,7 +290,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         // lookUp≈0 时旧权 (0.30+0.70·lookUp) 把瓣整项压到 0.3 系数以下
         //（实测 P1 全帧 0.34/255 的根因）。瓣项直接进合成，仅受软顶约束；
         // lookUp 权只保留给 HG 眩光项（「朝上看穿透水面被眩光」语义）。
-        sunBeam = vec3<f32>(hg * streak * shimmer) * above * sInt * (0.35 + 0.65 * lookUp)
+        sunBeam = vec3<f32>(ph * streak * shimmer) * above * sInt * (0.35 + 0.65 * lookUp)
                 + vec3<f32>(godRay) * above * sInt * 0.85;
       }
     }

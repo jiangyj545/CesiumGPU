@@ -61,8 +61,13 @@ export interface UnderwaterFogOptions {
   seabedDepthM?: number;
 }
 
-/** 参数 UBO：4 x vec4 = 64 字节（布局见 UnderwaterFogShader 的 UWParams）。 */
-const PARAMS_BYTES = 64;
+/** 参数 UBO：5 x vec4 = 80 字节（布局见 UnderwaterFogShader 的 UWParams）。 */
+const PARAMS_BYTES = 80;
+
+// 双叶 HG 非对称因子默认值（Saltline:4397/4415）：g1 前向强瓣（保光柱锐度）、
+// g2 宽瓣（补弥散底）；前/宽瓣混合权重 0.55/0.45 是 shader 常量（见 UnderwaterFogShader）。
+const DEFAULT_HG_G1 = 0.78;
+const DEFAULT_HG_G2 = 0.25;
 
 // 青绿档（2026-11-01 检查差距3：灰白→青绿——红光先被水吸收，G≥B 的
 // 碧透色相；旧深青蓝 [0.05,0.22,0.30] 偏蓝灰）。96 页同步传同值。
@@ -377,7 +382,8 @@ export class UnderwaterFog implements IPass {
     }
 
     // ── 参数 UBO：[time, intensity, density, hasScenePos] [w, h, seaR, _]
-    //              [rgb, _] [sunDir.xyz, sunShaftIntensity]（Track G 水下光柱）──
+    //              [rgb, _] [sunDir.xyz, sunShaftIntensity]（Track G 水下光柱）
+    //              [hgG1, hgG2, 0, 0]（Saltline 双叶 HG 瓣参数，尾部扩容段）──
     // seaR = 相机星下点海面球半径（归一化，Camera.surfaceRadius 压扁面公式，
     // 与 GBuffer 几何同系）——FS 背景像素用它做射线-海面求交（水下路径长）。
     const p = this._params;
@@ -417,6 +423,10 @@ export class UnderwaterFog implements IPass {
       p[14] = -dz;
     }
     p[15] = this._sunShaftIntensity;
+    // 双叶 HG 瓣参数（Saltline 技巧）：写入 UBO 尾部扩容段（offset 64/68 B），
+    // z/w（offset 72/76 B）为预留 + pad，保持构造零初始化不写（全零语义）。
+    p[16] = DEFAULT_HG_G1;
+    p[17] = DEFAULT_HG_G2;
     this._context.writeBuffer(this._paramsUBO, 0, p);
 
     const pass = encoder.beginRenderPass({
