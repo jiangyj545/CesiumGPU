@@ -55,7 +55,29 @@ fn vs_main(in: VertexInput) -> VertexOutput {
   out.worldPosition = worldPos4.xyz;
   out.worldNormal   = normalize(worldNorm4.xyz);
   out.uv            = in.uv;
-  if (model.originHi.w > 0.5) {
+  if (model.originHi.w > 1.5) {
+    // 矩阵 RTC（flag=2，须在 flag=1 分支之前——2.0 数值上 > 0.5）：
+    // 小尺度模型 @ ECEF 归一化世界的 f32 抵消根治路径。顶点 attribute =
+    // 模型局部坐标（幅度 ~1e-9-7.5e-7 × 模型单位），模型矩阵平移列已
+    // hi/lo 拆分在 originHi/Lo 槽位。全部中间量保持小量级 → f32 无损：
+    //   local        = 3×3(modelMatrix)·local  ~1e-9-7.5e-7
+    //   originLo     ~6e-8（fround 余量）
+    //   hi − camHi   ~6e-6（Sterbenz：同量级 f32 相减精确）
+    //   camLo        ~6e-8
+    // 相对量交给 viewRotProj（f64 CPU 预乘、平移列置零）→ 深度不再携带
+    // ULP(1.0)≈0.76m 的顶点量化网格。worldPos 供光照（±0.38m 精度足够）。
+    let p3 = vec3<f32>(in.position);
+    let m3 = model.modelMatrix;
+    let local = vec3<f32>(
+      m3[0][0] * p3.x + m3[1][0] * p3.y + m3[2][0] * p3.z,
+      m3[0][1] * p3.x + m3[1][1] * p3.y + m3[2][1] * p3.z,
+      m3[0][2] * p3.x + m3[1][2] * p3.y + m3[2][2] * p3.z);
+    let pRelEye = local + model.originLo.xyz
+                + (model.originHi.xyz - camera.camHi.xyz)
+                - camera.camLo.xyz;
+    out.worldPosition = model.originHi.xyz + model.originLo.xyz + local;
+    out.clipPosition  = camera.viewRotProj * vec4<f32>(pRelEye, 1.0);
+  } else if (model.originHi.w > 0.5) {
     // RTC（相对相机渲染，encoded camera）：顶点 attribute = 相对几何中心的
     // 偏移（幅度小 → f32 量化亚毫米）。hi/lo 差值经 Sterbenz 精确相减，
     // δ 相互抵消 → 相对相机坐标 f32 无损；深度不再携带 ±0.38m 顶点量化。
