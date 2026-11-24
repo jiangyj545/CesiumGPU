@@ -59,6 +59,8 @@ interface EntityPrimitives {
   lastPolylinePositions: Cartesian3[] | null;
   /** Polyline primitives only (disableDepthTestDistance per-frame flag). */
   polylinePrimitives: Primitive[];
+  /** Polygon primitives only (entity.show per-frame gate in {@link EntityVisualizer.update}). */
+  polygonPrimitives: Primitive[];
   /** FlowArrow 特效实例 + 版本（P2-6；material.type==='flow' 时启用）。 */
   flowArrow: FlowArrowPolyline | null;
   flowArrowVersion: number;
@@ -92,6 +94,12 @@ interface EntityPrimitives {
  * - **point / label** → NOT rendered here: billboards must keep a constant
  *   pixel size, which world-space meshes cannot express.  They are drawn by
  *   `OverlayPass` in screen space instead.
+ *
+ * Every visual type honours the entity-level `show` switch: polygon / polyline /
+ * path / cylinder gate the primitive's `show` flag once per frame in
+ * {@link EntityVisualizer.update} (independent of the `_rebuild` that the
+ * `Entity.show` setter also triggers), while model / FlowArrow forward it to
+ * their own `show`.
  *
  * Entity positions and polygon heights are consumed **as-is** in the
  * normalised ECEF convention documented on `Entity` (Earth radius = 1).
@@ -229,6 +237,15 @@ export class EntityVisualizer {
           if (prim.show !== visible) { prim.show = visible; this._changed = true; }
         }
       }
+
+      // 实体总开关对 polygon 图元逐帧生效（与 polyline / path / cylinder 同款
+      // 门控）：_buildInto 只在建/重建时产出图元，show 的变化在这里同步到
+      // prim.show，不依赖 Entity.show setter 触发的 _rebuild。polygon 无
+      // distanceDisplayCondition，仅受 entity.show 门控（不依赖 position）。
+      const polygonShow = entity.show !== false;
+      for (const prim of entry.polygonPrimitives) {
+        if (prim.show !== polygonShow) { prim.show = polygonShow; this._changed = true; }
+      }
     }
   }
 
@@ -267,12 +284,13 @@ export class EntityVisualizer {
       cylinderLastPos: null,
       cylinderLastOrient: null,
       polylinePrimitives: [],
+      polygonPrimitives: [],
       flowArrow: null,
       flowArrowVersion: -1,
     };
     entity.definitionChanged.addListener(definitionListener);
     this._visuals.set(entity, entry);
-    this._buildInto(entity, primitives, entry.polylinePrimitives);
+    this._buildInto(entity, primitives, entry.polylinePrimitives, entry.polygonPrimitives);
     entry.lastPolylinePositions = resolveProperty(entity.polyline?.positions) ?? null;
   }
 
@@ -304,12 +322,22 @@ export class EntityVisualizer {
     }
     entry.primitives.length = 0;
     entry.polylinePrimitives.length = 0;
-    this._buildInto(entity, entry.primitives, entry.polylinePrimitives);
+    entry.polygonPrimitives.length = 0;
+    this._buildInto(entity, entry.primitives, entry.polylinePrimitives, entry.polygonPrimitives);
     this._changed = true;
   }
 
-  /** Build polygon / polyline visuals for an entity into `out`. */
-  private _buildInto(entity: Entity, out: Primitive[], outPolyline: Primitive[] = []): void {
+  /**
+   * Build polygon / polyline visuals for an entity into `out`.  Polyline
+   * primitives are additionally listed in `outPolyline`, polygon primitives in
+   * `outPolygon` (both consumed by the per-frame gates in {@link update}).
+   */
+  private _buildInto(
+    entity: Entity,
+    out: Primitive[],
+    outPolyline: Primitive[] = [],
+    outPolygon: Primitive[] = [],
+  ): void {
     const polygon = entity.polygon;
     const hierarchy = resolveProperty(polygon?.hierarchy);
     if (polygon && hierarchy && hierarchy.positions.length >= 3) {
@@ -320,7 +348,12 @@ export class EntityVisualizer {
           holes:  hierarchy.holes ?? [],
         }
       );
-      this._addPrimitive(buffers, polygon.color ?? Color.CYAN, out);
+      const polygonPrimitive = this._addPrimitive(buffers, polygon.color ?? Color.CYAN, out);
+      // 新建即对齐实体总开关（隐藏实体的重建不闪现一帧）；逐帧同步见 update()。
+      if (polygonPrimitive) {
+        polygonPrimitive.show = entity.show !== false;
+        outPolygon.push(polygonPrimitive);
+      }
     }
 
     const positions = resolveProperty(entity.polyline?.positions);
