@@ -43,9 +43,13 @@
         return btn;
       }
 
-      /** 归一化 ECEF → "经度, 纬度"（度） */
+      const S = engine.Camera.EARTH_SCALE; // 归一化 ECEF（地球半径 = 1）↔ 米
+
+      /** 归一化 ECEF → "经度, 纬度"（度）。
+       *  Cartographic.fromCartesian 约定输入为米制 ECEF，须先 × EARTH_SCALE——
+       *  直接传归一化坐标不会报错，但纬度会塌到 ±89.99°。 */
       function toLonLat(p) {
-        const c = engine.Cartographic.fromCartesian(p);
+        const c = engine.Cartographic.fromCartesian(new engine.Cartesian3(p.x * S, p.y * S, p.z * S));
         const lon = (c.longitude * 180) / Math.PI;
         const lat = (c.latitude * 180) / Math.PI;
         return `${lon.toFixed(4)}, ${lat.toFixed(4)}`;
@@ -99,7 +103,6 @@
       });
 
       // ── Q4 精修：空闲态预置 1 点 + 1 线 + 1 面演示图形（可「清除全部」重绘）─
-      const S = engine.Camera.EARTH_SCALE;
       const deg = (lon, lat, hM = 0) => {
         const p = engine.Cartesian3.fromDegrees(lon, lat, hM);
         return new engine.Cartesian3(p.x / S, p.y / S, p.z / S);
