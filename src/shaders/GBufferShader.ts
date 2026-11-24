@@ -5,15 +5,20 @@
 export const GBUFFER_SHADER = /* wgsl */`
 // ── Uniforms ──────────────────────────────────────────────────────────────────
 
-// 256B camera UBO — layout single source of truth: src/renderer/CameraUniforms.ts
-// (uniform vec2 aligns to 16 → viewportSize @208, nearFar @224 — NOT @216)
+// 336B 相机 UBO — 布局单一来源：src/renderer/CameraUniforms.ts
+// nearFar 必须显式 @align(16)：WGSL 对 uniform 存储 vec2 的对齐规则随浏览器
+// 版本漂移（本机 Chrome 157.0.8103.80 实测按 8B 自然对齐，此前版本 16B）。
+// 不钉住则 nearFar 落到 @216，RTC 尾段（viewRotProj/camHi/camLo）整体前移
+// 16B 读到错位数据——flag=1/2 RTC 图元（Model、带 origin 图元）裁剪坐标全错、
+// 整片消失（2026-11-24 真机回读实锤）。viewportSize 紧随 vec4，两种规则下
+// 都在 @208，无需钉。
 struct CameraUniforms {
   viewMatrix      : mat4x4<f32>,   // @0   (64B)
   projMatrix      : mat4x4<f32>,   // @64  (64B)
   viewProjMatrix  : mat4x4<f32>,   // @128 (64B)
   cameraPosition  : vec4<f32>,     // @192 (16B) world-space camera position (w = unused)
   viewportSize    : vec2<f32>,     // @208 (8B)
-  nearFar         : vec2<f32>,     // @224 (8B) x = near, y = far
+  @align(16) nearFar : vec2<f32>,          // @224 (8B) x = near, y = far
   viewRotProj     : mat4x4<f32>,   // @240 (64B) RTC: proj·viewRot（view 平移置零）
   camHi           : vec4<f32>,     // @304 (16B) RTC: 相机位置 double-single 高位
   camLo           : vec4<f32>,     // @320 (16B) RTC: 低位

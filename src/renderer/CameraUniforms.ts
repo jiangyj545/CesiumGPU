@@ -13,11 +13,13 @@
  *     nearFar        : vec2<f32>,     // @224 (8 B) x = near, y = far
  *   }
  *
- * 对齐说明（WGSL 规范 §14.4.5 RequiredAlignOf）：uniform 地址空间下
- * `vec2<f32>` 要求 16 字节对齐（除非 shader 显式
- * `enable uniform_buffer_standard_layout`）。因此 viewportSize 落在
- * @208（13×16），nearFar 被推到 @224 —— 而**不是**紧跟其后的 @216。
- * struct 实际大小 232 B，按 struct 对齐（64 B）向上取整为 256 B 整。
+ * 对齐说明：本文件按「nearFar @224」布局写入。shader 侧靠 WGSL 隐式对齐得到
+ * @224 并不可靠——uniform 地址空间 `vec2<f32>` 的对齐规则随浏览器版本漂移
+ * （本机 Chrome 157.0.8103.80 实测按 8 B 自然对齐，此前版本 16 B；真机回读
+ * 实锤 2026-11-24）。读取 RTC 尾段（viewRotProj / camHi / camLo）的 shader
+ * （GBufferShader、PickShader）必须给 nearFar 显式 `@align(16)` 把偏移钉在
+ * @224，使布局与浏览器版本无关；否则尾段整体前移 16 B，RTC 图元整片消失。
+ * 不读尾段的 shader 只用到 @208 viewportSize（两种规则下同偏移），不受影响。
  *
  * 修改布局时：先改此文件与各 shader 的 struct（保持一致），再运行渲染验证。
  */
