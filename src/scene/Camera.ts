@@ -37,8 +37,19 @@ export interface Orientation {
  * Destination accepted by `setView` / `flyTo`:
  * - `Cartesian3`: ECEF position in **metres** (e.g. `Cartesian3.fromDegrees(...)`).
  * - `{ lon, lat, height }`: longitude/latitude in **degrees**, height in **metres**.
+ *   `longitude` / `latitude` are accepted as aliases of `lon` / `lat`, and
+ *   `height` defaults to `0`.
+ *
+ * A `Cartographic` instance is **not** a destination (radians / normalised
+ * height): convert it with `toCartesian()` first. The `{ lon, lat }` forms
+ * throw from {@link Camera.resolveDestination} when lon/lat/height is missing
+ * or not a finite number — a misspelled key used to yield a NaN camera, i.e.
+ * a black screen without any error.
  */
-export type Destination = Cartesian3 | { lon: number; lat: number; height?: number };
+export type Destination =
+  | Cartesian3
+  | { lon: number; lat: number; height?: number }
+  | { longitude: number; latitude: number; height?: number };
 
 export interface SetViewOptions {
   destination?: Destination;
@@ -176,7 +187,9 @@ export class Camera {
   /**
    * Position the camera using geographic coordinates.
    * @param options.destination - ECEF position in metres (`Cartesian3.fromDegrees`)
-   *   or a `{ lon, lat, height }` shortcut (degrees / metres).
+   *   or a `{ lon, lat, height }` shortcut (degrees / metres; `longitude` /
+   *   `latitude` aliases accepted). Throws when lon/lat/height is missing or
+   *   not a finite number.
    * @param options.orientation - heading / pitch / roll in radians.  When omitted
    *   the camera looks straight down at the Earth centre (nadir).
    */
@@ -632,25 +645,28 @@ export class Camera {
   }
 
   /**
-   * Terrain elevation (metres) at a normalised ECEF point. Uses the engine
-   * surface convention (y/z squashed by the WGS84 polar ratio — same as
-   * `Measure.clampToTerrain` / the terrain tile grid): unsquash the
-   * direction, then read the parametric lon/lat in degrees.
+   * Terrain elevation (metres) at a normalised ECEF point: geodetic lon/lat via
+   * `Cartographic.fromCartesian` (point scaled to metres) — the keys the terrain
+   * mesh is built with. Mesh vertices are placed from geodetic tile bounds
+   * through `ecefFromLonLatHeight` (`QuantizedMeshDecoder`) and
+   * `TerrainLayer.sampleHeight` interpolates on geodetic lon/lat; this is also
+   * what `Measure.clampToTerrain` uses to rebuild the surface point.
+   *
+   * 2026-11-24 修复：旧实现按「线性压扁」反算（y/z 先除极半径比再 atan2），
+   * 中纬度会查到偏西 ~0.07°、偏南 ~0.15°（≈18 km）的位置——那里没有地形
+   * 数据时拾取点直接不贴地，有数据时贴的是 18 km 外的高程。
    */
   private static _sampleTerrainHeight(
     point: Cartesian3,
     sampler: { sampleHeight(lon: number, lat: number): number },
   ): number {
-    const ratio = Measure.POLAR_RATIO;
-    const inv = 1.0 / Cartesian3.magnitude(point);
-    const ux = point.x * inv;
-    const uy = (point.y * inv) / ratio;
-    const uz = (point.z * inv) / ratio;
-    const lon = Math.atan2(uy, ux);
-    const lat = Math.atan2(uz, Math.hypot(ux, uy));
+    const carto = Cartographic.fromCartesian(
+      Cartesian3.multiplyByScalar(point, Camera.EARTH_SCALE, Camera._scratchEcefM),
+      Camera._scratchCarto,
+    );
     return sampler.sampleHeight(
-      CesiumMath.toDegrees(lon),
-      CesiumMath.toDegrees(lat),
+      CesiumMath.toDegrees(carto.longitude),
+      CesiumMath.toDegrees(carto.latitude),
     );
   }
 
@@ -802,12 +818,25 @@ export class Camera {
   /**
    * Normalise a destination to internal ECEF units (Earth radius = 1).
    * Accepts metres-ECEF `Cartesian3` or a `{ lon, lat, height }` shortcut
-   * (lon/lat in degrees, height in metres).
+   * (lon/lat in degrees, height in metres; `longitude` / `latitude` are
+   * accepted as aliases of `lon` / `lat`, `height` defaults to `0`).
+   *
+   * @throws When the shortcut form has a missing / non-finite lon, lat or
+   *   height, or when a `Cartographic` instance is passed by mistake. The
+   *   error surfaces synchronously from `setView` / `flyTo`.
    */
   static resolveDestination(destination: Destination): Cartesian3 {
     const scale = 1.0 / Camera.EARTH_SCALE;
     if ('x' in destination && 'y' in destination && 'z' in destination) {
       return Cartesian3.multiplyByScalar(destination, scale, new Cartesian3());
+    }
+    // Cartographic（弧度 / 归一化高度）不是合法目的地：它的 longitude/latitude
+    // 键恰好命中下面的别名，会被当成「度」静默解到错误位置。
+    if (destination instanceof Cartographic) {
+      throw new Error(
+        'Camera destination: Cartographic is radians / normalised height — use '
+        + 'cartographic.toCartesian() (metre ECEF) or { lon, lat, height } in degrees / metres',
+      );
     }
     // { lon, lat, height } — 与引擎世界地表同约定：TRUE WGS84 椭球参数化
     // （EllipsoidGeometry.createRegion / ecefFromLonLatHeight，2026-10-22 起）：
@@ -815,9 +844,27 @@ export class Camera {
     // （历史：先是 Cartographic.toCartesian 米制大地转换悬空 ~11 km；后改
     // 压扁线性系 [nx, ny·ρ, nz·ρ]；影像几何 2026-10-18 转真椭球后此函数
     // 是最后的压扁系残端——相机与地表错位 ~21 km 切向，SSE/拾取边界漂移。）
-    const lonRad = CesiumMath.toRadians(destination.lon);
-    const latRad = CesiumMath.toRadians(destination.lat);
-    const hScale = 1.0 + (destination.height ?? 0.0) / Camera.EARTH_SCALE;
+    // 键名别名：{ lon, lat, height } 与 { longitude, latitude, height } 等价。
+    const dest: {
+      lon?: number; lat?: number; longitude?: number; latitude?: number; height?: number;
+    } = destination;
+    const lonDeg = dest.lon ?? dest.longitude;
+    const latDeg = dest.lat ?? dest.latitude;
+    const heightM = dest.height ?? 0.0;
+    // 防御（2026-11-24）：键名写错或缺值 → NaN 相机 → 整屏黑且零报错
+    // （47/56 页 longitude/latitude 即此）。非有限数即抛，错误冒泡到调用方。
+    if (
+      lonDeg === undefined || latDeg === undefined
+      || !Number.isFinite(lonDeg) || !Number.isFinite(latDeg) || !Number.isFinite(heightM)
+    ) {
+      throw new Error(
+        `Camera destination: lon/lat/height must be finite numbers (keys: lon, lat, height) — got `
+        + Camera._describeDestination(destination),
+      );
+    }
+    const lonRad = CesiumMath.toRadians(lonDeg);
+    const latRad = CesiumMath.toRadians(latDeg);
+    const hScale = 1.0 + heightM / Camera.EARTH_SCALE;
     const cosLat = Math.cos(latRad);
     const sinLat = Math.sin(latRad);
     const rho = Camera.WGS84_POLAR_RATIO;
@@ -828,6 +875,23 @@ export class Camera {
       n * cosLat * Math.sin(lonRad) * hScale,
       n * (1.0 - e2) * sinLat * hScale,
     );
+  }
+
+  /**
+   * 错误信息用：`destination` 的 JSON 文本（NaN/Infinity 保留为字面量——JSON 会把
+   * 它们写成 null）；不可序列化（循环引用、抛异常的 getter）或无 JSON 形式时退化
+   * 为 `String()`。
+   */
+  private static _describeDestination(destination: object): string {
+    try {
+      return (
+        JSON.stringify(destination, (_key, value) =>
+          typeof value === 'number' && !Number.isFinite(value) ? String(value) : value)
+        ?? String(destination)
+      );
+    } catch {
+      return String(destination);
+    }
   }
 
   /**
