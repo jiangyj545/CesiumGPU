@@ -345,10 +345,19 @@ export class DrawHandler {
     return Cartographic.fromCartesian(new Cartesian3(position.x * s, position.y * s, position.z * s));
   }
 
-  /** Lat/lon aligned 4 corners (CCW from south-west) of the rectangle c1–c2. */
+  /**
+   * Lat/lon aligned 4 corners (CCW from south-west) of the rectangle c1–c2.
+   * The rectangle always takes the short way round: when the corners sit on
+   * either side of the antimeridian (e.g. 179°E and 179°W) their min/max
+   * interval spans ~360°, so the corner nearer +180° becomes the west edge and
+   * the east edge is unwrapped past 180° (179° → 181°).
+   */
   private _rectanglePositions(c1: Cartographic, c2: Cartographic): Cartesian3[] {
-    const lonMin = Math.min(c1.longitude, c2.longitude);
-    const lonMax = Math.max(c1.longitude, c2.longitude);
+    const lonA = Math.min(c1.longitude, c2.longitude);
+    const lonB = Math.max(c1.longitude, c2.longitude);
+    const straddlesAntimeridian = lonB - lonA > Math.PI;
+    const lonMin = straddlesAntimeridian ? lonB : lonA;
+    const lonMax = straddlesAntimeridian ? lonA + 2 * Math.PI : lonB;
     const latMin = Math.min(c1.latitude, c2.latitude);
     const latMax = Math.max(c1.latitude, c2.latitude);
     const corner = (lon: number, lat: number): Cartesian3 =>
