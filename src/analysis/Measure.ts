@@ -27,8 +27,23 @@ export class Measure {
   private static readonly F = 1 / 298.257223563;
 
   /**
-   * 将点贴地：归一化到椭球单位半径（|p| = 1）。
-   * 零向量原样返回。
+   * 将任意点精确落到**其大地经纬度的 WGS84 椭球面点**（h = 0）。零向量原样返回。
+   *
+   * 经纬度取精确逆解（{@link _geodeticLonLat} → `Cartographic.fromCartesian`：
+   * Bowring 初值 + 牛顿迭代，与 `DrawHandler._toCartographic` / {@link height}
+   * 同款），再按归一化椭球正变换重建：N = 1 / √(1 − e²·sin²lat)，
+   * x = N·cos(lat)·cos(lon)，y = N·cos(lat)·sin(lon)，z = N·(1−e²)·sin(lat)。
+   * 几何上即「从该点向椭球面作法线、取垂足」：无论输入点带的是沿法线的大地高
+   * （`Cartesian3.fromDegrees` 一族）还是别的位置，结果都是它法线方向的正下方
+   * 地表点。
+   *
+   * 入参必须是**归一化 ECEF**（赤道半径 = 1）：逆解按米制解释坐标，尺度不再
+   * 无关（旧实现按模长归一化，对尺度不敏感）。
+   *
+   * 旧行为是归一化到 |p| = 1，即落在**单位球**而不是椭球面：地表点的模长本就
+   * 随纬度变化（赤道 1、45° ≈ 0.9983、极点 ≈ 0.9966），旧结果在 45° 约高出
+   * 地表 10.6 km、极点约 21.4 km。`DrawHandler._rectanglePositions` 用本函数生成
+   * 矩形角点，画出来的矩形因此浮空。
    */
   static clampToEllipsoid(point: Cartesian3, result?: Cartesian3): Cartesian3 {
     const out = result ?? new Cartesian3();
@@ -39,10 +54,49 @@ export class Measure {
       out.z = point.z;
       return out;
     }
-    out.x = point.x / mag;
-    out.y = point.y / mag;
-    out.z = point.z / mag;
+
+    const geo = Measure._geodeticLonLat(point);
+    const lon = geo.longitude;
+    const lat = geo.latitude;
+
+    const e2 = 1.0 - Measure.POLAR_RATIO * Measure.POLAR_RATIO;
+    const cosLat = Math.cos(lat);
+    const sinLat = Math.sin(lat);
+    const n = 1.0 / Math.sqrt(1.0 - e2 * sinLat * sinLat);
+    out.x = n * cosLat * Math.cos(lon);
+    out.y = n * cosLat * Math.sin(lon);
+    out.z = n * (1.0 - e2) * sinLat;
     return out;
+  }
+
+  /**
+   * 归一化 ECEF → 大地经纬度（弧度），精确逆解：各分量 × {@link EARTH_SCALE}
+   * 成米制后交给 `Cartographic.fromCartesian`（Bowring 初值 + 牛顿迭代；离极轴
+   * 不足 1e-6 m 时直接取 ±90°）。返回值是模块级复用缓冲，再次调用前须先取出经纬度。
+   */
+  private static _geodeticLonLat(point: Cartesian3): Cartographic {
+    Measure._m.x = point.x * Measure.EARTH_SCALE;
+    Measure._m.y = point.y * Measure.EARTH_SCALE;
+    Measure._m.z = point.z * Measure.EARTH_SCALE;
+    return Cartographic.fromCartesian(Measure._m, Measure._geo);
+  }
+
+  /**
+   * 纯归一化到单位长度（零向量原样返回）。给方向向量（`rayEllipsoid`）和
+   * `area` 的单位球投影用——**不是贴地**，贴地请用 {@link clampToEllipsoid}。
+   */
+  private static _unit(point: Cartesian3, result: Cartesian3): Cartesian3 {
+    const mag = Cartesian3.magnitude(point);
+    if (mag < 1e-15) {
+      result.x = point.x;
+      result.y = point.y;
+      result.z = point.z;
+      return result;
+    }
+    result.x = point.x / mag;
+    result.y = point.y / mag;
+    result.z = point.z / mag;
+    return result;
   }
 
   /**
@@ -117,10 +171,10 @@ export class Measure {
    * 近似，对地表点精度 < 0.1%）；两点同经纬度（地表投影重合）时退化为纯弦长。
    *
    * @param points - 归一化 ECEF 坐标数组（至少 2 个）
-   * @param clamped - true 时每点先贴地（归一化到半径 1）再累加，
-   *                  此时每段即为纯地表测地线距离
+   * @param clamped - true 时每点先贴地（贴到 WGS84 椭球面，见
+   *                  {@link clampToEllipsoid}）再累加，此时每段即为纯地表测地线距离
    * @param options - 可选地形钩子；提供 `clampToTerrain` 时每个点先经其
-   *                  贴到地形表面再累加（优先于 `clamped` 的半径 1 贴地）
+   *                  贴到地形表面再累加（优先于 `clamped` 的椭球面贴地）
    * @returns 总长度（米）
    */
   static distance(
@@ -167,13 +221,20 @@ export class Measure {
 
   /**
    * 两点间 Andoyer-Lambert 椭球测地线距离（米）。
-   * 输入应为单位向量（贴地点）；近似精度约 1e-4 量级（<0.1%）。
+   *
+   * 输入为**椭球面上的点**（{@link clampToEllipsoid} 的输出，模长不必为 1）。
+   * 公式要的是大地纬度，经纬度取精确逆解（{@link _geodeticLonLat}）。旧实现直接
+   * 取 asin(z)——那是地心纬度，东西向线段因此系统性偏长（30°N 约 +0.17%、
+   * 45°N 约 +0.33%、60°N 约 +0.50%）。
+   * 近似精度约 1e-5 量级（Vincenty 对照见 tests/analysis/measureAccuracy.spec.ts）。
    */
   private static _andoyerLambert(u0: Cartesian3, u1: Cartesian3): number {
-    const lat1 = Math.asin(clamp(u0.z, -1, 1));
-    const lat2 = Math.asin(clamp(u1.z, -1, 1));
-    const lon1 = Math.atan2(u0.y, u0.x);
-    const lon2 = Math.atan2(u1.y, u1.x);
+    const g0 = Measure._geodeticLonLat(u0);
+    const lat1 = g0.latitude;
+    const lon1 = g0.longitude;
+    const g1 = Measure._geodeticLonLat(u1);
+    const lat2 = g1.latitude;
+    const lon2 = g1.longitude;
 
     const f = (lat1 + lat2) / 2;
     const g = (lat1 - lat2) / 2;
@@ -228,9 +289,9 @@ export class Measure {
     let angleSum = 0.0;
 
     for (let i = 0; i < n; i++) {
-      const prev = Measure.clampToEllipsoid(points[(i - 1 + n) % n], Measure._v0);
-      const cur = Measure.clampToEllipsoid(points[i], Measure._v1);
-      const next = Measure.clampToEllipsoid(points[(i + 1) % n], Measure._v2);
+      const prev = Measure._unit(points[(i - 1 + n) % n], Measure._v0);
+      const cur = Measure._unit(points[i], Measure._v1);
+      const next = Measure._unit(points[(i + 1) % n], Measure._v2);
 
       Cartesian3.cross(prev, cur, Measure._v3);
       Cartesian3.cross(cur, next, Measure._v4);
@@ -294,7 +355,7 @@ export class Measure {
     const invA2 = 1.0 / (a * a);
     const invB2 = 1.0 / (b * b);
 
-    const dir = Measure.clampToEllipsoid(direction, Measure._v0); // 复用作方向归一化缓冲
+    const dir = Measure._unit(direction, Measure._v0); // 复用作方向归一化缓冲（纯归一化，非贴地）
 
     const ox = origin.x;
     const oy = origin.y;
@@ -337,6 +398,10 @@ export class Measure {
   private static readonly _v2 = new Cartesian3();
   private static readonly _v3 = new Cartesian3();
   private static readonly _v4 = new Cartesian3();
+  // 大地反算（_geodeticLonLat）专用的米制输入 / 经纬度输出缓冲：必须与 _v0…_v4
+  // 分开——后者会作为入参传进 _andoyerLambert，复用会覆盖正在读的点。
+  private static readonly _m = new Cartesian3();
+  private static readonly _geo = new Cartographic();
 }
 
 /** 局部 clamp（避免引入 CesiumMath 依赖，语义同 CesiumMath.clamp） */
