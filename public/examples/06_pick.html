@@ -85,6 +85,9 @@
       const enu = engine.Transforms.eastNorthUpToFixedFrame(ecef);
       const yUpToZUp = engine.Matrix4.fromRotationX(Math.PI / 2);
       const placement = engine.Matrix4.multiply(enu, yUpToZUp, new engine.Matrix4());
+      // Model 不公开子图元列表（Model.ts 的 _primitives 为私有），下面用加载前后
+      // scene.primitives 的差集来识别「本页这个 Model 的子图元」。
+      const primsBeforeModel = new Set(viewer.scene.primitives);
       await engine.Model.fromGltfAsync({
         url: '/models/cone4-red.glb',
         scene: viewer.scene,
@@ -93,16 +96,33 @@
       });
 
       // ── primitive → 展示名映射（所有场景 primitive 自动可拾取）──────────
+      // 拾取结果的 r.primitive 是「实际画进拾取通道的那个 Primitive 对象」
+      // （PickPass._idToPrimitive 把 pickId 映射回图元）。有影像图层时地球是
+      // 四叉树面（Globe.surfaceIsQuadtree）：底座 globe.primitive 根本不画，画的是
+      // 逐瓦片图元（Globe.tilePrimitives：地形网格 + 影像瓦片 + 极地填充），所以
+      // 地球命中拿到的 r.primitive 是某个瓦片图元，不等于 globe.primitive——
+      // 旧写法只认 globe.primitive，于是落到「未知(id=N)」。
       const labels = new Map();
-      const globePrim = viewer.scene.globe.primitive;
-      if (globePrim) labels.set(globePrim, '地球');
       for (const prim of viewer.scene.primitives) {
         if (prim === polyA) labels.set(prim, '多边形 A');
         else if (prim === polyB) labels.set(prim, '多边形 B');
         else if (prim === polyC) labels.set(prim, '多边形 C');
-        else labels.set(prim, 'GLB 模型');
+        // 「GLB 模型」只认加载该 Model 期间新增的图元，不再给其它图元兜底
+        else if (!primsBeforeModel.has(prim)) labels.set(prim, 'GLB 模型');
       }
-      const typeOf = (r) => (r.id === 0 ? '背景' : (r.primitive && labels.get(r.primitive)) || `未知(id=${r.id})`);
+      // 地球瓦片图元随流送增删、不在 scene.primitives 里，无法预先登记名字。
+      // 拾取通道只画「地球底座 + 地球瓦片 + scene.primitives + 手动 register 的
+      // 图元」（PickPass._drawPickSet），本页没有手动 register，所以命中里不属于
+      // scene.primitives 的图元只能是地球（底座或瓦片）。按「不在场景图元集合里」
+      // 判而不是查 globe.tilePrimitives，是为了不受瓦片在回读期间被替换的影响。
+      const scenePrims = new Set(viewer.scene.primitives);
+      const globePrim = viewer.scene.globe.primitive;
+      const typeOf = (r) => {
+        if (r.id === 0) return '背景';
+        const p = r.primitive;
+        if (!p) return `未知(id=${r.id})`;
+        return labels.get(p) || ((p === globePrim || !scenePrims.has(p)) ? '地球' : `未知(id=${r.id})`);
+      };
 
       /** 归一化 ECEF → 经纬高程（度 / 米）：引擎大地反算（Cartographic.fromCartesian，
        *  入参米制 = 归一化分量 × S）。球面反算 atan2(z, hypot(x, y)) 给的是地心纬度，

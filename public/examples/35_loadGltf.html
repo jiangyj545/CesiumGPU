@@ -58,20 +58,26 @@
 
       // ── 五个模型一字排开（北京南郊空地，间隔约 300-400 m）─────────────
       const CENTER = { lon: 116.39, lat: 39.86 };
+      const mPerDegLat = 110_540;
+      const mPerDegLon = 111_320 * Math.cos(CENTER.lat * Math.PI / 180);
       // 这些 glTF 的 1 单位 = 1 米（CesiumMilkTruck 长 4.87、Cesium_Man 高 1.5、
       // Cesium_Air 翼展 25.7）。Model 的 scale 是「每 glTF 单位对应多少米」，
       // 只做 米 → 归一化 ECEF 换算（1 / EARTH_SCALE）。旧写法 size / ES 把每个
       // 模型又放大了 size 倍（卡车 117 m 长、飞机翼展 1 km），不是模型真实尺寸。
+      // viewDist：点模型按钮取景时的水平视距（米），按各模型真实尺寸取——
+      // 卡车（长 4.9 m）15 m 即原基准机位；飞机（翼展 25.7 m）60、
+      // 人（高 1.5 m）5、军车 groundvehicle（长 7.8 m）18、
+      // 外部 bin 三角形（包围球半径 0.74 m）4。
       const DEFS = [
-        { key: 'air',   label: '飞机',   url: '/data/model/CesiumAir/Cesium_Air.glb',            lon: -300, lat: 0,    heading:  90 },
-        { key: 'truck', label: '卡车',   url: '/data/model/CesiumMilkTruck/CesiumMilkTruck.glb', lon: 0,    lat: 0,    heading:   0 },
-        { key: 'man',   label: '人',     url: '/data/model/CesiumMan/Cesium_Man.glb',            lon: 300,  lat: 0,    heading: 180 },
-        { key: 'gv',    label: '军车',   url: '/data/gltf/groundvehicle.gltf',                   lon: 0,    lat: -400, heading: 270 },
+        { key: 'air',   label: '飞机',   url: '/data/model/CesiumAir/Cesium_Air.glb',            lon: -300, lat: 0,    heading:  90, viewDist: 60 },
+        { key: 'truck', label: '卡车',   url: '/data/model/CesiumMilkTruck/CesiumMilkTruck.glb', lon: 0,    lat: 0,    heading:   0, viewDist: 15 },
+        { key: 'man',   label: '人',     url: '/data/model/CesiumMan/Cesium_Man.glb',            lon: 300,  lat: 0,    heading: 180, viewDist: 5 },
+        { key: 'gv',    label: '军车',   url: '/data/gltf/groundvehicle.gltf',                   lon: 0,    lat: -400, heading: 270, viewDist: 18 },
         // 外部 .bin 引用的 gltf（几何在外置二进制文件）：与内嵌 GLB 相对，
         // 覆盖 GltfLoader 相对 baseUrl 规范化路径。
         // 注：外链 buffer 用 .dat 扩展名——Chrome 会把 .bin 标记为可执行类下载
         // 触发安全软件深扫（实测 42B 也要 45-70s），.dat 则毫秒级到达
-        { key: 'trafo', label: '外部bin三角形', url: '/data/model/triangle_ext.gltf', lon: 300, lat: -400, heading: 0 },
+        { key: 'trafo', label: '外部bin三角形', url: '/data/model/triangle_ext.gltf', lon: 300, lat: -400, heading: 0, viewDist: 4 },
       ];
 
       const models = {};   // key -> { model, def }
@@ -87,18 +93,46 @@
         models[def.key] = { model, def };
       }
 
-      // ── 选中模型后，滑杆实时改写其 modelMatrix ─────────────────────
+      // ── 选中模型后，滑杆实时改写其 scale 与 modelMatrix ─────────────
       let selected = models.truck;
       function applySelected() {
         const { model, def } = selected;
         const m = Number(scaleR.value);
         const h = Number(headingR.value) + def.heading;
         const alt = Number(heightR.value);
+        // 缩放倍率 m → 每滑杆 1 倍 = glTF 单位 1 米 = 模型真实尺寸。
+        // scale 是「每 glTF 单位多少米」换算到归一化 ECEF；setter 在值变化时
+        // 自己会重算子图元矩阵（值没变则直接返回，不会重复刷新）。
+        model.scale = m / ES;
         model.modelMatrix = placeMatrix(
           CENTER.lon + def.lon / 111_320 / Math.cos(CENTER.lat * Math.PI / 180),
           CENTER.lat + def.lat / 110_540, alt, h);
         model.applyModelMatrix();   // 修改 modelMatrix 后必须显式调用
         return { m, h, alt };
+      }
+
+      // ── 模型取景：3/4 前视机位 ────────────────────────────────────────
+      // 基准是原卡车机位：模型东南侧（东 9 m、南 12 m，水平视距 15 m）、高 7 m，
+      // 朝向 323°、俯仰 −21°。其它模型按 viewDist 把三个偏移同比缩放，并随模型
+      // 朝向整体旋转——placeMatrix 的 heading 是绕 Up 轴逆时针，机位方位角与
+      // 相机朝向同减 heading，保证每个模型看到的都是同一侧的 3/4 前视。
+      const BASE_VIEW = { dist: 15, east: 9, south: 12, height: 7, heading: 323, pitch: -21 };
+      function flyToModel(def) {
+        const k  = def.viewDist / BASE_VIEW.dist;                  // 视距同比
+        const hr = engine.CesiumMath.toRadians(def.heading);
+        const east  = (BASE_VIEW.east * Math.cos(hr) + BASE_VIEW.south * Math.sin(hr)) * k;
+        const north = (BASE_VIEW.east * Math.sin(hr) - BASE_VIEW.south * Math.cos(hr)) * k;
+        viewer.camera.flyTo({
+          destination: engine.Cartesian3.fromDegrees(
+            CENTER.lon + (def.lon + east) / mPerDegLon,
+            CENTER.lat + (def.lat + north) / mPerDegLat,
+            BASE_VIEW.height * k),
+          orientation: {
+            heading: engine.CesiumMath.toRadians(BASE_VIEW.heading - def.heading),
+            pitch: engine.CesiumMath.toRadians(BASE_VIEW.pitch),
+          },
+          duration: 2.5,
+        });
       }
 
       const controls = document.getElementById('controls');
@@ -115,35 +149,31 @@
         result.textContent =
           `当前模型: ${selected.def.label} (${selected.def.url})\n` +
           `primitiveCount: ${selected.model.primitiveCount}   isReady: ${selected.model.isReady}\n` +
-          `缩放: ×${m.toFixed(1)}   朝向: ${((h % 360) + 360) % 360 | 0}°   高度: ${alt} m`;
+          `缩放: ×${m.toFixed(1)}（1 = 真实尺寸）   朝向: ${((h % 360) + 360) % 360 | 0}°   高度: ${alt} m`;
       }
 
+      // 启动时对卡车的延时取景；用户先点了别的模型按钮就取消它，免得把相机抢回去
+      let startFlyTimer = 0;
       for (const def of DEFS) {
         const btn = addBtn(def.label, () => {
           selected = models[def.key];
           controls.querySelectorAll('button').forEach(b => b.classList.remove('active'));
           btn.classList.add('active');
           scaleR.value = 1; headingR.value = 0; heightR.value = 0;
+          clearTimeout(startFlyTimer);
+          flyToModel(def);   // 相机飞到该模型的 3/4 前视机位（视距见 DEFS.viewDist）
           refreshInfo();
         });
         if (def.key === 'truck') btn.classList.add('active');
       }
 
-      // 相机：先俯瞰模型排，再推近选中模型。模型为真实尺寸（卡车长 4.9 m /
-      // 高 2.6 m），推近机位取卡车东南侧约 15 m 视距的 3/4 前视。
-      const mPerDegLat = 110_540;
-      const mPerDegLon = 111_320 * Math.cos(CENTER.lat * Math.PI / 180);
+      // 相机：先俯瞰模型排，再推近选中模型（启动时为卡车）。模型为真实尺寸
+      // （卡车长 4.9 m / 高 2.6 m），推近机位见 flyToModel（视距 15 m）。
       viewer.camera.setView({
         destination: engine.Cartesian3.fromDegrees(CENTER.lon, CENTER.lat - 130 / mPerDegLat, 120),
         orientation: { heading: 0, pitch: engine.CesiumMath.toRadians(-35) },
       });
-      setTimeout(() => {
-        viewer.camera.flyTo({
-          destination: engine.Cartesian3.fromDegrees(CENTER.lon + 9 / mPerDegLon, CENTER.lat - 12 / mPerDegLat, 7),
-          orientation: { heading: engine.CesiumMath.toRadians(323), pitch: engine.CesiumMath.toRadians(-21) },
-          duration: 2.5,
-        });
-      }, 1200);
+      startFlyTimer = setTimeout(() => flyToModel(models.truck.def), 1200);
 
       [scaleR, headingR, heightR].forEach(r => r.addEventListener('input', refreshInfo));
       refreshInfo();

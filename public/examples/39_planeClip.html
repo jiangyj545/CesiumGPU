@@ -67,9 +67,18 @@
         lon: CENTER.lon + dxM / 111_320 / Math.cos(CENTER.lat * Math.PI / 180),
         lat: CENTER.lat + dyM / 110_540,
       });
+      // scale 是「每 glTF 单位多少米」，不是整块尺寸。city.gltf 自身包围盒
+      // x 130.74 × y 8.48 × z 132.75 单位（节点 Block32 无缩放，且大致以原点
+      // 为中心），取最大水平跨度 132.75 单位 ↔ 页面设定的 900 m 总跨度 →
+      // 每单位约 6.78 m（换算后楼群最高处约 57 m）。
+      // 旧写法 900 / ES 是每单位 900 米，整块约 118 km 宽。
+      // 剖面墙（HALF / WALL_H）与相机本来按 900 m 街区设计，保持不变。
+      const CITY_SPAN_M      = 900;     // 页面设定的整块总跨度（米）
+      const CITY_UNIT_SPAN   = 132.75;  // 模型自身最大水平跨度（glTF 单位）
+      const CITY_UNIT_M      = CITY_SPAN_M / CITY_UNIT_SPAN;   // ≈ 6.78 米 / 单位
       await engine.Model.fromGltfAsync({
         url: '/data/gltf/city.gltf', scene: viewer.scene,
-        modelMatrix: placeMatrix(CENTER.lon, CENTER.lat, 0, 0), scale: 900 / ES,
+        modelMatrix: placeMatrix(CENTER.lon, CENTER.lat, 0, 0), scale: CITY_UNIT_M / ES,
       });
 
       // ── 剖面墙：程序化 Primitive（归一化 ECEF 世界顶点，双面半透明）─
