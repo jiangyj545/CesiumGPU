@@ -49,9 +49,10 @@ export class Measure {
    * 将点贴到**地形表面**：ECEF → 经纬度（度）→ `sampleHeight` → 重建引擎
    * ECEF，径向 `1 + h / 6378137`。
    *
-   * 经纬度采用**引擎面约定**（与 `EllipsoidGeometry` / 地形网格一致的
-   * y/z 极半径压缩）：方向先按极半径比还原，再取参数化球面角——这正是
-   * 地形瓦片网格顶点的 (lon, lat) 键，因此本函数对已贴地点幂等。
+   * 经纬度采用**引擎面约定**（2026-10-22 起 TRUE WGS84 椭球参数化，反解与
+   * `ecefFromLonLatHeight` / 地形网格顶点同式；旧「y/z 乘极半径比的线性压扁」
+   * 约定已淘汰）：lon = atan2(y, x)、tanφ = z / ((1−e²)·hypot(x, y))——这
+   * 正是地形瓦片网格顶点的 (lon, lat) 键，因此本函数对已贴地点幂等。
    *
    * `sampleHeight` 返回 0 或非有限值（该处无地形数据）时退化为贴基础面
    * （h = 0）。几何模块通过 options 注入本函数（见 `PolylineGeometry` /

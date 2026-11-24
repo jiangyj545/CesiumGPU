@@ -1093,9 +1093,12 @@ export class TerrainLayer {
    * stitch samples sitting on (or a float32 hair outside) a boundary.
    *
    * Vertex lon/lat/height are derived from the normalised ECEF positions by
-   * undoing the engine's polar squash (`y, z × polar ratio`), then height =
-   * `(|pos| / |unit direction| - 1) × 6378137`. Skirt triangles project to
-   * (near-)degenerate 2D triangles and are rejected by the denominator test.
+   * the TRUE WGS84 ellipsoid inverse (matches `ecefFromLonLatHeight`, since
+   * 2026-10-22; the legacy `y, z × polar ratio` squash undo is gone): lon =
+   * atan2(y, x), tanφ = z / ((1−e²)·hypot(x, y)), then height =
+   * (hypot(x, y) / (n·cosφ) − 1) × 6378137 with n the normalised prime
+   * vertical radius of curvature. Skirt triangles project to (near-)degenerate
+   * 2D triangles and are rejected by the denominator test.
    */
   private _sampleMeshHeight(
     entry: TerrainCacheEntry,
