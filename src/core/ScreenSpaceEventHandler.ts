@@ -10,7 +10,8 @@
  * - Two touches  → PINCH
  * - Mouse wheel  → WHEEL (payload includes `deltaY`)
  * - A press/release pair with < 4 px of travel inside 500 ms becomes a click
- * - Two clicks inside 500 ms additionally emit LEFT_DOUBLE_CLICK
+ * - Two clicks inside 500 ms and < 4 px apart additionally emit LEFT_DOUBLE_CLICK
+ *   (two quick clicks at different places stay two single clicks)
  */
 
 /** Input event types understood by {@link ScreenSpaceEventHandler}. */
@@ -53,6 +54,12 @@ const CLICK_MAX_DIST = 4;
 const CLICK_MAX_DURATION = 500;
 /** Maximum interval (ms) between two clicks for a double click. */
 const DOUBLE_CLICK_MAX_INTERVAL = 500;
+/**
+ * Maximum distance (px) between two clicks for a double click.  Both bounds
+ * are strict: a second click counts only when it is inside the interval AND
+ * less than this far from the previous click (same rule as `CLICK_MAX_DIST`).
+ */
+const DOUBLE_CLICK_MAX_DIST = 4;
 
 type AnyAction = (position: ScreenSpacePosition | WheelPosition | PinchPosition) => void;
 
@@ -88,6 +95,8 @@ export class ScreenSpaceEventHandler {
   private _leftDown: PressRecord | null = null;
   private _rightDown: PressRecord | null = null;
   private _lastClickTime = 0;
+  /** Position of the previous LEFT_CLICK (double-click distance test); null before the first one. */
+  private _lastClickPos: ScreenSpacePosition | null = null;
 
   // Touch state
   private _touchActive = false;
@@ -261,17 +270,33 @@ export class ScreenSpaceEventHandler {
 
   // ── Click detection ───────────────────────────────────────────────────────
 
-  /** Emit LEFT_UP plus, when the press was short and stationary, click events. */
+  /**
+   * Emit LEFT_UP plus, when the press was short and stationary, click events.
+   * A second click inside `DOUBLE_CLICK_MAX_INTERVAL` and within
+   * `DOUBLE_CLICK_MAX_DIST` of the previous one is a LEFT_DOUBLE_CLICK.
+   */
   private _endLeftPress(down: PressRecord | null, pos: ScreenSpacePosition): void {
     this._emit('LEFT_UP', pos);
     if (!down || !this._isClick(down, pos)) return;
 
     const now = performance.now();
     this._emit('LEFT_CLICK', pos);
-    if (now - this._lastClickTime < DOUBLE_CLICK_MAX_INTERVAL) {
+
+    // Distance test against the previous click: time alone is not enough — two
+    // quick clicks at different places (e.g. drawing two far-apart vertices)
+    // must stay two single clicks.  Same path for mouse and touch.
+    const lastPos = this._lastClickPos;
+    let nearPrevious = false;
+    if (lastPos) {
+      const dx = pos.x - lastPos.x;
+      const dy = pos.y - lastPos.y;
+      nearPrevious = dx * dx + dy * dy < DOUBLE_CLICK_MAX_DIST * DOUBLE_CLICK_MAX_DIST;
+    }
+    if (nearPrevious && now - this._lastClickTime < DOUBLE_CLICK_MAX_INTERVAL) {
       this._emit('LEFT_DOUBLE_CLICK', pos);
     }
     this._lastClickTime = now;
+    this._lastClickPos = pos;
   }
 
   /** Emit RIGHT_UP plus RIGHT_CLICK when the press was short and stationary. */
