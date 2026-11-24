@@ -21,10 +21,10 @@
   <div id="cesiumContainer"></div>
   <div class="cg-panel">
     <h1>56 星空 Starry</h1>
-    <p class="desc">程序生成星空（无外部贴图）：半径 0.85R 天球上均匀散布 320 星 + 银河带 260 星（倾斜大圆高斯散布）+ 20 亮星，北斗七星连线和 30 颗闪烁星。point 实体即时渲染驱动闪烁。</p>
+    <p class="desc">程序生成星空（无外部贴图）：相机相对天球（半径取远裁剪面的 85%，星点始终在可视距离内、且位于地表与地球盘面之后）上均匀散布 320 星 + 银河带 260 星（倾斜大圆高斯散布）+ 20 亮星，北斗七星连线和 30 颗闪烁星。方位/高度角以北京为参考点。point 实体即时渲染驱动闪烁。</p>
     <div id="controls">
-      <button id="btnGround">地表仰望</button>
-      <button id="btnSpace" class="active">太空环视</button>
+      <button id="btnGround" class="active">地表仰望</button>
+      <button id="btnSpace">太空环视</button>
       <button id="btnTwinkle" class="active">闪烁: 开</button>
     </div>
     <div id="info">初始化…</div>
@@ -35,14 +35,26 @@
 
     const A = 6378137.0, B = 6356752.3142;
     const E2 = (A * A - B * B) / (A * A), D2R = Math.PI / 180;
-    // 天球方向点（归一化 ECEF，半径 r < 1）
-    function skyDir(azDeg, altDeg, r = 0.85) {
+
+    // ── 天球坐标系：北京上空的东北天（ENU）→ 归一化 ECEF ──────────────
+    // 星光是方向量（无穷远）：az 方位角（自北顺时针）、alt 高度角（自地平线
+    // 起算）在参考观测点的东北天坐标系下表达，再旋转到归一化 ECEF。
+    const OBS_LON = 116.4, OBS_LAT = 39.9;
+    const obsLon = OBS_LON * D2R, obsLat = OBS_LAT * D2R;
+    const EAST = new engine.Cartesian3(-Math.sin(obsLon), Math.cos(obsLon), 0);
+    const NORTH = new engine.Cartesian3(
+      -Math.sin(obsLat) * Math.cos(obsLon), -Math.sin(obsLat) * Math.sin(obsLon), Math.cos(obsLat));
+    const UP = new engine.Cartesian3(
+      Math.cos(obsLat) * Math.cos(obsLon), Math.cos(obsLat) * Math.sin(obsLon), Math.sin(obsLat));
+    // 天球方向点（归一化 ECEF 单位向量）；世界位置见 demo() 里的 skyAnchor
+    function skyDir(azDeg, altDeg) {
       const az = azDeg * D2R, alt = altDeg * D2R;
-      const v = new engine.Cartesian3(
-        Math.cos(alt) * Math.sin(az),
-        Math.cos(alt) * Math.cos(az),
-        Math.sin(alt));
-      return new engine.Cartesian3(v.x * r, v.y * r, v.z * r);
+      const ca = Math.cos(alt);
+      const e = Math.sin(az) * ca, n = Math.cos(az) * ca, u = Math.sin(alt);
+      return new engine.Cartesian3(
+        e * EAST.x + n * NORTH.x + u * UP.x,
+        e * EAST.y + n * NORTH.y + u * UP.y,
+        e * EAST.z + n * NORTH.z + u * UP.z);
     }
 
     async function demo(viewer, engine) {
@@ -52,7 +64,30 @@
       let seed = 20260907;
       const rand = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
 
-      const SKY_R = 0.85;
+      // ── 天球放置：相机相对穹顶（每帧按相机重算）──────────────────────
+      // 世界位置 = 相机位置 + 半径 × 方向，半径取相机远裁剪面的 85%：
+      //  · 引擎 Camera 按海拔动态收紧 far（地面 400 m 时 far≈0.0294，即
+      //    187 km），OverlayPass 对 NDC z≥1 的点直接丢弃——地心天球不管放
+      //    多高都不行：R<1 在地球内部被地表遮挡，R=1.2（1275 km 高）在地
+      //    面全部超出远裁剪面；
+      //  · 0.85·far 恒大于地平线距离（引擎 far ≥ 1.4×地平线距离），星点
+      //    不会跑到地球前面，地表/地球盘面照常遮挡地平线以下的星点；
+      //  · 星点是方向量，随相机走没有视差，与真实星空一致。
+      const SKY_FAR_RATIO = 0.85;
+      function skyDome() {
+        const cam = viewer.camera;
+        void cam.viewProjectionMatrix;            // 相机移动后先刷新 near/far
+        const p = cam.position, far = cam.frustum.far;
+        // 相机尚未就绪（NaN）时给有限坐标：NaN 顶点会让 WebGPU 图元静默全灭
+        if (!Number.isFinite(p.x + p.y + p.z) || !(far > 0)) return { x: 0, y: 0, z: 0, d: 0 };
+        return { x: p.x, y: p.y, z: p.z, d: far * SKY_FAR_RATIO };
+      }
+      function skyAnchor(dir) {                   // 实体 position：逐帧采样的 Property
+        return new engine.CallbackProperty(() => {
+          const c = skyDome();
+          return new engine.Cartesian3(c.x + dir.x * c.d, c.y + dir.y * c.d, c.z + dir.z * c.d);
+        });
+      }
       const twinkleStars = [];      // 参与闪烁的星
 
       // ── 均匀星空 320 颗（全向球面均匀）────────────────────────────────
@@ -61,7 +96,7 @@
         const alt = Math.asin(rand() * 2 - 1) / D2R;    // 均匀球面
         const mag = rand();
         const e = viewer.scene.entities.add({
-          name: 'star' + i, position: skyDir(az, alt, SKY_R),
+          name: 'star' + i, position: skyAnchor(skyDir(az, alt)),
           point: {
             color: new engine.Color(0.85 + mag * 0.15, 0.85 + mag * 0.1, 0.9, 0.5 + mag * 0.5),
             pixelSize: 1 + Math.round(mag * 1.6),
@@ -80,7 +115,7 @@
         const az = along + BAND_AZ * Math.cos(along * D2R) * 0.3;
         const mag = rand() * 0.8;
         viewer.scene.entities.add({
-          name: 'mw' + i, position: skyDir(az, alt, SKY_R),
+          name: 'mw' + i, position: skyAnchor(skyDir(az, alt)),
           point: {
             color: new engine.Color(0.75 + mag * 0.2, 0.78 + mag * 0.15, 0.9, 0.28 + mag * 0.4),
             pixelSize: 1 + Math.round(mag * 1.2),
@@ -97,29 +132,51 @@
         const alt = rand() * 160 - 80;
         const c = brightColors[i % brightColors.length];
         const e = viewer.scene.entities.add({
-          name: 'bright' + i, position: skyDir(az, alt, SKY_R),
+          name: 'bright' + i, position: skyAnchor(skyDir(az, alt)),
           point: { color: new engine.Color(c[0], c[1], c[2], 1.0), pixelSize: 3 + Math.round(rand() * 2) },
         });
         twinkleStars.push({ e, base: e.point.pixelSize, ph: rand() * 6.28 });
       }
 
-      // ── 北斗七星（天球固定方位，放在北天高仰角便于查看）──────────────
+      // ── 北斗七星（天球固定方位，放在东北方高仰角便于查看）──────────────
       const dipper = [
         [10, 48], [28, 52], [46, 54], [63, 53], [81, 49], [92, 55], [104, 60],
       ];
       const dStarIdx = [];
       dipper.forEach(([az, alt], i) => {
+        const dir = skyDir(az, alt);
         viewer.scene.entities.add({
-          name: '北斗' + (i + 1), position: skyDir(az, alt, SKY_R),
+          name: '北斗' + (i + 1), position: skyAnchor(dir),
           point: { color: new engine.Color(1.0, 0.98, 0.85, 1.0), pixelSize: 5 },
         });
-        dStarIdx.push(skyDir(az, alt, SKY_R));
+        dStarIdx.push(dir);
       });
+      // 连线是世界空间折线（半透明图元），端点须跟随星点所在的穹顶。引擎对
+      // 动态 positions 每换一次数组就销毁重建图元，所以只在相机平移 / 远平面
+      // 变化超过阈值（≤0.2 px 视差）时才返回新数组，静止与纯旋转时复用。
+      const LINE_EPS = 2e-4;
+      function dipperLine(a, b) {
+        let last = null, cache = null;
+        return new engine.CallbackProperty(() => {
+          const c = skyDome();
+          const eps = c.d * LINE_EPS;
+          if (!last ||
+              Math.abs(c.x - last.x) > eps || Math.abs(c.y - last.y) > eps ||
+              Math.abs(c.z - last.z) > eps || Math.abs(c.d - last.d) > eps) {
+            last = { x: c.x, y: c.y, z: c.z, d: c.d };
+            cache = [
+              new engine.Cartesian3(c.x + a.x * c.d, c.y + a.y * c.d, c.z + a.z * c.d),
+              new engine.Cartesian3(c.x + b.x * c.d, c.y + b.y * c.d, c.z + b.z * c.d),
+            ];
+          }
+          return cache;
+        });
+      }
       for (let i = 0; i < dStarIdx.length - 1; i++) {
         viewer.scene.entities.add({
           name: '北斗连线' + i,
           polyline: {
-            positions: [dStarIdx[i], dStarIdx[i + 1]],
+            positions: dipperLine(dStarIdx[i], dStarIdx[i + 1]),
             width: 1.5,
             color: new engine.Color(0.7, 0.85, 1.0, 0.55),
           },
@@ -145,17 +202,27 @@
         btnGround.classList.toggle('active', which === 'g');
         btnSpace.classList.toggle('active', which === 's');
       }
-      btnGround.addEventListener('click', () => {
+      // 地面仰望：北京地表 400 m，朝东北 57°、仰角 50°——正对北斗七星（方位
+      // 10°–104°、高度 48°–60°）的中心；垂直视场 60° 时画面下沿仍高出地平线
+      // 20°，整幅是天空，银河带自左上斜穿到右下。仰角取 50° 而不是更低，
+      // 是为了让北斗第 1 颗（方位 10°、高度 48°）落到左上信息面板下沿之外
+      //（47° 时它投影在面板内被遮住，只能看到 6 颗）。
+      // destination 用引擎规范键名 { lon, lat, height }（度 / 米）。
+      function applyGround() {
+        viewer.camera.cancelFlight?.();            // 不与进行中的 flyTo 抢相机
         viewer.camera.setView({
-          destination: { longitude: 116.4, latitude: 39.9, height: 400 },
-          orientation: { heading: 0, pitch: 0.6, roll: 0 },   // 仰视 34°
+          destination: { lon: 116.4, lat: 39.9, height: 400 },
+          orientation: { heading: 57 * D2R, pitch: 50 * D2R, roll: 0 },
         });
         setActive('g');
-      });
-      btnSpace.addEventListener('click', () => {
-        viewer.camera.setView({ destination: { longitude: 110, latitude: 20, height: 26_000_000 } });
+      }
+      function applySpace() {
+        viewer.camera.cancelFlight?.();
+        viewer.camera.setView({ destination: { lon: 110, lat: 20, height: 26_000_000 } });
         setActive('s');
-      });
+      }
+      btnGround.addEventListener('click', applyGround);
+      btnSpace.addEventListener('click', applySpace);
 
       const btnTwinkle = document.getElementById('btnTwinkle');
       btnTwinkle.addEventListener('click', () => {
@@ -171,9 +238,10 @@
           `闪烁: ${twinkle ? '开' : '关'}（30 颗参与）   底图: 关（纯星空）`;
       }
       refresh();
+      applyGround();                               // 默认即「地表仰望」星空
     }
 
-    DemoUtils.startup({ engine, title: '56 · 星空 Starry', view: [110, 20, 26_000_000], imagery: 'none' })
+    DemoUtils.startup({ engine, title: '56 · 星空 Starry', view: [116.4, 39.9, 400], imagery: 'none' })
       .then(({ viewer }) => demo(viewer, engine))
       .then(() => { window.__DEMO_OK = true; return DemoUtils.showCode(demo); })
       .catch(e => DemoUtils.showError?.(e?.message || String(e)) ?? console.error(e));

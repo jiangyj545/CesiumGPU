@@ -56,19 +56,22 @@
       const headingR = document.getElementById('headingRange');
       const heightR  = document.getElementById('heightRange');
 
-      // ── 四个模型一字排开（北京南郊空地，间隔约 400 m）───────────────
+      // ── 五个模型一字排开（北京南郊空地，间隔约 300-400 m）─────────────
       const CENTER = { lon: 116.39, lat: 39.86 };
-      // 基准摆放尺寸（米）：scale = size / EARTH_SCALE
+      // 这些 glTF 的 1 单位 = 1 米（CesiumMilkTruck 长 4.87、Cesium_Man 高 1.5、
+      // Cesium_Air 翼展 25.7）。Model 的 scale 是「每 glTF 单位对应多少米」，
+      // 只做 米 → 归一化 ECEF 换算（1 / EARTH_SCALE）。旧写法 size / ES 把每个
+      // 模型又放大了 size 倍（卡车 117 m 长、飞机翼展 1 km），不是模型真实尺寸。
       const DEFS = [
-        { key: 'air',   label: '飞机',   url: '/data/model/CesiumAir/Cesium_Air.glb',            lon: -300, lat: 0,    heading:  90, size: 40 },
-        { key: 'truck', label: '卡车',   url: '/data/model/CesiumMilkTruck/CesiumMilkTruck.glb', lon: 0,    lat: 0,    heading:   0, size: 24 },
-        { key: 'man',   label: '人',     url: '/data/model/CesiumMan/Cesium_Man.glb',            lon: 300,  lat: 0,    heading: 180, size: 12 },
-        { key: 'gv',    label: '军车',   url: '/data/gltf/groundvehicle.gltf',                   lon: 0,    lat: -400, heading: 270, size: 30 },
+        { key: 'air',   label: '飞机',   url: '/data/model/CesiumAir/Cesium_Air.glb',            lon: -300, lat: 0,    heading:  90 },
+        { key: 'truck', label: '卡车',   url: '/data/model/CesiumMilkTruck/CesiumMilkTruck.glb', lon: 0,    lat: 0,    heading:   0 },
+        { key: 'man',   label: '人',     url: '/data/model/CesiumMan/Cesium_Man.glb',            lon: 300,  lat: 0,    heading: 180 },
+        { key: 'gv',    label: '军车',   url: '/data/gltf/groundvehicle.gltf',                   lon: 0,    lat: -400, heading: 270 },
         // 外部 .bin 引用的 gltf（几何在外置二进制文件）：与内嵌 GLB 相对，
         // 覆盖 GltfLoader 相对 baseUrl 规范化路径。
         // 注：外链 buffer 用 .dat 扩展名——Chrome 会把 .bin 标记为可执行类下载
         // 触发安全软件深扫（实测 42B 也要 45-70s），.dat 则毫秒级到达
-        { key: 'trafo', label: '外部bin三角形', url: '/data/model/triangle_ext.gltf', lon: 300, lat: -400, heading: 0, size: 60 },
+        { key: 'trafo', label: '外部bin三角形', url: '/data/model/triangle_ext.gltf', lon: 300, lat: -400, heading: 0 },
       ];
 
       const models = {};   // key -> { model, def }
@@ -79,7 +82,7 @@
           modelMatrix: placeMatrix(CENTER.lon + def.lon / 111_320 / Math.cos(CENTER.lat * Math.PI / 180),
                                    CENTER.lat + def.lat / 110_540,
                                    0, def.heading),
-          scale: def.size / ES,   // glTF 本地 1 单位 ≈ 1 m → 归一化
+          scale: 1 / ES,   // glTF 1 单位 = 1 m → 归一化 ECEF
         });
         models[def.key] = { model, def };
       }
@@ -126,15 +129,18 @@
         if (def.key === 'truck') btn.classList.add('active');
       }
 
-      // 相机：先俯瞰模型排，再推近选中模型
+      // 相机：先俯瞰模型排，再推近选中模型。模型为真实尺寸（卡车长 4.9 m /
+      // 高 2.6 m），推近机位取卡车东南侧约 15 m 视距的 3/4 前视。
+      const mPerDegLat = 110_540;
+      const mPerDegLon = 111_320 * Math.cos(CENTER.lat * Math.PI / 180);
       viewer.camera.setView({
-        destination: engine.Cartesian3.fromDegrees(CENTER.lon, CENTER.lat - 0.003, 1200),
+        destination: engine.Cartesian3.fromDegrees(CENTER.lon, CENTER.lat - 130 / mPerDegLat, 120),
         orientation: { heading: 0, pitch: engine.CesiumMath.toRadians(-35) },
       });
       setTimeout(() => {
         viewer.camera.flyTo({
-          destination: engine.Cartesian3.fromDegrees(CENTER.lon, CENTER.lat - 0.001, 105),
-          orientation: { heading: 0, pitch: engine.CesiumMath.toRadians(-18) },
+          destination: engine.Cartesian3.fromDegrees(CENTER.lon + 9 / mPerDegLon, CENTER.lat - 12 / mPerDegLat, 7),
+          orientation: { heading: engine.CesiumMath.toRadians(323), pitch: engine.CesiumMath.toRadians(-21) },
           duration: 2.5,
         });
       }, 1200);

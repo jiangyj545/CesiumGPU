@@ -60,14 +60,16 @@
   <script type="module">
     import * as engine from '/src/index.ts';
 
-    const POLAR_RATIO = 0.9966472; // WGS84 极/赤半轴比（引擎约定）
+    const POLAR_RATIO = 0.9966472; // WGS84 极/赤半轴比
+    const E2 = 1 - POLAR_RATIO * POLAR_RATIO; // 第一偏心率平方
 
-    /** 归一化 ECEF → (lonDeg, latDeg)（先撤销极区压扁再 atan2，引擎面约定）。 */
+    /** 归一化 ECEF → (lonDeg, latDeg)。引擎自 2026-10-22（600f5ef）起为 TRUE WGS84
+     *  椭球参数化（x = n·cosφcosλ, y = n·cosφsinλ, z = n(1−e²)·sinφ），逆解同约定：
+     *  lon = atan2(y, x)，lat = atan2(z, (1−e²)·hypot(x, y))。2026-11-23 修复：此前按
+     *  旧的「y/z 逐分量除 ρ」线性压扁约定逆解，框选分析区纬度整体偏 ~0.15°（≈19 km）。 */
     function lonLatOf(p) {
-      const y = p.y / POLAR_RATIO;
-      const z = p.z / POLAR_RATIO;
-      return [Math.atan2(y, p.x) * 180 / Math.PI,
-              Math.atan2(z, Math.hypot(p.x, y)) * 180 / Math.PI];
+      return [Math.atan2(p.y, p.x) * 180 / Math.PI,
+              Math.atan2(p.z, (1 - E2) * Math.hypot(p.x, p.y)) * 180 / Math.PI];
     }
 
     async function demo(viewer, engine) {
@@ -214,13 +216,15 @@
       levelSlider.addEventListener('change', () => apply(levelSlider.valueAsNumber, true));
 
       // ── 5. 矩形框选分析区：DrawHandler → bounds → 预载 → 重建水面 ──────
+      const draw = new engine.DrawHandler(viewer);
       const btnDraw = document.getElementById('btnDraw');
       btnDraw.addEventListener('click', () => {
         btnDraw.classList.add('active');
         setMode('矩形框选：点击两对角点');
+        draw.start('rectangle'); // 进入绘制：两次 LEFT_CLICK 出 drawEnd（再点按钮重新开始）
       });
-      const draw = new engine.DrawHandler(viewer);
       draw.drawEnd.addListener(async ({ positions }) => {
+        draw.stop(); // 框选完成即退出绘制模式（恢复相机拖拽）
         if (btnDraw.classList.contains('active')) btnDraw.classList.remove('active');
         if (!positions || positions.length < 3) return; // 非矩形（防御）
         try {

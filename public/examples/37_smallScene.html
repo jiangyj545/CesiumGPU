@@ -36,18 +36,17 @@
     import * as engine from '/src/index.ts';
 
     const ES = engine.Camera.EARTH_SCALE;
-    const RHO = engine.Camera.WGS84_POLAR_RATIO;
 
-    // 引擎可见世界是「线性压扁归一化 ECEF」：(cosφcosλ, ρ·cosφsinλ, ρ·sinφ)·(1+h/a)
-    // （Globe/瓦片/相机 {lon,lat} 快捷同款）。fromDegrees 米制 WGS84 ECEF 与该面
-    // 相差 ~22 km，模型会悬空远离可见地表——这里按压扁公式构造 ECEF 喂给 eNU
-    // （内部 ÷EARTH_SCALE），平移分量正好落在可见海面上。
+    // 引擎自 600f5ef（2026-10-22）起为 TRUE WGS84 椭球（x = n·cosφcosλ，
+    // y = n·cosφsinλ，z = n(1−e²)·sinφ），位置必须用 ecefFromLonLatHeight 生成。
+    // 旧的「线性压扁」手写公式 (cosφcosλ, ρ·cosφsinλ, ρ·sinφ)·(1+h/a) 与现行
+    // 参数化在编队锚地相差约 22 km，会让模型落到地表下约 10 km（被地球挡住，
+    // 场景全黑）。eNU 的入参是米制 ECEF（内部 ÷EARTH_RADIUS），故归一化坐标
+    // × EARTH_SCALE 再喂入，平移分量正好落在可见海面上。
     function placeMatrix(lon, lat, hMeters, headingDeg) {
-      const rad = Math.PI / 180, s = 1 + hMeters / ES;
-      const ecef = new engine.Cartesian3(
-        Math.cos(lat * rad) * Math.cos(lon * rad) * s * ES,
-        Math.cos(lat * rad) * Math.sin(lon * rad) * RHO * s * ES,
-        Math.sin(lat * rad) * RHO * s * ES);
+      const o = [0, 0, 0];
+      engine.ecefFromLonLatHeight(lon, lat, hMeters, o);
+      const ecef = new engine.Cartesian3(o[0] * ES, o[1] * ES, o[2] * ES);
       const enu  = engine.Transforms.eastNorthUpToFixedFrame(ecef);
       const rot  = engine.Matrix4.fromRotationZ(engine.CesiumMath.toRadians(headingDeg));
       const yUp  = engine.Matrix4.fromRotationX(Math.PI / 2);

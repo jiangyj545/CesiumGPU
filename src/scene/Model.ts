@@ -40,8 +40,11 @@ export interface ModelFromGltfOptions {
    */
   modelMatrix?: Matrix4;
   /**
-   * Uniform scale applied on top of `modelMatrix`.
-   * Useful for quick size adjustments without recomputing the full matrix.
+   * Uniform scale applied on top of `modelMatrix`: metres per glTF unit,
+   * expressed in normalised ECEF. It is **not** the model's overall size —
+   * `size / Camera.EARTH_SCALE` makes every glTF unit `size` metres wide.
+   * Models authored in metres (the Cesium sample assets) use
+   * `1 / Camera.EARTH_SCALE`.
    */
   scale?: number;
   /** Whether the model is initially visible. Defaults to `true`. */
@@ -60,7 +63,7 @@ export interface ModelFromGltfOptions {
  * import { Model, Matrix4, Cartesian3 } from './index';
  * import { Camera } from './scene/Camera';
  *
- * const scale = 100 / Camera.EARTH_SCALE;   // 100 m model in normalised ECEF
+ * const scale = 100 / Camera.EARTH_SCALE;   // 1 glTF unit → 100 m（不是「整个模型 100 m」）
  * const pos   = Cartesian3.fromDegrees(116.4, 39.9, 200); // ECEF metres
  *
  * const model = await Model.fromGltfAsync({
