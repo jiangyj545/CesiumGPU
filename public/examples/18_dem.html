@@ -52,11 +52,12 @@
       const TERRAIN_BASE = 'http://192.168.0.200:7777/api/v1/terrain-3d/tiles';
       const terrainMaxLevel = { terrain_hubei: 12, terrain_china: 8, terrain_china_qm: 9 }[terrainCode] ?? 10;
       if (terrainCode !== 'arcgis' && terrainCode !== 'terrain_china') {
-        fetch(`${TERRAIN_BASE}/${terrainCode}/layer.json`, { method: 'HEAD' })
-          .then(r => { if (!r.ok) throw new Error(r.status); })
-          .catch(() => {
-            result.insertAdjacentHTML('beforeend',
-              '\n⚠ 内网地形服务(192.168.0.200:7777)不可达');
+        DemoUtils.probeUrl(`${TERRAIN_BASE}/${terrainCode}/layer.json`)
+          .then(ok => {
+            if (!ok) {
+              result.insertAdjacentHTML('beforeend',
+                '\n⚠ 内网地形服务(192.168.0.200:7777)不可达');
+            }
           });
       }
 

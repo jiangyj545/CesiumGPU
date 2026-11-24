@@ -78,27 +78,12 @@
       const setMode  = (t) => { modeLine.textContent = `模式：${t}`; };
 
       // ── 1. 地形源探测：8888 在线用真地形，离线用合成盆地 DEM ──────────
-      // 先发 HEAD；服务端有响应但状态不对（405 / 501 / 5xx）就用 GET 复核一次并以 GET 为准。
-      // 为什么要复核：实测该服务对 HEAD /layer.json 时好时坏（有时 405，GET 恒 200），HEAD
-      // 被拒会把在线服务误判成离线、整页误入合成 DEM。GET 带 no-store 防命中缓存；404 不复核
-      // 直接判离线；fetch 抛错（网络异常）同样判离线。
+      // 为什么要复核：实测该服务对 HEAD /layer.json 时好时坏（有时 405，GET 恒 200），只看 HEAD
+      // 会把在线服务误判成离线、整页误入合成 DEM——探测统一走 DemoUtils.probeUrl（HEAD 与
+      // GET 都失败才判离线，探测日志也由它打印）。
       const probeUrl =
         'http://192.168.0.200:7777/api/v1/terrain-3d/tiles/terrain_hubei/layer.json';
-      let terrainOk = false;
-      try {
-        const head = await fetch(probeUrl, { method: 'HEAD' });
-        terrainOk = head.ok;
-        if (!terrainOk && head.status !== 404) {
-          const get = await fetch(probeUrl, { cache: 'no-store' });
-          terrainOk = get.ok;
-          if (!terrainOk) {
-            console.warn(`[92] 地形服务探测：HEAD ${head.status}，GET 复核 ${get.status} → 判离线`);
-          }
-        }
-      } catch (err) {
-        console.warn('[92] 地形服务探测失败，改用合成 DEM：', err.message);
-        terrainOk = false;
-      }
+      const terrainOk = await DemoUtils.probeUrl(probeUrl); // 永不 reject：true 才挂真地形
 
       // 默认分析区：湖北神农架—兴山（DEM 覆盖内）
       const DEFAULT_DEG = { west: 110.35, east: 111.05, south: 31.05, north: 31.55 };

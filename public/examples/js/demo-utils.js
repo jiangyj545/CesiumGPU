@@ -44,6 +44,7 @@
  * DemoUtils.toast(text)                       顶部轻提示
  * DemoUtils.createFPS() -> { stop() }         FPS HUD（requestAnimationFrame 计数）
  * DemoUtils.highlight(code) -> html           JS 语法高亮（门户与代码面板共用）
+ * DemoUtils.probeUrl(url) -> Promise<boolean> URL 可用性探测（HEAD 不 ok/抛错且非 404 → GET 复核；两次都 no-store 绕过缓存）
  * DemoUtils.IMAGERY_PRESETS                   底图预设参数表
  * DemoUtils.DEFAULT_VIEW                      默认初始视角 [105, 36, 12_000_000]
  *
@@ -546,6 +547,64 @@
     return el;
   }
 
+  // ── URL 可用性探测 ────────────────────────────────────────────
+  /**
+   * 探测 URL 是否可用（示例页据此判断内网地形等依赖服务在不在线）。
+   * 先发 HEAD：ok 即 true。下面两种情况都不直接定罪，改用 GET 复核一次并以 GET
+   * 为准——HEAD 与 GET 都失败才判不可达：
+   *   1) HEAD 有响应但不 ok 且不是 404——实测内网地形服务（192.168.0.200:7777）对
+   *      HEAD …/layer.json 时好时坏（有时 405，GET 恒 200）；
+   *   2) HEAD 的 fetch 抛错——网络异常，或响应缺 CORS 头被浏览器拦截导致的
+   *      TypeError: Failed to fetch（可能只是 HEAD 被差别对待，GET 未必不通）。
+   * HEAD 明确答 404（资源不存在，复核不会翻案）直接 false、不发 GET。永不 reject。
+   * 两次请求都带 cache: 'no-store' 绕过缓存——默认策略下热缓存会把 HEAD 直接以 200
+   * 应答（同 URL 的 GET 条目带 Cache-Control: max-age=3600），新鲜期内服务掉线仍判
+   * 「可用」；绕过缓存后探测反映的是服务的实时状态。
+   * 日志：两次都失败 console.warn 一条（含 HEAD / GET 各自结果）；复核通过、404
+   * 只记 console.debug（服务在线时不产生告警）。
+   * @param {string} url
+   * @returns {Promise<boolean>} true = 可用；false = 404 / HEAD 与 GET 都失败
+   */
+  async function probeUrl(url) {
+    var head;
+    var headErr;
+    try {
+      // 与下方 GET 复核一致：no-store 绕过缓存（原因见上方说明）
+      head = await fetch(url, { method: 'HEAD', cache: 'no-store' });
+    } catch (err) {
+      headErr = err;
+    }
+    if (!headErr) {
+      if (head.ok) return true;
+      if (head.status === 404) {
+        console.debug('[DemoUtils] probeUrl：HEAD 404 → 判不可达（不发 GET 复核）：' + url);
+        return false;
+      }
+    }
+
+    // 走到这里 = HEAD 不 ok（非 404）或 HEAD 抛错：补发 GET 复核，以 GET 为准
+    var headDesc = headErr
+      ? '抛错(' + ((headErr && headErr.message) || headErr) + ')'
+      : String(head.status);
+    var get;
+    var getErr;
+    try {
+      get = await fetch(url, { cache: 'no-store' });
+    } catch (err) {
+      getErr = err;
+    }
+    var getOk = !getErr && get.ok;
+    var getDesc = getErr
+      ? '抛错(' + ((getErr && getErr.message) || getErr) + ')'
+      : String(get.status);
+    var line = '[DemoUtils] probeUrl ' + (getOk ? '复核通过→判可用' : '判不可达') +
+      '：HEAD ' + headDesc + '，GET 复核 ' + getDesc + ' → ' + url;
+    // 复核通过不是告警（在线服务 HEAD 被拒是常态），只记 debug；两次都失败才 warn
+    if (getOk) console.debug(line);
+    else console.warn(line);
+    return getOk;
+  }
+
   // ── 导出 ───────────────────────────────────────────────────────
   global.DemoUtils = {
     startup: startup,
@@ -555,6 +614,7 @@
     toast: toast,
     createFPS: createFPS,
     highlight: highlight,
+    probeUrl: probeUrl,
     IMAGERY_PRESETS: IMAGERY_PRESETS,
     DEFAULT_VIEW: DEFAULT_VIEW,
   };
