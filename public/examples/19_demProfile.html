@@ -49,11 +49,12 @@
       const result = document.getElementById('result');
 
       // ── 服务可用性探测（离线地形服务未启动时给出明确提示）──────────
-      fetch('http://192.168.0.200:7777/api/v1/terrain-3d/tiles/terrain_hubei/layer.json', { method: 'HEAD' })
-        .then(r => { if (!r.ok) throw new Error(r.status); })
-        .catch(() => {
-          result.insertAdjacentHTML('beforeend',
-            '\n⚠ 内网地形服务(192.168.0.200:7777)不可达');
+      DemoUtils.probeUrl('http://192.168.0.200:7777/api/v1/terrain-3d/tiles/terrain_hubei/layer.json')
+        .then(ok => {
+          if (!ok) {
+            result.insertAdjacentHTML('beforeend',
+              '\n⚠ 内网地形服务(192.168.0.200:7777)不可达');
+          }
         });
       const canvas = document.getElementById('profile');
       const ctx = canvas.getContext('2d');
