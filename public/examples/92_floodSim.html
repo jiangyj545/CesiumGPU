@@ -78,13 +78,27 @@
       const setMode  = (t) => { modeLine.textContent = `模式：${t}`; };
 
       // ── 1. 地形源探测：8888 在线用真地形，离线用合成盆地 DEM ──────────
+      // 先发 HEAD；服务端有响应但状态不对（405 / 501 / 5xx）就用 GET 复核一次并以 GET 为准。
+      // 为什么要复核：实测该服务对 HEAD /layer.json 时好时坏（有时 405，GET 恒 200），HEAD
+      // 被拒会把在线服务误判成离线、整页误入合成 DEM。GET 带 no-store 防命中缓存；404 不复核
+      // 直接判离线；fetch 抛错（网络异常）同样判离线。
+      const probeUrl =
+        'http://192.168.0.200:7777/api/v1/terrain-3d/tiles/terrain_hubei/layer.json';
       let terrainOk = false;
       try {
-        const r = await fetch(
-          'http://192.168.0.200:7777/api/v1/terrain-3d/tiles/terrain_hubei/layer.json',
-          { method: 'HEAD' });
-        terrainOk = r.ok;
-      } catch { terrainOk = false; }
+        const head = await fetch(probeUrl, { method: 'HEAD' });
+        terrainOk = head.ok;
+        if (!terrainOk && head.status !== 404) {
+          const get = await fetch(probeUrl, { cache: 'no-store' });
+          terrainOk = get.ok;
+          if (!terrainOk) {
+            console.warn(`[92] 地形服务探测：HEAD ${head.status}，GET 复核 ${get.status} → 判离线`);
+          }
+        }
+      } catch (err) {
+        console.warn('[92] 地形服务探测失败，改用合成 DEM：', err.message);
+        terrainOk = false;
+      }
 
       // 默认分析区：湖北神农架—兴山（DEM 覆盖内）
       const DEFAULT_DEG = { west: 110.35, east: 111.05, south: 31.05, north: 31.55 };
@@ -110,6 +124,12 @@
         : synthDEM;
 
       const flood = new engine.FloodAnalysis(terrainLayer, { gridN: 96, heightSampler: sampler });
+      /** 分析区高程范围 [min, max]（米）：64×64 网格扫一遍（启动 / 框选 / 重置共用）。 */
+      function terrainRange(bounds) {
+        let lo = Infinity, hi = -Infinity;
+        for (const h of flood.heightGrid(bounds, 64)) { lo = Math.min(lo, h); hi = Math.max(hi, h); }
+        return [lo, hi];
+      }
 
       // ── 2. 预载分析区瓦片（真地形才需要；离线合成 DEM 无瓦片可载）─────
       let terrainMin = -80, terrainMax = 300;
@@ -118,11 +138,7 @@
         await flood.prepareRegion(deg, 8); // 预载 + pin（幂等；失败向上抛走统一兜底）
       }
       // 高程范围：网格扫一遍（滑杆上限 = max + 10）
-      {
-        const grid = flood.heightGrid(deg, 64);
-        terrainMin = Infinity; terrainMax = -Infinity;
-        for (const h of grid) { terrainMin = Math.min(terrainMin, h); terrainMax = Math.max(terrainMax, h); }
-      }
+      [terrainMin, terrainMax] = terrainRange(deg);
       if (!terrainOk) result.textContent = '（地形离线：合成盆地 DEM 模式）\n';
 
       // ── 3. 水面特效：FloodWater（水位走 uniform，零重建）───────────────
@@ -184,9 +200,21 @@
         });
       }
 
+      /** 分析区「全淹」面积（km²）：与 computeFlooded 同一公式，水位取远高于任何地形
+       *  的常量 → 全格淹没。按分析区缓存（deg 变了才重算）。 */
+      const FULL_FLOOD_LEVEL = 1e9;
+      let fullKm2 = 0, fullKey = '';
       function renderResult(levelM, note) {
         const res = flood.computeFlooded(deg, levelM); // 纯内存，可高频调用
-        const front = `前端 ${Math.round(res.areaKm2).toLocaleString()} km²（${res.polygons.length} 环）`;
+        const key = `${deg.west},${deg.south},${deg.east},${deg.north}`;
+        if (key !== fullKey) {
+          fullKey = key;
+          fullKm2 = flood.computeFlooded(deg, FULL_FLOOD_LEVEL).areaKm2;
+        }
+        // 淹没占比 = 淹没面积 / 全淹面积。括号里原先是等值线环数（res.polygons.length）：
+        // 全淹 / 全干时按设计没有等值线，读数恒为「0 环」，对读数没有意义。
+        const pct = fullKm2 > 0 ? Math.round((100 * res.areaKm2) / fullKm2) : 0;
+        const front = `前端 ${Math.round(res.areaKm2).toLocaleString()} km²（淹没 ${pct}%）`;
         const back = backendAreaKm2 === null ? '—' : `${Math.round(backendAreaKm2).toLocaleString()} km²`;
         waterSub.textContent = `面积 ${Math.round(res.areaKm2).toLocaleString()} km²`;
         result.textContent =
@@ -215,18 +243,45 @@
       levelSlider.addEventListener('input', () => apply(levelSlider.valueAsNumber));
       levelSlider.addEventListener('change', () => apply(levelSlider.valueAsNumber, true));
 
+      /** 切换到分析区 `bounds`（框选 / 重置共用）：先预载 + pin 地形瓦片（真地形；失败向上
+       *  抛，此时分析区尚未变更），再替换分析区、重建水面网格、重算高程范围、同步滑杆上限。
+       *  滑杆下限、水位与模式行由调用方按各自场景收尾。 */
+      async function switchRegion(bounds) {
+        if (terrainOk) await flood.prepareRegion(bounds, 8); // 失败向上抛（不静默）
+        Object.assign(deg, bounds);
+        water.setBounds(deg); // 重建水面网格（新分析区地形）
+        [terrainMin, terrainMax] = terrainRange(deg);
+        levelSlider.max = String(Math.ceil(terrainMax + 10));
+      }
+
       // ── 5. 矩形框选分析区：DrawHandler → bounds → 预载 → 重建水面 ──────
       const draw = new engine.DrawHandler(viewer);
       const btnDraw = document.getElementById('btnDraw');
+      /** 退出矩形框选（绘制中再点一次按钮 / 按 Esc）：丢弃草稿、恢复相机拖拽。 */
+      const cancelDraw = () => {
+        draw.stop();
+        btnDraw.classList.remove('active');
+        setMode('已取消框选');
+      };
       btnDraw.addEventListener('click', () => {
+        if (draw.activeType === 'rectangle') { cancelDraw(); return; } // 再点一次 = 取消
         btnDraw.classList.add('active');
         setMode('矩形框选：点击两对角点');
         draw.start('rectangle'); // 进入绘制：两次 LEFT_CLICK 出 drawEnd（再点按钮重新开始）
       });
-      draw.drawEnd.addListener(async ({ positions }) => {
+      // Esc 取消框选：仅矩形绘制激活时生效（页面与引擎均无其它 keydown 监听）
+      window.addEventListener('keydown', (e) => {
+        if ((e.key === 'Escape' || e.keyCode === 27) && draw.activeType === 'rectangle') cancelDraw();
+      });
+      /** 最近一次采用的框选矩形实体（只保留这一个；「默认分析区」时清掉）。 */
+      let lastRect = null;
+      draw.drawEnd.addListener(async ({ positions, entity }) => {
         draw.stop(); // 框选完成即退出绘制模式（恢复相机拖拽）
         if (btnDraw.classList.contains('active')) btnDraw.classList.remove('active');
-        if (!positions || positions.length < 3) return; // 非矩形（防御）
+        /** 被忽略的框选：DrawHandler 已把矩形加进 scene.entities，这里撤掉（画面上
+         *  只留「当前分析区」那一个矩形），提示后返回——分析区与水面保持不变。 */
+        const ignore = (msg) => { viewer.scene.entities.remove(entity); setMode(msg); };
+        if (!positions || positions.length < 3) { ignore('无效框选，已忽略'); return; } // 非矩形（防御）
         try {
           const ll = positions.map(lonLatOf);
           const next = {
@@ -237,31 +292,39 @@
           };
           // 面积过小的框（误点）直接忽略
           if ((next.east - next.west) < 0.01 || (next.north - next.south) < 0.01) {
-            setMode('选区过小，已忽略'); return;
+            ignore('选区过小，已忽略'); return;
           }
+          // 跨 180° 经线：两角分居 ±180° 两侧（如 179°E 与 179°W），atan2 反算后 min/max
+          // 包围盒的经度跨度接近 360°。本页不做跨经线的水面重建 → 忽略这一次框选。
+          if (next.east - next.west > 180) { ignore('选区跨 180° 经线，暂不支持'); return; }
           setMode(terrainOk ? '预载新选区地形…' : '切换分析区…');
-          Object.assign(deg, next);
-          if (terrainOk) await flood.prepareRegion(deg, 8); // 失败向上抛（不静默）
-          water.setBounds(deg); // 重建水面网格（新选区地形）
-          const grid = flood.heightGrid(deg, 64);
-          terrainMin = Infinity; terrainMax = -Infinity;
-          for (const h of grid) { terrainMin = Math.min(terrainMin, h); terrainMax = Math.max(terrainMax, h); }
+          await switchRegion(next);
+          if (lastRect) viewer.scene.entities.remove(lastRect); // 只保留最近一次框选的矩形
+          lastRect = entity;
           levelSlider.min = String(Math.floor(Math.min(0, terrainMin)));
-          levelSlider.max = String(Math.ceil(terrainMax + 10));
           setMode(terrainOk ? '前端水深模拟（真地形）' : '前端水深模拟（合成 DEM）');
           apply(Math.min(levelSlider.valueAsNumber, Number(levelSlider.max)), true);
         } catch (err) {
+          // 切换失败：分析区未变（switchRegion 先预载后替换），未被采用的矩形一并撤掉
+          if (lastRect !== entity) viewer.scene.entities.remove(entity);
           setMode('选区处理失败');
           result.textContent += `\n⚠ 选区处理失败：${err.message}`;
           console.error('[92] 选区处理失败：', err);
         }
       });
-      document.getElementById('btnReset').addEventListener('click', () => {
-        Object.assign(deg, DEFAULT_DEG);
-        water.setBounds(deg);
-        levelSlider.min = '0';
-        levelSlider.max = String(Math.ceil(terrainMax + 10));
-        apply(500, true);
+      document.getElementById('btnReset').addEventListener('click', async () => {
+        setMode(terrainOk ? '预载默认分析区地形…' : '切换到默认分析区…');
+        try {
+          await switchRegion(DEFAULT_DEG); // 高程范围 / 滑杆上限按默认区重算（与启动时同值）
+          if (lastRect) { viewer.scene.entities.remove(lastRect); lastRect = null; } // 清掉框选矩形
+          levelSlider.min = '0';
+          setMode(`已回到默认分析区（${terrainOk ? '真地形' : '合成 DEM'}）`);
+          apply(500, true);
+        } catch (err) {
+          setMode('默认分析区处理失败');
+          result.textContent += `\n⚠ 默认分析区处理失败：${err.message}`;
+          console.error('[92] 默认分析区处理失败：', err);
+        }
       });
 
       // ── 6. 初始视角 + 首次水位 ────────────────────────────────────────

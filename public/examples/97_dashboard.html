@@ -323,7 +323,9 @@
      *  必须与 trajPts/lastSampleEnu 同居顶层，放 demo() 内会每帧
      *  ReferenceError（首跑实锤：3650 帧全抛、事件/轨迹全断）。 */
     function sampleTraj(vid, f) {
-      if (!Array.isArray(f.pos_ecef)) return;
+      // pos_ecef 须为 3 个有限数：NaN 顶点会让该轨迹 polyline 图元静默全灭（无报错）
+      if (!Array.isArray(f.pos_ecef) || f.pos_ecef.length < 3
+          || !f.pos_ecef.every(Number.isFinite)) return;
       const enu = f.pos_enu;
       const last = lastSampleEnu[vid];
       if (last) {
@@ -345,6 +347,8 @@
       get simT() { const f0 = Object.values(vehiclesLatest)[0]; return f0 ? f0.sim_t_s : 0; },
       get nVehicles() { return Object.keys(vehiclesLatest).length; },
       get trajLens() { return Object.keys(trajPts).map((k) => trajPts[k].length); },
+      // 各机轨迹线当前已画出的点数（按 id 0..7；0 = 未画）——轨迹线跟上了采样的断言源
+      get trajDrawn() { return trajEntities.map((te) => (te && te.entity) ? te.nDrawn : 0); },
       evCounts, get waypointReached() { return evCounts.waypoint_reached || 0; },
       get done() { return sseState === 'done'; },
       get camMode() { return camMode; },
@@ -580,7 +584,9 @@
         if (!te) continue;
         const pts = trajPts[id] || [];
         if (pts.length >= 2) {
-          if (te.nDrawn === pts.length) continue;
+          // 点数没变还要比对队首：采样满 MAX_TRAJ_PTS 后队列 shift 滑窗，长度恒定
+          // 但内容在变，只比长度会让轨迹线冻在最早的 1500 点
+          if (te.nDrawn === pts.length && te.head === pts[0]) continue;
           if (te.entity) viewer.scene.entities.remove(te.entity);
           te.entity = viewer.scene.entities.add({
             name: 'traj' + id,
@@ -592,10 +598,12 @@
             },
           });
           te.nDrawn = pts.length;
+          te.head = pts[0];
         } else if (te.entity) {
           viewer.scene.entities.remove(te.entity);
           te.entity = null;
           te.nDrawn = 0;
+          te.head = null;
         }
       }
     }
@@ -888,6 +896,11 @@
         entity.show = false;
         trajEntities.push({ entity });
       }
+      // 3b) 轨迹线周期重建（300ms 节流）。sampleTraj 只往 trajPts 里加点；此前
+      //     rebuildTrajEntities 只在 connectSse 里被调一次，且是在清空 trajPts 之后
+      //     （只会删旧实体）→ 轨迹线从不出现。点数没变时函数内部直接跳过，定时器
+      //     只负责「有新点就重画」；SSE done 后不再来帧，末尾几点也能补画。
+      setInterval(rebuildTrajEntities, 300);
 
       // 4) 机标位姿更新（200ms 低频，同 90 页 wingman 模式）。GLB 就绪即接管显示
       //    （BOX 隐藏），未就绪/失败继续 BOX 兜底。GLB 姿态见 vehModelMatrix；
