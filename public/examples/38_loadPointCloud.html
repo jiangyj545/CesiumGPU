@@ -124,10 +124,13 @@
       }
 
       // ── 比例参照：场地中央一辆车 ────────────────────────────────────
+      // glTF 1 单位 = 1 米；scale 是每 glTF 单位多少米（不是整车尺寸）。
+      // groundvehicle.gltf 按米制作（约 2.80 × 2.62 × 7.81 单位），取 1 / ES
+      // 即真实尺寸 7.8 m；旧写法 30 / ES 等于每单位 30 米，把车放大到 234 m。
       const carP = rel(0, 0);
       await engine.Model.fromGltfAsync({
         url: '/data/gltf/groundvehicle.gltf', scene: viewer.scene,
-        modelMatrix: placeMatrix(carP.lon, carP.lat, 0, 30), scale: 30 / ES,
+        modelMatrix: placeMatrix(carP.lon, carP.lat, 0, 30), scale: 1 / ES,
       });
 
       // ── 控件 ────────────────────────────────────────────────────────
