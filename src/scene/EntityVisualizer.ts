@@ -228,13 +228,27 @@ export class EntityVisualizer {
       const disableDepth = entity.polyline?.disableDepthTestDistance;
       // 实体总开关（CesiumJS Entity.show 默认 true）与 DDC 合成门控
       const polylineShow = entity.show !== false;
-      if ((polylineDdc || disableDepth !== undefined || !polylineShow) && position) {
-        const dist = Cartesian3.distance(this._host.camera.position, position) * 6378137.0;
-        const disabled = depthTestDisabled(disableDepth, dist);
-        for (const prim of entry.polylinePrimitives) {
-          prim.alwaysPassDepth = disabled;
-          const visible = polylineShow && (!polylineDdc || polylineDdc.isVisible(dist));
-          if (prim.show !== visible) { prim.show = visible; this._changed = true; }
+      // 距离锚点：有实体 position 用它（原行为）；折线实体通常只有
+      // polyline.positions（GeoJSON LineString、航线等）而没有 position，此时
+      // 取折线第一个位置——整条折线按该点到相机的距离判定，属近似（长线远端
+      // 可能与整体判定不一致）。复用本帧已解析的 positions，不额外采样 Property。
+      const distanceAnchor = position ?? positions?.[0];
+      // 门控不以 position 为前提：entity.show 对无 position 的折线同样生效。
+      if (polylineDdc || disableDepth !== undefined || !polylineShow) {
+        if (distanceAnchor) {
+          const dist = Cartesian3.distance(this._host.camera.position, distanceAnchor) * 6378137.0;
+          const disabled = depthTestDisabled(disableDepth, dist);
+          for (const prim of entry.polylinePrimitives) {
+            prim.alwaysPassDepth = disabled;
+            const visible = polylineShow && (!polylineDdc || polylineDdc.isVisible(dist));
+            if (prim.show !== visible) { prim.show = visible; this._changed = true; }
+          }
+        } else {
+          // 无锚点（连 positions 都没有）：距离相关逻辑跳过（维持现状），只同步
+          // 实体总开关。
+          for (const prim of entry.polylinePrimitives) {
+            if (prim.show !== polylineShow) { prim.show = polylineShow; this._changed = true; }
+          }
         }
       }
 
@@ -309,6 +323,12 @@ export class EntityVisualizer {
       entry.flowArrow = null;
     }
     if (entry.pathPrimitive) this._host.primitives.remove(entry.pathPrimitive);
+    // 柱体图元由 _updateCylinder 直接挂进 host.primitives（不在 entry.primitives
+    // 里），须在此单独移除；方式与 _updateCylinder 重建时一致。
+    if (entry.cylinderPrimitive) {
+      this._host.primitives.remove(entry.cylinderPrimitive);
+      entry.cylinderPrimitive = null;
+    }
     this._visuals.delete(entity);
     this._changed = true;
   }
@@ -317,6 +337,9 @@ export class EntityVisualizer {
   private _rebuild(entity: Entity): void {
     const entry = this._visuals.get(entity);
     if (!entry) return;
+    // 只重建 polygon / polyline（_buildInto 的产物）。柱体 / 轨迹 / 模型 /
+    // FlowArrow 由各自的 _update* 逐帧自管增删，不在此移除——柱体尤其不能：
+    // cylinderSignature 未变则 _updateCylinder 不会重建，移除后柱体整段消失。
     for (const primitive of entry.primitives) {
       this._host.primitives.remove(primitive);
     }
