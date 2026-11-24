@@ -14,14 +14,17 @@
  */
 export const PICK_SHADER = /* wgsl */`
 // 336B camera UBO — layout single source of truth: src/renderer/CameraUniforms.ts
-// (uniform vec2 aligns to 16 → viewportSize @208, nearFar @224 — NOT @216)
+// nearFar 必须显式 @align(16)（本机 Chrome 157.0.8103.80 实测 uniform vec2 按
+// 8B 自然对齐，此前版本 16B；不钉住则 RTC 尾段前移 16B 读到错位数据，RTC 图元
+// pick 视图整片消失/乱飞）——与 GBufferShader 同款钉法，保证 pick id 平面与
+// 深度平面逐像素同面。
 struct CameraUniforms {
   viewMatrix      : mat4x4<f32>,   // @0   (64B)
   projMatrix      : mat4x4<f32>,   // @64  (64B)
   viewProjMatrix  : mat4x4<f32>,   // @128 (64B)
   cameraPosition  : vec4<f32>,     // @192 (16B)
   viewportSize    : vec2<f32>,     // @208 (8B)
-  nearFar         : vec2<f32>,     // @224 (8B) x = near, y = far
+  @align(16) nearFar : vec2<f32>,          // @224 (8B) x = near, y = far
   viewRotProj     : mat4x4<f32>,   // @240 (64B) RTC: proj·viewRot（view 平移置零）
   camHi           : vec4<f32>,     // @304 (16B) RTC: 相机位置 double-single 高位
   camLo           : vec4<f32>,     // @320 (16B) RTC: 低位
@@ -30,8 +33,8 @@ struct CameraUniforms {
 struct ModelUniforms {
   modelMatrix  : mat4x4<f32>,
   normalMatrix : mat4x4<f32>,
-  originHi     : vec4<f32>,    // @128 RTC: 几何中心高位，w=flag(1=RTC)
-  originLo     : vec4<f32>,    // @144 RTC: 中心低位；顶点 = 相对中心偏移
+  originHi     : vec4<f32>,    // @128 RTC: 几何中心高位，w=flag(1=origin RTC, 2=矩阵 RTC)
+  originLo     : vec4<f32>,    // @144 RTC: 中心低位；顶点 = 相对中心偏移（flag=1）/ 矩阵平移低位（flag=2）
 }
 
 struct PickIdUniform {
@@ -60,15 +63,39 @@ fn rtcClipPos(posRel: vec3<f32>) -> vec4<f32> {
   return camera.viewRotProj * vec4<f32>(posRel + dHi + dLo, 1.0);
 }
 
+// 矩阵 RTC（flag=2，Primitive transSplit / Model 图元）：顶点 = 模型局部坐标，
+// 模型矩阵 3×3 线性部分 + 平移列 hi/lo 拆分，与 GBufferShader.vs_main flag=2
+// 分支逐式相同。缺少此分支时 flag=2（2.0 > 0.5）会落进上式把 glTF 米制局部
+// 坐标当作「相对几何中心的归一化偏移」——拾取代理被放大 6378137 倍、挪到
+// 离相机 1-2 个地球半径处，画面里的模型拾取不到（2026-11-24 实测：35 页卡车
+// 像素 4 个采样点仅 1 个命中）。
+fn transSplitClipPos(p3: vec3<f32>) -> vec4<f32> {
+  let m3 = model.modelMatrix;
+  let local = vec3<f32>(
+    m3[0][0] * p3.x + m3[1][0] * p3.y + m3[2][0] * p3.z,
+    m3[0][1] * p3.x + m3[1][1] * p3.y + m3[2][1] * p3.z,
+    m3[0][2] * p3.x + m3[1][2] * p3.y + m3[2][2] * p3.z);
+  let pRelEye = local + model.originLo.xyz
+              + (model.originHi.xyz - camera.camHi.xyz)
+              - camera.camLo.xyz;
+  return camera.viewRotProj * vec4<f32>(pRelEye, 1.0);
+}
+
+// 按模型 RTC flag 分派裁剪位置（2.0 须先于 0.5 判别）。
+fn clipPosFor(inPos: vec3<f32>, worldPos: vec4<f32>) -> vec4<f32> {
+  if (model.originHi.w > 1.5) {
+    return transSplitClipPos(inPos);
+  } else if (model.originHi.w > 0.5) {
+    return rtcClipPos(inPos);
+  }
+  return camera.viewProjMatrix * worldPos;
+}
+
 @vertex
 fn vs_main(in: VertexInput) -> VertexOutput {
   var out: VertexOutput;
   let worldPos = model.modelMatrix * vec4<f32>(in.position, 1.0);
-  out.clipPosition = select(
-    camera.viewProjMatrix * worldPos,
-    rtcClipPos(in.position),
-    model.originHi.w > 0.5
-  );
+  out.clipPosition = clipPosFor(in.position, worldPos);
   return out;
 }
 
@@ -114,11 +141,7 @@ struct InstancedVertexOutput {
 fn vs_instanced(in: InstancedVertexInput) -> InstancedVertexOutput {
   var out: InstancedVertexOutput;
   let worldPos = model.modelMatrix * vec4<f32>(in.position, 1.0);
-  out.clipPosition = select(
-    camera.viewProjMatrix * worldPos,
-    rtcClipPos(in.position),
-    model.originHi.w > 0.5
-  );
+  out.clipPosition = clipPosFor(in.position, worldPos);
   out.instanceId = in.instanceId;
   return out;
 }
