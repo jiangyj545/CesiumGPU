@@ -78,6 +78,21 @@ export class DrawHandler {
   private _preview: Entity | null = null;
   /** First corner of the rectangle being drawn. */
   private _firstCorner: Cartographic | null = null;
+  /**
+   * Draft generation, bumped by {@link _resetDraft}. The ground pick in
+   * `_onLeftClick` is async, so the click records the generation before
+   * awaiting and drops its pick when the draft it belonged to was reset in
+   * the meantime. Typical case: the second click of a double-click raises
+   * LEFT_CLICK and LEFT_DOUBLE_CLICK back to back — `_finish` completes the
+   * line and resets the draft synchronously, and the late pick would
+   * otherwise seed the next draft with a stray vertex.
+   *
+   * Cancelling a draft bumps it as well: when `_finish` finds too few
+   * vertices (or {@link stop} is called) while a click's pick is still in
+   * flight, that pick is dropped too — a cancel discards everything, the
+   * pending vertex included.
+   */
+  private _draftEpoch = 0;
 
   constructor(viewer: Viewer) {
     this._viewer = viewer;
@@ -144,9 +159,11 @@ export class DrawHandler {
     const type = this._type;
     if (type === null) return;
 
+    const epoch = this._draftEpoch;
     const picked = await this._pickSurface(pos);
-    // The pick is async: the mode may have been stopped or switched meanwhile.
-    if (picked === null || this._type !== type) return;
+    // The pick is async: the mode may have been stopped or switched meanwhile,
+    // or the draft this click belonged to may have been completed / cancelled.
+    if (picked === null || this._type !== type || this._draftEpoch !== epoch) return;
 
     if (type === 'point') {
       this._complete([picked], this._createPointEntity(picked));
@@ -234,6 +251,7 @@ export class DrawHandler {
   private _resetDraft(): void {
     this._positions = [];
     this._firstCorner = null;
+    this._draftEpoch++;
   }
 
   private _removePreview(): void {
@@ -360,8 +378,16 @@ export class DrawHandler {
     const lonMax = straddlesAntimeridian ? lonA + 2 * Math.PI : lonB;
     const latMin = Math.min(c1.latitude, c2.latitude);
     const latMax = Math.max(c1.latitude, c2.latitude);
-    const corner = (lon: number, lat: number): Cartesian3 =>
-      this._terrainClamp(Measure.clampToEllipsoid(Cartesian3.fromRadians(lon, lat)));
+    const corner = (lon: number, lat: number): Cartesian3 => {
+      // Cartesian3.fromRadians 返回米制；clampToEllipsoid 的入参约定是归一化 ECEF
+      // （赤道半径 = 1），先除以赤道半径。clampToEllipsoid 现在走精确大地反算，
+      // 对尺度敏感：米制点会被当成离地数万公里的点，角点纬度随之偏移。
+      const metres = Cartesian3.fromRadians(lon, lat);
+      const s = 1 / Measure.EARTH_SCALE;
+      return this._terrainClamp(
+        Measure.clampToEllipsoid(new Cartesian3(metres.x * s, metres.y * s, metres.z * s)),
+      );
+    };
     return [
       corner(lonMin, latMin),
       corner(lonMax, latMin),
