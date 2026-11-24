@@ -36,11 +36,16 @@ export interface ExtrudedGeometryOptions {
    */
   semanticId?: number;
   /**
-   * 压扁世界放置（默认 false = 未压扁 WGS84 系，fromDegreesNormalized）。
-   * true 时底/顶环与 up 走引擎地表同款线性压扁映射（单位球方向 ×(1+h/a)，
-   * y/z × ρ）——与 Globe/影像瓦片同一表面。城市要贴影像地面时必须开：
-   * 两系表面在中纬度差 ~13km（2026-09-30 实测光谷 30.5°N 差 13.2km），
-   * 默认系城市悬在影像上空即「白膜飘在空中」。
+   * 地表放置分支（默认 false）。引擎自 2026-10-22（600f5ef）起为 TRUE WGS84
+   * 椭球参数化，**两个分支的地表已是同一曲面**（旧「单位球方向 ×(1+h/a)、
+   * y/z × ρ 线性压扁」约定已淘汰，不再有「两系在中纬度差 ~13km」）：
+   * - false：`Cartesian3.fromDegreesNormalized`——真椭球大地坐标（卯酉圈曲率
+   *   半径 N），高度 h 沿椭球法线施加，再整体 ÷ 赤道半径 a 归一化；
+   * - true：`ecefFromLonLatHeight`——与 Globe/影像瓦片（`EllipsoidGeometry.
+   *   createRegion`）及地形网格顶点同式的真椭球参数化（n = N/a），高度按自
+   *   地心径向 ×(1+h/a) 施加。
+   * 两者只差高度施加方式：地表点（h = 0）一致，差异约 3 mm/m 高度（80 m 楼
+   * ≈ 0.24 m）。选项名沿用，仅为兼容既有调用方（CityBlockBuilder.flattenedWorld）。
    */
   flattened?: boolean;
   /**
@@ -108,9 +113,11 @@ export class ExtrudedGeometry {
     const baseM = options.baseHeightM ?? 0;
     const topM = baseM + Math.max(0, options.heightM);
     const extrude = options.heightM > 0;
-    // 放置映射:默认未压扁 WGS84(fromDegreesNormalized);flattened 时走引擎
-    // 地表同款 TRUE 椭球参数化(ecefFromLonLatHeight,2026-10-22 与 Globe/影像
-    // 瓦片共面;旧线性压扁式已随坐标系统一淘汰)。ENU 投影(求 winding)两系通用。
+    // 放置映射:两分支都是 TRUE WGS84 椭球参数化(2026-10-22 起坐标系统一)——
+    // 默认走 fromDegreesNormalized(大地高沿法线),flattened 走引擎地表同款
+    // ecefFromLonLatHeight(径向高度;与 Globe/影像瓦片、地形网格共面)。旧线性
+    // 压扁式(y/z × ρ)已随坐标系统一淘汰,勿回抄。ENU 投影只用于定顶点序与
+    // 顶面 UV,与放置分支无关。
     const pt = (lonDeg: number, latDeg: number, hM: number): Cartesian3 => {
       if (!options.flattened) return Cartesian3.fromDegreesNormalized(lonDeg, latDeg, hM);
       const tmp: [number, number, number] = [0, 0, 0];
@@ -142,7 +149,7 @@ export class ExtrudedGeometry {
       north.reverse();
     }
 
-    // ECEF 位置：底环 / 顶环（米 → 归一化经 fromDegreesNormalized）
+    // ECEF 位置：底环 / 顶环（米 → 归一化经 pt()：fromDegreesNormalized 或 flattened 时的 ecefFromLonLatHeight）
     const bottom: Cartesian3[] = new Array(n);
     const top: Cartesian3[] = new Array(n);
     for (let i = 0; i < n; i++) {

@@ -13,9 +13,10 @@ export interface CityBlockBuilderOptions {
    */
   maxChunkBytes?: number;
   /**
-   * 压扁世界放置（透传 `ExtrudedGeometry` 同名选项）：城市与 Globe/影像
-   * 瓦片共面。需要贴地白模的页面（如 97 大屏）必须开——默认未压扁系
-   * 城市悬在影像上空 ~13km（中纬度）。
+   * 地表放置分支（透传 `ExtrudedGeometry.flattened`，默认 false）。引擎自
+   * 2026-10-22 起为 TRUE WGS84 椭球参数化：两分支地表同面（不再有「默认系
+   * 城市悬在影像上空 ~13km」），仅高度施加方式不同（径向缩放 vs 沿法线，
+   * 约 3 mm/m 楼高）。既有页面传 true 仍然有效，选项保留以兼容。
    */
   flattenedWorld?: boolean;
   /**
@@ -70,7 +71,7 @@ export class CityBlockBuilder {
   static readonly DEFAULT_MAX_CHUNK_BYTES = 128 * 1024 * 1024;
 
   private readonly _maxChunkBytes: number;
-  /** 压扁世界放置（透传 ExtrudedGeometry.flattened）。 */
+  /** 地表放置分支（透传 ExtrudedGeometry.flattened；两分支同属 TRUE WGS84 椭球系）。 */
   private readonly _flattenedWorld: boolean;
   /** RTC 几何中心（透传 ExtrudedGeometry/Primitive）；null = 绝对坐标。 */
   private readonly _origin: [number, number, number] | null;
