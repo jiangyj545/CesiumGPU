@@ -32,8 +32,9 @@
  *
  * Heights: h / 32767 * (maxHeight - minHeight) + minHeight.
  *
- * ECEF: unit-ellipsoid direction (same convention as
- * `EllipsoidGeometry.createRegion`, y/z squashed by the WGS84 polar ratio),
+ * ECEF: normalised true-WGS84 ellipsoid position of (lon, lat) at h = 0
+ * (via `ecefFromLonLatHeight`: N = a / √(1 − e²·sin²lat), equatorial radius
+ * scaled to 1 — the same mapping as `EllipsoidGeometry.createRegion`),
  * scaled radially by `1 + height / 6378137`.
  *
  * Skirts: every edge vertex (u or v at 0/32767) is duplicated at

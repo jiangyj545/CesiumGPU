@@ -209,9 +209,16 @@ export class EllipsoidGeometry {
    * tile). UVs run from northwest (u0, v0) to southeast (u1, v1) of the
    * supplied `uvRect`, defaulting to the normalised [0, 1] range.
    *
-   * Positions use the same normalised convention as {@link createGeometry}
-   * (radii scaled so the equatorial radius is 1, y/z squashed by the WGS84
-   * polar ratio), optionally scaled radially by `radiusScale`.
+   * Positions lie on the true WGS84 ellipsoid surface (h = 0) in the
+   * normalised convention (equatorial radius = 1), using the geodetic
+   * parameterisation N = 1 / √(1 − e²·sin²(lat)), x = N·cos(lat)·cos(lon),
+   * y = N·cos(lat)·sin(lon), z = N·(1−e²)·sin(lat) — the same mapping as
+   * `Cartesian3.fromDegrees` (metres) divided by the equatorial radius. This
+   * is NOT the convention of {@link createGeometry}, whose UV sphere still
+   * squashes the parametric y/z linearly by the WGS84 polar ratio (the
+   * pre-2026-10-22 mapping). The surface point is then scaled radially
+   * (towards the geocentre) by `radiusScale`, or by `edgeLift` on the pinned
+   * edge rows.
    *
    * @param west       Western edge longitude (radians)
    * @param south      Southern edge latitude (radians)

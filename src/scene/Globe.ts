@@ -646,8 +646,9 @@ export class Globe {
   /**
    * Flat grid over one ROOT-column slice of a polar cap (85.0511° → pole),
    * same vertex layout as {@link EllipsoidGeometry.createRegion} ([pos(3),
-   * normal(3), uv(2)], x on the unit sphere with y/z squashed by the WGS84
-   * polar ratio). Rows run pole → 85.0511° at r = 1 (edge-shared with the
+   * normal(3), uv(2)]; positions on the true WGS84 ellipsoid — the geodetic
+   * parameterisation N = 1 / √(1 − e²·sin²(lat)) with equatorial radius 1).
+   * Rows run pole → 85.0511° at r = 1 (edge-shared with the
    * pole-row tiles), then one skirt row past the boundary at r slightly
    * below 1 (hidden under the neighbouring tiles, closes T-junction gaps).
    */
