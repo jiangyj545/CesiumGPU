@@ -167,7 +167,8 @@
 
     // ── 风场箭头层（?windfield=；101 页参考实现的大屏精简版）──────────
     // 坐标同系保证（否则飘 13km）：builder `flattened:true` 的 _place 与本页
-    // flatFromLonLat 同公式（归一化 ECEF，y/z×ρ=b/a），ENU→经纬同为 WGS84
+    // flatFromLonLat 同公式（engine.ecefFromLonLatHeight：TRUE WGS84 椭球 + 径向
+    // 高度），ENU→经纬同为 WGS84
     // 精确系数（97 enuToLonLatAlt 同款）；guanggu-windfield.json 与 swarm 族
     // 场景 origin 一致（114.39°E/30.5°N/35m）→ 箭头绝对坐标与机标/轨迹同世界。
     // RTC 关（rtcOrigin:null，101 页实测绝对坐标路径完美；引擎多 RTC 图元
@@ -229,22 +230,23 @@
     });
     /** SSE 帧位姿 ENU → 绝对经纬高 */
     const enuToLonLatAlt = (e, n, u) => ({ ...enuToLonLat(e, n), alt: ORIGIN.alt + u });
-    // ── 压扁世界（CesiumGPU 核心地表约定）──────────────────────────────
-    // 2026-09-30「白膜飘在空中」根因：城市原走 fromDegreesNormalized（未压扁
-    // WGS84 系），比 Globe/影像瓦片的压扁地表高 13.2km（30.5°N 实测）。本页
-    // 城市/相机/机标/轨迹全部迁入压扁世界（CityBlockBuilder flattenedWorld +
-    // {lon,lat,height} setView 目的地 + flatFromEcef），与影像共面贴地。
-    const FLAT_RHO = 6356752.314245 / 6378137;
-    /** 大地经纬高（度/米）→ 压扁世界归一化 ECEF（与引擎地表同映射）。 */
+    // ── 引擎地表世界（TRUE WGS84 椭球，600f5ef 起）──────────────────────
+    // 历史：2026-09-30「白膜飘在空中」时本页一度把城市/相机/机标/轨迹全部迁入
+    // 「线性压扁系」(cosφcosλ, ρ·cosφsinλ, ρ·sinφ)·(1+h/a)。2026-10-22 引擎归一化
+    // ECEF 统一为真椭球参数化后，CityBlockBuilder flattenedWorld / WindFieldBuilder
+    // flattened / Camera {lon,lat,height} 都已是真椭球 + 径向高度，只剩本页手写的
+    // flatFromLonLat 还是旧式——经它放置的轨迹点/机标落到大地高 −13km、东北偏
+    // ~17km 的地面下（被地球体遮挡）。现统一走 engine.ecefFromLonLatHeight。
+    /** 大地经纬高（度/米）→ 归一化 ECEF：引擎地表同款 TRUE WGS84 椭球映射
+     *  （x = n·cosφcosλ, y = n·cosφsinλ, z = n(1−e²)·sinφ，高度沿径向 ×(1+h/a)；
+     *  与 CityBlockBuilder flattenedWorld、Camera.resolveDestination 的 {lon,lat,height}
+     *  分支同约定，camH 的除法回读与之精确互逆）。函数名沿用 flat* 是历史原因。 */
     const flatFromLonLat = (lonDeg, latDeg, hM) => {
-      const lon = lonDeg * Math.PI / 180, lat = latDeg * Math.PI / 180;
-      const s = 1 + hM / R_EARTH;
-      return new engine.Cartesian3(
-        Math.cos(lat) * Math.cos(lon) * s,
-        Math.cos(lat) * Math.sin(lon) * FLAT_RHO * s,
-        Math.sin(lat) * FLAT_RHO * s);
+      const o = [0, 0, 0];
+      engine.ecefFromLonLatHeight(lonDeg, latDeg, hM, o);
+      return new engine.Cartesian3(o[0], o[1], o[2]);
     };
-    /** SSE pos_ecef（真 WGS84 ECEF 米）→ 压扁世界归一化 ECEF。 */
+    /** SSE pos_ecef（真 WGS84 ECEF 米）→ 归一化 ECEF。 */
     const flatFromEcef = (x, y, z) => {
       const c = engine.Cartographic.fromCartesian(new engine.Cartesian3(x, y, z));
       return flatFromLonLat(c.longitude * 180 / Math.PI, c.latitude * 180 / Math.PI,
@@ -256,11 +258,17 @@
      *  5Hz 摆动=「白膜抖动」)。除法回读与 setView height 精确互逆。 */
     const camH = (p) =>
       (Math.hypot(p.x, p.y, p.z) / engine.Camera.surfaceRadius(p) - 1) * 6378137;
-    /** 相机（压扁系）→ 经纬度（度）：线性压扁的解析逆（y/z 先还原再 atan2）。 */
-    const camLL = (p) => ({
-      lon: Math.atan2(p.y / FLAT_RHO, p.x) * 180 / Math.PI,
-      lat: Math.atan2(p.z / FLAT_RHO, Math.hypot(p.x, p.y / FLAT_RHO)) * 180 / Math.PI,
-    });
+    /** 相机（归一化 ECEF）→ 大地经纬度（度）：引擎大地反算 Cartographic.fromCartesian
+     *  （入参米制 = 归一化分量 × R_EARTH）。相机位置来自 setView/flyTo 的
+     *  {lon,lat,height} / 米制 ECEF 分支，都在 TRUE WGS84 椭球系里（600f5ef 起）——
+     *  旧的「y/z 先除 FLAT_RHO 还原再 atan2」是线性压扁系的解析逆，对真椭球位置
+     *  武汉原点处经度偏 −0.07°、纬度偏 −0.15°（合计 ≈18 km），回读喂回 setView
+     *  会让相机在贴地保护/重瞄每次触发时整体跳位。 */
+    const camLL = (p) => {
+      const g = engine.Cartographic.fromCartesian(
+        new engine.Cartesian3(p.x * R_EARTH, p.y * R_EARTH, p.z * R_EARTH));
+      return { lon: g.longitude * 180 / Math.PI, lat: g.latitude * 180 / Math.PI };
+    };
     /** ORIGIN 处两系地表径向差（米）：DemoUtils 的 fromDegrees 视角(未压扁系)
      *  补偿用——减去它即"压扁地表 + N 米"。 */
     const flatDropM = () => {
@@ -820,18 +828,18 @@
             (err && err.message) || err);
         });
       }
-      /** SSE 帧 → GLB 位姿矩阵（压扁世界归一化 ECEF）：
-       *  平移（压扁 ECEF）× 压扁系 ENU 基 × 四元数姿态 × 局部修正。
+      /** SSE 帧 → GLB 位姿矩阵（归一化 ECEF）：
+       *  平移（引擎地表映射 flatFromEcef）× 大地 ENU 基 × 四元数姿态 × 局部修正。
        *  f.quat [w,x,y,z] 为 ENU 系机体姿态，前向 = quat·[1,0,0]（follow 相机同款
        *  取法）；本 GLB 经 Y-up 修正后前向 +X，与仿真「前向 +X」约定一致，无需额
        *  外前向补偿。quat 缺失时退化恒等姿态（平飞悬停观感）。
        *  【Round2 根因修复】不能走 Transforms.eastNorthUpToFixedFrame：其平移列 =
        *  输入点 ÷ EARTH_RADIUS（源码「normalise to engine units」，期望米制 ECEF），
-       *  喂 flatFromEcef 的归一化压扁点（|p|≈1）被再除 6378137 → 平移 ~1.5e-7，
+       *  喂 flatFromEcef 的归一化点（|p|≈1）被再除 6378137 → 平移 ~1.5e-7，
        *  模型缩在地图原点尘埃级（Round1 ready=644 图元、七张截图不可见实锤）。
-       *  且本页世界是压扁系（y/z×FLAT_RHO），ENU 基也要过压扁映射 F(x,y,z)=
-       *  (x,ρy,ρz)：East 不变（z=0）；North（经线切向）/Up（径向）的 y/z 分量 ×ρ，
-       *  与 flatFromLonLat 球参数化自洽；经纬度与 flatFromEcef 同源（geodetic）。 */
+       *  ENU 基 = 大地纬度处的标准 East/North/Up（正交单位基，与平移点同在真椭球
+       *  系；旧版 North/Up 的 y/z 分量 ×FLAT_RHO 是线性压扁系遗留，2026-11-24 清除）；
+       *  经纬度与 flatFromEcef 同源（geodetic）。 */
       function vehModelMatrix(f) {
         const cart = engineApi.Cartographic.fromCartesian(new engineApi.Cartesian3(
           f.pos_ecef[0], f.pos_ecef[1], f.pos_ecef[2]));
@@ -841,8 +849,8 @@
         const enu = new engineApi.Matrix4();
         const v = enu.values;                       // column-major（Transforms 同布局）
         v[0] = -sLon;        v[1] = cLon;                    v[2] = 0;          // East
-        v[4] = -sLat * cLon; v[5] = -FLAT_RHO * sLat * sLon; v[6] = FLAT_RHO * cLat; // North
-        v[8] = cLat * cLon;  v[9] = FLAT_RHO * cLat * sLon;  v[10] = FLAT_RHO * sLat; // Up
+        v[4] = -sLat * cLon; v[5] = -sLat * sLon; v[6] = cLat;   // North
+        v[8] = cLat * cLon;  v[9] = cLat * sLon;  v[10] = sLat;  // Up
         v[12] = t.x; v[13] = t.y; v[14] = t.z; v[15] = 1;
         /* 缩放烘入 3×3（与 Model._combinedMatrix 同语义）：Round2 隔离实测，
            「矩阵缩放」渲染可见，而 Model 构造 scale 参数路径下同位姿模型不可

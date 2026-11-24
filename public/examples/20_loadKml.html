@@ -149,9 +149,14 @@
       // 依据要素经纬 bbox 飞行
       function flyToEntities() {
         let minLon = 1e9, maxLon = -1e9, minLat = 1e9, maxLat = -1e9;
+        // 引擎是真 WGS84 椭球（600f5ef 起）：对归一化 ECEF 做球面反算
+        // atan2(z, hypot(x, y)) 得到的是地心纬度，中纬度比大地纬度小 ~0.19°
+        // （≈21 km）——包围盒必须用大地经纬度（Cartographic.fromCartesian，入参米制
+        // = 归一化分量 × S）。
         const collect = (c) => {
-          const lon = (Math.atan2(c.y, c.x) * 180) / Math.PI;
-          const lat = (Math.atan2(c.z, Math.hypot(c.x, c.y)) * 180) / Math.PI;
+          const g = engine.Cartographic.fromCartesian(new engine.Cartesian3(c.x * S, c.y * S, c.z * S));
+          const lon = (g.longitude * 180) / Math.PI;
+          const lat = (g.latitude * 180) / Math.PI;
           minLon = Math.min(minLon, lon); maxLon = Math.max(maxLon, lon);
           minLat = Math.min(minLat, lat); maxLat = Math.max(maxLat, lat);
         };
@@ -161,10 +166,18 @@
           if (e.position) collect(e.position);
         }
         if (minLon > maxLon) return; // 未采集到任何坐标
-        const cLon = (minLon + maxLon) / 2 - 0.03, cLat = (minLat + maxLat) / 2 + 0.01;
-        const hM = Math.max(Math.max(maxLon - minLon, maxLat - minLat) * 111_320 * 2, 20_000);
-        // {lon,lat} 走压扁系（与 Globe 同系）；归一化实体相对压扁地表
-        // 向北浮起，轨迹在画面偏北——高度取包络 2.5 倍保证整体入画
+        // 相机中心 = 包围盒中心。不再叠加旧的方向偏移（-0.03/+0.01 是早期坐标系的
+        // 补丁，真椭球大地经纬度下没有依据，只会把相机带离轨迹）。
+        const cLon = (minLon + maxLon) / 2, cLat = (minLat + maxLat) / 2;
+        // 高度取法：包围盒经纬跨度换算成米（经度跨度 × cos(中心纬度)），取大者 × 2.5，
+        // 且不低于 20 km。正俯视垂直视场 60° → 高度 h 覆盖地面 2·h·tan30° ≈ 1.155·h，
+        // ×2.5 即最长大边只占画面 ~35%，整条轨迹入画并留足边距（竖屏 aspect 0.5 时
+        // 水平覆盖 ≈1.44×跨度，仍入画）。
+        const spanM = Math.max(
+          (maxLon - minLon) * 111_320 * Math.cos((cLat * Math.PI) / 180),
+          (maxLat - minLat) * 111_320,
+        );
+        const hM = Math.max(spanM * 2.5, 20_000);
         viewer.camera.flyTo({
           destination: { lon: cLon, lat: cLat, height: hM },
           duration: 2.5,

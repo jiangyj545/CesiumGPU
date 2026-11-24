@@ -42,6 +42,15 @@
       const n = A / Math.sqrt(1 - E2 * s * s), xy = (n + hM) * Math.cos(lat);
       return new engine.Cartesian3(xy * Math.cos(lon) / A, xy * Math.sin(lon) / A, (n * (1 - E2) + hM) * s / A);
     }
+    // 跟随相机（斜视追尾）参数；followHeading 是跨帧保留的航迹方位角（进度端点处
+    // 前后两点重合、算不出方位角时沿用上一帧）。取法见下方 preRender 里的注释。
+    // 尺度：航迹总长约 12.8 km，按「8 s（已飞约 1/3）时已飞航迹包围盒约占画面
+    // 1/5 宽」取。高/后退 = 12/6.9 比值固定 → 领航点俯角 60°，在 pitch −55° 下
+    // 落在画面中心下方约 15%（NDC y ≈ −0.15）；二者等比缩放只改变构图尺度。
+    const CHASE_BACK_M = 6_900;      // 相机在领航点「前进方向反方向」的地面距离
+    const CHASE_ALT_M = 12_000;      // 相机离地高度
+    const CHASE_PITCH_DEG = -55;     // 俯仰
+    let followHeading = 0;
 
     async function demo(viewer, engine) {
       const info = document.getElementById('info');
@@ -55,7 +64,8 @@
           this.url = 'solid-ocean://deep-blue';
           this._tile = null;                     // 懒建 1×256×256 纯色瓦片
         }
-        get maximumLevel() { return 18; }
+        // 纯色瓦片无所谓级别；上限与顶层影像对齐为 12（原因见下方 SeaMaskXyzProvider）
+        get maximumLevel() { return 12; }
         get tileSize() { return 256; }
         get subdomains() { return []; }
         get ready() { return true; }
@@ -78,8 +88,12 @@
       // 透出下层蓝海，真实陆地影像瓦片原样透传（顶替原高德层）。
       class SeaMaskXyzProvider {
         constructor(url, subdomains) {
+          // 影像级别上限 12：这片海域天地图在 z ≥ 13 没有影像，服务端返回「此级别下，
+          // 该区域无影像，请放大或缩小地图后再浏览」的浅灰占位瓦片（与上面的灰绿纯色
+          // 占位不同，SeaMask 识别不了会原样透传）。追尾机位拉近到 12 km 高后近景会请求
+          // 到 z ≥ 13，约 80% 画面被占位图盖住；限到 z12 后近景改用 z12 祖先瓦片上采样。
           this._inner = new engine.XyzImageryProvider({
-            url, subdomains, maximumLevel: 18, tileSize: 256,
+            url, subdomains, maximumLevel: 12, tileSize: 256,
           });
         }
         get url() { return this._inner.url; }
@@ -157,13 +171,28 @@
         cum.push(cum[i - 1] + engine.Cartesian3.distance(pts[i - 1], pts[i]));
       }
       const total = cum[cum.length - 1];
-      function pointAt(s) {
+      /** 弧长定位：进度 s（0~1）→ 所在线段 [lo, hi] 与段内插值系数 f。领航点、跟随
+       *  相机、已飞线终点、面板「位置/时间/高度」全部经由它取点，保证同一套弧长
+       *  定位——原始点距不均（48~296 m），按索引 round(p×(n−1)) 取点与弧长插值
+       *  最大偏差 1.6 km（面板/已飞线曾因此与领航点对不上）。 */
+      function segmentAt(s) {
         const target = Math.min(1, Math.max(0, s)) * total;
         let lo = 0, hi = cum.length - 1;
         while (lo < hi - 1) { const mid = (lo + hi) >> 1; if (cum[mid] <= target) lo = mid; else hi = mid; }
         const f = (target - cum[lo]) / (cum[hi] - cum[lo] || 1);
+        return { lo, hi, f };
+      }
+      function pointAt(s) {
+        const { lo, hi, f } = segmentAt(s);
         const p0 = pts[lo], p1 = pts[hi];
         return new engine.Cartesian3(p0.x + (p1.x - p0.x) * f, p0.y + (p1.y - p0.y) * f, p0.z + (p1.z - p0.z) * f);
+      }
+      /** 归一化 ECEF → 大地经纬度（度）：引擎大地反算 Cartographic.fromCartesian（入参
+       *  米制 = 归一化分量 × A）。引擎是真 WGS84 椭球：球面 atan2(z, hypot(x, y))
+       *  得到的是地心纬度，31.8°N 处偏南 0.17°（≈19 km），不能用。 */
+      function geodeticOf(p) {
+        const g = engine.Cartographic.fromCartesian(new engine.Cartesian3(p.x * A, p.y * A, p.z * A));
+        return { lon: g.longitude / D2R, lat: g.latitude / D2R };
       }
 
       // ── 航迹渲染：FlowArrowPolyline 特效 ────────────────────────────
@@ -199,12 +228,18 @@
         const step = Math.floor(progress * 25);
         if (step === flownMark) return;
         flownMark = step;
-        const n = Math.max(2, Math.round(progress * (pts.length - 1)) + 1);
-        flownLine.setPositions(pts.slice(0, n));
+        // 终点与领航点同一套弧长定位：pts[0..lo] + 段内插值点（原来按索引取整点，
+        // 与 pointAt 最大差 1.6 km）。段内系数为 0 时插值点与 pts[lo] 重合，不重复
+        // 追加；进度 0 时只有 1 个点，FlowArrowPolyline 不建几何（n<2 → 无绘制）。
+        const { lo, f } = segmentAt(progress);
+        const positions = pts.slice(0, lo + 1);
+        if (f > 1e-9) positions.push(pointAt(progress));
+        flownLine.setPositions(positions);
       }
 
       // 领航点 + 6 级渐隐尾迹：每级一段微小径向竖线（长 ~130 m），宽屏
-      // 幅 10-16 px 屏幕空间恒定——30 km 跟随视角下即清晰光点，逐帧位移。
+      // 幅 10-16 px 屏幕空间恒定——12 km 斜视追尾视角下是宽约 14 px、高约 3 px
+      // 的光点（正上方俯视时投影为零，见 preRender 注释），逐帧位移。
       function radialMarkerPair(p) {
         return [p, new engine.Cartesian3(p.x * 1.00002, p.y * 1.00002, p.z * 1.00002)];
       }
@@ -227,8 +262,8 @@
       for (const t of trail) t.setPositions(radialMarkerPair(pts[0]));
 
       // ── 回放控制 ─────────────────────────────────────────────────────
-      // 默认开启跟随（30km 视角）：默认远视距下 4km 航迹投影 <2px 不可见，
-      // 打开页面即以跟随视角看到航迹线与领航点（可点按钮关闭）。
+      // 默认开启跟随（12 km 斜视追尾视角）：DemoUtils 默认的 320 km 远视距下航迹
+      // 与领航点都很小，打开页面即以跟随视角看到航迹线与领航点（可点按钮关闭）。
       let playing = true, progress = 0, speed = 2.0, follow = true, last = performance.now();
       document.getElementById('btnFollow').textContent = '跟随: 开';
       document.getElementById('btnFollow').classList.add('active');
@@ -250,11 +285,54 @@
         rebuildFlown(progress);
 
         if (follow) {
-          // 由归一化 ECEF 反算经纬度做视角跟随
-          const r = headPos;
-          const lat = Math.atan2(r.z, Math.hypot(r.x, r.y)) / D2R;
-          const lon = Math.atan2(r.y, r.x) / D2R;
-          viewer.camera.setView({ destination: { lon, lat, height: 30_000 } });
+          // ── 斜视追尾机位 ───────────────────────────────────────────────
+          // 领航点与 6 级拖尾都是 ~127 m 的径向短线段。相机只要在它正上方（不论
+          // 俯仰多少），短线都与视线共线、投影长度为 0——所以原来的正俯视下画面
+          // 中心只剩淡青虚线、红色像素为 0（「相机在领航点正上方 + pitch −55°」
+          // 也不行：那样领航点在视场中心下方 35°，超出 30° 半视场，直接出画）。
+          // 做法：相机后移到领航点「航迹前进方向的反方向」CHASE_BACK_M 处（球面
+          // 大圆），保持 CHASE_ALT_M 高，沿航迹方位角以 −55° 俯视。数值模拟
+          //（弧长插值 + 引擎 _applyOrientation/透视，1280×800）：全程领航点稳定在
+          // 画面水平居中、中心下方约 15%，径向短线投影约 14×3.3 px，拖尾在其下方
+          // 9~26 px，航迹向前方向与画面竖直夹角中位数 1°（最大 4°）；已飞航迹全程
+          // 在画面内，8 s 时包围盒约占画面 21% 宽 × 21% 高。
+          // 尺度取法：航迹总长约 12.8 km（原始点距 48~296 m）。高/后退 = 12/6.9
+          // 让领航点俯角为 60°，即 pitch −55° 视线中心下方约 15%；原 30 km/17.3 km
+          // 构图相同但整体偏远（8 s 时包围盒 9% 宽、标记 1.3 px 高），等比拉近
+          // 2.5 倍后包围盒 21% 宽、标记 3.3 px 高，且全程不出画。
+          // 注意不能「沿航迹弧长后退」：本航迹是大回头弯（起点方位 −95°、32% 处
+          // 44°），弧长后退点在平面上并不在领航点后方，领航点会掉出画面。
+          const { lon, lat } = geodeticOf(headPos);
+          // 航迹方位角（前进方向）：领航点前后各 0.4% 弧长两点的连线，投到领航点
+          // 处的局部东/北向量上。East = (−sin lon, cos lon, 0)，
+          // North = (−sin lat·cos lon, −sin lat·sin lon, cos lat)。
+          const pA = pointAt(Math.max(0, progress - 0.004));
+          const pB = pointAt(Math.min(1, progress + 0.004));
+          const dx = pB.x - pA.x, dy = pB.y - pA.y, dz = pB.z - pA.z;
+          const lonR = lon * D2R, latR = lat * D2R;
+          const sinLon = Math.sin(lonR), cosLon = Math.cos(lonR);
+          const sinLat = Math.sin(latR), cosLat = Math.cos(latR);
+          const east = -dx * sinLon + dy * cosLon;
+          const north = -dx * sinLat * cosLon - dy * sinLat * sinLon + dz * cosLat;
+          if (Math.hypot(east, north) > 1e-12) {
+            followHeading = Math.atan2(east, north);   // 前后两点重合时沿用上一帧
+          }
+          // 相机地面锚点：从领航点沿方位角反方向后退 CHASE_BACK_M（中心角 α）。
+          // 前进方向的水平单位向量 = East·sin(heading) + North·cos(heading)。
+          const sinH = Math.sin(followHeading), cosH = Math.cos(followHeading);
+          const fwdX = -sinLon * sinH - sinLat * cosLon * cosH;
+          const fwdY = cosLon * sinH - sinLat * sinLon * cosH;
+          const fwdZ = cosLat * cosH;
+          const um = Math.hypot(headPos.x, headPos.y, headPos.z);   // 领航点径向单位向量
+          const alpha = CHASE_BACK_M / A, cosA = Math.cos(alpha), sinA = Math.sin(alpha);
+          const camLL = geodeticOf(new engine.Cartesian3(
+            (headPos.x / um) * cosA - fwdX * sinA,
+            (headPos.y / um) * cosA - fwdY * sinA,
+            (headPos.z / um) * cosA - fwdZ * sinA));
+          viewer.camera.setView({
+            destination: { lon: camLL.lon, lat: camLL.lat, height: CHASE_ALT_M },
+            orientation: { heading: followHeading, pitch: CHASE_PITCH_DEG * D2R, roll: 0 },
+          });
         }
         refresh(progress);
       };
@@ -284,12 +362,16 @@
       });
 
       function refresh(p) {
-        const idx = Math.min(raw.length - 1, Math.round(p * (raw.length - 1)));
-        const t = new Date(raw[idx].time);
+        // 与 pointAt 同一套弧长定位：时间/高度沿所在线段线性插值，「位置」取插值后
+        // 领航点的大地经纬度（原来按索引取整点，与领航点最大差 1.6 km）。
+        const { lo, hi, f } = segmentAt(p);
+        const t = new Date(raw[lo].time + (raw[hi].time - raw[lo].time) * f);
+        const alt = raw[lo].alt + (raw[hi].alt - raw[lo].alt) * f;
+        const g = geodeticOf(pointAt(p));
         info.textContent = svcWarn +
           `点数: ${raw.length}   进度: ${(p * 100).toFixed(1)}%\n` +
           `时间: ${t.toISOString().slice(0, 19).replace('T', ' ')}\n` +
-          `位置: ${raw[idx].lon.toFixed(3)}°E, ${raw[idx].lat.toFixed(3)}°N  高度 ${raw[idx].alt.toFixed(0)}m`;
+          `位置: ${g.lon.toFixed(3)}°E, ${g.lat.toFixed(3)}°N  高度 ${alt.toFixed(0)}m`;
       }
       refresh(0);
     }

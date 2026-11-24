@@ -104,13 +104,16 @@
       }
       const typeOf = (r) => (r.id === 0 ? '背景' : (r.primitive && labels.get(r.primitive)) || `未知(id=${r.id})`);
 
-      /** 归一化 ECEF → 经纬高程（度 / 米） */
+      /** 归一化 ECEF → 经纬高程（度 / 米）：引擎大地反算（Cartographic.fromCartesian，
+       *  入参米制 = 归一化分量 × S）。球面反算 atan2(z, hypot(x, y)) 给的是地心纬度，
+       *  中纬度偏南 ~0.19°（≈21 km）；矢长差 (|p|−1)·S 则把椭球压扁算成本页纬度带
+       *  −5~-10 km 的假高程。 */
       function toLonLatHeight(p) {
-        const mag = engine.Cartesian3.magnitude(p);
+        const g = engine.Cartographic.fromCartesian(new engine.Cartesian3(p.x * S, p.y * S, p.z * S));
         return {
-          lon: (Math.atan2(p.y, p.x) * 180) / Math.PI,
-          lat: (Math.atan2(p.z, Math.hypot(p.x, p.y)) * 180) / Math.PI,
-          heightM: (mag - 1.0) * S,
+          lon: (g.longitude * 180) / Math.PI,
+          lat: (g.latitude * 180) / Math.PI,
+          heightM: g.height * S,
         };
       }
 

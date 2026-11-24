@@ -95,7 +95,10 @@
         const maxH = HEIGHT_MODES[mode];
         for (const p of sampled) {
           const w = weight(p.lon, p.lat);
-          const d = (0.15 + 0.5 * w) / 111.32;    // 柱半径 0.15°-0.65°（越热越粗）
+          // 半径单位是「度」：0.15°-0.65°，越热越粗。曾误写成 `(0.15 + 0.5 * w) / 111.32`
+          // （把度当公里做换算），足迹只剩 0.0013°-0.0058°，默认 7500 km 机位下不到
+          // 0.1 像素，所有热力块都产不出片元（整片不可见）。
+          const d = 0.15 + 0.5 * w;
           const ring = [
             lonLat(p.lat - d, p.lon - d), lonLat(p.lat - d, p.lon + d),
             lonLat(p.lat + d, p.lon + d), lonLat(p.lat + d, p.lon - d),

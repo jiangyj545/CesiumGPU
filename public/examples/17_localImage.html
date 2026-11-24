@@ -85,19 +85,38 @@
           // 图片 uv ∩ 瓦片 uv
           const iu0 = Math.max(u0, this._uW), iu1 = Math.min(u1, this._uE);
           const iv0 = Math.max(v0, this._vTop), iv1 = Math.min(v1, this._vBottom);
-          if (iu1 <= iu0 || iv1 <= iv0) return null;    // 无交集：该瓦片透明
+          if (iu1 <= iu0 || iv1 <= iv0) {
+            // 无交集：该瓦片透明。不能 return null——null 在 ImageryProvider
+            // 契约里表示「请求失败」，ImageryLayer 会把它记为失败瓦片并反复
+            // 重试。改为每次调用新建一张全透明的 256×256 瓦片：画布必须先取
+            // 2D 上下文——没有渲染上下文的 OffscreenCanvas 不能当 WebGPU
+            // copyExternalImageToTexture 的源（引擎上传时抛 OperationError，
+            // 未捕获异常会中断 Scene.render）。产出与有交集分支同款的
+            // ImageBitmap；每次都新建对象，引擎上传后可能 close，不能复用。
+            const blank = new OffscreenCanvas(256, 256);
+            blank.getContext('2d');
+            return blank.transferToImageBitmap();
+          }
           const img = this._img;
           const du = this._uE - this._uW, dv = this._vBottom - this._vTop;
           const sx = (iu0 - this._uW) / du * img.naturalWidth;
           const sy = (iv0 - this._vTop) / dv * img.naturalHeight;
           const sw = Math.max((iu1 - iu0) / du * img.naturalWidth, 1e-3);
           const sh = Math.max((iv1 - iv0) / dv * img.naturalHeight, 1e-3);
+          // 目标矩形相对「本瓦片」而不是全球 uv：(iu0 - u0) 等是全球 uv 坐标系
+          // 下的跨度，必须除以本瓦片的 uv 跨度 (u1 - u0) 才换算成瓦片内像素。
+          // 此前直接乘 256，L 级瓦片只画出 256/2^L 像素宽（2 级 64px、3 级
+          // 32px），其余透明 → 球面几乎全黑。
+          const duT = u1 - u0, dvT = v1 - v0;      // 本瓦片的 uv 跨度
+          const dx = (iu0 - u0) / duT * 256;
+          const dy = (iv0 - v0) / dvT * 256;
+          const dw = (iu1 - iu0) / duT * 256;
+          const dh = (iv1 - iv0) / dvT * 256;
           // ImageryProvider.requestTile 契约返回 ImageBitmap：普通 HTMLCanvasElement
           // 没有 transferToImageBitmap（仅 OffscreenCanvas 有），须用离屏画布
           const canvas = new OffscreenCanvas(256, 256);
           const ctx = canvas.getContext('2d');
-          ctx.drawImage(img, sx, sy, sw, sh,
-            (iu0 - u0) * 256, (iv0 - v0) * 256, (iu1 - iu0) * 256, (iv1 - iv0) * 256);
+          ctx.drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh);
           return canvas.transferToImageBitmap();
         }
       }
