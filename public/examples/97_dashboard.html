@@ -150,6 +150,12 @@
 
     // ── 城市网格常量（90 页同款：50×40，间距 11m ≈ 500m×430m）──
     const COLS = 50, ROWS = 40, GAP = 11;
+    /** 城市网格锚点偏移（ENU 米）：网格中心对准 origin。读到 spec 与读不到 spec 两条路径
+     *  共用——缺省 [0, 0] 时白膜城市整体落在 ORIGIN 东北象限，开场机位（ORIGIN 上空
+     *  300 m 俯瞰）下不在画面正中。 */
+    function cityCenterOffset() {
+      return [-(COLS - 1) * GAP / 2, -(ROWS - 1) * GAP / 2];
+    }
 
     // ── 场景 spec：先取 ORIGIN 再启动引擎（城市锚点依赖 origin）──
     const specCache = {};
@@ -218,7 +224,7 @@
 
     // ── ENU(米)→经纬度：WGS84 精确系数（90 页 W10 修复同款）──
     let ORIGIN = { lon: 114.393, lat: 30.50, alt: 0 };   // spec 就绪前的占位（城市 build 前必被覆盖）
-    let CITY_OFF = [0, 0];
+    let CITY_OFF = cityCenterOffset();   // 读不到 spec 时保留这个居中偏移（不落东北象限）
     const E2_W = 1 - (6356752.314245 ** 2) / (6378137 ** 2);
     let sinLat0 = Math.sin(ORIGIN.lat * Math.PI / 180);
     let M_PER_DEG_LAT = 6378137 * (1 - E2_W) / (1 - E2_W * sinLat0 * sinLat0) ** 1.5 * (Math.PI / 180);
@@ -283,7 +289,7 @@
       };
       // 城市网格锚点偏移（90 页 W9 修复同款）：网格中心对准 origin——
       // 缺省时城市整体偏东南 ~270m，斜视/天底视锥看不到白模。
-      CITY_OFF = [-(COLS - 1) * GAP / 2, -(ROWS - 1) * GAP / 2];
+      CITY_OFF = cityCenterOffset();
       sinLat0 = Math.sin(ORIGIN.lat * Math.PI / 180);
       M_PER_DEG_LAT = 6378137 * (1 - E2_W) / (1 - E2_W * sinLat0 * sinLat0) ** 1.5 * (Math.PI / 180);
       M_PER_DEG_LON = 6378137 / Math.sqrt(1 - E2_W * sinLat0 * sinLat0)

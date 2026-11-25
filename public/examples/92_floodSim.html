@@ -77,7 +77,7 @@
       const modeLine = document.getElementById('modeLine');
       const setMode  = (t) => { modeLine.textContent = `模式：${t}`; };
 
-      // ── 1. 地形源探测：8888 在线用真地形，离线用合成盆地 DEM ──────────
+      // ── 1. 地形源探测：7777 在线用真地形，离线用合成盆地 DEM ──────────
       // 为什么要复核：实测该服务对 HEAD /layer.json 时好时坏（有时 405，GET 恒 200），只看 HEAD
       // 会把在线服务误判成离线、整页误入合成 DEM——探测统一走 DemoUtils.probeUrl（HEAD 与
       // GET 都失败才判离线，探测日志也由它打印）。
@@ -116,11 +116,55 @@
         return [lo, hi];
       }
 
+      // ── 分析区 pin 记账（真地形）：同一时刻只 pin 当前分析区 ────────────
+      /** 预载 / pin 的瓦片层级。prepareRegion 与 unpinRegion 必须同级：unpinRegion 按层级
+       *  反算瓦片键，层级不同就解不到当初钉上去的那批。 */
+      const PIN_LEVEL = 8;
+      /** 当前已 pin 的分析区（度）；null = 无（合成 DEM 模式不 pin，恒为 null）。 */
+      let pinnedBounds = null;
+      /** 最近一次 pinRegion 返回的 pin 总数；null = 本会话还没成功 pin 过。 */
+      let pinnedCount = null;
+      let regionIndex = 0; // 已 pin 区域的序号（启动时的默认区 = 1）
+      let switchCount = 0; // 本会话成功切换分析区的次数（不含启动）
+      const sameBounds = (a, b) =>
+        a.west === b.west && a.south === b.south && a.east === b.east && a.north === b.north;
+
+      /** 预载并 pin 分析区瓦片（启动 / switchRegion 共用；合成 DEM 无瓦片可载，直接返回）。
+       *  pin 集合只增不减、上限 256 块（TerrainLayer.pinRegion 超限抛错）——原先每次框选 /
+       *  重置都只钉不解，累计选区多了切换分析区就抛「pin 总数超过上限」。现在钉新区域前先
+       *  解除上一个分析区的 pin（边界相同则不必先解再钉）。失败向上抛，且记录的「已 pin
+       *  区域」与实际一致：解钉之后、新区域钉上之前先记「无」。 */
+      async function pinAnalysisRegion(bounds) {
+        if (!terrainOk) return;
+        if (pinnedBounds && !sameBounds(pinnedBounds, bounds)) {
+          terrainLayer.unpinRegion(pinnedBounds, PIN_LEVEL);
+          pinnedBounds = null;
+          pinnedCount = 0;
+        }
+        await flood.prepareRegion(bounds, PIN_LEVEL); // 失败向上抛（不静默）
+        pinnedBounds = { ...bounds };
+        // prepareRegion 里那次 pinRegion 的返回值页面拿不到：同一批键紧接着再登记一次是
+        // 幂等的（Set 去重，pin 总数不变），借它的返回值记下当前 pin 总数
+        pinnedCount = terrainLayer.pinRegion(bounds, PIN_LEVEL);
+        regionIndex++;
+      }
+
+      /** 只读诊断（QA 探针）。pin 总数不是从 TerrainLayer 实时读的——引擎没有公开的 pin
+       *  计数访问器（_pinnedTiles 是私有字段），这里是页面自记的最近一次 pinRegion 返回值。
+       *  pinnedTiles()：null = 本会话没成功 pin 过（合成 DEM 模式恒为 null）；0 = 当前没有
+       *  已 pin 的分析区（新分析区预载进行中，或上一个已解钉而新分析区预载失败）。 */
+      window.__FLOOD92 = {
+        pinnedTiles: () => pinnedCount,
+        switches: () => switchCount,
+        /** 当前已 pin 的分析区（度）及其序号；无则 null。 */
+        pinnedRegion: () => (pinnedBounds ? { ...pinnedBounds, index: regionIndex } : null),
+      };
+
       // ── 2. 预载分析区瓦片（真地形才需要；离线合成 DEM 无瓦片可载）─────
       let terrainMin = -80, terrainMax = 300;
       if (terrainOk) {
         setMode('预载地形瓦片…');
-        await flood.prepareRegion(deg, 8); // 预载 + pin（幂等；失败向上抛走统一兜底）
+        await pinAnalysisRegion(deg); // 预载 + pin（失败向上抛走统一兜底）
       }
       // 高程范围：网格扫一遍（滑杆上限 = max + 10）
       [terrainMin, terrainMax] = terrainRange(deg);
@@ -228,15 +272,27 @@
       levelSlider.addEventListener('input', () => apply(levelSlider.valueAsNumber));
       levelSlider.addEventListener('change', () => apply(levelSlider.valueAsNumber, true));
 
-      /** 切换到分析区 `bounds`（框选 / 重置共用）：先预载 + pin 地形瓦片（真地形；失败向上
-       *  抛，此时分析区尚未变更），再替换分析区、重建水面网格、重算高程范围、同步滑杆上限。
-       *  滑杆下限、水位与模式行由调用方按各自场景收尾。 */
-      async function switchRegion(bounds) {
-        if (terrainOk) await flood.prepareRegion(bounds, 8); // 失败向上抛（不静默）
+      /** 切换到分析区 `bounds`（框选 / 重置共用）：先预载 + pin 地形瓦片（真地形，钉新区域前
+       *  解除上一个分析区的 pin；失败向上抛，此时分析区尚未变更），再替换分析区、重建水面
+       *  网格、重算高程范围、同步滑杆上限。滑杆下限、水位与模式行由调用方按各自场景收尾。
+       *  只经下方的 switchRegion 排队调用。 */
+      async function switchRegionNow(bounds) {
+        await pinAnalysisRegion(bounds); // 失败向上抛（不静默）
         Object.assign(deg, bounds);
         water.setBounds(deg); // 重建水面网格（新分析区地形）
         [terrainMin, terrainMax] = terrainRange(deg);
         levelSlider.max = String(Math.ceil(terrainMax + 10));
+        switchCount++;
+      }
+
+      /** 切换请求排队串行执行：上一次预载还没完成又框选 / 重置时，后一次等前一次收尾再
+       *  开始。并发预载时后一次看不到前一次「在途」的区域（尚未钉上），无从解除，等它
+       *  钉上就成了无人认领的陈旧 pin。错误照常经返回的 promise 交给调用方。 */
+      let switchQueue = Promise.resolve();
+      function switchRegion(bounds) {
+        const run = switchQueue.then(() => switchRegionNow(bounds));
+        switchQueue = Promise.allSettled([run]); // 队尾永不出错：一次失败不堵住后续切换
+        return run;
       }
 
       // ── 5. 矩形框选分析区：DrawHandler → bounds → 预载 → 重建水面 ──────
