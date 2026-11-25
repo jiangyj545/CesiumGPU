@@ -168,7 +168,8 @@ export class Measure {
    *
    * 两点以上按相邻点分段累加。每段长度 = 三维直线弦长 × 球面修正系数，
    * 修正系数 k = 地表测地线长 / 地表投影弦长（Andoyer-Lambert 椭球测地线
-   * 近似，对地表点精度 < 0.1%）；两点同经纬度（地表投影重合）时退化为纯弦长。
+   * 近似，对地表点精度 < 0.1%）；两点同经纬度（地表投影重合）或近重合（地表
+   * 弦长 < ~1.3 cm）时退化为纯弦长。
    *
    * @param points - 归一化 ECEF 坐标数组（至少 2 个）
    * @param clamped - true 时每点先贴地（贴到 WGS84 椭球面，见
@@ -227,6 +228,10 @@ export class Measure {
    * 取 asin(z)——那是地心纬度，东西向线段因此系统性偏长（30°N 约 +0.17%、
    * 45°N 约 +0.33%、60°N 约 +0.50%）。
    * 近似精度约 1e-5 量级（Vincenty 对照见 tests/analysis/measureAccuracy.spec.ts）。
+   *
+   * 两处退化守卫不走公式：近重合（s < 1e-18，弦长 < ~1.3 cm）返回单位球大圆
+   * 弧长（比值回到 ≈ 1，段长不被吞掉）；近对跖（c < 1e-18）返回 π·EARTH_SCALE
+   * 一阶近似。
    */
   private static _andoyerLambert(u0: Cartesian3, u1: Cartesian3): number {
     const g0 = Measure._geodeticLonLat(u0);
@@ -249,7 +254,20 @@ export class Measure {
 
     const s = sinG * sinG * cosL * cosL + cosF * cosF * sinL * sinL;
     const c = cosG * cosG * cosL * cosL + sinF * sinF * sinL * sinL;
-    if (s < 1e-18 || c < 1e-18) return 0.0;
+    if (s < 1e-18) {
+      // 两点几乎重合（角距 < 2e-9 rad，地表弦长 < ~1.3 cm）：下方 h2 = (3r+1)/(2s)
+      // 发散。旧守卫直接返回 0，_segmentLength 的「测地线 / 地表弦长」比值成了 0，
+      // 整段长度被吞掉。改返回单位球大圆弧长：比值 2·asin(d/2)/d = 1 + d²/24 ≈ 1，
+      // 该段退化为纯地表弦长；完全重合（d = 0）仍为 0。
+      const halfChord = Math.min(1.0, Cartesian3.distance(u0, u1) / 2);
+      return 2 * Math.asin(halfChord) * Measure.EARTH_SCALE;
+    }
+    if (c < 1e-18) {
+      // 近对跖点：h1 = (3r − 1)/(2c) 发散。返回 π·EARTH_SCALE（赤道半周长）作为
+      // 一阶近似——按半径 = 半长轴的球估计，未含扁率：赤道对跖精确，两极对跖
+      // 偏长 ≈ 0.17%（真值 20 003 931 m）。旧守卫同样返回 0。
+      return Math.PI * Measure.EARTH_SCALE;
+    }
 
     const omega = Math.atan(Math.sqrt(s / c));
     const r = Math.sqrt(s * c) / omega;

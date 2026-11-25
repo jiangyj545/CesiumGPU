@@ -32,6 +32,10 @@ import { Measure } from '../../src/analysis/Measure';
  *   长段 ~2000 km 南北向        1 995 131.765  −0.35297%  +0.00036%
  *
  *   最大 |相对误差|：改前 0.503%，改后 0.00053%。
+ *
+ * 退化守卫（2026-11-25，2b 节）：`_andoyerLambert` 的 `s < 1e-18 || c < 1e-18`
+ * 原先一律返回 0——近重合段（s ≈ 角距²/4，地表弦长 < ~1.3 cm）被整个吞掉，
+ * 近对跖点量出 0。
  */
 
 // ── 测试侧独立定义（不从被测代码 import 常量）────────────────────────────────
@@ -317,6 +321,64 @@ describe('Measure.distance 对 Vincenty 反算的相对误差 < 0.05%', () => {
     expect(truth).toBeGreaterThan(900);
     expect(truth).toBeLessThan(1100);
     expect(Math.abs(Measure.distance([a, b], true) - truth) / truth).toBeLessThan(DISTANCE_REL_TOL);
+  });
+});
+
+// ── 2b. Measure.distance 退化段：近重合 / 近对跖 ─────────────────────────────
+
+/** 赤道处子午圈曲率半径 M(0) = a(1 − e²)：沿 (0°E) 经线的米数 → 纬差（rad）。 */
+const equatorMeridianRad = (metres: number): number => metres / (A * (1 - E2));
+
+describe('Measure.distance 退化段：近重合不被吞成 0，近对跖不返回 0', () => {
+  it('相距 5 mm 的两点：distance ≈ 0.005 m（相对误差 < 1e-6），clamped 两种取值一致', () => {
+    const a = ellipsoidPoint(0, 0);
+    const b = ellipsoidPoint(0, equatorMeridianRad(0.005) / DEG);
+    const truth = geodesicMetres(0, 0, 0, equatorMeridianRad(0.005) / DEG);
+    expect(Math.abs(truth - 0.005) / 0.005).toBeLessThan(1e-9); // 真值自检
+    for (const clamped of [true, false]) {
+      const got = Measure.distance([a, b], clamped);
+      expect(Math.abs(got - 0.005) / 0.005, `clamped = ${clamped}`).toBeLessThan(1e-6);
+      expect(Math.abs(got - truth) / truth, `clamped = ${clamped}`).toBeLessThan(1e-6);
+    }
+  });
+
+  it('折线含一段近重合（8 mm）+ 一段 5 cm：两段都计入（对 Vincenty < 0.05%）', () => {
+    const p = ellipsoidPoint(0, 0);
+    const q = ellipsoidPoint(0, equatorMeridianRad(0.008) / DEG);
+    const r = ellipsoidPoint(0, equatorMeridianRad(0.058) / DEG);
+    const truth =
+      geodesicMetres(0, 0, 0, equatorMeridianRad(0.008) / DEG) +
+      geodesicMetres(0, equatorMeridianRad(0.008) / DEG, 0, equatorMeridianRad(0.058) / DEG);
+    expect(Math.abs(truth - 0.058) / 0.058).toBeLessThan(1e-9); // 真值自检
+
+    const got = Measure.distance([p, q, r], true);
+    expect(Math.abs(got - truth) / truth).toBeLessThan(DISTANCE_REL_TOL);
+    expect(got).toBeGreaterThan(0.0579); // 旧值 ≈ 0.050：8 mm 那一段被吞掉
+  });
+
+  it('完全重合的两点仍为 0', () => {
+    const p = ellipsoidPoint(114.30, 30.59);
+    for (const clamped of [true, false]) {
+      expect(Measure.distance([p, p.clone()], clamped), `clamped = ${clamped}`).toBe(0);
+    }
+  });
+
+  /** [说明, lon1, lat1, lon2, lat2, 真值（米）]（度）。 */
+  const ANTIPODAL: Array<[string, number, number, number, number, number]> = [
+    // 赤道半周长 = π·a（精确值）。
+    ['赤道对跖 (0°E, 0°N) → (180°E, 0°N)', 0, 0, 180, 0, Math.PI * A],
+    // 两极对跖 = 两个子午象限弧（10 001 965.729 m，见真值自检）；π·a 是一阶
+    // 近似（按半径 = 半长轴的球估计，未含扁率），这里偏长 0.17%。
+    ['两极对跖 (0°E, 90°N) → (0°E, 90°S)', 0, 90, 0, -90, 2 * 10001965.729],
+  ];
+
+  it.each(ANTIPODAL)('%s：distance 在真值的 ±1% 内（旧守卫返回 0）', (_label, lon1, lat1, lon2, lat2, truth) => {
+    const a = ellipsoidPoint(lon1, lat1);
+    const b = ellipsoidPoint(lon2, lat2);
+    for (const clamped of [true, false]) {
+      const got = Measure.distance([a, b], clamped);
+      expect(Math.abs(got - truth) / truth, `clamped = ${clamped}`).toBeLessThan(0.01);
+    }
   });
 });
 
