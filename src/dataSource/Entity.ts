@@ -86,15 +86,27 @@ export interface LabelGraphics {
 }
 
 /**
- * glTF model graphics. `uri` is loaded once by the visualizer and the model
- * primitive is re-positioned every frame from `entity.position` +
- * `entity.orientation`. `scale` is a uniform multiplier on the glTF extent;
- * `minimumPixelSize` (CSS px) clamps the on-screen size from below by
- * scaling up when the camera is far.
+ * glTF model graphics. The visualizer loads `uri` (reloading when it changes)
+ * and re-positions the model every frame from `entity.position` +
+ * `entity.orientation`. `scale` and `minimumPixelSize` are both applied by the
+ * model's frame matrix each frame; the `Model` itself is loaded with scale 1.
  */
 export interface ModelGraphics {
+  /** glTF / GLB URL. Changing it destroys the loaded model and reloads. */
   uri: string;
+  /**
+   * Uniform scale with the same meaning as `Model.scale`: metres per glTF
+   * unit, expressed in normalised ECEF units (Earth radius = 1) —「每 glTF
+   * 单位多少米（归一化 ECEF）」. A model authored in metres passes
+   * `1 / 6378137`; the default `1` maps one glTF unit to one normalised unit
+   * (≈ 6378 km).
+   */
   scale?: number;
+  /**
+   * Minimum on-screen size in CSS pixels: the model is scaled up so it never
+   * renders smaller than this when the camera is far (the larger of the
+   * derived scale and `scale` wins).
+   */
   minimumPixelSize?: number;
 }
 
