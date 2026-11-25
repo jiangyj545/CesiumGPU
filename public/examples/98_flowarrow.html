@@ -11,23 +11,19 @@
   <script type="module">
     import * as engine from '/src/index.ts';
 
-    // 经纬度 → 归一化 ECEF（压扁世界，与引擎地表一致）
+    // 经纬度（度）/ 高度（米）→ 归一化 ECEF：走引擎的 ecefFromLonLatHeight（TRUE WGS84
+    // 椭球参数化，2026-10-22 起；入参度 / 米，结果写进 out 数组）。不能用旧的「线性压扁」
+    // 手写公式 (cosφcosλ, ρ·cosφsinλ, ρ·sinφ)·(1+h/a)——它与真椭球参数化不一致，本页三条
+    // flow 线的顶点因此落到真椭球面以下约 13 km，页面默认机位下全部不可见。
     function ll(lon, lat, h = 0) {
-      const rho = 6356752.3142 / 6378137.0;
-      const lr = (lon * Math.PI) / 180, fr = (lat * Math.PI) / 180;
-      const k = 1 + h / 6378137.0;
-      return new engine.Cartesian3(
-        Math.cos(fr) * Math.cos(lr) * k,
-        Math.cos(fr) * Math.sin(lr) * rho * k,
-        Math.sin(fr) * rho * k,
-      );
+      const o = [0, 0, 0];
+      engine.ecefFromLonLatHeight(lon, lat, h, o);
+      return new engine.Cartesian3(o[0], o[1], o[2]); // 归一化 ECEF
     }
 
     async function demo(viewer) {
-      // demo-utils startup 的 setView 走 fromDegrees(米)÷ES 未压扁分支，与页面
-      // ll() 压扁系（y,z×ρ）在 30.5°N 相差 ~13km——相机悬空、2km 航线只占极小
-      // 角域。这里用 {lon,lat,height} 目的地（引擎压扁分支，与 ll() 同映射）
-      // 重设视角到航线中心（覆盖 startup 视角，仅本页生效）。
+      // 用 {lon,lat,height} 目的地把视角重设到航线中心（覆盖 startup 视角，仅本页生效）：
+      // Camera.resolveDestination 与 ll() 同为引擎 TRUE WGS84 椭球参数化（同映射）。
       viewer.camera.setView({
         destination: { lon: 114.396, lat: 30.519, height: 2400 },
       });
