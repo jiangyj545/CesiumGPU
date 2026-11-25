@@ -14,7 +14,8 @@ import { join } from 'node:path';
  *    「/ 常量」）——对归一化 ECEF 直接取球面（地心）纬度，比大地纬度最多低
  *    0.19°（≈21 km）；
  *  - R2 旧线性压扁正变换（乘法）：`… * RHO * s`（36/37 页原公式）。与第 1 弹已
- *    禁止的除法形式同源，只是方向相反。
+ *    禁止的除法形式同源，只是方向相反。常量名大小写不敏感（98 页用的是小写
+ *    `rho`，只认大写时漏网，见下方症状）。
  *
  * 另管一类与压扁无关的量纲混用：
  *  - R3 裸位置变量直传 fromCartesian：`fromCartesian(<p>)`。引擎场景里的位置是
@@ -27,13 +28,16 @@ import { join } from 'node:path';
  * 实参（量纲不在类型里），零类型错误；运行时同样不抛错——编译器与运行时都抓不到，
  * 只有画面「悄悄偏掉」或面板「悄悄显示错数」。
  *
- * 三个真实症状：
+ * 四个真实症状：
  *  - 37_smallScene：航母编队（渤海湾 119.3°E / 38.6°N）模型矩阵平移点大地高
  *    −9,911 m（另北偏 0.165°），被地球挡住，场景全黑；36_modelAnimation 同公式；
  *  - 20_loadKml / 51_trackPolyline：实体/轨迹点用球面纬度反算，相机落点偏
  *    15~19 km；
  *  - 05_draw：绘制记录行纬度显示 89.999°——真值 `116.4025, 39.5006` / `113.4696, 36.7042`，
- *    面板显示 `116.4025, 89.9990` / `113.4696, 89.9989`（纬度错、经度对）。
+ *    面板显示 `116.4025, 89.9990` / `113.4696, 89.9989`（纬度错、经度对）；
+ *  - 98_flowarrow：页面手写 ll() 是同一条压扁公式，但常量名是小写 `rho`，R2 只认
+ *    大写而漏网；三条 flow 线的顶点落在真椭球面以下约 13 km，页面默认机位下全部
+ *    不可见（截图里青色 / 品红像素为 0）。
  *
  * 正确写法：正变换 `engine.ecefFromLonLatHeight(lon, lat, h, out)`；逆解用
  * `engine.Cartographic.fromCartesian(new engine.Cartesian3(p.x * S, p.y * S, p.z * S))`
@@ -64,12 +68,18 @@ const OLD_SPHERICAL_LAT_RE = new RegExp(
   'g',
 );
 
+/** 「POLAR_RATIO」任意大小写（JS 正则不支持局部内联 flag，用字符类展开）。 */
+const POLAR_RATIO_ANYCASE = String.raw`[Pp][Oo][Ll][Aa][Rr]_[Rr][Aa][Tt][Ii][Oo]`;
+/** 「RHO」任意大小写。 */
+const RHO_ANYCASE = String.raw`[Rr][Hh][Oo]`;
+
 /** R2：`* <极赤半轴比常量> *`。常量名 = 以 RHO / POLAR_RATIO 结尾的标识符（RHO、
  *  FLAT_RHO、WGS84_POLAR_RATIO），可带 `engine.Camera.` 限定路径。两侧不都是 `*`
  *  的「纯读取」（`const RHO = engine.Camera.WGS84_POLAR_RATIO;`）与 e² 的
- *  `POLAR_RATIO * POLAR_RATIO` 天然不命中。 */
+ *  `POLAR_RATIO * POLAR_RATIO` 天然不命中。常量名大小写不敏感（2026-11-25：98 页写的
+ *  是小写 `rho`，只认大写时漏网）；「两侧都是 `*`」的形状约束不变。 */
 const OLD_SQUASH_FORWARD_RE = new RegExp(
-  String.raw`\*\s*(?:${IDENT}\s*\.\s*)*[\w$]*(?:POLAR_RATIO|RHO)\b\s*\*`,
+  String.raw`\*\s*(?:${IDENT}\s*\.\s*)*[\w$]*(?:${POLAR_RATIO_ANYCASE}|${RHO_ANYCASE})\b\s*\*`,
   'g',
 );
 
@@ -294,7 +304,7 @@ describe('示例页坐标约定守卫（球面纬度反算 / 旧线性压扁正�
       .toEqual(['multi:40: const lat = Math.atan2(']);
   });
 
-  it('R2 自检：命中 36/37 页原「线性压扁」公式并给对行号', () => {
+  it('R2 自检：命中 36/37/98 页原「线性压扁」公式并给对行号', () => {
     // 36 页修复前 flatPos（真实行号 48–54）
     const old36 = [
       'function flatPos(lon, lat, hMeters) {',
@@ -322,12 +332,31 @@ describe('示例页坐标约定守卫（球面纬度反算 / 旧线性压扁正�
       '37_old:49: Math.cos(lat * rad) * Math.sin(lon * rad) * RHO * s * ES,',
       '37_old:50: Math.sin(lat * rad) * RHO * s * ES);',
     ]);
-    // 别名常量（97 页 FLAT_RHO）与限定路径的乘法同样命中
+    // 98 页修复前 ll()（真实行号 15–24）：同一条压扁公式，常量名却是小写 rho——R2 原先
+    // 只认大写而漏网（2026-11-25 独立检查 agent 截图发现：三条 flow 线全部不可见）
+    const old98 = [
+      'function ll(lon, lat, h = 0) {',
+      '  const rho = 6356752.3142 / 6378137.0;',
+      '  const lr = (lon * Math.PI) / 180, fr = (lat * Math.PI) / 180;',
+      '  const k = 1 + h / 6378137.0;',
+      '  return new engine.Cartesian3(',
+      '    Math.cos(fr) * Math.cos(lr) * k,',
+      '    Math.cos(fr) * Math.sin(lr) * rho * k,',
+      '    Math.sin(fr) * rho * k,',
+      '  );',
+      '}',
+    ].join('\n');
+    expect(scanScripts([toScriptBody(old98, '98_old', 15)], OLD_SQUASH_FORWARD_RE)).toEqual([
+      '98_old:21: Math.cos(fr) * Math.sin(lr) * rho * k,',
+      '98_old:22: Math.sin(fr) * rho * k,',
+    ]);
+    // 别名常量（97 页 FLAT_RHO）、限定路径的乘法、以及大小写变体同样命中
     const alias = [
       'Math.cos(lat) * Math.sin(lon) * FLAT_RHO * s,',
       'z * engine.Camera.WGS84_POLAR_RATIO * s',
+      'Math.cos(lat) * Math.sin(lon) * Flat_Polar_Ratio * s,',
     ].join('\n');
-    expect(scanScripts([toScriptBody(alias, 'alias')], OLD_SQUASH_FORWARD_RE)).toHaveLength(2);
+    expect(scanScripts([toScriptBody(alias, 'alias')], OLD_SQUASH_FORWARD_RE)).toHaveLength(3);
   });
 
   it('R3 自检：命中 05 页修复前写法并给对行号', () => {
@@ -418,6 +447,10 @@ describe('示例页坐标约定守卫（球面纬度反算 / 旧线性压扁正�
       'const lat2 = Math.atan2(p.z / (1 - E2), Math.hypot(p.x, p.y));',                 // 同上，z 先除 (1−e²)
       'const RHO = engine.Camera.WGS84_POLAR_RATIO;',                                    // 纯读取
       'const e2 = 1 - RHO * RHO;',                                                       // e²
+      'const W_E2 = 1 - W_RHO * W_RHO;',                                                 // e²（102 页原行）：常量 × 同一常量
+      'const e2 = 1 - POLAR_RATIO * POLAR_RATIO;',                                       // e²（96 页原行）：大小写不敏感后仍零命中
+      'const E2 = 1 - POLAR_RATIO * POLAR_RATIO; // 第一偏心率平方',                      // e²（92 页原行，带行尾注释）
+      'const e2l = 1 - rho * rho;',                                                      // e²，小写常量
       'out[2] = n * (1 - e2) * s * z;',
       'const n = 1 / Math.sqrt(1 - E2 * Math.sin(lat) * Math.sin(lat));',
     ].join('\n');
