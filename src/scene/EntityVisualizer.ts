@@ -14,6 +14,7 @@ import { applyHeightReference, depthTestDisabled } from '../dataSource/Billboard
 import { Model } from './Model';
 import { composeEntityModelMatrix, resolveMinimumPixelScale } from './EntityModelMatrix';
 import { FlowArrowPolyline } from '../effect/FlowArrowPolyline';
+import type { FlowArrowPolylineMaterial } from '../effect/FlowArrowMath';
 import type { Camera } from './Camera';
 import { PathHistory, sampleLeadPositions } from './PathHistory';
 
@@ -42,15 +43,36 @@ export interface EntityVisualizerHost {
 /** Rebuild threshold for path polyline updates (normalised units, ~6 cm). */
 const PATH_EPSILON = 1e-8;
 
+/**
+ * FlowArrow 实例的重建签名：材质**内容**（不比对象引用）+ 线宽。页面每帧新建
+ * material 对象但字段取值相同时签名不变；任一字段变化（含原地改写、颜色数组改
+ * 元素）即换签名 → `_updateFlowArrow` 销毁旧实例重建。颜色按分量逐个比较，
+ * 未给定的字段记为空串。
+ */
+function flowArrowSignature(material: FlowArrowPolylineMaterial, width: number): string {
+  const rgba = (c: readonly number[] | undefined): string => (c ? c.join(',') : '');
+  return [
+    rgba(material.color),
+    rgba(material.arrowColor),
+    material.speed ?? '',
+    material.repeatCount ?? '',
+    material.gap ?? '',
+    width,
+  ].join('|');
+}
+
 /** Per-entity GPU resources owned by the visualizer. */
 interface EntityPrimitives {
   primitives: Primitive[];
   /** Listener registered on the entity's definitionChanged (for removal). */
   definitionListener: (entity: Entity, property: string) => void;
-  /** Loaded glTF model (entity.model), async-loaded once. */
+  /** Loaded glTF model (entity.model); destroyed and reloaded when `model.uri` changes. */
   model: Model | null;
-  /** Model URI currently loading (guards against duplicate loads). */
-  modelLoadingUri: string | null;
+  /**
+   * uri of {@link model} while it is loading or loaded（旧实现加载完成即清空，
+   * 之后换 uri 不会重载）。`null` = 无待处理模型；加载失败时也清空，下一帧重试。
+   */
+  modelUri: string | null;
   /** Trail sampler for entity.path. */
   history: PathHistory;
   /** Last trail polyline primitive (rebuilt when the buffer changes). */
@@ -61,15 +83,21 @@ interface EntityPrimitives {
   polylinePrimitives: Primitive[];
   /** Polygon primitives only (entity.show per-frame gate in {@link EntityVisualizer.update}). */
   polygonPrimitives: Primitive[];
-  /** FlowArrow 特效实例 + 版本（P2-6；material.type==='flow' 时启用）。 */
+  /** FlowArrow 特效实例 + 版本 + 构建时的材质 / 线宽签名（P2-6；material.type==='flow' 时启用）。 */
   flowArrow: FlowArrowPolyline | null;
   flowArrowVersion: number;
+  flowArrowSignature: string;
   /** Last rebuilt path point count / newest point (rebuild detection). */
   lastPathCount: number;
   lastPathEnd: Cartesian3;
   /** Cylinder primitive + last rebuild signature (dynamic radius/length). */
   cylinderPrimitive: Primitive | null;
   cylinderSignature: string | null;
+  /**
+   * Pose cache: last position / orientation pushed to {@link cylinderPrimitive}.
+   * 必须与图元同生共死——每次移除柱体、每次新建柱体都清空，否则重建那一帧
+   * `posMoved` 为 false，新图元拿不到 modelMatrix、停在单位阵（地心）。
+   */
   cylinderLastPos: Cartesian3 | null;
   cylinderLastOrient: string | null;
 }
@@ -85,9 +113,12 @@ interface EntityPrimitives {
  *   → `Primitive`, always translucent (ribbons hug the surface and are
  *   usually semi-transparent); the transparent pipeline expands the ribbon
  *   to a constant on-screen pixel width (CesiumJS semantics).
- * - **model** → `Model.fromGltfAsync` loaded once, then re-transformed every
- *   frame from `entity.position` + `entity.orientation` (see
- *   `composeEntityModelMatrix`).
+ * - **model** → `Model.fromGltfAsync` loaded per uri (destroyed and reloaded
+ *   when `entity.model.uri` changes), then re-transformed every frame from
+ *   `entity.position` + `entity.orientation` (see
+ *   `composeEntityModelMatrix`). `model.scale` / `minimumPixelSize` are
+ *   carried by that frame matrix alone — the `Model` is loaded with scale 1
+ *   (it multiplies its own scale into every sub-primitive as well).
  * - **path** → past positions kept in a `PathHistory` ring buffer
  *   (`trailTime` window) plus lead samples evaluated from a dynamic position
  *   Property (`leadTime`), rendered as a translucent polyline.
@@ -100,6 +131,13 @@ interface EntityPrimitives {
  * {@link EntityVisualizer.update} (independent of the `_rebuild` that the
  * `Entity.show` setter also triggers), while model / FlowArrow forward it to
  * their own `show`.
+ *
+ * Per-frame updater edge rules (tests/scene/entityUpdaterEdgeCases.spec.ts):
+ * a frame whose position resolves to nothing hides a loaded model or an
+ * existing path trail (kept, history retained) instead of freezing it visible
+ * at its last pose; a `type: 'flow'` material is compared by content and its
+ * FlowArrow instance rebuilt only when the signature changes; a cylinder whose
+ * resolved `length` is ≤ 0 or non-finite is removed from the scene.
  *
  * Entity positions and polygon heights are consumed **as-is** in the
  * normalised ECEF convention documented on `Entity` (Earth radius = 1).
@@ -287,7 +325,7 @@ export class EntityVisualizer {
       primitives,
       definitionListener,
       model: null,
-      modelLoadingUri: null,
+      modelUri: null,
       history: new PathHistory(),
       pathPrimitive: null,
       lastPolylinePositions: null,
@@ -301,6 +339,7 @@ export class EntityVisualizer {
       polygonPrimitives: [],
       flowArrow: null,
       flowArrowVersion: -1,
+      flowArrowSignature: '',
     };
     entity.definitionChanged.addListener(definitionListener);
     this._visuals.set(entity, entry);
@@ -434,8 +473,9 @@ export class EntityVisualizer {
   }
 
   /**
-   * Load `entity.model` once and refresh its world transform from the
-   * resolved position / orientation (minimum-pixel-size aware).
+   * Load `entity.model` — reloading whenever `model.uri` changes — and
+   * refresh its world transform from the resolved position / orientation
+   * (minimum-pixel-size aware).
    */
   private _updateModel(
     entity: Entity,
@@ -449,34 +489,57 @@ export class EntityVisualizer {
       if (entry.model) {
         entry.model.destroy();
         entry.model = null;
-        entry.modelLoadingUri = null;
       }
+      entry.modelUri = null;
       return;
     }
-    if (!entry.model && entry.modelLoadingUri !== model.uri) {
-      entry.modelLoadingUri = model.uri;
+    // uri 在发起加载时定格：页面可能原地改写 model.uri，回调里再读 model.uri
+    // 会拿到改后的值（迟到回调的「uri 又变了就丢弃」与失败判断就失准了）。
+    const uri = model.uri;
+    if (entry.modelUri !== uri) {
+      // uri 变化（或上次加载失败后的重试）：销毁旧模型，按新 uri 重新加载。
+      if (entry.model) {
+        entry.model.destroy();
+        entry.model = null;
+      }
+      entry.modelUri = uri;
       Model.fromGltfAsync({
-        url: model.uri,
+        url: uri,
         scene: this._host,
-        scale: model.scale ?? 1.0,
+        // 有效缩放只经框架矩阵下发（下方 composeEntityModelMatrix 每帧重算 +
+        // applyModelMatrix）。Model 内部会把自己的 `_scale` 再乘一次
+        //（_combinedMatrix = modelMatrix × scale × nodeMatrix）：这里也传
+        // model.scale 就被乘两次——米制模型 (1/6378137)² 缩到肉眼不可见。
+        scale: 1.0,
       })
         .then((loaded) => {
           // Entity may have been untracked / model swapped while loading.
-          if (this._visuals.get(entity) !== entry || entity.model?.uri !== model.uri) {
+          if (this._visuals.get(entity) !== entry || entity.model?.uri !== uri) {
             loaded.destroy();
             return;
           }
           entry.model = loaded;
-          entry.modelLoadingUri = null;
           this._changed = true;
         })
         .catch((err: unknown) => {
-          console.error('[EntityVisualizer] model load failed:', model.uri, err);
-          entry.modelLoadingUri = null;
+          console.error('[EntityVisualizer] model load failed:', uri, err);
+          // 失败：清掉记录，下一帧重试。迟到的失败（期间 uri 又变了）不动新 uri
+          // 的记录，否则下一帧会对新 uri 重复发起加载。
+          if (entry.modelUri === uri) entry.modelUri = null;
         });
       return;
     }
-    if (!entry.model || !position) return;
+    if (!entry.model) return;
+
+    // show 同步先于 position 判断：position 本帧解析为空时模型隐藏在最后位姿
+    //（不清位姿），恢复后继续跟随；不再把模型留在原地可见。
+    if (!position) {
+      if (entry.model.show) {
+        entry.model.show = false;
+        this._changed = true;
+      }
+      return;
+    }
 
     const orientation = resolveProperty(entity.orientation);
     const distanceMetres =
@@ -510,6 +573,11 @@ export class EntityVisualizer {
         this._host.primitives.remove(entry.pathPrimitive);
         entry.pathPrimitive = null;
         entry.history.clear();
+      } else if (entry.pathPrimitive) {
+        // path 还在而 position 本帧解析为空：隐藏已有轨迹（不移除、不清历史），
+        // 否则旧轨迹既不隐藏也不再跟随 entity.show；恢复后由下方逻辑继续。
+        if (entry.pathPrimitive.show) this._changed = true;
+        entry.pathPrimitive.show = false;
       }
       return;
     }
@@ -568,33 +636,42 @@ export class EntityVisualizer {
   /**
    * FlowArrow 流动箭头线（P2-6）：material.type === 'flow' 时经 EffectManager
    * 挂载 FlowArrowPolyline；每帧 setPositions（动态 Property 引用变化即
-   * 重建），重建（version 变化）置 P2-5 脏标记。
+   * 重建），重建（version 变化）置 P2-5 脏标记。材质参数 / 线宽按内容签名
+   * 比较，变化即销毁旧实例重建（FlowArrowPolyline 只在构造时读材质）。
    */
   private _updateFlowArrow(entity: Entity, entry: EntityPrimitives): void {
     const material = entity.polyline?.material;
-    const isFlow = material?.type === 'flow';
-
-    if (!isFlow || !this._host.effects) {
+    if (material?.type !== 'flow' || !this._host.effects) {
       if (entry.flowArrow) {
         this._host.effects?.remove(entry.flowArrow);
         entry.flowArrow.destroy();
         entry.flowArrow = null;
         entry.flowArrowVersion = -1;
+        entry.flowArrowSignature = '';
         this._changed = true;
       }
       return;
     }
 
+    const width = resolveProperty(entity.polyline?.width) ?? 6;
+    const signature = flowArrowSignature(material, width);
+    if (entry.flowArrow && entry.flowArrowSignature !== signature) {
+      // 仍是 flow 材质但参数 / 线宽变了：旧实例不重建新参数就不生效。
+      this._host.effects.remove(entry.flowArrow);
+      entry.flowArrow.destroy();
+      entry.flowArrow = null;
+    }
     if (!entry.flowArrow) {
       const flow = new FlowArrowPolyline(this._context, {
         material,
-        width: resolveProperty(entity.polyline?.width) ?? 6,
+        width,
         depthView: () => this._host.sceneDepthView?.() ?? null,
       });
       flow.setCamera(this._host.camera as unknown as Camera);
       this._host.effects.add(flow);
       entry.flowArrow = flow;
       entry.flowArrowVersion = flow.version;
+      entry.flowArrowSignature = signature;
       this._changed = true;
     }
 
@@ -623,6 +700,8 @@ export class EntityVisualizer {
         this._host.primitives.remove(entry.cylinderPrimitive);
         entry.cylinderPrimitive = null;
         entry.cylinderSignature = null;
+        entry.cylinderLastPos = null; // 位姿缓存随图元失效（恢复后同帧下发）
+        entry.cylinderLastOrient = null;
       }
       return;
     }
@@ -630,7 +709,19 @@ export class EntityVisualizer {
     const length = resolveProperty(cylinder.length) ?? 0;
     const topRadius = resolveProperty(cylinder.topRadius) ?? 0;
     const bottomRadius = resolveProperty(cylinder.bottomRadius) ?? 0;
-    if (length <= 0) return;
+    if (!Number.isFinite(length) || length <= 0) {
+      // 长度 ≤ 0 / 非有限：柱体不可见，已有图元移除并清签名（否则旧柱体留在
+      // 场景里）；清了签名，长度改回原值时才会重建。
+      if (entry.cylinderPrimitive) {
+        this._host.primitives.remove(entry.cylinderPrimitive);
+        entry.cylinderPrimitive = null;
+        entry.cylinderSignature = null;
+        entry.cylinderLastPos = null; // 位姿缓存随图元失效（重建后同帧下发）
+        entry.cylinderLastOrient = null;
+        this._changed = true;
+      }
+      return;
+    }
 
     const signature = CylinderGeometry.signature({ length, topRadius, bottomRadius });
     if (signature !== entry.cylinderSignature) {
@@ -648,6 +739,10 @@ export class EntityVisualizer {
       this._host.addTransparentPrimitive(primitive);
       entry.cylinderPrimitive = primitive;
       entry.cylinderSignature = signature;
+      // 新图元从单位阵开始：位姿缓存失效，下方同帧把 modelMatrix 下发给它
+      //（位置 / 朝向没变时 posMoved 否则为 false——既有「改长度重建」路径同病）。
+      entry.cylinderLastPos = null;
+      entry.cylinderLastOrient = null;
       this._changed = true;
     }
 
