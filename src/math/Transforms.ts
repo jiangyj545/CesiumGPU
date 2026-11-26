@@ -101,6 +101,10 @@ export class Transforms {
     v[14] = z * invS;
     v[15] = 1.0;
 
+    // f64 原值记入矩阵旁车：上面三步舍入到 f32 会把原点钉在 0.19–0.38 m 的格点上
+    //（归一化 ECEF 的 ULP），矩阵 RTC（Primitive transSplit）靠旁车做 hi/lo 拆分。
+    result.setExactTranslation([x * invS, y * invS, z * invS]);
+
     return result;
   }
 

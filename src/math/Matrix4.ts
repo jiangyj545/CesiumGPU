@@ -10,6 +10,12 @@ export class Matrix4 {
    */
   readonly values: Float32Array;
 
+  /**
+   * {@link exactTranslation} 的后备字段。用私有字段而不是普通属性：
+   * `Object.freeze` 过的常量（`IDENTITY` / `ZERO`）上也能照常读写，不抛错。
+   */
+  #exact: [number, number, number] | null;
+
   constructor(
     column0Row0: number = 0, column1Row0: number = 0, column2Row0: number = 0, column3Row0: number = 0,
     column0Row1: number = 0, column1Row1: number = 0, column2Row1: number = 0, column3Row1: number = 0,
@@ -22,6 +28,8 @@ export class Matrix4 {
       column2Row0, column2Row1, column2Row2, column2Row3,
       column3Row0, column3Row1, column3Row2, column3Row3,
     ]);
+    // 入参是 f64：平移列（column3Row0..2）被 Float32Array 舍入之前先原样记下。
+    this.#exact = [column3Row0, column3Row1, column3Row2];
   }
 
   static readonly IDENTITY = Object.freeze(
@@ -33,6 +41,8 @@ export class Matrix4 {
   clone(result?: Matrix4): Matrix4 {
     if (!result) result = new Matrix4();
     result.values.set(this.values);
+    // 旁车随拷贝带走（已过期的读出来是 null → 不带走）。
+    result.setExactTranslation(this.exactTranslation);
     return result;
   }
 
@@ -40,6 +50,8 @@ export class Matrix4 {
   static fromArray(array: Float32Array | number[], result?: Matrix4): Matrix4 {
     if (!result) result = new Matrix4();
     for (let i = 0; i < 16; i++) result.values[i] = array[i];
+    // 入参已是 f32 数值，没有更精确的原值可记：清空（含复用的 result）。
+    result.setExactTranslation(null);
     return result;
   }
 
@@ -50,6 +62,7 @@ export class Matrix4 {
     result.values[5] = 1;
     result.values[10] = 1;
     result.values[15] = 1;
+    result.setExactTranslation([0, 0, 0]);
     return result;
   }
 
@@ -63,6 +76,7 @@ export class Matrix4 {
     result.values[13] = translation.y;
     result.values[14] = translation.z;
     result.values[15] = 1;
+    result.setExactTranslation([translation.x, translation.y, translation.z]);
     return result;
   }
 
@@ -73,6 +87,7 @@ export class Matrix4 {
     result.values[5] = scale.y;
     result.values[10] = scale.z;
     result.values[15] = 1;
+    result.setExactTranslation(null);
     return result;
   }
 
@@ -92,6 +107,7 @@ export class Matrix4 {
     v[4] = xy - wz;         v[5] = 1 - (xx + zz); v[6] = yz + wx;         v[7] = 0;
     v[8] = xz + wy;         v[9] = yz - wx;       v[10] = 1 - (xx + yy);  v[11] = 0;
     v[12] = 0;              v[13] = 0;            v[14] = 0;              v[15] = 1;
+    result.setExactTranslation(null);
     return result;
   }
 
@@ -108,6 +124,7 @@ export class Matrix4 {
     result.values[5] = c; result.values[6] = s;
     result.values[9] = -s; result.values[10] = c;
     result.values[15] = 1;
+    result.setExactTranslation(null);
     return result;
   }
 
@@ -120,6 +137,7 @@ export class Matrix4 {
     result.values[5] = 1;
     result.values[8] = s; result.values[10] = c;
     result.values[15] = 1;
+    result.setExactTranslation(null);
     return result;
   }
 
@@ -132,6 +150,7 @@ export class Matrix4 {
     result.values[4] = -s; result.values[5] = c;
     result.values[10] = 1;
     result.values[15] = 1;
+    result.setExactTranslation(null);
     return result;
   }
 
@@ -155,6 +174,7 @@ export class Matrix4 {
     result.values[10] = near / (near - far);
     result.values[11] = -1;
     result.values[14] = (far * near) / (near - far);
+    result.setExactTranslation(null);
     return result;
   }
 
@@ -176,6 +196,7 @@ export class Matrix4 {
     result.values[10] = far / (near - far);
     result.values[11] = -1;
     result.values[14] = (far * near) / (near - far);
+    result.setExactTranslation(null);
     return result;
   }
 
@@ -210,6 +231,7 @@ export class Matrix4 {
     v[14] = Cartesian3.dot(fwd, eye);
     v[15] = 1;
 
+    result.setExactTranslation(null);
     return result;
   }
 
@@ -228,6 +250,28 @@ export class Matrix4 {
     const b20 = b[8], b21 = b[9], b22 = b[10], b23 = b[11];
     const b30 = b[12], b31 = b[13], b32 = b[14], b33 = b[15];
 
+    // 平移列旁车传播——必须在写 r 之前读 left / right（result 可能就是二者之一）。
+    // 任一方带 f64 精确平移，结果平移列就按同一列式在 f64 里算：
+    //   t = a00·b30 + a10·b31 + a20·b32 + a30·b33
+    // 线性元取 values 里的 f32（shader 也用它），平移取得到的话取精确值；
+    // 两方都没有 → 结果也没有（逐位回到旧行为）。
+    const ae = left.exactTranslation;
+    const be = right.exactTranslation;
+    let exact: [number, number, number] | null = null;
+    if (ae || be) {
+      const bt0 = be ? be[0] : b30;
+      const bt1 = be ? be[1] : b31;
+      const bt2 = be ? be[2] : b32;
+      const at0 = ae ? ae[0] : a30;
+      const at1 = ae ? ae[1] : a31;
+      const at2 = ae ? ae[2] : a32;
+      exact = [
+        a00 * bt0 + a10 * bt1 + a20 * bt2 + at0 * b33,
+        a01 * bt0 + a11 * bt1 + a21 * bt2 + at1 * b33,
+        a02 * bt0 + a12 * bt1 + a22 * bt2 + at2 * b33,
+      ];
+    }
+
     r[0]  = a00*b00 + a10*b01 + a20*b02 + a30*b03;
     r[1]  = a01*b00 + a11*b01 + a21*b02 + a31*b03;
     r[2]  = a02*b00 + a12*b01 + a22*b02 + a32*b03;
@@ -245,6 +289,16 @@ export class Matrix4 {
     r[14] = a02*b30 + a12*b31 + a22*b32 + a32*b33;
     r[15] = a03*b30 + a13*b31 + a23*b32 + a33*b33;
 
+    if (exact) {
+      // 平移列改写为精确和的最近 f32：保证 values[12..14] === fround(exact)
+      //（旁车自洽，见 exactTranslation）。与上面「f32 入参相加再舍入」最多差
+      // 1 ULP，且更接近真值；阴影 / 半透明等仍读 f32 矩阵的通道与主通道共用同一个 hi。
+      r[12] = Math.fround(exact[0]);
+      r[13] = Math.fround(exact[1]);
+      r[14] = Math.fround(exact[2]);
+    }
+    result.setExactTranslation(exact);
+
     return result;
   }
 
@@ -255,6 +309,7 @@ export class Matrix4 {
     r[4] = m[1]; r[5] = m[5]; r[6] = m[9]; r[7] = m[13];
     r[8] = m[2]; r[9] = m[6]; r[10] = m[10]; r[11] = m[14];
     r[12] = m[3]; r[13] = m[7]; r[14] = m[11]; r[15] = m[15];
+    result.setExactTranslation(null);
     return result;
   }
 
@@ -304,6 +359,7 @@ export class Matrix4 {
     r[14] = (m31 * b01 - m30 * b03 - m32 * b00) * det;
     r[15] = (m20 * b03 - m21 * b01 + m22 * b00) * det;
 
+    result.setExactTranslation(null);
     return result;
   }
 
@@ -314,6 +370,36 @@ export class Matrix4 {
     result.y = this.values[13];
     result.z = this.values[14];
     return result;
+  }
+
+  /**
+   * f64 精确平移旁车：平移列（`values[12..14]`）被舍入成 f32 之前的原值；
+   * `null` = 没有（或已失效）。
+   *
+   * - 生产：构造函数、`fromTranslation`、`identity`、`Transforms.eastNorthUpToFixedFrame`。
+   * - 传播：`multiply`（任一方带就带）、`clone`。
+   * - 清空：`fromArray` / `inverse` / `transpose` / 旋转、缩放、投影、lookAt 构造。
+   *
+   * 不变量：旁车存在 ⟺ `values[12..14] === fround(旁车)`。绕过上述入口直接改写
+   * `values` 的代码拦截不到，所以读取时自校验——平移列对不上就按「没有」返回，
+   * 消费方退回 f32 平移列（旧行为），绝不使用过期值。
+   */
+  get exactTranslation(): readonly [number, number, number] | null {
+    const t = this.#exact;
+    if (t === null) return null;
+    const v = this.values;
+    if (Math.fround(t[0]) !== v[12] || Math.fround(t[1]) !== v[13] || Math.fround(t[2]) !== v[14]) {
+      return null;
+    }
+    return t;
+  }
+
+  /**
+   * 记下（传 `null` 清除）f64 精确平移旁车。调用方负责让 `values[12..14]` 等于
+   * `fround(t)`——不自洽的旁车读出来就是 `null`。
+   */
+  setExactTranslation(t: readonly [number, number, number] | null): void {
+    this.#exact = t === null ? null : [t[0], t[1], t[2]];
   }
 
   toFloat32Array(): Float32Array {
