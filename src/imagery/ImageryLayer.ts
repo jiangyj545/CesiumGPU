@@ -1,5 +1,5 @@
 import { TileKey } from './TileKey';
-import { ImageryProvider } from './ImageryProvider';
+import { ImageryProvider, PLACEHOLDER_TILE } from './ImageryProvider';
 import { TileTextureCache, TileTextureCacheStats } from './TileTextureCache';
 import { analyseTopRows, readBitmapRowMeans, cropTopRows, MIN_CROP_LEAD_ROWS, CanvasSurface } from './TopRowBlackFill';
 import { MipmapGenerator } from '../renderer/MipmapGenerator';
@@ -15,6 +15,9 @@ import { Cartographic } from '../math/Cartographic';
  * 1. Quadtree selection from z = {@link ImageryLayer.ROOT_LEVEL} roots:
  *    `sse = (tileWorldSize / tileSize) * viewportHeight / (distance * 2 tan(fov/2))`;
  *    subdivide while `sse > maximumScreenSpaceError` and below max level.
+ *    距离不再设公里级下限：`distance` 取相机到瓦片中心的真实距离，只保留
+ *    1e-9（≈ 6.4 mm）的防零下限——贴地机位一路细分到 max level，细分只受
+ *    `maxLevel` 与 `MAX_SELECTED_TILES` 约束（见 `_selectTiles`）。
  * 2. View-frustum culling (6 planes extracted from the viewProj rows) and
  *    simplified horizon culling (tiles beyond the horizon cone are dropped).
  * 3. Request queue for selected-but-unloaded tiles: deduped, sorted by
@@ -23,6 +26,9 @@ import { Cartographic } from '../math/Cartographic';
  * 4. Ready textures land in the {@link TileTextureCache}; while a tile's own
  *    texture is missing the caller renders with an ancestor tile's texture
  *    (upsampled via the UV sub-rect).
+ * 5. 影像源可能返回 {@link PLACEHOLDER_TILE}（「此级别下无影像」占位图）：这块
+ *    瓦片不上传、不进缓存、不重试，它的父块停止细分（见 `_recordPlaceholder`），
+ *    画面停在最后一层真实影像上。
  */
 export class ImageryLayer {
   /** Show/hide this layer. */
@@ -66,6 +72,7 @@ export class ImageryLayer {
       inFlightRequests: this._inflight.size,
       pendingUploads:   this._uploadQueue.length,
       failedTiles:      this._failed.size,
+      placeholderTiles: this._placeholderTiles.size,
       cache:            this._cache.stats,
     };
   }
@@ -93,6 +100,18 @@ export class ImageryLayer {
 
   /** Keys whose fetch failed, → failure timestamp (ms); retried after FAILED_TILE_RETRY_MS. */
   private _failed = new Map<string, number>();
+
+  /**
+   * 影像源返回过 {@link PLACEHOLDER_TILE} 的瓦片 key：不上传、不进缓存、不再
+   * 请求（占位是数据事实，不是重试就能恢复的瞬时故障）。见 `_recordPlaceholder`。
+   */
+  private _placeholderTiles = new Set<string>();
+
+  /**
+   * 「往下没有数据」的父瓦片 key：至少一个子块返回过占位哨兵，`_selectTiles`
+   * 不再细分它们——画面用的是父块自己的纹理（或更上一级祖先的）。
+   */
+  private _noDataBeyond = new Set<string>();
 
   /** CPU-side tile bounding volumes, keyed by tile key. */
   private _volumes = new Map<string, TileVolume>();
@@ -206,6 +225,8 @@ export class ImageryLayer {
     this._selected = [];
     this._inflight.clear();
     this._failed.clear();
+    this._placeholderTiles.clear();
+    this._noDataBeyond.clear();
     this._volumes.clear();
   }
 
@@ -283,15 +304,26 @@ export class ImageryLayer {
       if (facingDot < horizonCos * cosAngle - horizonSin * sinAngle) continue;
 
       // ── Screen-space error refinement ──────────────────────────────────
-      const distance = Math.max(Cartesian3.distance(camPos, volume.center), 1e-3);
+      // 距离下限只防零 / 防无穷大：1e-9（归一化，≈ 6.4 mm）。旧值 1e-3
+      // （≈ 6.4 km，2026-09-03 首版 9a6b558 起沿用）让相机贴近地面时每个
+      // 瓦片都按「6.4 km 外」算 SSE，选层被钉死在 ~L14（720 px 视口）/
+      // L15（1080 px 视口）——35 页 7 m 机位地面一片模糊。现在距离多近都
+      // 按真实距离算，细分只受 maxLevel 与 MAX_SELECTED_TILES 约束；sse
+      // 上界 ~5e9（1080 px 视口、L2 瓦片 worldSize≈1.31、距离 1e-9），恒为
+      // 有限值。
+      const distance = Math.max(Cartesian3.distance(camPos, volume.center), 1e-9);
       const sse =
         (volume.worldSize / this.provider.tileSize) *
         (viewportHeight / (distance * 2.0 * tanHalfFov));
 
+      // 父瓦片在 _noDataBeyond 里 = 它至少一个子块被影像源判为占位图（这一层级
+      // 往下没有数据）→ 不再细分，自己入选；画面用它的纹理（或更上一级的祖先
+      // 回退），即「占位图处保留最后一层真实影像」。
       if (
         sse > this._maximumScreenSpaceError &&
         tile.level < maxLevel &&
-        selected.length < MAX_SELECTED_TILES
+        selected.length < MAX_SELECTED_TILES &&
+        !this._noDataBeyond.has(tile.key)
       ) {
         for (const child of tile.children()) stack.push(child);
       } else {
@@ -333,7 +365,7 @@ export class ImageryLayer {
     for (const entry of this._selected) {
       const key = entry.tile.key;
       if (this._cache.has(key) || this._inflight.has(key)) continue;
-      if (this._isFailed(key)) continue;
+      if (this._isFailed(key) || this._placeholderTiles.has(key)) continue;
       if (!seen.has(key)) { seen.add(key); queue.push(entry); }
 
       // Prefetch the fallback chain. Ancestors request BEFORE leaves (negative
@@ -345,7 +377,8 @@ export class ImageryLayer {
       while (ancestor !== null && ancestor.level >= ImageryLayer.ROOT_LEVEL) {
         const aKey = ancestor.key;
         if (!this._cache.has(aKey) && !this._inflight.has(aKey)
-            && !this._isFailed(aKey) && !seen.has(aKey)) {
+            && !this._isFailed(aKey) && !this._placeholderTiles.has(aKey)
+            && !seen.has(aKey)) {
           seen.add(aKey);
           queue.push({ tile: ancestor, distance: entry.distance - ANCESTOR_REQUEST_PENALTY });
         }
@@ -363,6 +396,12 @@ export class ImageryLayer {
 
       void this.provider.requestTile(tile).then(bitmap => {
         this._inflight.delete(key);
+        // 占位图哨兵不是位图（没有 close）：必须先于下面的 destroy 分支判断——
+        // 那里对结果做 `'close' in`，对 Symbol 会抛 TypeError。
+        if (bitmap === PLACEHOLDER_TILE) {
+          if (!this._destroyed) this._recordPlaceholder(key, tile);
+          return;
+        }
         if (this._destroyed) {
           if (bitmap && 'close' in bitmap) bitmap.close();
           return;
@@ -402,6 +441,36 @@ export class ImageryLayer {
   }
 
   /**
+   * 占位图落地记账（影像源返回 {@link PLACEHOLDER_TILE}）：这块瓦片不再请求；
+   * 它的父瓦片记进 `_noDataBeyond`，选层从此不再细分该父块——画面用父块纹理，
+   * 即「保留最后一层真实影像」。不上传、不进缓存、不计失败（占位是数据事实，
+   * 不是重试就能恢复的瞬时故障，所以不进 `_failed`）。
+   *
+   * 取舍：一个父块下 4 个子块可能只有 1~2 个在视锥里被请求到——只要有一个
+   * 被判为占位，就把父块记为「往下无数据」。同源同层级的占位是整片区域性的
+   * （服务端按层级 × 覆盖范围决定有没有影像），按单个子块精确到四叉树每一支
+   * 既省不了几次请求，又会让相邻支一块清晰一块灰。
+   *
+   * 根层级瓦片（L2）的父块是 L1，不在选层范围内，记进去也不会被查到；L0 的
+   * 父块不存在（null），直接跳过。
+   *
+   * 两个集合只增不减。增长有界：父块一旦入集，它的整棵子树不再被选中和
+   * 请求，条目数 ≈ 访问过的无数据父块数 × 5。保险起见设 MAX_PLACEHOLDER_TILES
+   * 上限，超限时两个集合一起清空（只清一个会留下「子块记得、父块忘了」的
+   * 半截状态）——当前视野内的占位瓦片会被重新请求一次并重新记账，期间走
+   * 祖先回退，画面不变。
+   */
+  private _recordPlaceholder(key: string, tile: TileKey): void {
+    if (this._placeholderTiles.size >= MAX_PLACEHOLDER_TILES) {
+      this._placeholderTiles.clear();
+      this._noDataBeyond.clear();
+    }
+    this._placeholderTiles.add(key);
+    const parent = tile.parent();
+    if (parent !== null) this._noDataBeyond.add(parent.key);
+  }
+
+  /**
    * Hidden-layer warm-up: request the ROOT_LEVEL grid (16 tiles at L2) when
    * missing, reusing the same fetch/upload machinery as the visible path.
    * Bounded to the quadtree roots so the per-frame cost of a hidden layer is
@@ -414,12 +483,20 @@ export class ImageryLayer {
     const n = 2 ** rootLevel;
     for (let y = 0; y < n; y++) {
       for (let x = 0; x < n; x++) {
-        const key = new TileKey(rootLevel, x, y).key;
-        if (this._cache.has(key) || this._inflight.has(key) || this._isFailed(key)) continue;
+        const tile = new TileKey(rootLevel, x, y);
+        const key = tile.key;
+        if (this._cache.has(key) || this._inflight.has(key) || this._isFailed(key)
+            || this._placeholderTiles.has(key)) continue;
         if (this._inflight.size >= this._maxConcurrentRequests) return;
         this._inflight.add(key);
-        void this.provider.requestTile(new TileKey(rootLevel, x, y)).then(bitmap => {
+        void this.provider.requestTile(tile).then(bitmap => {
           this._inflight.delete(key);
+          // 与可见路径同款：哨兵先于 destroy 分支判断（见 _launchRequests）。
+          // 隐藏层每帧都走这里，占位瓦片不记账就会被无限重请求。
+          if (bitmap === PLACEHOLDER_TILE) {
+            if (!this._destroyed) this._recordPlaceholder(key, tile);
+            return;
+          }
           if (this._destroyed) {
             if (bitmap && 'close' in bitmap) bitmap.close();
             return;
@@ -627,6 +704,8 @@ export interface ImageryLayerStats {
   pendingUploads: number;
   /** Tiles whose fetch failed (not retried). */
   failedTiles: number;
+  /** 影像源返回占位图的瓦片数（不上传、不重试）。 */
+  placeholderTiles: number;
   /** LRU texture pool counters. */
   cache: TileTextureCacheStats;
 }
@@ -668,6 +747,13 @@ const ANCESTOR_REQUEST_PENALTY = 1.0;
 
 /** Failed fetches become retryable after this window (rate limits are transient). */
 const FAILED_TILE_RETRY_MS = 30_000;
+
+/**
+ * 占位记账集合（`_placeholderTiles` + `_noDataBeyond`）的条目上限，超限时两者
+ * 一起清空（见 `_recordPlaceholder`）。取值让正常会话碰不到：每块见过的占位
+ * 瓦片一条，贴地机位每访问一个无数据父块约 5 条。
+ */
+const MAX_PLACEHOLDER_TILES = 16_384;
 
 /**
  * Default SSE refine threshold. The SSE formula yields "screen pixels per

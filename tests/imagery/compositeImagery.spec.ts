@@ -17,6 +17,7 @@ import {
 } from '../../src/imagery/CompositeImageryProvider';
 import { ImageryLayerCollection } from '../../src/imagery/ImageryLayerCollection';
 import { ImageryLayer } from '../../src/imagery/ImageryLayer';
+import { PLACEHOLDER_TILE } from '../../src/imagery/ImageryProvider';
 import type { ImageryProvider } from '../../src/imagery/ImageryProvider';
 import { TileKey } from '../../src/imagery/TileKey';
 
@@ -311,5 +312,40 @@ describe('CompositeImageryProvider 元数据', () => {
     c.addImageryProvider(colorProvider('b', { ready: false }));
     expect((c.renderLayer!.provider as CompositeImageryProvider).ready).toBe(false);
     expect(() => new CompositeImageryProvider([])).toThrow(/empty/);
+  });
+});
+
+describe('占位哨兵 PLACEHOLDER_TILE（子层在这一层级没有数据）', () => {
+  const key = new TileKey(15, 1, 1);
+  const bitmap = { width: 4 } as ImageBitmap;
+  const layerWith = (requestTile: ImageryProvider['requestTile']) =>
+    new ImageryLayer({ provider: colorProvider('x', { requestTile }) });
+
+  it('底层子层返回占位 → fetchChildTiles 记成 placeholder 结局（不计失败）；合成层原样返回占位哨兵', async () => {
+    const bottom = layerWith(async () => PLACEHOLDER_TILE);
+    const top = layerWith(async () => bitmap);
+    const out = await fetchChildTiles([bottom, top], key);
+    expect(out).toHaveLength(2);
+    expect(out[0]).toMatchObject({ ok: false, placeholder: true, layer: bottom });
+    expect(out[1]).toMatchObject({ ok: true, layer: top });
+    // 没有底图 = 这一层级没有数据：合成层不合成，把哨兵交给影像层停止细分。
+    const composite = new CompositeImageryProvider([bottom, top]);
+    await expect(composite.requestTile(key)).resolves.toBe(PLACEHOLDER_TILE);
+  });
+
+  it('叠加层返回占位 → 只跳过该层（placeholder 结局），底层照常出图', async () => {
+    const bottom = layerWith(async () => bitmap);
+    const top = layerWith(async () => PLACEHOLDER_TILE);
+    const out = await fetchChildTiles([bottom, top], key);
+    expect(out[0]).toMatchObject({ ok: true, layer: bottom });
+    expect(out[1]).toMatchObject({ ok: false, placeholder: true, layer: top });
+  });
+
+  it('占位不是源故障：不触发源级冷却（下一次仍会请求该子层）', async () => {
+    let calls = 0;
+    const bottom = layerWith(async () => { calls += 1; return PLACEHOLDER_TILE; });
+    await fetchChildTiles([bottom], key);
+    await fetchChildTiles([bottom], key);
+    expect(calls).toBe(2);
   });
 });
