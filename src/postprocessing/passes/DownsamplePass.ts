@@ -1,4 +1,4 @@
-import { BLUR_SHADER } from '../../shaders/postprocess/BlurShader';
+import { BLUR_PARAMS_OFFSETS, BLUR_PARAMS_UBO_SIZE, BLUR_SHADER } from '../../shaders/postprocess/BlurShader';
 
 /**
  * DownsamplePass - 13-tap 半分辨率下采样（bloom 金字塔逐级收缩）。
@@ -46,7 +46,7 @@ export class DownsamplePass {
       label: 'PostProcess.Down.UBO',
       // BlurParams = vec2 + 3×f32 = 20B（uniform 对齐后绑定要求 24B）；
       // 原 16B 触发 too-small 校验错、整帧命令缓冲失效（真机 CDP 验证发现）
-      size:  32,
+      size:  BLUR_PARAMS_UBO_SIZE,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
   }
@@ -76,9 +76,11 @@ export class DownsamplePass {
     this.prepare();
     if (!this._pipeline || !this._ubo) return;
 
-    const data = new Float32Array(4);
-    data[0] = 1 / Math.max(srcWidth, 1);
-    data[1] = 1 / Math.max(srcHeight, 1);
+    // 偏移单一来源：BLUR_PARAMS_OFFSETS（字节偏移 >> 2 = float 下标）。
+    const data = new Float32Array(BLUR_PARAMS_UBO_SIZE >> 2);
+    const texel = BLUR_PARAMS_OFFSETS.texel >> 2;
+    data[texel]     = 1 / Math.max(srcWidth, 1);
+    data[texel + 1] = 1 / Math.max(srcHeight, 1);
     this._device.queue.writeBuffer(this._ubo, 0, data);
 
     const pass = encoder.beginRenderPass({

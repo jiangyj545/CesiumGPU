@@ -106,4 +106,10 @@ fn fs_label(@builtin(position) fragCoord : vec4<f32>,
 }
 `;
 
+/** OverlayCamera 成员的字节偏移（与上方 WGSL struct 一致）。 */
+export const OVERLAY_CAMERA_OFFSETS = { viewProj: 0, viewport: 64, params: 80 } as const;
+
+/** OverlayCamera 的 uniform struct 大小；= OverlayPass 相机 UBO 的 createBuffer 大小。 */
+export const OVERLAY_CAMERA_UBO_SIZE = 96;
+
 export default OVERLAY_SHADER;

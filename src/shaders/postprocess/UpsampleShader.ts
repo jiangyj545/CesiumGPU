@@ -47,3 +47,9 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   return vec4<f32>(result, 1.0);
 }
 `;
+
+/** UpsampleParams 成员的字节偏移（与上方 WGSL struct 一致；_pad* 不读、CPU 不写）。 */
+export const UPSAMPLE_PARAMS_OFFSETS = { texel: 0, blend: 8 } as const;
+
+/** 参数 UBO 的 createBuffer 大小：struct 为 24B，取 32B 留余量（绑定要求 buffer ≥ struct 大小）。 */
+export const UPSAMPLE_PARAMS_UBO_SIZE = 32;

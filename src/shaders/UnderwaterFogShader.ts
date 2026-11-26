@@ -32,13 +32,15 @@ import { FULLSCREEN_VS } from './postprocess/Fullscreen';
  * intensity = 0 时 rgb/alpha 全 0 → dst 逐像素原样保留（零贡献）。
  */
 export const UNDERWATER_FOG_SHADER = FULLSCREEN_VS + /* wgsl */ `
+// nearFar 显式 @align(16)：uniform 下 vec2 的对齐随浏览器版本漂移（本机 Chrome
+// 157.0.8103.80 起 8B、此前 16B），钉住后恒 @224。
 struct CameraUniforms {
   viewMatrix     : mat4x4<f32>,   // @0   (64 B)
   projMatrix     : mat4x4<f32>,   // @64  (64 B)
   viewProjMatrix : mat4x4<f32>,   // @128 (64 B)
   cameraPosition : vec4<f32>,     // @192 (16 B) w 未用
   viewportSize   : vec2<f32>,     // @208
-  nearFar        : vec2<f32>,     // @224
+  @align(16) nearFar : vec2<f32>, // @224
 }
 
 struct UWParams {

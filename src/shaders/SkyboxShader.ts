@@ -4,14 +4,16 @@
  */
 export const SKYBOX_SHADER = /* wgsl */`
 // 256B camera UBO — layout single source of truth: src/renderer/CameraUniforms.ts
-// (uniform vec2 aligns to 16 → viewportSize @208, nearFar @224 — NOT @216)
+// (nearFar is pinned with @align(16): the uniform-space alignment of vec2 drifts by
+//  browser version — Chrome 157.0.8103.80 and later align it to 8 B, earlier builds to
+//  16 B. Pinned, nearFar stays at @224 on both, matching the CPU layout member by member.)
 struct CameraUniforms {
   viewMatrix      : mat4x4<f32>,   // @0   (64B)
   projMatrix      : mat4x4<f32>,   // @64  (64B)
   viewProjMatrix  : mat4x4<f32>,   // @128 (64B)
   cameraPosition  : vec4<f32>,     // @192 (16B)
   viewportSize    : vec2<f32>,     // @208 (8B)
-  nearFar         : vec2<f32>,     // @224 (8B) x = near, y = far
+  @align(16) nearFar : vec2<f32>, // @224 (8B) x = near, y = far
 }
 
 @group(0) @binding(0) var<uniform> camera : CameraUniforms;

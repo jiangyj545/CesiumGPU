@@ -15,7 +15,11 @@ import {
   type TerrainHeightSampler,
 } from '../../dataSource/BillboardStyle';
 import { Cartesian3 } from '../../math/Cartesian3';
-import { OVERLAY_SHADER } from '../../shaders/OverlayShader';
+import {
+  OVERLAY_CAMERA_OFFSETS,
+  OVERLAY_CAMERA_UBO_SIZE,
+  OVERLAY_SHADER,
+} from '../../shaders/OverlayShader';
 
 /** Maximum number of billboards (points + labels) drawn per frame. */
 const MAX_QUADS = 4096;
@@ -181,7 +185,7 @@ export class OverlayPass implements IPass {
       label: 'Overlay.CameraUBO',
       // Must match OverlayCamera in OverlayShader (minBindingSize):
       // viewProj @0 (64 B) + viewport @64 (8 B) + params @80 (16 B, x = depthBias).
-      size:  96,
+      size:  OVERLAY_CAMERA_UBO_SIZE,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
@@ -242,13 +246,14 @@ export class OverlayPass implements IPass {
     this._width  = this._context.drawingBufferWidth  || 1;
     this._height = this._context.drawingBufferHeight || 1;
 
-    // Mirrors OverlayCamera: viewProj(16f) @byte0, viewport(2f) @byte64,
-    // params(4f) @byte80 — index = byteOffset / 4.
-    const uniform = new Float32Array(24); // 96 bytes
-    uniform.set(camera.viewProjectionMatrix.values, 0);
-    uniform[16] = this._width;
-    uniform[17] = this._height;
-    uniform[20] = DEPTH_BIAS; // params.x (byte 80)
+    // Mirrors OverlayCamera — offsets single source: OVERLAY_CAMERA_OFFSETS
+    // (byte offset >> 2 = index).
+    const uniform = new Float32Array(OVERLAY_CAMERA_UBO_SIZE >> 2);
+    const o = OVERLAY_CAMERA_OFFSETS;
+    uniform.set(camera.viewProjectionMatrix.values, o.viewProj >> 2);
+    uniform[o.viewport >> 2]       = this._width;
+    uniform[(o.viewport >> 2) + 1] = this._height;
+    uniform[o.params >> 2]         = DEPTH_BIAS; // params.x
     this._context.writeBuffer(this._cameraUBO, 0, uniform);
 
     this._quadCount = 0;
