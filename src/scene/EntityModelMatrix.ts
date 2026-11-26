@@ -60,8 +60,9 @@ export function composeEntityFrameMatrix(
     m = Matrix4.multiply(m, Matrix4.fromUniformScale(scale, new Matrix4()), new Matrix4());
   }
   if (result && result !== m) {
-    result.values.set(m.values);
-    return result;
+    // 整体拷贝要连 f64 精确平移旁车一起带走（values.set 会把它丢掉，模型 RTC
+    // 的 hi/lo 拆分就退回 f32 平移列）。
+    return m.clone(result);
   }
   return m;
 }

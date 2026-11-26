@@ -515,9 +515,15 @@ export class Primitive {
     } else if (this._transSplit) {
       // 矩阵 RTC（flag=2）：平移列 f64→hi/lo 拆分入 UBO 尾段（槽位复用）。
       // 线性部分仍在 model.modelMatrix 3×3 里（shader 端 mat3x3 取用）。
-      // 全程小量级：shader 内 local(~1e-7) + lo(~6e-8) + (hi−camHi)(~6e-6,
-      // Sterbenz 精确) − camLo(~6e-8) → 无 f32 抵消（详见 GBufferShader）。
-      const tx = m[12], ty = m[13], tz = m[14];
+      // 优先用矩阵旁车里的 f64 精确平移（eastNorthUpToFixedFrame / fromTranslation
+      // 生产，multiply / clone 传播）：lo = t − fround(t)，|lo| ≤ ½ ULP ≈ 0.19 m，
+      // hi + lo 与真值差 ~1e-8 m。没有旁车（fromArray / inverse / 外部直接改写
+      // values 等）→ 退回 f32 平移列：fround 恒等、lo 恒 0，模型被钉在 0.19–0.38 m
+      // 的量化格点上（旧行为，逐位兼容）。
+      const exact = this.modelMatrix.exactTranslation;
+      const tx = exact ? exact[0] : m[12];
+      const ty = exact ? exact[1] : m[13];
+      const tz = exact ? exact[2] : m[14];
       const ftx = Math.fround(tx), fty = Math.fround(ty), ftz = Math.fround(tz);
       data[32] = ftx;
       data[33] = fty;

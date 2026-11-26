@@ -866,6 +866,9 @@
         v[4] = -sLat * cLon; v[5] = -sLat * sLon; v[6] = cLat;   // North
         v[8] = cLat * cLon;  v[9] = cLat * sLon;  v[10] = sLat;  // Up
         v[12] = t.x; v[13] = t.y; v[14] = t.z; v[15] = 1;
+        // 平移列是直接写 values 的（没走 eastNorthUpToFixedFrame / fromTranslation）：
+        // 显式交出 f64 原值，模型 RTC 才能做 hi/lo 拆分——否则原点被钉在 f32 格点上。
+        enu.setExactTranslation([t.x, t.y, t.z]);
         /* 缩放烘入 3×3（与 Model._combinedMatrix 同语义）：Round2 隔离实测，
            「矩阵缩放」渲染可见，而 Model 构造 scale 参数路径下同位姿模型不可
            见（follow/固定锚点两档对照），故改走矩阵缩放，不依赖 scale 建造参数。 */
