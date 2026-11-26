@@ -66,7 +66,8 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     // 模型局部坐标（幅度 ~1e-9-7.5e-7 × 模型单位），模型矩阵平移列已
     // hi/lo 拆分在 originHi/Lo 槽位。全部中间量保持小量级 → f32 无损：
     //   local        = 3×3(modelMatrix)·local  ~1e-9-7.5e-7
-    //   originLo     ~6e-8（fround 余量）
+    //   originLo     = t − fround(t)：矩阵带 f64 精确平移旁车时 |lo| 至多 ½ ULP
+    //                  ≈ 3e-8（0.19 m）；没有旁车时恒 0（原点钉在 f32 格点上）
     //   hi − camHi   ~6e-6（Sterbenz：同量级 f32 相减精确）
     //   camLo        ~6e-8
     // 相对量交给 viewRotProj（f64 CPU 预乘、平移列置零）→ 深度不再携带

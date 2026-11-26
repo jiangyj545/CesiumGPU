@@ -16,16 +16,20 @@ import { FULLSCREEN_VS } from './Fullscreen';
  * godRayIntensity 叠加；未启用时纹理绑定 1×1 黑 + 强度 0 → 零影响。
  */
 export const COMPOSITE_SHADER = FULLSCREEN_VS + /* wgsl */`
+// sunUv 用 vec4 而不是 vec2：uniform 里 vec2 的对齐随浏览器版本漂移（本机 Chrome
+// 157.0.8103.80 起 8B、此前 16B），vec2 后面还跟着 7 个 f32 时两种规则下偏移不同
+// （旧版 Chrome 上 sunUv 会读到 ghosts / time）。各成员偏移单一来源：
+// COMPOSITE_PARAMS_OFFSETS / COMPOSITE_PARAMS_UBO_SIZE（本文件下方导出）。
 struct CompositeParams {
-  bloomIntensity : f32,       // bloom 叠加强度
-  flareIntensity : f32,       // lensFlare 总强度（屏外 = 0）
-  sunUv          : vec2<f32>, // 太阳屏幕位置（uv 域，y 翻转后）
-  ghosts         : f32,       // ghost 数量 [4,8]
-  time           : f32,       // 秒（halo 微呼吸动画）
-  dirtStrength   : f32,       // DirtMask 强度
-  aspect         : f32,       // 宽高比（ghost 圆形化修正）
-  godRayIntensity: f32,       // god rays 叠加强度（未启用 = 0）
-  pad            : f32,
+  bloomIntensity : f32,       // @0  bloom 叠加强度
+  flareIntensity : f32,       // @4  lensFlare 总强度（屏外 = 0）
+  sunUv          : vec4<f32>, // @16 太阳屏幕位置（xy = uv 域，y 翻转后；zw 不用）
+  ghosts         : f32,       // @32 ghost 数量 [4,8]
+  time           : f32,       // @36 秒（halo 微呼吸动画）
+  dirtStrength   : f32,       // @40 DirtMask 强度
+  aspect         : f32,       // @44 宽高比（ghost 圆形化修正）
+  godRayIntensity: f32,       // @48 god rays 叠加强度（未启用 = 0）
+  pad            : f32,       // @52
 }
 
 @group(0) @binding(0) var sceneTex  : texture_2d<f32>;
@@ -58,7 +62,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
 
   // ── LensFlare ghost 序列 ────────────────────────────────────────────────
   var flare = vec3<f32>(0.0);
-  let sun = params.sunUv;
+  let sun = params.sunUv.xy;
   let center = vec2<f32>(0.5, 0.5);
   let aspect = params.aspect;
   let ghosts = max(params.ghosts, 1.0);
@@ -94,3 +98,19 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   return vec4<f32>(color, 1.0);
 }
 `;
+
+/** CompositeParams 各成员的字节偏移（与上方 WGSL struct 一致；取 vec4 后两种 vec2 对齐规则下相同）。 */
+export const COMPOSITE_PARAMS_OFFSETS = {
+  bloomIntensity: 0,
+  flareIntensity: 4,
+  sunUv: 16,
+  ghosts: 32,
+  time: 36,
+  dirtStrength: 40,
+  aspect: 44,
+  godRayIntensity: 48,
+  pad: 52,
+} as const;
+
+/** CompositeParams 的 uniform struct 大小（末成员 @52 + 4 → 按 16 对齐取整）；= 参数 UBO 的 createBuffer 大小。 */
+export const COMPOSITE_PARAMS_UBO_SIZE = 64;

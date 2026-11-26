@@ -1,4 +1,8 @@
-import { COMPOSITE_SHADER } from '../../shaders/postprocess/CompositeShader';
+import {
+  COMPOSITE_PARAMS_OFFSETS,
+  COMPOSITE_PARAMS_UBO_SIZE,
+  COMPOSITE_SHADER,
+} from '../../shaders/postprocess/CompositeShader';
 
 /** CompositePass 每帧参数（Manager 从配置 + 太阳投影计算得出）。 */
 export interface CompositeFrameParams {
@@ -58,10 +62,11 @@ export class CompositePass {
       primitive: { topology: 'triangle-list', cullMode: 'none' },
     });
 
-    // CompositeParams：9×f32（含 godRayIntensity + pad）= 36B → 对齐 48B
+    // CompositeParams：sunUv 取 vec4 后 64B（roundUp(16, 56)），大小单一来源
+    // COMPOSITE_PARAMS_UBO_SIZE——小于 struct 会触发绑定校验失败
     this._ubo = device.createBuffer({
       label: 'PostProcess.Composite.UBO',
-      size:  48,
+      size:  COMPOSITE_PARAMS_UBO_SIZE,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
   }
@@ -87,16 +92,18 @@ export class CompositePass {
     this.prepare();
     if (!this._pipeline || !this._ubo) return;
 
-    const data = new Float32Array(12);
-    data[0] = p.bloomIntensity;
-    data[1] = p.flareIntensity;
-    data[2] = p.sunUv[0];
-    data[3] = p.sunUv[1];
-    data[4] = p.ghosts;
-    data[5] = p.time;
-    data[6] = p.dirtStrength;
-    data[7] = p.aspect;
-    data[8] = p.godRayIntensity;
+    // 偏移单一来源：COMPOSITE_PARAMS_OFFSETS（字节偏移 >> 2 = float 下标）。
+    const data = new Float32Array(COMPOSITE_PARAMS_UBO_SIZE >> 2);
+    const o = COMPOSITE_PARAMS_OFFSETS;
+    data[o.bloomIntensity >> 2]  = p.bloomIntensity;
+    data[o.flareIntensity >> 2]  = p.flareIntensity;
+    data[o.sunUv >> 2]           = p.sunUv[0];
+    data[(o.sunUv >> 2) + 1]     = p.sunUv[1];
+    data[o.ghosts >> 2]          = p.ghosts;
+    data[o.time >> 2]            = p.time;
+    data[o.dirtStrength >> 2]    = p.dirtStrength;
+    data[o.aspect >> 2]          = p.aspect;
+    data[o.godRayIntensity >> 2] = p.godRayIntensity;
     this._device.queue.writeBuffer(this._ubo, 0, data);
 
     const pass = encoder.beginRenderPass({

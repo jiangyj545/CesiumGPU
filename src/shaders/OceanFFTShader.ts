@@ -522,13 +522,15 @@ export const OCEAN_FFT_RENDER_SHADER = /* wgsl */`${OCEAN_PARAMS_WGSL}
 fn sat( x : f32 ) -> f32 { return clamp( x, 0.0, 1.0 ); }
 
 // 256B 相机 UBO — 布局单一来源：src/renderer/CameraUniforms.ts
+// nearFar 显式 @align(16)：uniform 下 vec2 的对齐随浏览器版本漂移（本机 Chrome
+// 157.0.8103.80 起 8B、此前 16B），钉住后恒 @224。
 struct CameraUniforms {
   viewMatrix      : mat4x4<f32>,   // @0   (64B)
   projMatrix      : mat4x4<f32>,   // @64  (64B)
   viewProjMatrix  : mat4x4<f32>,   // @128 (64B)
   cameraPosition  : vec4<f32>,     // @192 (16B)
   viewportSize    : vec2<f32>,     // @208 (8B)
-  nearFar         : vec2<f32>,     // @224 (8B)
+  @align(16) nearFar : vec2<f32>, // @224 (8B)
 }
 
 // 304B 渲染侧参数（B1 flags/船迹 + L3 水下视角 + L4-A 岸线泡沫 + T-TROPICAL

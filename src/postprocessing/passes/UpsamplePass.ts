@@ -1,4 +1,8 @@
-import { UPSAMPLE_SHADER } from '../../shaders/postprocess/UpsampleShader';
+import {
+  UPSAMPLE_PARAMS_OFFSETS,
+  UPSAMPLE_PARAMS_UBO_SIZE,
+  UPSAMPLE_SHADER,
+} from '../../shaders/postprocess/UpsampleShader';
 
 /**
  * UpsamplePass - 3×3 tent 上采样 + 同尺寸低层线性叠加（bloom 金字塔回升）。
@@ -47,7 +51,7 @@ export class UpsamplePass {
       label: 'PostProcess.Up.UBO',
       // UpsampleParams 声明 16B，但 uniform 绑定按对齐要求 ≥24B；
       // 原 16B 触发 too-small 校验错、整帧命令缓冲失效（真机 CDP 验证发现）
-      size:  32,
+      size:  UPSAMPLE_PARAMS_UBO_SIZE,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
   }
@@ -79,10 +83,12 @@ export class UpsamplePass {
     this.prepare();
     if (!this._pipeline || !this._ubo) return;
 
-    const data = new Float32Array(4);
-    data[0] = 1 / Math.max(srcWidth, 1);
-    data[1] = 1 / Math.max(srcHeight, 1);
-    data[2] = Math.min(Math.max(blend, 0), 1);
+    // 偏移单一来源：UPSAMPLE_PARAMS_OFFSETS（字节偏移 >> 2 = float 下标）。
+    const data = new Float32Array(UPSAMPLE_PARAMS_UBO_SIZE >> 2);
+    const o = UPSAMPLE_PARAMS_OFFSETS;
+    data[o.texel >> 2]       = 1 / Math.max(srcWidth, 1);
+    data[(o.texel >> 2) + 1] = 1 / Math.max(srcHeight, 1);
+    data[o.blend >> 2]       = Math.min(Math.max(blend, 0), 1);
     this._device.queue.writeBuffer(this._ubo, 0, data);
 
     const pass = encoder.beginRenderPass({

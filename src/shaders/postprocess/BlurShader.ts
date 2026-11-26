@@ -50,3 +50,9 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   return vec4<f32>(sum / 18.0, 1.0);
 }
 `;
+
+/** BlurParams 成员的字节偏移（与上方 WGSL struct 一致；_pad* 不读、CPU 不写）。 */
+export const BLUR_PARAMS_OFFSETS = { texel: 0 } as const;
+
+/** 参数 UBO 的 createBuffer 大小：struct 为 24B，取 32B 留余量（绑定要求 buffer ≥ struct 大小）。 */
+export const BLUR_PARAMS_UBO_SIZE = 32;

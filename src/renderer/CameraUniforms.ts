@@ -1,25 +1,33 @@
 /**
  * CameraUniforms — 单一来源（single source of truth）：所有 pass 共享的
- * 256 字节相机 uniform buffer 布局。
+ * 相机 uniform buffer 布局（CAMERA_UBO_SIZE = 336 字节）。
  *
- * WGSL 侧：每个 shader 声明完全相同的 `CameraUniforms` struct：
+ * WGSL 侧：每个 shader 声明相同的 `CameraUniforms` struct（不读 RTC 尾段的
+ * shader 只声明前 6 个成员）：
  *
  *   struct CameraUniforms {
- *     viewMatrix     : mat4x4<f32>,   // @0   (64 B)
- *     projMatrix     : mat4x4<f32>,   // @64  (64 B)
- *     viewProjMatrix : mat4x4<f32>,   // @128 (64 B)
- *     cameraPosition : vec4<f32>,     // @192 (16 B) 世界空间相机位置，w 未用
- *     viewportSize   : vec2<f32>,     // @208 (8 B)
- *     nearFar        : vec2<f32>,     // @224 (8 B) x = near, y = far
+ *     viewMatrix      : mat4x4<f32>,   // @0   (64 B)
+ *     projMatrix      : mat4x4<f32>,   // @64  (64 B)
+ *     viewProjMatrix  : mat4x4<f32>,   // @128 (64 B)
+ *     cameraPosition  : vec4<f32>,     // @192 (16 B) 世界空间相机位置，w 未用
+ *     viewportSize    : vec2<f32>,     // @208 (8 B)
+ *     @align(16) nearFar : vec2<f32>,  // @224 (8 B) x = near, y = far
+ *     viewRotProj     : mat4x4<f32>,   // @240 (64 B) RTC 尾段，以下三段同
+ *     camHi           : vec4<f32>,     // @304 (16 B)
+ *     camLo           : vec4<f32>,     // @320 (16 B)
  *   }
  *
- * 对齐说明：本文件按「nearFar @224」布局写入。shader 侧靠 WGSL 隐式对齐得到
- * @224 并不可靠——uniform 地址空间 `vec2<f32>` 的对齐规则随浏览器版本漂移
- * （本机 Chrome 157.0.8103.80 实测按 8 B 自然对齐，此前版本 16 B；真机回读
- * 实锤 2026-11-24）。读取 RTC 尾段（viewRotProj / camHi / camLo）的 shader
- * （GBufferShader、PickShader）必须给 nearFar 显式 `@align(16)` 把偏移钉在
- * @224，使布局与浏览器版本无关；否则尾段整体前移 16 B，RTC 图元整片消失。
- * 不读尾段的 shader 只用到 @208 viewportSize（两种规则下同偏移），不受影响。
+ * 对齐说明：本文件按「nearFar @224」布局写入。uniform 地址空间 `vec2<f32>` 的
+ * 对齐规则随浏览器版本漂移（本机 Chrome 157.0.8103.80 实测按 8 B 自然对齐，
+ * 与现行 WGSL 规范一致；此前版本 16 B；真机回读实锤 2026-11-24）。靠隐式对齐
+ * 凑 @224 并不可靠，所以全部 13 份 `CameraUniforms` 副本都给 nearFar 显式
+ * `@align(16)`，把偏移钉在 @224，布局与浏览器版本无关：
+ *   - 读 RTC 尾段（viewRotProj / camHi / camLo）的 shader（GBufferShader、
+ *     PickShader）不钉则尾段整体前移 16 B，RTC 图元整片消失；
+ *   - 不读尾段的 shader 只用到 @208 及之前的成员（viewportSize 紧随 vec4，
+ *     两种规则下同偏移），画面本来就不受影响——钉住是为了 13 份副本都与 CPU
+ *     布局逐成员一致（tests/shaders/cameraUniformLayout.spec.ts 在两种规则下
+ *     逐成员对账），不依赖「读没读尾段」这种会随改动失效的区分。
  *
  * 修改布局时：先改此文件与各 shader 的 struct（保持一致），再运行渲染验证。
  */
@@ -61,7 +69,7 @@ export interface CameraUniformValues {
 }
 
 /**
- * 将完整相机 UBO 载荷（256 B = 64 floats）写入 `data`。
+ * 将完整相机 UBO 载荷（336 B = 84 floats）写入 `data`。
  *
  * 调用方分配（或复用）Float32Array，连同本帧相机值一并传入；
  * 布局细节只存在于本模块，禁止在调用方手写偏移。

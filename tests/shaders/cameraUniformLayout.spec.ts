@@ -1,9 +1,23 @@
 import { describe, expect, it } from 'vitest';
-import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { CAMERA_UBO_OFFSETS, CAMERA_UBO_SIZE } from '../../src/renderer/CameraUniforms';
 import { GBUFFER_SHADER } from '../../src/shaders/GBufferShader';
 import { PICK_SHADER } from '../../src/shaders/PickShader';
+import {
+  LAYOUT_RULES,
+  RULE_LABEL,
+  blankWgslComments,
+  collectWgslDefs,
+  isRuleSensitive,
+  layoutStruct,
+  reconcileOffsets,
+  ruleSensitivity,
+  scanUniformBindings,
+  structDef,
+  type RawStruct,
+  type StructLayout,
+  type UniformScan,
+} from './wgslUniformLayout';
 
 /**
  * 相机 UBO 的 WGSL struct 布局守卫（2026-11-24 Chrome 升级后模型整片消失回归）。
@@ -18,148 +32,116 @@ import { PICK_SHADER } from '../../src/shaders/PickShader';
  * 相对相机坐标算成垃圾 → Model（transSplit）/ 带 origin 图元全部不可见；legacy
  * 路径不读尾段所以地球影像照常。
  *
- * 本 spec 用一个最小 WGSL uniform 布局计算器，在「vec2 对齐 16（旧规则）」与
- * 「vec2 对齐 8（Chrome 157.0.8103.80 实测规则）」两种规则下分别求 `struct CameraUniforms`
- * 各成员偏移：凡读取 RTC 尾段的 shader，两种规则下的偏移都必须等于
- * CAMERA_UBO_OFFSETS（钉法：nearFar 显式 `@align(16)`）。
+ * 本 spec 用 tests/shaders/wgslUniformLayout.ts 的布局计算器，在「vec2 对齐 16
+ * （旧版 Chrome）」与「vec2 对齐 8（Chrome 157.0.8103.80 实测，现行规范）」两种
+ * 规则下求每份 `struct CameraUniforms` 的成员偏移：全部 13 份副本声明的每个成员
+ * 都必须等于 CAMERA_UBO_OFFSETS（钉法：nearFar 显式 `@align(16)`），struct 大小
+ * 不超过 CAMERA_UBO_SIZE。2026-11-25 起不再按「读没读 RTC 尾段」区别对待——
+ * 不读尾段的 11 份副本也钉住了；按「读没读」区分的断言会随改动悄悄失效。
  */
 
-const SHADER_ROOT = join(__dirname, '../../src/shaders');
+const SRC_ROOT = join(__dirname, '../../src');
 
-/** WGSL 标量/向量/矩阵在 uniform 存储里的自然 align / size（字节）。 */
-const TYPE_NATURAL: Record<string, { align: number; size: number }> = {
-  'f32': { align: 4, size: 4 }, 'u32': { align: 4, size: 4 }, 'i32': { align: 4, size: 4 },
-  'vec2<f32>': { align: 8, size: 8 }, 'vec3<f32>': { align: 4, size: 12 }, 'vec4<f32>': { align: 16, size: 16 },
-  'mat4x4<f32>': { align: 16, size: 64 },
-};
+/** 规范成员顺序与 CPU 偏移（CameraUniforms.ts 单一来源）。 */
+const CANONICAL: ReadonlyArray<readonly [string, number]> = [
+  ['viewMatrix', CAMERA_UBO_OFFSETS.view],
+  ['projMatrix', CAMERA_UBO_OFFSETS.proj],
+  ['viewProjMatrix', CAMERA_UBO_OFFSETS.viewProj],
+  ['cameraPosition', CAMERA_UBO_OFFSETS.position],
+  ['viewportSize', CAMERA_UBO_OFFSETS.viewportSize],
+  ['nearFar', CAMERA_UBO_OFFSETS.nearFar],
+  ['viewRotProj', CAMERA_UBO_OFFSETS.viewRotProj],
+  ['camHi', CAMERA_UBO_OFFSETS.camHi],
+  ['camLo', CAMERA_UBO_OFFSETS.camLo],
+];
 
-interface Member { name: string; type: string; alignAttr?: number }
+const CANONICAL_NAMES = CANONICAL.map(([name]) => name);
 
-/** 剥 WGSL 注释（行注释 + 块注释；同 wgslLetReassign.spec 的近似）。 */
-function stripWgslComments(wgsl: string): string {
-  return wgsl.split('\n').map((l) => l.replace(/\/\/.*$/, '')).join('\n').replace(/\/\*[\s\S]*?\*\//g, '');
+/** RTC 尾段成员：只有声明全 9 个成员的副本才有得读。 */
+const RTC_TAIL: readonly string[] = ['viewRotProj', 'camHi', 'camLo'];
+
+let scanCache: UniformScan | null = null;
+
+/** 全仓通扫（本文件内只跑一次；失败即抛，由用例报出）。 */
+function scan(): UniformScan {
+  if (!scanCache) scanCache = scanUniformBindings(SRC_ROOT);
+  return scanCache;
 }
 
-/** 提取 `struct <name> { ... }` 的成员表；不含该 struct 或含不支持的写法返回 null。 */
-function parseStruct(wgsl: string, name: string): Member[] | null {
-  const m = stripWgslComments(wgsl).match(new RegExp(`\\bstruct\\s+${name}\\s*\\{([\\s\\S]*?)\\}`));
-  if (!m) return null;
-  const members: Member[] = [];
-  for (const raw of m[1].split('\n')) {
-    const line = raw.trim();
-    if (!line) continue;
-    const mm = line.match(/^(?:@align\((\d+)\)\s+)?([A-Za-z_]\w*)\s*:\s*([^,]+?)\s*,?$/);
-    if (!mm || TYPE_NATURAL[mm[3]] === undefined || /@/.test(mm[3])) return null;
-    members.push({ name: mm[2], type: mm[3], alignAttr: mm[1] ? Number(mm[1]) : undefined });
-  }
-  return members;
+/** 副本里已声明的成员与 CPU 偏移的差异（空 = 一致）；未声明的规范成员不参与。 */
+function declaredDiff(layout: StructLayout): string[] {
+  return CANONICAL
+    .filter(([name]) => Object.prototype.hasOwnProperty.call(layout.offsets, name))
+    .filter(([name, cpu]) => layout.offsets[name] !== cpu)
+    .map(([name, cpu]) => `${name}: shader @${layout.offsets[name]} ≠ CPU @${cpu}`);
 }
 
-/**
- * uniform 地址空间成员偏移（WGSL §14.4 布局规则）：offset = roundUp(align, cursor)。
- * `vecAlign16 = true` 为旧规则（vec2/vec3 required align 提到 16），false 为
- * Chrome 157.0.8103.80 实测的自然对齐规则；成员自带 `@align(N)` 时取两者较大值。
- */
-function layoutUniform(members: Member[], vecAlign16: boolean): Record<string, number> {
-  const offsets: Record<string, number> = {};
-  let cursor = 0;
-  for (const m of members) {
-    const natural = TYPE_NATURAL[m.type];
-    let align = natural.align;
-    if (vecAlign16 && /^vec[23]<f32>$/.test(m.type)) align = 16;
-    if (m.alignAttr !== undefined) align = Math.max(align, m.alignAttr);
-    cursor = Math.ceil(cursor / align) * align;
-    offsets[m.name] = cursor;
-    cursor += natural.size;
-  }
-  return offsets;
+const declaredNames = (def: RawStruct): string[] => def.members.map((m) => m.name);
+
+/** 声明的成员必须是规范顺序的前缀（不读尾段的 shader 只声明前 6 个）。 */
+function isCanonicalPrefix(names: readonly string[]): boolean {
+  return names.length >= 1 && names.length <= CANONICAL.length
+    && names.every((n, i) => n === CANONICAL_NAMES[i]);
 }
 
-/** 递归收集 .ts 文件。 */
-function collectTs(dir: string, out: string[] = []): string[] {
-  for (const name of readdirSync(dir)) {
-    const p = join(dir, name);
-    if (statSync(p).isDirectory()) collectTs(p, out);
-    else if (name.endsWith('.ts')) out.push(p);
-  }
-  return out;
-}
-
-/** 提取源文件中全部 "wgsl" 标记反引号段（同 wgslLetReassign.spec）。 */
-function extractWgslSegments(source: string): string[] {
-  const segs: string[] = [];
-  const re = /\/\*\s*wgsl\s*\*\/\s*`([\s\S]*?)`/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(source)) !== null) segs.push(m[1]);
-  return segs;
-}
-
-/** 期望偏移：struct 成员名 → CPU 单一来源。 */
-const EXPECTED: Record<string, number> = {
-  viewMatrix: CAMERA_UBO_OFFSETS.view,
-  projMatrix: CAMERA_UBO_OFFSETS.proj,
-  viewProjMatrix: CAMERA_UBO_OFFSETS.viewProj,
-  cameraPosition: CAMERA_UBO_OFFSETS.position,
-  viewportSize: CAMERA_UBO_OFFSETS.viewportSize,
-  nearFar: CAMERA_UBO_OFFSETS.nearFar,
-  viewRotProj: CAMERA_UBO_OFFSETS.viewRotProj,
-  camHi: CAMERA_UBO_OFFSETS.camHi,
-  camLo: CAMERA_UBO_OFFSETS.camLo,
-};
-
-/** shader 代码是否读取 RTC 尾段成员（viewRotProj/camHi/camLo）——只有读它们的 shader 才受 vec2 对齐规则影响。 */
-function readsRtcTail(wgsl: string): boolean {
-  return /\.viewRotProj\b|\.camHi\b|\.camLo\b/.test(stripWgslComments(wgsl));
-}
-
-function layoutDiff(actual: Record<string, number>, expected: Record<string, number>): string[] {
-  return Object.keys(expected)
-    .filter((k) => actual[k] !== expected[k])
-    .map((k) => `${k}: shader @${actual[k]} ≠ CPU @${expected[k]}`);
-}
+const readsRtcTail = (readMembers: readonly string[]): boolean => readMembers.some((n) => RTC_TAIL.includes(n));
 
 describe('相机 UBO WGSL struct 布局：两种 vec2 对齐规则下都必须与 CPU 偏移一致', () => {
   it('GBufferShader（RTC flag=1/2 消费方）两种规则下全部成员偏移 = CAMERA_UBO_OFFSETS', () => {
-    const members = parseStruct(GBUFFER_SHADER, 'CameraUniforms');
-    expect(members).not.toBeNull();
-    for (const vecAlign16 of [true, false]) {
-      const rule = vecAlign16 ? 'vec2 对齐 16（旧版 Chrome）' : 'vec2 对齐 8（Chrome 157.0.8103.80）';
-      const offsets = layoutUniform(members!, vecAlign16);
-      expect(layoutDiff(offsets, EXPECTED), `${rule} 规则下 GBufferShader 偏移错位`).toEqual([]);
+    const defs = collectWgslDefs(blankWgslComments(GBUFFER_SHADER));
+    const def = structDef(defs, 'CameraUniforms');
+    expect(declaredNames(def)).toEqual(CANONICAL_NAMES);
+    for (const rule of LAYOUT_RULES) {
+      const layout = layoutStruct(def, defs, rule);
+      expect(declaredDiff(layout), `${RULE_LABEL[rule]} 规则下 GBufferShader 偏移错位`).toEqual([]);
     }
   });
 
   it('PickShader（拾取 RTC 消费方）两种规则下全部成员偏移 = CAMERA_UBO_OFFSETS', () => {
-    const members = parseStruct(PICK_SHADER, 'CameraUniforms');
-    expect(members).not.toBeNull();
-    for (const vecAlign16 of [true, false]) {
-      const offsets = layoutUniform(members!, vecAlign16);
-      expect(layoutDiff(offsets, EXPECTED), `vecAlign16=${vecAlign16} 规则下 PickShader 偏移错位`).toEqual([]);
+    const defs = collectWgslDefs(blankWgslComments(PICK_SHADER));
+    const def = structDef(defs, 'CameraUniforms');
+    expect(declaredNames(def)).toEqual(CANONICAL_NAMES);
+    for (const rule of LAYOUT_RULES) {
+      const layout = layoutStruct(def, defs, rule);
+      expect(declaredDiff(layout), `${RULE_LABEL[rule]} 规则下 PickShader 偏移错位`).toEqual([]);
     }
   });
 
-  it('src/shaders 全量：凡读取 RTC 尾段的 WGSL 段，CameraUniforms 布局在两种规则下都与 CPU 一致', () => {
-    const files = collectTs(SHADER_ROOT);
-    expect(files.length).toBeGreaterThan(20); // 采样健全性：shader 文件齐全
-    const violations: string[] = [];
-    let tailReaders = 0;
-    for (const f of files) {
-      extractWgslSegments(readFileSync(f, 'utf8')).forEach((seg, i) => {
-        const members = parseStruct(seg, 'CameraUniforms');
-        if (!members) return;
-        // 不读尾段的 shader 只用到 @208 viewportSize（紧随 vec4，两种规则天然同偏移）
-        const expected = readsRtcTail(seg) ? EXPECTED : { viewportSize: EXPECTED.viewportSize };
-        if (readsRtcTail(seg)) tailReaders++;
-        for (const vecAlign16 of [true, false]) {
-          const diff = layoutDiff(layoutUniform(members, vecAlign16), expected);
-          if (diff.length) {
-            violations.push(`${f.split('src')[1]} [wgsl#${i}] vecAlign16=${vecAlign16}: ${diff.join('; ')}`);
-          }
+  it('全部 CameraUniforms 副本（13 份）：声明的成员是规范顺序的前缀，两种规则下偏移都 = CAMERA_UBO_OFFSETS，大小 ≤ CAMERA_UBO_SIZE', () => {
+    const copies = scan().bindings.filter((b) => b.typeName === 'CameraUniforms');
+    expect(copies.length, 'CameraUniforms 副本数（G-Buffer / Pick + 11 份特效与背景 shader）').toBeGreaterThanOrEqual(13);
+
+    const problems: string[] = [];
+    for (const b of copies) {
+      const at = `${b.file}:${b.line}（${b.owner}）`;
+      const names = declaredNames(b.def);
+      if (!isCanonicalPrefix(names)) {
+        problems.push(`${at}: 声明的成员不是规范顺序的前缀：${names.join(', ')}`);
+        continue;
+      }
+      for (const rule of LAYOUT_RULES) {
+        const layout = b.sensitivity.layouts[rule];
+        const diff = declaredDiff(layout);
+        if (diff.length) problems.push(`${at} ${RULE_LABEL[rule]}：${diff.join('; ')}`);
+        if (layout.size > CAMERA_UBO_SIZE) {
+          problems.push(`${at} ${RULE_LABEL[rule]}：struct 大小 ${layout.size} > CAMERA_UBO_SIZE ${CAMERA_UBO_SIZE}`);
         }
-      });
+      }
+      // 读 RTC 尾段的副本必须把尾段成员声明全（否则 shader 根本编不过）
+      if (readsRtcTail(b.readMembers) && names.length !== CANONICAL.length) {
+        problems.push(`${at}: 读取 RTC 尾段却只声明了 ${names.length} 个成员`);
+      }
     }
-    expect(tailReaders, '至少 GBuffer/Pick 两个 shader 读取 RTC 尾段').toBeGreaterThanOrEqual(2);
-    expect(violations, `相机 UBO 布局随浏览器对齐规则漂移（nearFar 钉 @align(16)）：\n${violations.join('\n')}`).toEqual([]);
+    expect(problems, `相机 UBO 布局随浏览器对齐规则漂移（nearFar 须钉 @align(16)）：\n${problems.join('\n')}`).toEqual([]);
+
+    // 至少 G-Buffer / Pick 两个 shader 读取 RTC 尾段，且都声明全部 9 个成员
+    const tailReaders = copies.filter((b) => readsRtcTail(b.readMembers));
+    const tailReaderFiles = tailReaders.map((b) => b.file);
+    expect(tailReaderFiles).toContain('shaders/GBufferShader.ts');
+    expect(tailReaderFiles).toContain('shaders/PickShader.ts');
+    for (const b of tailReaders) {
+      expect(declaredNames(b.def), b.file).toEqual(CANONICAL_NAMES);
+    }
   });
 
   it('守卫自检：复现 2026-11-24 缺陷——vec2 不钉 @align(16) 时 Chrome 157.0.8103.80 规则下尾段前移 16B', () => {
@@ -176,15 +158,53 @@ describe('相机 UBO WGSL struct 布局：两种 vec2 对齐规则下都必须�
       '  camLo           : vec4<f32>,   // @320',
       '}',
     ].join('\n');
-    const legacy = layoutUniform(parseStruct(buggy, 'CameraUniforms')!, true);
-    expect(layoutDiff(legacy, EXPECTED)).toEqual([]); // 旧规则下碰巧正确（= 当年实机能过的原因）
-    const chrome157 = layoutUniform(parseStruct(buggy, 'CameraUniforms')!, false);
+    const defs = collectWgslDefs(blankWgslComments(buggy));
+    const sens = ruleSensitivity(structDef(defs, 'CameraUniforms'), defs);
+    expect(declaredDiff(sens.layouts.legacy)).toEqual([]); // 旧规则下碰巧正确（= 当年实机能过的原因）
     // 真机回读值：nearFar@216、viewRotProj@224、camHi@288、camLo@304
-    expect(chrome157.nearFar).toBe(216);
-    expect(chrome157.viewRotProj).toBe(224);
-    expect(chrome157.camHi).toBe(288);
-    expect(chrome157.camLo).toBe(304);
-    expect(layoutDiff(chrome157, EXPECTED)).toHaveLength(4);
+    expect(sens.layouts.current.offsets.nearFar).toBe(216);
+    expect(sens.layouts.current.offsets.viewRotProj).toBe(224);
+    expect(sens.layouts.current.offsets.camHi).toBe(288);
+    expect(sens.layouts.current.offsets.camLo).toBe(304);
+    expect(sens.offsetMembers).toEqual(['nearFar', 'viewRotProj', 'camHi', 'camLo']);
+    expect(declaredDiff(sens.layouts.current)).toHaveLength(4);
+    expect(isRuleSensitive(sens)).toBe(true);
+  });
+
+  it('守卫自检：修复前 11 份副本的裸 nearFar 写法会被判为规则敏感（nearFar @216 ≠ @224）；钉 @align(16) 后不敏感且与 CPU 一致', () => {
+    const bare = [
+      'struct CameraUniforms {',
+      '  viewMatrix      : mat4x4<f32>,',
+      '  projMatrix      : mat4x4<f32>,',
+      '  viewProjMatrix  : mat4x4<f32>,',
+      '  cameraPosition  : vec4<f32>,',
+      '  viewportSize    : vec2<f32>,',
+      '  nearFar         : vec2<f32>,',
+      '}',
+    ].join('\n');
+    const bareDefs = collectWgslDefs(blankWgslComments(bare));
+    const bareSens = ruleSensitivity(structDef(bareDefs, 'CameraUniforms'), bareDefs);
+    expect(bareSens.offsetMembers).toEqual(['nearFar']);
+    expect(bareSens.layouts.legacy.offsets.nearFar).toBe(224);
+    expect(bareSens.layouts.current.offsets.nearFar).toBe(216);
+    expect(bareSens.sizeDiffers).toBe(true); // 240（旧）≠ 224
+    expect(isRuleSensitive(bareSens)).toBe(true);
+
+    // 与 CPU 偏移对账：旧规则下一致，现行规则下 nearFar 差 16 B
+    const six: Record<string, number> = Object.fromEntries(CANONICAL.slice(0, 6));
+    const bareDiff = reconcileOffsets(structDef(bareDefs, 'CameraUniforms'), bareDefs, six, CAMERA_UBO_SIZE);
+    expect(bareDiff).toHaveLength(1);
+    expect(bareDiff[0]).toContain('nearFar: shader @216 ≠ CPU @224');
+
+    // 2026-11-25 起 11 份副本的写法：钉住后两种规则下都不敏感、都与 CPU 一致
+    const pinned = bare.replace('nearFar         : vec2<f32>', '@align(16) nearFar : vec2<f32>');
+    expect(pinned).not.toBe(bare);
+    const pinnedDefs = collectWgslDefs(blankWgslComments(pinned));
+    const pinnedSens = ruleSensitivity(structDef(pinnedDefs, 'CameraUniforms'), pinnedDefs);
+    expect(isRuleSensitive(pinnedSens)).toBe(false);
+    expect(pinnedSens.layouts.current.offsets.nearFar).toBe(224);
+    expect(pinnedSens.layouts.current.size).toBe(240);
+    expect(reconcileOffsets(structDef(pinnedDefs, 'CameraUniforms'), pinnedDefs, six, CAMERA_UBO_SIZE)).toEqual([]);
   });
 
   it('CAMERA_UBO_SIZE 覆盖整个尾段（camLo @320 + 16B）', () => {
@@ -200,7 +220,7 @@ describe('PickShader 矩阵 RTC（flag=2）分派与 GBufferShader 同构', () =
   // 且 2.0 先于 0.5 判别。
   it('两个 shader 都含矩阵 RTC 分支，且 flag=2 判别位于 flag=1 之前', () => {
     for (const [label, src] of [['GBufferShader', GBUFFER_SHADER], ['PickShader', PICK_SHADER]] as const) {
-      const code = stripWgslComments(src);
+      const code = blankWgslComments(src);
       const i2 = code.indexOf('originHi.w > 1.5');
       const i1 = code.indexOf('originHi.w > 0.5');
       expect(i2, `${label} 缺 flag=2（> 1.5）分支`).toBeGreaterThan(-1);

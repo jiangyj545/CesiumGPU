@@ -178,13 +178,15 @@ export const OCEAN_CAUSTICS_GEN_BROAD_DEEP = genLayerShader({
  */
 export const CAUSTICS_FLOOR_SHADER = /* wgsl */`
 // 256B 相机 UBO — 布局单一来源：src/renderer/CameraUniforms.ts
+// nearFar 显式 @align(16)：uniform 下 vec2 的对齐随浏览器版本漂移（本机 Chrome
+// 157.0.8103.80 起 8B、此前 16B），钉住后恒 @224。
 struct CameraUniforms {
   viewMatrix      : mat4x4<f32>,   // @0   (64B)
   projMatrix      : mat4x4<f32>,   // @64  (64B)
   viewProjMatrix  : mat4x4<f32>,   // @128 (64B)
   cameraPosition  : vec4<f32>,     // @192 (16B)
   viewportSize    : vec2<f32>,     // @208 (8B)
-  nearFar         : vec2<f32>,     // @224 (8B)
+  @align(16) nearFar : vec2<f32>, // @224 (8B)
 }
 
 // 144B 沙洲参数（UBO 160B 含尾部对齐余量，FLOOR_PARAMS_UBO_BYTES 单一来源）
