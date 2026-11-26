@@ -309,14 +309,19 @@ export class DrawHandler {
 
   /**
    * Ground position under `pos`: GPU pick (`scene.pick`) first, falling back to
-   * a camera-ray / ellipsoid intersection when nothing is hit.
+   * a camera-ray / ellipsoid intersection when nothing is hit. Both paths end
+   * in {@link _terrainClamp} (terrain surface while terrain is attached, the
+   * h = 0 ellipsoid otherwise) — same semantics whichever path answered.
    */
   private async _pickSurface(pos: ScreenSpacePosition): Promise<Cartesian3 | null> {
     // Handler reports CSS pixels; scene.pick converts them to texels.
     try {
       const result = await this._viewer.scene.pick(pos.x, pos.y);
       if (result !== null && result.worldPosition !== null) {
-        return result.worldPosition.clone();
+        // 与回退分支同语义：命中点一律贴地表。PickPass 已把影像壳命中点归一到
+        // h=0，这里再过 _terrainClamp 是为了挂地形时贴到地形面；对已在地表的点
+        // 幂等（舍入级），所以无地形时结果不变。
+        return this._terrainClamp(result.worldPosition.clone());
       }
     } catch (err) {
       console.error('[DrawHandler] scene.pick failed:', err);
@@ -328,8 +333,12 @@ export class DrawHandler {
   private _rayGlobe(pos: ScreenSpacePosition): Cartesian3 | null {
     const camera = this._viewer.camera;
     const canvas = this._viewer.canvas;
-    const ndcX = (pos.x / Math.max(1, canvas.clientWidth)) * 2 - 1;
-    const ndcY = 1 - (pos.y / Math.max(1, canvas.clientHeight)) * 2;
+    // 像素中心口径（与 GPU 拾取分支同语义）：PickPass.pick 按 Math.round 把落点
+    // 归到所在纹素并读其中心，整数坐标 x 对应的连续坐标是 x + 0.5。这里若直接拿
+    // pos 换算 NDC，两条分支就差半像素——近景只有几毫米，1500 km 机位约 1.5 km。
+    // DPR = 1 时逐像素一致；DPR ≠ 1 时残差是一个拾取纹素的分数，远小于半像素。
+    const ndcX = ((Math.round(pos.x) + 0.5) / Math.max(1, canvas.clientWidth)) * 2 - 1;
+    const ndcY = 1 - ((Math.round(pos.y) + 0.5) / Math.max(1, canvas.clientHeight)) * 2;
 
     const tanHalfFovY = Math.tan(camera.frustum.fov * 0.5);
     const tanHalfFovX = tanHalfFovY * camera.frustum.aspectRatio;
@@ -345,14 +354,22 @@ export class DrawHandler {
   }
 
   /**
-   * Snap a picked point onto the terrain surface via `globe.terrainLayer`.
-   * Returns the input unchanged when no terrain layer is attached (or no
-   * tile covers the location), keeping the ellipsoid behaviour.
+   * Snap a picked point onto the ground: onto the terrain surface via
+   * `globe.terrainLayer` while terrain is attached, otherwise onto the
+   * mathematical ellipsoid surface (h = 0 — `Measure.clampToTerrain`'s no-data
+   * fallback). Idempotent up to rounding for a point that already sits on
+   * that surface, so ellipsoid hits pass through unchanged.
+   *
+   * The h = 0 branch matters because the GPU pick can report a point on the
+   * radially sunk imagery shell (~300 m below the ellipsoid while terrain is
+   * attached) or on other picked geometry; drawing always wants ground.
    */
   private _terrainClamp(position: Cartesian3): Cartesian3 {
     const terrain = this._viewer.globe.terrainLayer;
-    if (!terrain) return position;
-    return Measure.clampToTerrain(position, (lon, lat) => terrain.sampleHeight(lon, lat));
+    const sampleHeight = terrain
+      ? (lon: number, lat: number) => terrain.sampleHeight(lon, lat)
+      : () => 0;
+    return Measure.clampToTerrain(position, sampleHeight);
   }
 
   // ── Geometry helpers ──────────────────────────────────────────────────────

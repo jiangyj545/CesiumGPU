@@ -64,6 +64,15 @@ export class Globe {
   /** Live tile primitives, keyed by tile key. */
   private _tilePrimitives = new Map<string, TilePrimitiveEntry>();
   /**
+   * 影像壳当前的径向缩放量（归一化半径比例；1.0 = 与椭球面重合）。影像瓦片、
+   * 极地填充与底座椭球的几何恒按 h=0 基面生成，挂地形后由
+   * {@link Globe._applyImageryShellScale} 把这三类图元的 `modelMatrix` 原地写成
+   * 「缩放量 × 单位阵」（向地心的均匀径向缩放）——下沉量不再烘进顶点，挂 / 卸
+   * 地形零几何重建、零缓存失效。挂地形 = `IMAGERY_SHELL_SCALE_WITH_TERRAIN`
+   * （整壳压到地形壳以下），不挂 = 1.0（模型落地、拾取回到地表）。
+   */
+  private _imageryShellScale = 1.0;
+  /**
    * Polar fill patches (north + south): Web Mercator imagery has no coverage
    * poleward of ±85.0511°, and pole-row tiles from common providers carry
    * near-black filler pixels in their top rows — smearing them poleward
@@ -157,13 +166,24 @@ export class Globe {
 
     // Scale model matrix: the geometry is built on a unit sphere, scale by EARTH_SCALE
     // so the globe fills the normalised space (radius = 1).
-    // Since EllipsoidGeometry normalises radii to 1.0, the model matrix is identity.
-    Matrix4.identity(this._primitive.modelMatrix);
+    // Since EllipsoidGeometry normalises radii to 1.0, the model matrix is identity
+    // — except for the imagery-shell radial scale below.
+    // 底座椭球是影像壳的一部分：挂地形后随壳整体径向下沉（_imageryShellScale，
+    // 未挂地形时即单位阵），与影像瓦片 / 极地填充同一缩放量。
+    Matrix4.fromUniformScale(this._imageryShellScale, this._primitive.modelMatrix);
 
     return this._primitive;
   }
 
   get primitive(): Primitive | null { return this._primitive; }
+
+  /**
+   * 影像壳当前的径向缩放量（归一化半径比例）：`1.0` = 与椭球面重合（未挂
+   * 地形），挂地形后为 `IMAGERY_SHELL_SCALE_WITH_TERRAIN`（< 1，整壳压到地形
+   * 壳以下）。影像瓦片 / 极地填充 / 底座椭球图元的 `modelMatrix` 即
+   * 「该值 × 单位阵」（矩阵按 f32 存储）；地形瓦片图元恒为单位阵，不在此列。
+   */
+  get imageryShellRadiusScale(): number { return this._imageryShellScale; }
 
   /**
    * Terrain streaming layer, or `null` while no provider is attached (the
@@ -191,6 +211,16 @@ export class Globe {
    * geometry instead of the flat per-tile regions.
    */
   setTerrainProvider(provider: TerrainProvider | null): void {
+    // 影像壳缩放是运行时状态：挂地形 → 整壳压到地形壳以下；卸载 → 回到椭球面
+    // （模型落地、拾取回到地表）。必须放在下面 `if (!provider) return` 之前——
+    // 卸载路径走不到它之后的代码。判据与该早退同一写法（真值而非 `!== null`），
+    // 两条分支取到的缩放量才始终一致；值不变即不重写（重复挂 / 卸载幂等）。
+    const shellScale = provider ? IMAGERY_SHELL_SCALE_WITH_TERRAIN : 1.0;
+    if (shellScale !== this._imageryShellScale) {
+      this._imageryShellScale = shellScale;
+      this._applyImageryShellScale();
+    }
+
     this._clearTerrainPrimitives();
     this._terrainGeometryCache.clear();
     if (this._terrainLayer !== null) {
@@ -457,8 +487,9 @@ export class Globe {
   /**
    * Draw all live tile primitives in the G-Buffer pass. Terrain meshes and
    * flat imagery tiles are drawn TOGETHER and the depth test arbitrates:
-   * elevated terrain sticks out above the (slightly lifted, see
-   * TILE_RADIUS_SCALE) flat imagery, while regions the terrain service does
+   * elevated terrain sticks out above the flat imagery shell (sunk ~300 m
+   * below the ellipsoid WHILE TERRAIN IS ATTACHED — see IMAGERY_LIFT and
+   * Globe.imageryShellRadiusScale), while regions the terrain service does
    * not cover (geographic terrain only spans its dataset bounds — e.g. the
    * 7777 Hubei set) keep their flat imagery instead of a black hole.
    *
@@ -471,7 +502,9 @@ export class Globe {
    * needs a tile-exact coverage test + cached skip-set, not a bounding rect.
    * That v2 now lives here: {@link _imagerySkipKeys} (tile-exact, gap-safe,
    * signature-cached) suppresses the flat shell only where terrain FULLY
-   * covers it.
+   * covers it. 抑制集合随地形图元清空而失效（见
+   * {@link _resetImagerySuppression}）：卸载地形后没有东西再盖住这些瓦片，
+   * 继续跳过就是一条黑带。
    */
   drawTiles(pass: GPURenderPassEncoder, cameraBindGroup: GPUBindGroup): void {
     for (const entry of this._terrainPrimitives.values()) {
@@ -500,13 +533,20 @@ export class Globe {
    * re-draws the same set the G-Buffer pass draws). Allocated per call —
    * only invoked when a pick is pending, never per rendered frame.
    *
-   * MUST stay same-source with {@link Globe.drawTiles}: both sets (terrain
-   * meshes + flat imagery + polar fills) are drawn together, depth-arbitrated.
+   * 与 {@link Globe.drawTiles} 真正同源：地形图元 + 未被 {@link _imagerySkipKeys}
+   * 抑制的影像瓦片 + 极地填充，顺序也一致。主通道不画的瓦片拾取通道同样不画——
+   * 此前 getter 把被抑制的影像瓦片也交给了拾取通道：拾取 id 有效，但世界坐标
+   * 是从主通道的世界坐标纹理回读的，主通道没画这块 → 读回零向量。现在这类像素
+   * 的命中落到盖住它的地形图元上。
    */
   get tilePrimitives(): Primitive[] {
     const out: Primitive[] = [];
     for (const entry of this._terrainPrimitives.values()) out.push(entry.primitive);
-    for (const entry of this._tilePrimitives.values()) out.push(entry.primitive);
+    const skip = this._imagerySkipKeys;
+    for (const [imageryKey, entry] of this._tilePrimitives) {
+      if (skip.has(imageryKey)) continue;
+      out.push(entry.primitive);
+    }
     for (const which of ['north', 'south'] as const) {
       const entries = this._polarFills[which];
       if (entries === null) continue;
@@ -597,6 +637,36 @@ export class Globe {
   }
 
   /**
+   * 把当前影像壳缩放量（{@link Globe.imageryShellRadiusScale}）写到全部影像壳
+   * 图元的 `modelMatrix`：影像瓦片、极地填充、底座椭球——三者同属一个壳，只有
+   * 同一缩放量才能在 ±85.05° 共边处无缝，并与拾取归一同源（PickPass 按图元
+   * `modelMatrix` 的对角元把命中点换算回数学地表）。
+   *
+   * 原地写入、保留矩阵对象身份（不 new 新矩阵赋过去）：`Primitive` 每次绘制
+   * 都从 `modelMatrix.values` 重新上传模型 UBO，包围球 getter 也按它实时变换，
+   * 所以改完下一帧即生效。地形瓦片图元不在其列（恒单位阵，网格自带真实高程）。
+   *
+   * 已知限制（不处理）：`?waRtcTiles=1`（缺省关、已知坏）下着色器的 RTC 分支
+   * 不乘 modelMatrix，本缩放对走 RTC 的影像瓦片不生效。
+   */
+  private _applyImageryShellScale(): void {
+    const scale = this._imageryShellScale;
+    if (this._primitive !== null) {
+      Matrix4.fromUniformScale(scale, this._primitive.modelMatrix);
+    }
+    for (const entry of this._tilePrimitives.values()) {
+      Matrix4.fromUniformScale(scale, entry.primitive.modelMatrix);
+    }
+    for (const which of ['north', 'south'] as const) {
+      const entries = this._polarFills[which];
+      if (entries === null) continue;
+      for (const entry of entries) {
+        Matrix4.fromUniformScale(scale, entry.primitive.modelMatrix);
+      }
+    }
+  }
+
+  /**
    * Keep the two polar fill patches in step with the active layer (CesiumJS
    * imagery-gap semantics — regions without imagery coverage render a flat
    * fill colour instead of smeared edge pixels).
@@ -634,7 +704,8 @@ export class Globe {
           indices:     geometry.indices,
           translucent: false,
         });
-        Matrix4.identity(primitive.modelMatrix);
+        // 极地填充是影像壳的一部分：与影像瓦片同一径向缩放量（共边处才无缝）。
+        Matrix4.fromUniformScale(this._imageryShellScale, primitive.modelMatrix);
         primitive.setTexture(ice, this._getTileSampler());
         primitive.buildOpaqueBindGroup(this._opaquePipeline as GPURenderPipeline);
         entries.push({ primitive, texture: ice });
@@ -784,8 +855,12 @@ export class Globe {
       origin:      tileRTCEnabled() ? tileRTCOrigin(tile) : undefined,
     });
     // Geometry is generated directly in normalised ECEF (EllipsoidGeometry
-    // convention, Earth radius = 1) — identity model matrix, like the base globe.
-    Matrix4.identity(primitive.modelMatrix);
+    // convention, Earth radius = 1) on the h = 0 base surface, like the base
+    // globe. The imagery shell's sink lives in the model matrix as a uniform
+    // radial scale (`_imageryShellScale` < 1 while terrain is attached,
+    // identity otherwise), so a freshly built tile picks up the CURRENT scale
+    // — no rebuild on attach / detach.
+    Matrix4.fromUniformScale(this._imageryShellScale, primitive.modelMatrix);
     primitive.setTexture(texture, this._getTileSampler());
     primitive.buildOpaqueBindGroup(this._opaquePipeline as GPURenderPipeline);
     return { primitive, texture };
@@ -1131,7 +1206,8 @@ export class Globe {
       translucent: false,
     });
     // Mesh positions are already normalised ECEF at true height — identity
-    // model matrix and NO TILE_RADIUS_SCALE lift (that is imagery-only).
+    // model matrix and NO imagery-shell sink (that is imagery-only, carried
+    // by the imagery primitives' modelMatrix; see _imageryShellScale).
     Matrix4.identity(primitive.modelMatrix);
     primitive.setTexture(texture, this._getTileSampler());
     primitive.buildOpaqueBindGroup(this._opaquePipeline as GPURenderPipeline);
@@ -1428,8 +1504,26 @@ export class Globe {
     return this._terrainFallbackTexture;
   }
 
+  /**
+   * 地形图元清空 ⇒ 影像抑制集合必须一起失效。抑制集合（被地形完全覆盖的影像瓦片）
+   * 只在 _syncTerrainPrimitives() 末尾重算，而它只在有地形层时运行——地形卸载后
+   * 残留的集合会让 drawTiles 继续跳过这些影像瓦片，地形又没了，画面就是一整条黑带
+   * （18 页实测近黑像素 28.5%）；修复前拾取快照不过滤这个集合，照画这些瓦片，
+   * 但世界坐标是从主通道纹理回读的 → 拾取 id 有效、世界坐标却是零向量。
+   * 签名一并重置：否则重新挂地形且 ready / 影像 key 集合恰好与残留签名相同时
+   * 不会重算，抑制会一直空着（回到两壳闪烁）。
+   */
+  private _resetImagerySuppression(): void {
+    if (this._imagerySkipKeys.size === 0 && this._imagerySkipSig === '') return;
+    this._imagerySkipKeys.clear();
+    this._imagerySkipSig = '';
+  }
+
   /** Destroy all terrain primitives (used when no provider is attached). */
   private _clearTerrainPrimitives(): void {
+    // 必须在下面 size === 0 的早退之前调用：地形图元已经清空的后续帧（update()
+    // 无地形分支每帧都调这里）走早退时，抑制集合仍可能残留。
+    this._resetImagerySuppression();
     if (this._terrainPrimitives.size === 0) return;
     for (const entry of this._terrainPrimitives.values()) {
       this._destroyTilePrimitive(entry);
@@ -1588,36 +1682,44 @@ const TILE_PARTITIONS = 8;
 const TILE_SKIRT_DEPTH = 0.005;
 
 /**
- * Tile geometry sits ON the true ellipsoid surface (CesiumJS architecture:
- * the quadtree IS the globe surface — there is no separate base sphere
- * competing in the depth buffer beneath the tiles). While imagery layers
- * are active the base globe is not drawn at all (see GBufferPass), so no
- * lift is needed anywhere — a uniform 1.0 keeps every seam pair at the same
- * radius by construction. The historical 1.008/1.02 tiered lifts (and the
- * edgeLift pinning that level mixing required) exist only for the retired
- * "tiles above a drawn base globe" architecture; `edgeLift` stays a no-op.
+ * 瓦片几何的半径基准：恒 1.0。影像瓦片几何恒建在真椭球面 h=0（CesiumJS 架构：
+ * 四叉树即地球表面，瓦片之下没有另一个参与深度竞争的底座球）。影像壳的下沉
+ * 不烘进顶点，改由图元 `modelMatrix` 的均匀径向缩放承载、且仅挂地形时生效
+ * （见 {@link Globe.imageryShellRadiusScale} 与 IMAGERY_LIFT 注释）。好处：
+ * - 各层瓦片同半径，任意相邻瓦片共边处构造上无缝。历史上的 1.008/1.02 分层
+ *   抬升（及分层混排所需的 edgeLift 钉边）只服务于已退役的「瓦片之下另画
+ *   底座球」架构，`edgeLift` 保持 no-op；
+ * - 几何缓存键不含半径（见 _getTileGeometry），挂 / 卸地形无需清缓存或重建。
+ * 保留本函数（而非在调用点内联常量）以减少改动面：调用点语义仍是「取瓦片
+ * 半径基准」。
  */
 function tileRadiusScale(_level: number): number {
-  // 影像瓦片径向下沉（2026-10-23 拉远闪烁修复）：地形 mesh 与平面影像瓦片
-  // 同帧绘制、深度裁决——影像壳沉到地表下 300m（见 IMAGERY_LIFT 注释），
-  // 对最低地形块仍有 ≥317m 稳定隔离，任何视距的深度测试都可分辨；
-  // h<-300m 的水面/河床由影像覆盖（语义正确），其余区域地形 draping
-  // 自带纹理。旧 +50m 抬升对低地只有 ~33m 隔离——拉远视距深度混叠=闪。
-  return 1.0 + IMAGERY_LIFT;
+  return 1.0;
 }
 
 /**
- * Imagery tile radial offset from the ellipsoid — NEGATIVE (300 m BELOW the
- * surface, 2026-10-23 far-view flicker fix). History: +50 m kept the flat
- * shell just ABOVE zero-height terrain so imagery covered water/plains, but
- * that left only ~33 m of separation against low terrain — at far view
- * distances the depth test cannot resolve tens of metres and the two shells
- * alternate frame by frame ("one rippled layer, one flat layer" flicker).
- * Sinking the shell −300 m instead gives ≥317 m of separation against the
- * lowest Hubei tiles (h≈17 m), stable at every view distance; regions with
- * terrain below −300 m (river gorges / lake beds) read as water and are
- * legitimately covered by imagery; terrain draping carries the texture
- * everywhere else. Polar fills share this offset (same function).
+ * 影像壳下沉量（归一化半径比例，负值 = 向地心；约 300 m）。
+ *
+ * **仅挂地形时生效**：地形 mesh 与平面影像壳同帧绘制、深度裁决，影像壳必须压
+ * 到地形壳以下至少 10 个深度量化步长——对最低地形块（h≈17 m）仍有 ≥317 m
+ * 稳定隔离，任何视距的深度测试都可分辨；h<-300 m 的水面/河床由影像覆盖
+ * （语义正确），其余区域地形 draping 自带纹理。**不挂地形时影像壳 = 椭球面**
+ * （模型落地、拾取回到地表）——没有竞争壳，也就不需要隔离。
+ *
+ * 生效方式（2026-11-26 运行时化）：挂 / 卸地形时 `Globe._applyImageryShellScale`
+ * 把影像瓦片 / 极地填充 / 底座椭球图元的 `modelMatrix` 整体写成
+ * `(1 + IMAGERY_LIFT) × 单位阵`（向地心的均匀径向缩放，所有绘制通道的非 RTC
+ * 路径都先乘它），瓦片几何恒为 h=0 基面、零重建。此前下沉量无条件烘进每块
+ * 瓦片的缓存顶点：想按「是否挂地形」开关就得清缓存重建全部瓦片，而且不挂
+ * 地形的页面上模型悬空 300 m、拾取点落在地下 300 m。矩阵按 f32 存储，GPU 实际
+ * 缩放量 = fround(本值)，渲染位置与旧实现「f64 预乘后存 f32 顶点」相差不超过
+ * 约 1 m（推算），远小于 317 m 隔离。
+ *
+ * 历史：+50 m 抬升让平面壳刚好浮在零高程地形之上（影像得以覆盖水面 / 平原），
+ * 但对低地只有 ~33 m 隔离——拉远视距深度测试分不出几十米，两壳逐帧交替
+ * （「一层涟漪、一层平面」的闪烁，2026-10-23 修复）。改为下沉 −300 m 后对湖北
+ * 最低瓦片有 ≥317 m 隔离，各视距稳定；低于 −300 m 的地形（河谷 / 湖床）按
+ * 水面语义由影像覆盖，其余由地形 draping 承载纹理。
  *
  * 2026-11-04 下沉量公式化（防回归联动，不再允许裸魔法数）：下沉量按下限式
  * lift = max(300, 10×Δz_design) 推导——保证设计视距内「影像壳比地形壳至少
@@ -1626,15 +1728,26 @@ function tileRadiusScale(_level: number): number {
  * |p|=3）两壳竞争的壳深中值，near_cap=0.15 与 Camera._updateProjMatrix 的
  * near 上限耦合（2026-11-04 同日由 0.005 抬升——正是为了把 Δz 压进本式
  * 的十分之一预算）→ Δz_design ≈ 22.8 m → 10×Δz = 228 < 300，公式恰好落
- * 在 300 m 原地板上，影像壳半径逐位不变、纯防回归固化。耦合规则：Camera
+ * 在 300 m 原地板上，缩放量数值逐位不变、纯防回归固化。耦合规则：Camera
  * near 上限若再调小，Δz_design 变大，本式自动要求更深的下沉；上限同时受
  * 地形裙边 MIN_SKIRT_DEPTH=400 m（QuantizedMeshDecoder，noVoidWindow.spec
- * 钉 skirt>300）覆盖约束，下沉量勿超 380。瓦片几何在构建期把半径烘焙进
- * 缓存顶点，逐帧随视距联动需要 shader 径向偏移管线（未做）——故取
- * 「near 上限×壳深设计值」的有界最坏情形，而非逐帧值。
+ * 钉 skirt>300）覆盖约束，下沉量勿超 380。取「near 上限×壳深设计值」的有界
+ * 最坏情形而非逐帧值：下沉量只在挂 / 卸地形时切换，不随视距逐帧联动。
+ *
+ * 已知限制（不在本方案处理）：`?waRtcTiles=1`（缺省关、已知坏）下着色器的
+ * RTC 分支不乘 modelMatrix——该模式下影像壳不随本量下沉，挂地形时的两壳
+ * 闪烁会复现，PickPass 按同一矩阵做的拾取归一也与实际几何不符。
  */
 const IMAGERY_LIFT_DZ_DESIGN_M = ((3.0 * 3.0 * 2 ** -24) / 0.15) * 6378137;
 const IMAGERY_LIFT = -Math.max(300, 10 * IMAGERY_LIFT_DZ_DESIGN_M) / 6378137;
+
+/**
+ * 挂地形时影像壳的径向缩放量 = `1 + IMAGERY_LIFT`（< 1：把整壳压向地心）。
+ * 写进影像瓦片 / 极地填充 / 底座椭球图元的 `modelMatrix`，由
+ * {@link Globe.setTerrainProvider} 切换（见 {@link Globe.imageryShellRadiusScale}）。
+ * 导出仅供 spec 钉数值与公式互锁（tests/scene/globeImageryLift.spec.ts）。
+ */
+export const IMAGERY_SHELL_SCALE_WITH_TERRAIN = 1.0 + IMAGERY_LIFT;
 
 /**
  * tile 的 RTC 几何中心：tile 矩形中心点的真 WGS84 归一化 ECEF（与
