@@ -81,7 +81,14 @@ export interface PickResult {
    * undefined, properties undefined) otherwise. null for non-tileset hits.
    */
   feature: Cesium3DTileFeature | null;
-  /** Normalised world-space position (Earth radius = 1), null on miss. */
+  /**
+   * Normalised world-space position (Earth radius = 1), null on miss.
+   * Globe hits (base sphere / imagery tiles / polar fills) are normalised
+   * back to the h = 0 surface: while terrain is attached the imagery shell
+   * is drawn radially scaled (~300 m below the ellipsoid), and the hit is
+   * divided by that same scale. Terrain-tile hits are returned as read
+   * (their model matrix is the identity).
+   */
   worldPosition: Cartesian3 | null;
   /** Timing breakdown (ms). */
   timing: {
@@ -117,6 +124,21 @@ interface CacheEntry {
 
 /** WebGPU requires COPY_TEXTURE_TO_BUFFER bytesPerRow to be 256-aligned. */
 const READBACK_BYTES_PER_ROW = 256;
+
+/**
+ * 图元 `modelMatrix` 的径向缩放量（对角元 `values[0]`）。
+ *
+ * 地球壳图元的 modelMatrix 恒为「均匀缩放 × 单位阵」（Globe 原地写入），着色器
+ * 非 RTC 路径正是用它乘顶点位置——命中点除以同一个量，即换算回未缩放的数学
+ * 地表，与渲染同源。非正 / 非有限值按 1 处理（防御）；无 GPU 的 spec 用不带
+ * modelMatrix 的替身图元，同样按 1 处理。
+ */
+function radialScaleOf(prim: Primitive): number {
+  // 结构化读取：替身图元（测试桩）可能没有 modelMatrix，不能直接解引用。
+  const matrix = (prim as { modelMatrix?: { values?: ArrayLike<number> } }).modelMatrix;
+  const scale = matrix?.values?.[0];
+  return typeof scale === 'number' && Number.isFinite(scale) && scale > 0 ? scale : 1.0;
+}
 
 /**
  * PickPass - Production GPU picking via id-encoded render-to-texture + readback.
@@ -182,6 +204,12 @@ export class PickPass {
 
   /** id → primitive map, rebuilt on every pick-view encode. */
   private _idToPrimitive = new Map<number, Primitive>();
+  /**
+   * id → 该图元绘制时 modelMatrix 的径向缩放量，只收地球图元（底座球 + 瓦片），
+   * 与 `_idToPrimitive` 在同一次编制内重建。命中点按它换算回数学地表，见
+   * {@link PickPass._toSurfacePosition}。
+   */
+  private _globeRadialScales = new Map<number, number>();
 
   /** Diagnostics: how often each pipeline stage ran. */
   readonly debug = { hookCalls: 0, encodes: 0, flushes: 0, gpuErrors: 0 };
@@ -448,6 +476,7 @@ export class PickPass {
     this._cache = null;
     this._pending = null;
     this._idToPrimitive.clear();
+    this._globeRadialScales.clear();
     this._cameraUbo.destroy();
     this._idReadBuffer.destroy();
     this._posReadBuffer.destroy();
@@ -690,12 +719,15 @@ export class PickPass {
    */
   private _drawPickSet(pass: GPURenderPassEncoder, cameraBindGroup: GPUBindGroup): void {
     this._idToPrimitive = new Map<number, Primitive>();
+    this._globeRadialScales = new Map<number, number>();
 
     const frustum = this._deps.frustumCullingEnabled()
       ? Frustum.fromViewProjection(this._deps.camera.viewProjectionMatrix)
       : null;
 
-    const drawWithId = (prim: Primitive): void => {
+    // fromGlobe：地球图元（底座球 / 瓦片）——记下它 modelMatrix 的径向缩放量，
+    // 回读时据此把命中点归一到数学地表；场景图元与手动登记图元不参与。
+    const drawWithId = (prim: Primitive, fromGlobe = false): void => {
       if (!prim.show) return;
       if (frustum) {
         const bs = prim.boundingSphere;
@@ -711,6 +743,7 @@ export class PickPass {
         pass.setPipeline(this._pipeline!);
       }
       this._idToPrimitive.set(prim.pickId, prim);
+      if (fromGlobe) this._globeRadialScales.set(prim.pickId, radialScaleOf(prim));
       pass.setBindGroup(2, this._idBindGroup(prim.pickId));
       prim.drawOpaque(pass, cameraBindGroup);
     };
@@ -719,9 +752,9 @@ export class PickPass {
     if (globe.show) {
       const base = globe.primitive;
       if (base && !globe.surfaceIsQuadtree) {
-        drawWithId(base);
+        drawWithId(base, true);
       }
-      for (const tile of globe.tilePrimitives) drawWithId(tile);
+      for (const tile of globe.tilePrimitives) drawWithId(tile, true);
     }
 
     for (const prim of this._deps.primitives.opaque) drawWithId(prim);
@@ -808,6 +841,25 @@ export class PickPass {
     }
   }
 
+  /**
+   * 地球图元的命中点归一到数学地表（h = 0）。
+   *
+   * 挂地形后影像壳（影像瓦片 / 极地填充 / 底座椭球）按径向缩放量 s < 1 绘制，
+   * 整壳在椭球面以下约 300 m，主 pass 的世界坐标纹理给的是壳上的点。这里按该
+   * 图元绘制时 modelMatrix 的缩放量径向除回去，与 `Camera.pickGlobe` /
+   * `Measure.clampToTerrain` 的无地形回退同一基准。非地球图元不在表内、未缩放
+   * 的地球图元（地形瓦片恒单位阵、未挂地形的影像壳）表内值为 1——两种情况都
+   * 原样返回，不改写分量（逐位保持回读值）。
+   */
+  private _toSurfacePosition(id: number, position: Cartesian3): Cartesian3 {
+    const scale = this._globeRadialScales.get(id);
+    if (scale === undefined || scale === 1.0) return position;
+    position.x /= scale;
+    position.y /= scale;
+    position.z /= scale;
+    return position;
+  }
+
   /** Map the readback buffers (post-submit), decode and resolve the pick. */
   private async _flushJob(): Promise<void> {
     const job = this._pending;
@@ -828,7 +880,8 @@ export class PickPass {
       const posFloats = new Float32Array(this._posReadBuffer.getMappedRange());
       const worldPosition: Cartesian3 | null =
         id !== 0 && Number.isFinite(posFloats[0])
-          ? new Cartesian3(posFloats[0], posFloats[1], posFloats[2])
+          ? this._toSurfacePosition(
+            id, new Cartesian3(posFloats[0], posFloats[1], posFloats[2]))
           : null;
       this._posReadBuffer.unmap();
 

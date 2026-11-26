@@ -126,7 +126,10 @@ export function decodeQuantizedMesh(
   const heights = readHeightRange(view, z);
   // MIN_SKIRT_DEPTH floor (400 m) must stay deeper than the imagery shell's
   // 300 m IMAGERY_LIFT sink (Globe.ts) — coverage-boundary skirts otherwise
-  // leave a ~267 m gutter down to the shell (glancing black band).
+  // leave a ~267 m gutter down to the shell (glancing black band). The sink is
+  // terrain-attached state only (Globe.imageryShellRadiusScale is 1 with no
+  // provider), i.e. exactly the mode these skirts render in, so the coupling
+  // holds whenever both shells coexist.
   const skirtDepth = Math.max(MIN_SKIRT_DEPTH, heights.max - heights.min);
 
   // --- vertices (zigzag-delta u/v/h) --------------------------------------

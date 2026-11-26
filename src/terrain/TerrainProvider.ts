@@ -200,6 +200,9 @@ export function terrainFailedExpiry(baseMs: number): number {
  * the terrain skirt bottom and the imagery shell — a glancing-angle black
  * band. 400 m keeps skirt material below the sunk imagery shell everywhere
  * (100 m spare), the same order as CesiumJS's min(4×geometricError, 1000 m).
+ * The sink is terrain-attached state only (2026-11-26: with no provider the
+ * imagery shell sits ON the ellipsoid, see Globe.imageryShellRadiusScale), so
+ * the spare holds exactly whenever terrain skirts are drawn.
  */
 export const MIN_SKIRT_DEPTH = 400.0;
 
