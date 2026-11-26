@@ -45,6 +45,28 @@ export interface PolylineGraphics {
    * 改由 FlowArrowPolyline 特效渲染（不再走普通 ribbon 图元）。
    */
   material?: FlowArrowPolylineMaterial;
+  /**
+   * 顶点高度模式（图形级；与实体级 {@link Entity.heightReference} 无关——那个
+   * 数字枚举只管点 / 标注的 position）：
+   * - `'none'`（默认）：顶点按输入位置原样使用；
+   * - `'clampToGround'`：每个顶点贴到地形表面（经 {@link sampleHeight} 采样），
+   *   每段按既有规则沿线加密（至少 32 步、每步不超过 2°），不受
+   *   {@link maxEdgeLength} 影响。没有可用采样器时按 `'none'` 处理（不抛错）。
+   */
+  heightReference?: 'none' | 'clampToGround';
+  /**
+   * 地形高程采样回调 `(lonDeg, latDeg) => 高程（米）`。缺省时用场景地形层
+   * （`Scene.sampleTerrainHeight`）；只在 `heightReference: 'clampToGround'`
+   * 时使用。地形是异步流送的：可视化器会在地形变化后自动重建贴地折线。
+   */
+  sampleHeight?: (lon: number, lat: number) => number;
+  /**
+   * 沿地表加密的最长边（米），原样透传给 `PolylineGeometry`；不写则用几何类
+   * 的默认值，0 关闭加密。仅在 `heightReference` 为 `'none'`（默认；贴地但
+   * 没有可用采样器时同样按 `'none'`）时生效；贴地模式下沿线加密走既有规则，
+   * 不受本选项影响。
+   */
+  maxEdgeLength?: number;
 }
 
 /** Polygon contour: outer `positions` ring plus optional `holes` rings. */
@@ -62,6 +84,27 @@ export interface PolygonGraphics {
   hierarchy?: PolygonHierarchy;
   height?: number;
   color?: Color;
+  /**
+   * 顶点高度模式（图形级；与实体级 {@link Entity.heightReference} 无关——那个
+   * 数字枚举只管点 / 标注的 position）：
+   * - `'none'`（默认）：顶点落在 `1 + height` 的平壳上；
+   * - `'clampToGround'`：外环与洞的每个顶点贴到地形表面（经
+   *   {@link sampleHeight} 采样），此时 {@link height} 被忽略；加密粒度见
+   *   {@link maxEdgeLength}。没有可用采样器时按 `'none'` 处理（不抛错）。
+   */
+  heightReference?: 'none' | 'clampToGround';
+  /**
+   * 地形高程采样回调 `(lonDeg, latDeg) => 高程（米）`。缺省时用场景地形层
+   * （`Scene.sampleTerrainHeight`）；只在 `heightReference: 'clampToGround'`
+   * 时使用。地形是异步流送的：可视化器会在地形变化后自动重建贴地多边形。
+   */
+  sampleHeight?: (lon: number, lat: number) => number;
+  /**
+   * 沿地表加密的最长边（米），原样透传给 `PolygonGeometry`；不写则用几何类
+   * 的默认值（贴地多边形缺省按面的尺寸自适应，5–50 公里——内部三角要跟住
+   * 地形起伏，面越大越粗；不贴地缺省 50000 米），0 关闭加密。
+   */
+  maxEdgeLength?: number;
 }
 
 /** Label graphics rendered by the render layer (T2.2). `text` may be a dynamic Property. */
