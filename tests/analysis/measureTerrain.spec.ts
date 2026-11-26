@@ -171,14 +171,20 @@ describe('PolylineGeometry heightReference: clampToGround', () => {
   const a = fromDegrees(110, 30);
   const b = fromDegrees(111, 30); // ~96 km 间距
 
-  it("默认 'none'：行为不变（2 点 → 4 顶点）", () => {
-    const buffers = PolylineGeometry.fromCartesianPositions([a, b]);
+  // 本组钉的是「贴地模式的 32 步加密」与「非贴地模式不做贴地加密」。a–b 相距
+  // ~96 km，超过默认 50 km 的 maxEdgeLength，默认模式下会被沿弧加密（顶点数 > 4）；
+  // 所以前两个用例显式传 maxEdgeLength: 0 关掉沿弧加密保持原断言，沿弧加密见
+  // tests/geometry/surfaceDensify.spec.ts。
+
+  it("默认 'none'：不做贴地加密（2 点 → 4 顶点，maxEdgeLength: 0）", () => {
+    const buffers = PolylineGeometry.fromCartesianPositions([a, b], { maxEdgeLength: 0 });
     expect(buffers.vertexCount).toBe(4);
   });
 
-  it('clampToGround 缺 sampleHeight → 等效 none', () => {
+  it('clampToGround 缺 sampleHeight → 等效 none（2 点 → 4 顶点，maxEdgeLength: 0）', () => {
     const buffers = PolylineGeometry.fromCartesianPositions([a, b], {
       heightReference: 'clampToGround',
+      maxEdgeLength: 0,
     });
     expect(buffers.vertexCount).toBe(4);
   });
@@ -225,20 +231,30 @@ describe('PolygonGeometry heightReference: clampToGround', () => {
     fromDegrees(110, 31),
   ];
 
-  it("默认 'none'：行为不变", () => {
-    const buffers = PolygonGeometry.fromCartesianPositions(ring);
+  // 环边长 ~100 km，超过两种模式的默认上限（不贴地 50 km；贴地按面的大小取
+  // 5–50 km，这个环是 5 km），默认都会最长边细分出中点（顶点数 > 4）。本 describe
+  // 钉的是贴地本身，与加密粒度无关，所以前两个用例显式传 maxEdgeLength，不依赖
+  // 默认值（缺省粒度见 tests/geometry/surfaceDensify.spec.ts）：
+  // - 「默认 'none'」钉的是不贴地时顶点在基础面附近，传 0 关掉细分保持原断言；
+  // - base 与 clamped 传同一个上限（50000）：两者拓扑一致，「索引数不变」比的是
+  //   贴地前后，而不是两套默认粒度。
+
+  it("默认 'none'：行为不变（4 顶点，maxEdgeLength: 0）", () => {
+    const buffers = PolygonGeometry.fromCartesianPositions(ring, { maxEdgeLength: 0 });
     expect(buffers.vertexCount).toBe(4);
     expect(Math.max(...vertexMagnitudes(buffers))).toBeLessThan(1.001);
   });
 
-  it('clampToGround：顶点抬升至采样高度，索引数不变', () => {
+  it('clampToGround：顶点抬升至采样高度，索引数不变（base 与 clamped 用同一个 maxEdgeLength）', () => {
     const base = PolygonGeometry.fromCartesianPositions(ring, {
       heightReference: 'clampToGround',
       sampleHeight: () => 0,
+      maxEdgeLength: 50_000,
     });
     const clamped = PolygonGeometry.fromCartesianPositions(ring, {
       heightReference: 'clampToGround',
       sampleHeight: () => 1500,
+      maxEdgeLength: 50_000,
     });
     expect(clamped.indexCount).toBe(base.indexCount);
     expect(clamped.vertexCount).toBe(base.vertexCount);

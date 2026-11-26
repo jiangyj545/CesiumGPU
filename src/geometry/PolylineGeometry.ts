@@ -27,7 +27,7 @@ export interface PolylineGeometryOptions {
    *   before the ribbon is built, and each segment is densified along the
    *   great circle (spherical step 2 degrees, at least 32 subdivisions) so
    *   the line follows valleys between vertices instead of cutting through
-   *   them.
+   *   them. 贴地模式沿用这套既有加密规则，{@link maxEdgeLength} 不生效。
    *
    * Requires {@link sampleHeight}; without it this behaves as `'none'`.
    */
@@ -39,6 +39,23 @@ export interface PolylineGeometryOptions {
    * clean. Required by `heightReference: 'clampToGround'`.
    */
   sampleHeight?: (lon: number, lat: number) => number;
+  /**
+   * 每段的**地面弧长上限**（米），默认 50000（50 公里）。
+   *
+   * 默认模式（非贴地）下，一段按「两端径向夹角 × 平均半径」换算的地面弧长超过
+   * 上限时，沿球面弧等分成 `ceil(弧长 / 上限)` 个子段。不加密时两个远点之间是
+   * 一条直线弦，中点沉到地表下（弦高 = R·(1 − cos(θ/2))：3000 公里的段低
+   * 约 176 公里），远机位下整条线被深度遮挡看不见。
+   *
+   * - 子段中间点 = 两端径向单位向量 slerp 的方向 × 线性插值半径；
+   * - **只在两端同壳的段上插值**（`|ra − rb| ≤ 0.1 × max(ra, rb)`）：地面点到
+   *   卫星这类跨壳的直线段保持原样，否则直线会被弯成弧；
+   * - 贴地模式（`heightReference: 'clampToGround'` 且有采样器）见上，不生效；
+   * - `uv.u` 仍按相邻点弦长累加，加密后即各子段弦长之和（≈ 真实弧长）。
+   *
+   * `0`、负数、`Infinity`、`NaN` 表示关闭（输出与不加密时逐位相同）。
+   */
+  maxEdgeLength?: number;
 }
 
 /** Squared length below which a segment is treated as degenerate. */
@@ -47,6 +64,33 @@ const DEGENERATE_EPSILON_SQ = 1e-20;
 const DENSIFY_STEP_DEG = 2.0;
 /** Minimum number of subdivisions per segment when clamping (bounds sag between vertices). */
 const MIN_SUBDIVISIONS = 32;
+/** `maxEdgeLength` 的默认值（米）：每段地面弧长上限 50 公里。 */
+const DEFAULT_MAX_EDGE_LENGTH = 50_000;
+/**
+ * 「两端同壳」判据的相对容差：`|ra − rb| ≤ 0.1 × max(ra, rb)` 才沿球面弧加密。
+ * 地面点（r ≈ 1）到卫星（r ≈ 6.6）的直线段若按「角度均匀 + 半径线性」插值，
+ * 中点会偏离原直线几千公里。
+ */
+const SAME_SHELL_RELATIVE_TOLERANCE = 0.1;
+/** 近似对跖阈值：两端径向单位向量点积 ≤ −1 + 1e-9 时 slerp 无定义。 */
+const ANTIPODAL_EPSILON = 1e-9;
+/**
+ * 单段加密步数上限（安全阀）。正常数据到不了：赤道半圈约 400 步、静止轨道
+ * （r ≈ 6.6）半圈约 2650 步；把米制坐标误当归一化坐标传入时弧长会大出几百万倍，
+ * 没有上限一个段就能切出上亿个点。
+ */
+const MAX_DENSIFY_STEPS_PER_SEGMENT = 4096;
+
+/**
+ * 解析 `maxEdgeLength`：缺省取默认值；有限正数原样使用（米）；
+ * 0、负数、`Infinity`、`NaN` 一律视为关闭（返回 0）。
+ */
+function resolveMaxEdgeLength(value: number | undefined): number {
+  if (value === undefined) {
+    return DEFAULT_MAX_EDGE_LENGTH;
+  }
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
 
 /**
  * PolylineGeometry - Expands a polyline into a triangle ribbon, in
@@ -61,7 +105,8 @@ const MIN_SUBDIVISIONS = 32;
  *   {0,1}); the vertex shader expands them to a constant pixel width
  *   (CesiumJS polyline semantics).
  *
- * Each segment emits 4 vertices and 2 triangles.
+ * Each segment emits 4 vertices and 2 triangles（默认模式先按
+ * {@link PolylineGeometryOptions.maxEdgeLength} 沿球面弧加密，加密后指每个子段）。
  *
  * Per-vertex uv: `u` accumulates arc length along the line (normalized world
  * units, usable by dash/flow materials); `v` is 0 on the left edge, 1 on the
@@ -81,6 +126,8 @@ export class PolylineGeometry {
     // Terrain clamping (incl. along-line densification); no-op unless
     // heightReference === 'clampToGround' and a sampler was provided.
     positions = PolylineGeometry._clampForTerrain(positions, options);
+    // 默认模式的沿球面弧加密（maxEdgeLength）；贴地模式沿用上一步的既有加密。
+    positions = PolylineGeometry._densifyByMaxEdge(positions, options);
 
     const n = positions.length;
     if (n < 2) {
@@ -243,6 +290,116 @@ export class PolylineGeometry {
       out.push(Measure.clampToTerrain(b, sample));
     }
     return out;
+  }
+
+  /**
+   * 默认模式的沿弧加密（`maxEdgeLength`）：每段按「两端径向夹角 × 平均半径 ×
+   * 地球半径」算地面弧长，超过上限就等分成 `ceil(弧长 / 上限)` 个子段，中间点
+   * 由 {@link _arcPointAt} 给出。贴地模式已在 {@link _clampForTerrain} 里按
+   * 「每段 ≥ 32 步 / 每步 ≤ 2°」加密，这里直接跳过以保持现状。
+   *
+   * 只在两端同壳（`|ra − rb| ≤ 0.1 × max(ra, rb)`）的段上插值：跨壳的直线段
+   * （地面 → 卫星）保持原样。关闭或输入不足 2 点时原样返回输入数组，所以
+   * 关闭时输出逐位不变。
+   */
+  private static _densifyByMaxEdge(
+    positions: Cartesian3[],
+    options: PolylineGeometryOptions,
+  ): Cartesian3[] {
+    if (options.heightReference === 'clampToGround' && options.sampleHeight) {
+      return positions;
+    }
+    const maxEdgeLength = resolveMaxEdgeLength(options.maxEdgeLength);
+    if (maxEdgeLength <= 0 || positions.length < 2) {
+      return positions;
+    }
+
+    const out: Cartesian3[] = [positions[0]];
+    for (let i = 1; i < positions.length; i++) {
+      const a = positions[i - 1];
+      const b = positions[i];
+      const ra = Cartesian3.magnitude(a);
+      const rb = Cartesian3.magnitude(b);
+      let steps = 1;
+      const sameShell =
+        ra > 1e-15 && rb > 1e-15 &&
+        Math.abs(ra - rb) <= SAME_SHELL_RELATIVE_TOLERANCE * Math.max(ra, rb);
+      if (sameShell) {
+        const dot = Cartesian3.dot(
+          PolylineGeometry._radial(a),
+          PolylineGeometry._radial(b),
+        );
+        const angle = Math.acos(dot < -1 ? -1 : dot > 1 ? 1 : dot);
+        const arcLength = angle * ((ra + rb) / 2) * Measure.EARTH_SCALE;
+        if (arcLength > maxEdgeLength) {
+          steps = Math.min(Math.ceil(arcLength / maxEdgeLength), MAX_DENSIFY_STEPS_PER_SEGMENT);
+        }
+      }
+      for (let s = 1; s < steps; s++) {
+        out.push(PolylineGeometry._arcPointAt(a, ra, b, rb, s / steps));
+      }
+      out.push(b);
+    }
+    return out;
+  }
+
+  /**
+   * 段 (a → b) 上参数 t 处的加密点：两端径向单位向量 slerp 的方向 × 线性插值
+   * 半径（t = 0.5 时即「slerp 中点方向 × 平均半径」）。`ra`、`rb` 为两端的模长。
+   *
+   * - ω ≈ 0（两端同向）：slerp 退化，lerp 后归一化；
+   * - 近似对跖（dot ≤ −1 + 1e-9）：slerp 无定义，lerp 后归一化；
+   * - lerp 仍为零向量（严格对跖且 t = 0.5）：取垂直于 a 径向的任一单位方向
+   *   （对跖两点间任一大圆弧的中点），避免除零产生 NaN。
+   */
+  private static _arcPointAt(
+    a: Cartesian3,
+    ra: number,
+    b: Cartesian3,
+    rb: number,
+    t: number,
+  ): Cartesian3 {
+    const ua = PolylineGeometry._radial(a);
+    const ub = PolylineGeometry._radial(b);
+    const dot = Cartesian3.dot(ua, ub);
+    const angle = Math.acos(dot < -1 ? -1 : dot > 1 ? 1 : dot);
+    const sinAngle = Math.sin(angle);
+
+    let dx: number;
+    let dy: number;
+    let dz: number;
+    if (dot > -1 + ANTIPODAL_EPSILON && sinAngle >= 1e-12) {
+      // Slerp on the unit sphere: (sin((1-t)ω)a + sin(tω)b) / sin(ω).
+      const k0 = Math.sin((1 - t) * angle) / sinAngle;
+      const k1 = Math.sin(t * angle) / sinAngle;
+      dx = ua.x * k0 + ub.x * k1;
+      dy = ua.y * k0 + ub.y * k1;
+      dz = ua.z * k0 + ub.z * k1;
+    } else {
+      // 退化弧（两端同向，或近似对跖）：lerp 后归一化。
+      dx = ua.x + (ub.x - ua.x) * t;
+      dy = ua.y + (ub.y - ua.y) * t;
+      dz = ua.z + (ub.z - ua.z) * t;
+    }
+
+    let len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    if (len < 1e-12) {
+      // 严格对跖：叉乘与 ua 最不平行的坐标轴，得到垂直于 ua 的单位方向。
+      const absX = Math.abs(ua.x);
+      const absY = Math.abs(ua.y);
+      const absZ = Math.abs(ua.z);
+      if (absX <= absY && absX <= absZ) {
+        dx = 0; dy = ua.z; dz = -ua.y;
+      } else if (absY <= absZ) {
+        dx = -ua.z; dy = 0; dz = ua.x;
+      } else {
+        dx = ua.y; dy = -ua.x; dz = 0;
+      }
+      len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    }
+
+    const k = (ra + (rb - ra) * t) / len;
+    return new Cartesian3(dx * k, dy * k, dz * k);
   }
 
   /**
