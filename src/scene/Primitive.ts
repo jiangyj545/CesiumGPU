@@ -59,6 +59,20 @@ export interface PrimitiveOptions {
    * 与 origin（flag=1，顶点即中心相对偏移）互斥；缺省 false = 旧路径逐位兼容。
    */
   transSplit?: boolean;
+  /**
+   * 地表图元深度偏置（缺省 false）：为 true 时顶点着色器把裁剪空间深度朝相机
+   * 方向挪「几个深度量化步长」（见 src/scene/groundDepthBias.ts），**不做任何
+   * 几何位移**——屏幕位置一个像素不动，但与同处地表的影像 / 地形壳做深度测试
+   * （`depthCompare: 'less'`）时一定赢，贴着地表画的线 / 面不再被吃掉或闪烁。
+   *
+   * 只给「贴着地表」的图元开：线、面，以及原点在地表附近的模型（`Model` 每次设
+   * 矩阵后自行判定并写访问器）；瓦片 / 空中目标不要开——偏置会让图元压过近处约
+   * 0.6 m、远处 K 个深度刻度（随距离平方增长）视深度内的近处遮挡关系。开关经模型
+   * UBO 的闲置槽 `originLo.w`（`data[39]`，此前恒 0）传给
+   * GBuffer / Transparent / Pick 三个着色器，不改变 UBO 布局；阴影管线共用同一份
+   * 模型 UBO，但不施加偏置。
+   */
+  groundDepthBias?: boolean;
 }
 
 /**
@@ -112,6 +126,8 @@ export class Primitive {
   private readonly _origin: [number, number, number] | null;
   /** 矩阵 RTC（flag=2）：矩阵平移列 hi/lo 拆分 + encoded camera 相对化（见 options 注释）。 */
   private readonly _transSplit: boolean;
+  /** 地表图元深度偏置开关的私有字段（见 groundDepthBias 访问器）。 */
+  private _groundDepthBias: boolean;
 
   private _modelUniformBuffer: GPUBuffer;
   private _materialUniformBuffer: GPUBuffer;
@@ -142,6 +158,7 @@ export class Primitive {
     this._screenHalfWidthCssPx = options.screenSpaceHalfWidthCssPx ?? 0;
     this._origin = options.origin ?? null;
     this._transSplit = options.transSplit ?? false;
+    this._groundDepthBias = options.groundDepthBias ?? false;
 
     // Allocate the 24-bit GPU pick id (0 = background / no hit)
     if (Primitive._nextPickId > 0xFFFFFF) {
@@ -253,6 +270,18 @@ export class Primitive {
 
   /** True when this primitive draws through the unlit (emissive) pipeline. */
   get unlit(): boolean { return this._unlit; }
+
+  /**
+   * 地表图元深度偏置开关（语义见 PrimitiveOptions.groundDepthBias）。可写：模型改
+   * 位姿后按「原点是否在地表附近」整体切换。值没变时直接返回（不写 UBO），变了才
+   * 重传模型 UBO——逐帧调用的模型不会多出下发。
+   */
+  get groundDepthBias(): boolean { return this._groundDepthBias; }
+  set groundDepthBias(value: boolean) {
+    if (value === this._groundDepthBias) return;
+    this._groundDepthBias = value;
+    this._updateModelUBO();
+  }
 
   /**
    * World-space bounding sphere (local vertex sphere transformed by the
@@ -501,7 +530,7 @@ export class Primitive {
     data.set(m, 0);
     data.set(nm, 16);
     // RTC 尾段：originHi(xyz, w=flag)/originLo（f64 → fround 拆分）。
-    // 非 RTC 图元 flag=0，shader 走旧 worldPos 路径（尾段 0，逐位兼容）。
+    // 非 RTC 图元 flag=0，shader 走旧 worldPos 路径（尾段除 data[39] 外为 0）。
     const o = this._origin;
     if (o) {
       data[32] = Math.fround(o[0]);
@@ -511,7 +540,6 @@ export class Primitive {
       data[36] = o[0] - Math.fround(o[0]);
       data[37] = o[1] - Math.fround(o[1]);
       data[38] = o[2] - Math.fround(o[2]);
-      data[39] = 0.0;
     } else if (this._transSplit) {
       // 矩阵 RTC（flag=2）：平移列 f64→hi/lo 拆分入 UBO 尾段（槽位复用）。
       // 线性部分仍在 model.modelMatrix 3×3 里（shader 端 mat3x3 取用）。
@@ -532,8 +560,11 @@ export class Primitive {
       data[36] = tx - ftx;
       data[37] = ty - fty;
       data[38] = tz - ftz;
-      data[39] = 0.0;
     }
+    // 地表深度偏置开关：占用 RTC 尾段的闲置槽 originLo.w（= data[39]，此前恒 0）。
+    // 无 RTC / origin RTC / 矩阵 RTC 三个分支统一在这里写——开关与走哪条裁剪路径
+    // 无关，shader 里读 model.originLo.w > 0.5；其余 47 个数逐位不变。
+    data[39] = this._groundDepthBias ? 1 : 0;
     this._context.writeBuffer(this._modelUniformBuffer, 0, data);
   }
 

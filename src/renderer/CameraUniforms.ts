@@ -23,7 +23,8 @@
  * 凑 @224 并不可靠，所以全部 13 份 `CameraUniforms` 副本都给 nearFar 显式
  * `@align(16)`，把偏移钉在 @224，布局与浏览器版本无关：
  *   - 读 RTC 尾段（viewRotProj / camHi / camLo）的 shader（GBufferShader、
- *     PickShader）不钉则尾段整体前移 16 B，RTC 图元整片消失；
+ *     PickShader、TransparentShader）不钉则尾段整体前移 16 B：2026-11-24 起
+ *     RTC 图元整片消失，2026-11-27 起世界坐标图元（三条裁剪路径全读尾段）一并消失；
  *   - 不读尾段的 shader 只用到 @208 及之前的成员（viewportSize 紧随 vec4，
  *     两种规则下同偏移），画面本来就不受影响——钉住是为了 13 份副本都与 CPU
  *     布局逐成员一致（tests/shaders/cameraUniformLayout.spec.ts 在两种规则下
@@ -43,9 +44,12 @@ export const CAMERA_UBO_OFFSETS = {
   position: 192,
   viewportSize: 208,
   nearFar: 224,
-  // RTC（相对相机渲染，encoded camera）尾段：仅 GBuffer/Pick 深度精确路径
-  // 消费；旧 shader 的 CameraUniforms struct 未声明这些字段——uniform 绑定
-  // 允许 buffer 大于 struct，缺省写入 0 即可（RTC 图元仅 Scene 主相机启用）。
+  // RTC（相对相机渲染，encoded camera）尾段：GBuffer / Pick / Transparent 三个
+  // 图元着色器消费——flag=1/2 的 RTC 图元，以及 2026-11-27 起全部世界坐标图元的
+  // 相机相对精度裁剪路径。这三个 pass 的相机缓冲必须写全尾段（Scene /
+  // PickPass 内联写，TransparentPass 经 buildCameraRtcTail 写），缺了 = 裁剪
+  // 坐标全 0、整片消失。其余 shader 的 CameraUniforms struct 未声明这些字段——
+  // uniform 绑定允许 buffer 大于 struct，缺省写入 0 即可。
   viewRotProj: 240,
   camHi: 304,
   camLo: 320,
@@ -111,4 +115,57 @@ export function writeCameraUniforms(data: Float32Array, camera: CameraUniformVal
     data[lo + 2] = camera.positionLo.z;
     data[lo + 3] = 0.0;
   }
+}
+
+/**
+ * {@link buildCameraRtcTail} 的输入：相机的 view / proj 矩阵（列主序 16 元素
+ * Float32Array）与位置（归一化 ECEF，f64）。结构类型——`Camera` 实例直接满足，
+ * 本模块不依赖 scene/。
+ */
+export interface CameraRtcTailSource {
+  viewMatrix: { values: Float32Array };
+  projectionMatrix: { values: Float32Array };
+  position: { x: number; y: number; z: number };
+}
+
+/** RTC 尾段的三个量：{@link CameraUniformValues} 的同名字段，必填。 */
+export type CameraRtcTail = Required<
+  Pick<CameraUniformValues, 'viewRotProjMatrix' | 'positionHi' | 'positionLo'>
+>;
+
+/**
+ * 构造相机 UBO 的 RTC 尾段（@240 viewRotProj + @304 camHi + @320 camLo），供
+ * {@link writeCameraUniforms} 的 `viewRotProjMatrix` / `positionHi` / `positionLo` 使用。
+ *
+ * 2026-11-27 从 `Scene._uploadCameraUBO()` 抽出（`PickPass._uploadCamera()` 是同一段
+ * 的另一份内联副本；这两处保持原样未改），供 `TransparentPass.updateCamera()` 使用：
+ * 三个图元着色器的世界坐标图元裁剪都读尾段，半透明通道的相机缓冲不能再缺。
+ *   - viewRotProj = proj × viewRot：view 的平移列置零（只留旋转），f64 乘完再存 f32；
+ *   - positionHi = fround(position)；positionLo = position − positionHi（double-single，
+ *     hi + lo 在 f64 里精确还原 position）。
+ * 累加顺序（k = 0..3 逐项相加）必须与 Scene / PickPass 那两处一致，三个 pass 的相机
+ * 缓冲才逐位相同——半透明图元拿去和 G-Buffer 深度做 `depthCompare: 'less'` 的裁剪
+ * 坐标才和不透明图元落在同一个网格上。改动这段算式时同步改那两处，并跑
+ * tests/scene/transparentCameraRtcTail.spec.ts（同帧逐位对账）。
+ */
+export function buildCameraRtcTail(camera: CameraRtcTailSource): CameraRtcTail {
+  const v = camera.viewMatrix.values;
+  const vr = [v[0], v[1], v[2], 0, v[4], v[5], v[6], 0, v[8], v[9], v[10], 0, 0, 0, 0, 1];
+  const pj = camera.projectionMatrix.values;
+  const m = new Array<number>(16).fill(0);
+  for (let c = 0; c < 4; c++) {
+    for (let r = 0; r < 4; r++) {
+      let s = 0;
+      for (let k = 0; k < 4; k++) s += pj[k * 4 + r] * vr[c * 4 + k];
+      m[c * 4 + r] = s;
+    }
+  }
+  const fr = (x: number): number => Math.fround(x);
+  const positionHi = { x: fr(camera.position.x), y: fr(camera.position.y), z: fr(camera.position.z) };
+  const positionLo = {
+    x: camera.position.x - positionHi.x,
+    y: camera.position.y - positionHi.y,
+    z: camera.position.z - positionHi.z,
+  };
+  return { viewRotProjMatrix: new Float32Array(m), positionHi, positionLo };
 }

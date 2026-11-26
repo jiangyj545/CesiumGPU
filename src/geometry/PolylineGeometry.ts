@@ -1,4 +1,6 @@
 import { Cartesian3 } from '../math/Cartesian3';
+import { Cartographic } from '../math/Cartographic';
+import { GROUND_CHORD_MAX_LENGTH_METRES, isNearGround } from '../math/GeodeticHeight';
 import { Measure } from '../analysis/Measure';
 import { GeometryPipeline } from './GeometryPipeline';
 import type { InterleavedGeometryBuffers } from './GeometryPipeline';
@@ -27,7 +29,9 @@ export interface PolylineGeometryOptions {
    *   before the ribbon is built, and each segment is densified along the
    *   great circle (spherical step 2 degrees, at least 32 subdivisions) so
    *   the line follows valleys between vertices instead of cutting through
-   *   them. 贴地模式沿用这套既有加密规则，{@link maxEdgeLength} 不生效。
+   *   them. 贴地模式沿用这套既有加密规则，{@link maxEdgeLength} 不生效；2026-11-27
+   *   起每份子段的地面弧长也不超过 5 公里（`GROUND_CHORD_MAX_LENGTH_METRES`，见
+   *   `_clampForTerrain`）。
    *
    * Requires {@link sampleHeight}; without it this behaves as `'none'`.
    */
@@ -40,7 +44,8 @@ export interface PolylineGeometryOptions {
    */
   sampleHeight?: (lon: number, lat: number) => number;
   /**
-   * 每段的**地面弧长上限**（米），默认 50000（50 公里）。
+   * 每段的**地面弧长上限**（米），默认 50000（50 公里；两端都贴地的段缺省 5 公里，
+   * 见下）。
    *
    * 默认模式（非贴地）下，一段按「两端径向夹角 × 平均半径」换算的地面弧长超过
    * 上限时，沿球面弧等分成 `ceil(弧长 / 上限)` 个子段。不加密时两个远点之间是
@@ -53,6 +58,14 @@ export interface PolylineGeometryOptions {
    * - 贴地模式（`heightReference: 'clampToGround'` 且有采样器）见上，不生效；
    * - `uv.u` 仍按相邻点弦长累加，加密后即各子段弦长之和（≈ 真实弧长）。
    *
+   * **缺省（不传）时分两档**：浮空的段 50 公里；**两端大地高都在 ±100 m 内**的
+   * 近地段 5 公里（`GROUND_CHORD_MAX_LENGTH_METRES`，`src/math/GeodeticHeight.ts`）。
+   * 依据：直线弦的中点比球面低 L² / (8R)——50 公里低 49 m、5 公里只低 0.49 m，
+   * 后者才在地表图元深度偏置（δ_min = 1.5 m）盖得住的范围内；贴在地面的线若
+   * 不切细，中段会沉到影像壳以下被盖住。**显式传了值（含 0 关闭）只按显式值，
+   * 不叠加近地规则**（用户的显式选择优先）：贴地的线若显式给大值（如 50 公里），
+   * 子段中点会沉到地表下 49 米、被影像盖住。
+   *
    * `0`、负数、`Infinity`、`NaN` 表示关闭（输出与不加密时逐位相同）。
    */
   maxEdgeLength?: number;
@@ -64,7 +77,10 @@ const DEGENERATE_EPSILON_SQ = 1e-20;
 const DENSIFY_STEP_DEG = 2.0;
 /** Minimum number of subdivisions per segment when clamping (bounds sag between vertices). */
 const MIN_SUBDIVISIONS = 32;
-/** `maxEdgeLength` 的默认值（米）：每段地面弧长上限 50 公里。 */
+/**
+ * `maxEdgeLength` 的默认值（米）：每段地面弧长上限 50 公里。未传该选项时两端都
+ * 贴地的段另取 `GROUND_CHORD_MAX_LENGTH_METRES`（5 公里），见 `_densifyByMaxEdge`。
+ */
 const DEFAULT_MAX_EDGE_LENGTH = 50_000;
 /**
  * 「两端同壳」判据的相对容差：`|ra − rb| ≤ 0.1 × max(ra, rb)` 才沿球面弧加密。
@@ -77,7 +93,8 @@ const ANTIPODAL_EPSILON = 1e-9;
 /**
  * 单段加密步数上限（安全阀）。正常数据到不了：赤道半圈约 400 步、静止轨道
  * （r ≈ 6.6）半圈约 2650 步；把米制坐标误当归一化坐标传入时弧长会大出几百万倍，
- * 没有上限一个段就能切出上亿个点。
+ * 没有上限一个段就能切出上亿个点。近地规则（5 公里）下赤道半圈约 4008 步仍在上限
+ * 内；整圈（约 8015 步）会被截到 4096（每步约 9.8 公里）。
  */
 const MAX_DENSIFY_STEPS_PER_SEGMENT = 4096;
 
@@ -229,12 +246,103 @@ export class PolylineGeometry {
   }
 
   /**
+   * 把一条折线沿地表（球面弧）加密到每段不超过 `maxEdgeLengthMetres`（米）——
+   * 默认模式 {@link PolylineGeometryOptions.maxEdgeLength} 的加密规则，公开给
+   * 其他几何 / 特效复用（如 FlowArrow 的中心线）；{@link fromCartesianPositions}
+   * 自己也走这里，规则只有这一份。
+   *
+   * - 每段的地面弧长 = 两端径向夹角 × 平均半径 × 地球半径，超过上限才等分成
+   *   `ceil(弧长 / 上限)` 个子段（每段最多 4096 步），中间点 = 两端径向单位
+   *   向量 slerp 的方向 × 线性插值半径（同壳判定、对跖退化见 `_arcPointAt`）；
+   * - **只在两端同壳的段上插值**（`|ra − rb| ≤ 0.1 × max(ra, rb)`）：跨壳的直线段
+   *   （地面 → 卫星）保持原样，否则直线会被弯成弧；
+   * - **近地规则**（`maxEdgeLengthNearGroundMetres > 0` 且有限时启用）：某一段的
+   *   **两端都贴地**（`isNearGround`：|大地高| ≤ 100 m）→ 该段的上限改用它，否则仍用
+   *   `maxEdgeLengthMetres`。依据：直线弦的中点比球面低 L² / (8R)（50 公里 → 49 m、
+   *   5 公里 → 0.49 m），贴在地面的线若不切细，中段会沉到影像壳以下、被地表图元的
+   *   深度偏置盖不住。只有一端贴地的段（地面 → 高空）不算近地；
+   * - `maxEdgeLengthMetres ≤ 0` 或非有限（`Infinity` / `NaN`）表示关闭（此时近地规则
+   *   也不会单独启用）；`maxEdgeLengthNearGroundMetres ≤ 0` 或非有限 = 不启用近地
+   *   规则，行为与两参调用逐位相同。
+   *
+   * @param positions                      归一化 ECEF 折线点（赤道半径 = 1），不会被修改
+   * @param maxEdgeLengthMetres            每段的地面弧长上限（米）
+   * @param maxEdgeLengthNearGroundMetres  两端都贴地的段的地面弧长上限（米），缺省 0 = 不启用
+   * @returns 加密后的新数组；关闭或输入不足 2 点时**原样返回输入数组**（同一引用）
+   */
+  static densifyAlongSurface(
+    positions: Cartesian3[],
+    maxEdgeLengthMetres: number,
+    maxEdgeLengthNearGroundMetres = 0,
+  ): Cartesian3[] {
+    // 公开入口自己把关：非有限 / ≤ 0 一律视为关闭（不走 resolveMaxEdgeLength 的
+    // 「缺省 = 50 公里」——那是 fromCartesianPositions 的选项约定）。
+    const maxEdgeLength =
+      Number.isFinite(maxEdgeLengthMetres) && maxEdgeLengthMetres > 0 ? maxEdgeLengthMetres : 0;
+    if (maxEdgeLength <= 0 || positions.length < 2) {
+      return positions;
+    }
+    // 近地上限同理：非有限 / ≤ 0 = 不启用。
+    const nearGroundLimit =
+      Number.isFinite(maxEdgeLengthNearGroundMetres) && maxEdgeLengthNearGroundMetres > 0
+        ? maxEdgeLengthNearGroundMetres
+        : 0;
+    // 大地高反算的出参整个调用只建一个（isNearGround 逐段调用两次，不逐点分配）。
+    const scratch: Cartographic | undefined =
+      nearGroundLimit > 0 ? new Cartographic() : undefined;
+
+    const out: Cartesian3[] = [positions[0]];
+    for (let i = 1; i < positions.length; i++) {
+      const a = positions[i - 1];
+      const b = positions[i];
+      const ra = Cartesian3.magnitude(a);
+      const rb = Cartesian3.magnitude(b);
+      let steps = 1;
+      const sameShell =
+        ra > 1e-15 && rb > 1e-15 &&
+        Math.abs(ra - rb) <= SAME_SHELL_RELATIVE_TOLERANCE * Math.max(ra, rb);
+      if (sameShell) {
+        const dot = Cartesian3.dot(
+          PolylineGeometry._radial(a),
+          PolylineGeometry._radial(b),
+        );
+        const angle = Math.acos(dot < -1 ? -1 : dot > 1 ? 1 : dot);
+        const arcLength = angle * ((ra + rb) / 2) * Measure.EARTH_SCALE;
+        // 该段的上限：两端都贴地 → 近地上限；否则 → maxEdgeLength。连较小的上限都
+        // 不超的段在两个上限下都不加密，不必做大地高反算。
+        let limit = maxEdgeLength;
+        if (
+          nearGroundLimit > 0 &&
+          arcLength > Math.min(maxEdgeLength, nearGroundLimit) &&
+          isNearGround(a, scratch) &&
+          isNearGround(b, scratch)
+        ) {
+          limit = nearGroundLimit;
+        }
+        if (arcLength > limit) {
+          steps = Math.min(Math.ceil(arcLength / limit), MAX_DENSIFY_STEPS_PER_SEGMENT);
+        }
+      }
+      for (let s = 1; s < steps; s++) {
+        out.push(PolylineGeometry._arcPointAt(a, ra, b, rb, s / steps));
+      }
+      out.push(b);
+    }
+    return out;
+  }
+
+  /**
    * Terrain clamping pass for `heightReference: 'clampToGround'`: every
    * input vertex is snapped onto the terrain surface, and each segment is
    * densified along the great circle so the ribbon follows the terrain
    * between vertices (a straight chord would tunnel through valleys).
    *
-   * Subdivision count per segment = max(ceil(spherical angle / 2°), 32).
+   * Subdivision count per segment =
+   *   min(4096, max(ceil(spherical angle / 2°), 32, ceil(地面弧长 / 5000)))，
+   * 地面弧长 = 两端径向夹角 × 两端平均模长 × 地球半径（与默认模式
+   * {@link densifyAlongSurface} 同一定义），5000 米 = `GROUND_CHORD_MAX_LENGTH_METRES`。
+   * 2026-11-27 起加第三项：一段 1250 公里的贴地线原先只切 32 份 = 每份 39 公里，
+   * 弦高 30 米，贴着平地画时中段同样沉到影像壳以下、盖不住地表图元的深度偏置。
    * No-op when the options leave the default `'none'` mode or omit the
    * sampler; the input array is never modified.
    */
@@ -256,9 +364,16 @@ export class PolylineGeometry {
       const ub = PolylineGeometry._radial(b);
       const dot = Cartesian3.dot(ua, ub);
       const angle = Math.acos(dot < -1 ? -1 : dot > 1 ? 1 : dot);
-      const steps = Math.max(
-        Math.ceil((angle * 180 / Math.PI) / DENSIFY_STEP_DEG),
-        MIN_SUBDIVISIONS,
+      // 每份子段的地面弧长也不超过 GROUND_CHORD_MAX_LENGTH_METRES（安全阀与默认模式同一个）。
+      const groundArcMetres =
+        angle * ((Cartesian3.magnitude(a) + Cartesian3.magnitude(b)) / 2) * Measure.EARTH_SCALE;
+      const steps = Math.min(
+        Math.max(
+          Math.ceil((angle * 180 / Math.PI) / DENSIFY_STEP_DEG),
+          MIN_SUBDIVISIONS,
+          Math.ceil(groundArcMetres / GROUND_CHORD_MAX_LENGTH_METRES),
+        ),
+        MAX_DENSIFY_STEPS_PER_SEGMENT,
       );
       const sinAngle = Math.sin(angle);
       if (sinAngle < 1e-12 || steps <= 1) {
@@ -293,14 +408,13 @@ export class PolylineGeometry {
   }
 
   /**
-   * 默认模式的沿弧加密（`maxEdgeLength`）：每段按「两端径向夹角 × 平均半径 ×
-   * 地球半径」算地面弧长，超过上限就等分成 `ceil(弧长 / 上限)` 个子段，中间点
-   * 由 {@link _arcPointAt} 给出。贴地模式已在 {@link _clampForTerrain} 里按
-   * 「每段 ≥ 32 步 / 每步 ≤ 2°」加密，这里直接跳过以保持现状。
-   *
-   * 只在两端同壳（`|ra − rb| ≤ 0.1 × max(ra, rb)`）的段上插值：跨壳的直线段
-   * （地面 → 卫星）保持原样。关闭或输入不足 2 点时原样返回输入数组，所以
-   * 关闭时输出逐位不变。
+   * 默认模式的沿弧加密（`maxEdgeLength`）：贴地模式已在 {@link _clampForTerrain} 里按
+   * 「每段 ≥ 32 步 / 每步 ≤ 2° / 每份 ≤ 5 公里」加密，这里直接跳过以保持现状；其余
+   * 情形交给 {@link densifyAlongSurface}（规则见那里）：
+   * - 未传 `maxEdgeLength`（缺省）：上限 50 公里，并启用近地规则——两端都贴地的段
+   *   改用 5 公里（`GROUND_CHORD_MAX_LENGTH_METRES`）；
+   * - 显式传了值（含 0 关闭）：只按显式值，**不启用近地规则**（用户的显式选择优先）。
+   * 关闭或输入不足 2 点时原样返回输入数组，所以关闭时输出逐位不变。
    */
   private static _densifyByMaxEdge(
     positions: Cartesian3[],
@@ -309,38 +423,17 @@ export class PolylineGeometry {
     if (options.heightReference === 'clampToGround' && options.sampleHeight) {
       return positions;
     }
-    const maxEdgeLength = resolveMaxEdgeLength(options.maxEdgeLength);
-    if (maxEdgeLength <= 0 || positions.length < 2) {
-      return positions;
+    if (options.maxEdgeLength === undefined) {
+      return PolylineGeometry.densifyAlongSurface(
+        positions,
+        DEFAULT_MAX_EDGE_LENGTH,
+        GROUND_CHORD_MAX_LENGTH_METRES,
+      );
     }
-
-    const out: Cartesian3[] = [positions[0]];
-    for (let i = 1; i < positions.length; i++) {
-      const a = positions[i - 1];
-      const b = positions[i];
-      const ra = Cartesian3.magnitude(a);
-      const rb = Cartesian3.magnitude(b);
-      let steps = 1;
-      const sameShell =
-        ra > 1e-15 && rb > 1e-15 &&
-        Math.abs(ra - rb) <= SAME_SHELL_RELATIVE_TOLERANCE * Math.max(ra, rb);
-      if (sameShell) {
-        const dot = Cartesian3.dot(
-          PolylineGeometry._radial(a),
-          PolylineGeometry._radial(b),
-        );
-        const angle = Math.acos(dot < -1 ? -1 : dot > 1 ? 1 : dot);
-        const arcLength = angle * ((ra + rb) / 2) * Measure.EARTH_SCALE;
-        if (arcLength > maxEdgeLength) {
-          steps = Math.min(Math.ceil(arcLength / maxEdgeLength), MAX_DENSIFY_STEPS_PER_SEGMENT);
-        }
-      }
-      for (let s = 1; s < steps; s++) {
-        out.push(PolylineGeometry._arcPointAt(a, ra, b, rb, s / steps));
-      }
-      out.push(b);
-    }
-    return out;
+    return PolylineGeometry.densifyAlongSurface(
+      positions,
+      resolveMaxEdgeLength(options.maxEdgeLength),
+    );
   }
 
   /**

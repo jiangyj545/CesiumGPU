@@ -3,9 +3,11 @@ import { Primitive, PrimitiveCollection } from './Primitive';
 import { PolygonGeometry } from '../geometry/PolygonGeometry';
 import type { PolygonGeometryOptions } from '../geometry/PolygonGeometry';
 import { PolylineGeometry } from '../geometry/PolylineGeometry';
-import type { InterleavedGeometryBuffers } from '../geometry/GeometryPipeline';
+import { GeometryPipeline, type InterleavedGeometryBuffers } from '../geometry/GeometryPipeline';
 import { Color } from '../math/Color';
 import { Cartesian3 } from '../math/Cartesian3';
+import { Cartographic } from '../math/Cartographic';
+import { isNearGround } from './groundDepthBias';
 import type {
   Entity,
   PolygonGraphics,
@@ -78,6 +80,11 @@ const CLAMP_MAX_SAMPLES = 64;
  * 建几何时记下它，采样器恢复后下一次轮询的签名必然不同 → 重建一次。
  */
 const CLAMP_SIGNATURE_FAILED = '!';
+/**
+ * 地表判定的最大抽查顶点数：顶点缓冲更长时按步长抽稀（每次建几何的判定开销封顶，
+ * 与 {@link CLAMP_MAX_SAMPLES} 同值但用途不同——那个管地形轮询的采样次数）。
+ */
+const GROUND_MAX_SAMPLES = 64;
 
 /**
  * 地形轮询探针：上次建几何时某个贴地图形用到的采样器 + 输入顶点（polygon
@@ -125,6 +132,32 @@ function terrainSignature(
     }
   }
   return buckets.join(',');
+}
+
+/**
+ * 几何是否贴着地表：抽查输出顶点（归一化 ECEF；每顶点 `GeometryPipeline.VERTEX_STRIDE`
+ * 个 f32，位置在 0..2），全部满足 {@link isNearGround}（|大地高| ≤ 100 m）才算。
+ * 超过 {@link GROUND_MAX_SAMPLES} 个顶点时按步长抽稀；任一抽查点超限或坐标非有限
+ * 即判「不是」，空顶点缓冲同样判「不是」。
+ *
+ * 非贴地的多边形 / 折线，输出顶点就在输入位置上（半径 = 1 + height 的单位球面）：
+ * 中纬度的大地高约 +5~7 km，在这里被排除——它们本来就浮在影像上方几公里，不需要
+ * 深度偏置；真椭球高度 0 的输入（`Cartesian3.fromDegreesNormalized`）才落在 100 m 内。
+ */
+function geometryHugsGround(vertices: Float32Array): boolean {
+  const vertexCount = Math.floor(vertices.length / GeometryPipeline.VERTEX_STRIDE);
+  const stride = Math.max(1, Math.ceil(vertexCount / GROUND_MAX_SAMPLES));
+  // 复用对象：逐点只改分量，不反复分配。
+  const position = new Cartesian3();
+  const cartographic = new Cartographic();
+  for (let v = 0; v < vertexCount; v += stride) {
+    const o = v * GeometryPipeline.VERTEX_STRIDE;
+    position.x = vertices[o];
+    position.y = vertices[o + 1];
+    position.z = vertices[o + 2];
+    if (!isNearGround(position, cartographic)) return false;
+  }
+  return vertexCount > 0;
 }
 
 /**
@@ -242,6 +275,14 @@ interface EntityPrimitives {
  * `update` 对贴地实体做 500 ms 节流轮询（只采建几何时的输入顶点、高程按
  * 0.5 m 分桶成签名），签名变化即 `_rebuild`
  * （tests/scene/entityClampToGround.spec.ts）。
+ *
+ * 地表深度偏置（2026-11-26）：贴着地表的 polygon / polyline / path 图元开
+ * `Primitive.groundDepthBias`——顶点着色器把裁剪深度朝相机挪几个量化步长，不动
+ * 几何；与回到 0 的影像壳同层时深度测试（depthCompare 'less'）一定赢，不再被吃掉
+ * 或闪烁。判定：图形级贴地模式（`_clampOptions` 给出了采样器），或输出顶点全部贴着
+ * 椭球面（{@link geometryHugsGround}）。柱体不在此判定；模型由 `Model` 按原点自行
+ * 判定；flow 材质折线走 FlowArrowPolyline 自带管线、不经 Primitive，不覆盖
+ * （tests/scene/entityGroundDepthBias.spec.ts）。
  *
  * Entity positions and polygon heights are consumed **as-is** in the
  * normalised ECEF convention documented on `Entity` (Earth radius = 1).
@@ -538,7 +579,11 @@ export class EntityVisualizer {
       if (clamp.sampleHeight) {
         probes.push({ sample: clamp.sampleHeight, rings: [hierarchy.positions, ...(hierarchy.holes ?? [])] });
       }
-      const polygonPrimitive = this._addPrimitive(buffers, polygon.color ?? Color.CYAN, out);
+      // 地表图元 → 开深度偏置：贴地模式（给出了采样器）直接算，否则抽查输出顶点。
+      const polygonPrimitive = this._addPrimitive(
+        buffers, polygon.color ?? Color.CYAN, out, undefined, undefined, undefined,
+        clamp.sampleHeight !== undefined || geometryHugsGround(buffers.vertices),
+      );
       // 新建即对齐实体总开关（隐藏实体的重建不闪现一帧）；逐帧同步见 update()。
       if (polygonPrimitive) {
         polygonPrimitive.show = entity.show !== false;
@@ -550,6 +595,7 @@ export class EntityVisualizer {
     // flow 材质改走 FlowArrowPolyline 特效（Entity.material 契约：不再
     // 走普通 ribbon 图元），此处跳过避免双线渲染。
     const isFlow = entity.polyline?.material?.type === 'flow';
+    // FlowArrow 自带管线、不经 Primitive：地表深度偏置不覆盖 flow 线。
     if (positions && positions.length >= 2 && !isFlow) {
       const width = resolveProperty(entity.polyline?.width) ?? 1;
       // width is in pixels (CesiumJS semantics): centreline ribbon, expanded
@@ -561,8 +607,10 @@ export class EntityVisualizer {
       );
       if (clamp.sampleHeight) probes.push({ sample: clamp.sampleHeight, rings: [positions] });
       // Ribbons hug the globe → usually semi-transparent, WBOIT queue.
+      // 地表图元（贴地模式，或输出顶点贴着椭球面）→ 开深度偏置，同上方多边形。
       const prim = this._addPrimitive(
-        buffers, entity.polyline?.color ?? Color.WHITE, out, true, outPolyline, width / 2
+        buffers, entity.polyline?.color ?? Color.WHITE, out, true, outPolyline, width / 2,
+        clamp.sampleHeight !== undefined || geometryHugsGround(buffers.vertices),
       );
       void prim;
     }
@@ -692,14 +740,19 @@ export class EntityVisualizer {
   }
 
 
-  /** Wrap built buffers in a Primitive and register it with the scene. */
+  /**
+   * Wrap built buffers in a Primitive and register it with the scene.
+   * `groundDepthBias`（缺省 false）= 地表图元深度偏置开关，由调用方判定（`_buildInto`：
+   * 贴地模式或输出顶点贴着椭球面）；轨迹 / 柱体 / 模型不经此处。
+   */
   private _addPrimitive(
     buffers: InterleavedGeometryBuffers,
     color: Color,
     out: Primitive[],
     translucentOverride?: boolean,
     outPolyline?: Primitive[],
-    screenHalfWidthCssPx?: number
+    screenHalfWidthCssPx?: number,
+    groundDepthBias = false,
   ): Primitive | null {
     // WebGPU forbids zero-sized buffers (degenerate/empty geometry).
     if (buffers.indexCount === 0 || buffers.vertices.byteLength === 0) return null;
@@ -712,6 +765,7 @@ export class EntityVisualizer {
       translucent,
       alpha:       color.alpha,
       screenSpaceHalfWidthCssPx: screenHalfWidthCssPx ?? 0,
+      groundDepthBias,
     });
     primitive.setScreenSpaceDpr(this._screenDpr());
 
@@ -863,6 +917,8 @@ export class EntityVisualizer {
           translucent: true,
           alpha: color.alpha,
           screenSpaceHalfWidthCssPx: (path.width ?? 2) / 2,
+          // 轨迹与折线同一地表判定：贴地的开深度偏置，空中轨迹（顶点大地高超限）不开。
+          groundDepthBias: geometryHugsGround(buffers.vertices),
         });
         primitive.setScreenSpaceDpr(this._screenDpr());
         this._host.addTransparentPrimitive(primitive);

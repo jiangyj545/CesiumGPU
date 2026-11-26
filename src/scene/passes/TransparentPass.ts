@@ -8,7 +8,11 @@ import {
   TRANSPARENT_ACCUMULATION_SHADER,
   TRANSPARENT_COMPOSITE_SHADER,
 } from '../../shaders/TransparentShader';
-import { CAMERA_UBO_SIZE, writeCameraUniforms } from '../../renderer/CameraUniforms';
+import {
+  CAMERA_UBO_SIZE,
+  buildCameraRtcTail,
+  writeCameraUniforms,
+} from '../../renderer/CameraUniforms';
 
 /**
  * TransparentPass - Weighted Blended Order-Independent Transparency (WBOIT).
@@ -140,10 +144,18 @@ export class TransparentPass implements IPass {
   /**
    * Update the camera UBO (called once per frame by Scene). The camera
    * reference is also kept for frustum culling in {@link execute}.
+   *
+   * RTC 尾段（@240 起）必须与 `Scene._uploadCameraUBO()` 写进主相机缓冲的逐位相同：
+   * TransparentShader 的世界坐标图元裁剪走相机相对精度路径（viewRotProj ×
+   * (worldPos − camHi − camLo)），半透明图元又拿这份裁剪深度去和 G-Buffer 深度
+   * （主相机缓冲算的）做 `depthCompare: 'less'`——尾段为 0 时裁剪坐标全 0、半透明
+   * 图元整片消失；与 Scene 差一个舍入则贴地图元的深度偏置又变成「噪声对噪声」。
+   * accum（less / always）两条管线读同一个缓冲，写一次即可。
    */
   updateCamera(camera: Camera): void {
     this._camera = camera;
     const data = new Float32Array(CAMERA_UBO_SIZE / 4);
+    const rtcTail = buildCameraRtcTail(camera);
     // Layout lives in src/renderer/CameraUniforms.ts (single source of truth).
     writeCameraUniforms(data, {
       viewMatrix:           camera.viewMatrix.values,
@@ -154,6 +166,9 @@ export class TransparentPass implements IPass {
       viewportHeight:       this._context.drawingBufferHeight,
       near:                 camera.frustum.near,
       far:                  camera.frustum.far,
+      viewRotProjMatrix:    rtcTail.viewRotProjMatrix,
+      positionHi:           rtcTail.positionHi,
+      positionLo:           rtcTail.positionLo,
     });
     this._context.writeBuffer(this.cameraUniformBuffer, 0, data);
   }
