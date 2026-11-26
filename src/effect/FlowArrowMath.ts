@@ -1,5 +1,6 @@
 import { Cartesian3 } from '../math/Cartesian3';
 import { Measure } from '../analysis/Measure';
+import { PolylineGeometry } from '../geometry/PolylineGeometry';
 
 /**
  * FlowArrowMath – 流动箭头线的纯函数层（P2-6，对齐 hexapod flowArrowMaterial
@@ -8,6 +9,23 @@ import { Measure } from '../analysis/Measure';
  * 概念：折线顶点带**累计弧长** arcLen（沿 s 增大方向单调），箭头相位
  * `phase = fract(arcLen·gap − t·speed)` 在 GPU 上滚动——几何不随时间重算，
  * 箭头朝向恒指 s 增大方向（相位只依赖标量弧长，与段方向无关，天然不翻转）。
+ *
+ * 中心线沿地表加密（2026-11-26）：{@link buildFlowArrowGeometry} 先把输入点按
+ * {@link FLOW_ARROW_MAX_EDGE_LENGTH_METRES} 沿球面弧加密，再累计弧长、三角化。
+ *
+ * - 为什么：中心线若只是输入点之间的直弦，贴着地面的长线段的中点会沉到地表以下
+ *   ——弦高 = L² / (8R)（L = 段长，R = 地球半径）：12.8 公里低 3.2 米、50 公里低
+ *   49 米、100 公里低 196 米。FlowArrowShader 的片元做深度遮挡：片元深度比场景
+ *   深度（地球 / 地形）大 5e-5（NDC 深度，标准 Z）即丢弃；按引擎近平面 ≈
+ *   0.1 × 相机海拔折算，大致相当于「比地表低 5e-4 × D」（D = 视距，米；正下方
+ *   看时最严）。影像层只在挂地形时才下沉之后，贴地的线单段超过约 12.8 公里
+ *   （机位在一端看段中点，D ≈ L/2）中段就会被当成「被地面挡住」剔掉。
+ * - 为什么是 5 公里：L = 5000 米的弦高 0.49 米，视距超过约 1 公里（5e-4 × 1000 =
+ *   0.5 米）就落在容差以内；50 公里的弦高 49 米仍远超容差，再切细顶点数按
+ *   1 / 上限 线性上涨。视距不足约 1 公里的正下方近距俯视不在覆盖范围内。
+ * - 加密规则沿用 PolylineGeometry（两端同壳才沿球面弧插值；地面 → 空中的直线段
+ *   不动）。arcLen 按加密后各子段弦长累加，≈ 真实弧长——与不加密时只差
+ *   L² / (24R²) 量级（100 公里差约 1 米），箭头间距 / 相位观感不变。
  */
 
 /** 箭头形状常数（与 hexapod FLOW_ARROW_SHADER 同值，尖端朝 s 增大方向）。 */
@@ -17,6 +35,13 @@ export const FLOW_ARROW_SHAPE = {
   tailLen: 0.48,      // 渐亮尾长
   headHalfMax: 0.32,  // 头根最大半宽（横向 t 半幅）
 } as const;
+
+/**
+ * 中心线沿地表加密的段长上限（米）：两端同壳且地面弧长超过它的段被切成球面弧
+ * 子段（`PolylineGeometry.densifyAlongSurface`）。取值依据见文件头——弦高
+ * L² / (8R) 在 5000 米时是 0.49 米，低于深度遮挡判定的容差。
+ */
+export const FLOW_ARROW_MAX_EDGE_LENGTH_METRES = 5000;
 
 /**
  * 箭头相位 ∈ [0, 1)：`fract(arcLen·gap − t·speed)`。
@@ -114,12 +139,26 @@ export function effectiveFlowArrowGap(
  * quad 中使用各自段的 side（CesiumJS polyline 的逐段 butt 拼接语义——
  * 拐角外侧留小缺口、拐角不膨胀；实测 CesiumJS 1.120 拐角无 miter 膨胀，
  * 直段线宽与本引擎一致）。返回 null 当 positions 退化（<2 点）。
+ *
+ * 中心线先沿地表加密（见文件头）：两端同壳、地面弧长超过
+ * {@link FLOW_ARROW_MAX_EDGE_LENGTH_METRES} 的段切成球面弧子段，这里的「段」
+ * 指加密后的子段；跨壳的直线段（地面 → 空中）原样保留。不触发加密时
+ * （每段地面弧长 ≤ 上限，或全是跨壳段）输出与加密前逐位相同。
  */
 export function buildFlowArrowGeometry(
   positions: readonly Cartesian3[]
 ): { vertices: Float32Array; indices: Uint32Array; arcLength: number } | null {
+  if (positions.length < 2) return null;
+
+  // 中心线沿地表加密（见文件头）：同壳长段切成球面弧子段，跨壳的直线段原样
+  // 保留；后面的切向 / side / 累计弧长全部按加密后的折点算。入参是 readonly，
+  // 浅拷一份交给 densifyAlongSurface（不触发加密时它原样返回这份拷贝，调用方
+  // 的数组不会被改动，输出与加密前逐位相同）。
+  positions = PolylineGeometry.densifyAlongSurface(
+    positions.slice(),
+    FLOW_ARROW_MAX_EDGE_LENGTH_METRES,
+  );
   const n = positions.length;
-  if (n < 2) return null;
 
   // 每段切向 + 累计弧长。
   const segTangents: Cartesian3[] = new Array(n - 1);

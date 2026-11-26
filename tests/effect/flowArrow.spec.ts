@@ -4,6 +4,10 @@
  * 周期性、尾亮头收敛）、几何构建（8-float 布局 / 累计弧长 / 中心线 +
  * 本段 side 展开、逐段 butt 拼接、退化输入）、箭头密度解析（repeatCount
  * 自适应语义）。
+ *
+ * 中心线沿地表加密（两端同壳的长段切成球面弧子段，2026-11-26）的用例见
+ * flowArrowDensify.spec.ts；这里只在长线用例里钉住「加密后每子段仍是
+ * 4 顶点 / 6 索引」，其余用例用不触发加密的短线 / 跨壳段。
  */
 import { describe, expect, it } from 'vitest';
 import {
@@ -12,11 +16,13 @@ import {
   buildFlowArrowGeometry,
   effectiveFlowArrowGap,
   FLOW_ARROW_SHAPE,
+  FLOW_ARROW_MAX_EDGE_LENGTH_METRES,
   type FlowArrowPolylineMaterial,
 } from '../../src/effect/FlowArrowMath';
 import { Entity } from '../../src/dataSource/Entity';
 import { CallbackProperty } from '../../src/dataSource/CallbackProperty';
 import { Cartesian3 } from '../../src/math/Cartesian3';
+import { Measure } from '../../src/analysis/Measure';
 
 describe('flowArrowPhase（phase = fract(arcLen·gap − t·speed)）', () => {
   it('基础公式与 [0,1) 值域', () => {
@@ -84,36 +90,55 @@ describe('buildFlowArrowGeometry（中心线 + 本段 side 展开，逐段 butt 
   const p1 = new Cartesian3(0, 1, 0);
   const p2 = new Cartesian3(-1, 0, 0);
 
-  it('每段 4 顶点 / 6 索引，8-float 布局；累计弧长写入顶点属性', () => {
+  it('长段沿地表加密后每子段 4 顶点 / 6 索引，8-float 布局；累计弧长写入顶点属性', () => {
+    // p0→p1、p1→p2 各是单位球上 90° 的大圆弧（弧长 (π/2)·R ≈ 10018.8 公里），
+    // 两端同壳且远超 5 公里上限 → 沿地表加密（2026-11-26 起），各切成
+    // ceil(10018754.5 / 5000) = 2004 个子段；「每段 4 顶点 / 6 索引」的「段」
+    // 指加密后的子段。
+    const steps = Math.ceil(((Math.PI / 2) * Measure.EARTH_SCALE) / FLOW_ARROW_MAX_EDGE_LENGTH_METRES);
+    expect(steps).toBe(2004);
     const geo = buildFlowArrowGeometry([p0, p1, p2]);
     expect(geo).not.toBeNull();
-    expect(geo!.indices.length).toBe(2 * 6);
-    expect(geo!.vertices.length).toBe(2 * 4 * 8);
-    // 段 0 L0 顶点 arc=0；段 0 L1 / 段 1 L0 顶点（共享点 p1）arc=√2。
+    expect(geo!.indices.length).toBe(2 * steps * 6);
+    expect(geo!.vertices.length).toBe(2 * steps * 4 * 8);
+    // 第一条弧首子段 L0 顶点 arc=0。
     expect(geo!.vertices[3]).toBeCloseTo(0, 9);
-    expect(geo!.vertices[8 * 2 + 3]).toBeCloseTo(Math.SQRT2, 6); // Float32 精度
-    expect(geo!.vertices[8 * 4 + 3]).toBeCloseTo(Math.SQRT2, 6);
-    expect(geo!.arcLength).toBeCloseTo(2 * Math.SQRT2, 6);
+    // 第一条弧末端（p1）：末子段的 L1 / R1、第二条弧首子段的 L0，arc ≈ π/2
+    // ——各子段弦长之和 ≈ 真实弧长（短 θ²/24 ≈ 2.6e-8），Float32 顶点属性内。
+    const arcAtP1 = (steps * 4 - 2) * 8 + 3;
+    expect(geo!.vertices[arcAtP1]).toBeCloseTo(Math.PI / 2, 6);
+    expect(geo!.vertices[arcAtP1 + 8]).toBeCloseTo(Math.PI / 2, 6);
+    expect(geo!.vertices[arcAtP1 + 16]).toBeCloseTo(Math.PI / 2, 6);
+    expect(geo!.arcLength).toBeCloseTo(Math.PI, 6);
   });
 
   it('直线：side ⟂ tangent 且 ⟂ radial、L/R 位置 == 中心线、v∈{0,1}', () => {
-    const geo = buildFlowArrowGeometry([p0, p1])!;
-    const tangent = new Cartesian3(-1 / Math.SQRT2, 1 / Math.SQRT2, 0);
+    // 短段（弧长 4 公里 ≤ 5 公里上限）不触发沿地表加密：仍是输入两点之间的
+    // 一条直线段（加密后每个子段的正交性见 flowArrowDensify.spec.ts）。
+    const alpha = 4000 / Measure.EARTH_SCALE;
+    const a = new Cartesian3(1, 0, 0);
+    const b = new Cartesian3(Math.cos(alpha), Math.sin(alpha), 0);
+    const geo = buildFlowArrowGeometry([a, b])!;
+    // 弦 = (cos α − 1, sin α, 0) = 2·sin(α/2)·(−sin(α/2), cos(α/2), 0)。
+    const tangent = new Cartesian3(-Math.sin(alpha / 2), Math.cos(alpha / 2), 0);
     for (let c = 0; c < 4; c++) {
       const o = c * 8;
       const pos = new Cartesian3(geo.vertices[o], geo.vertices[o + 1], geo.vertices[o + 2]);
       const side = new Cartesian3(geo.vertices[o + 5], geo.vertices[o + 6], geo.vertices[o + 7]);
-      const center = c < 2 ? p0 : p1; // (L0,R0)=p0，(L1,R1)=p1
+      const center = c < 2 ? a : b; // (L0,R0)=a，(L1,R1)=b
       expect(Cartesian3.dot(side, tangent)).toBeCloseTo(0, 9);
       expect(Cartesian3.dot(side, center)).toBeCloseTo(0, 9); // radial = normalize(p)
       // 无侧向偏移：L/R 顶点 == 中心线点（宽度由 VS 屏幕空间展开）。
-      expect(Cartesian3.distance(pos, center)).toBeCloseTo(0, 9);
+      // Float32 顶点属性精度：绝对误差 ~1e-7（b 的坐标不是 f32 能精确表示的数）。
+      expect(Cartesian3.distance(pos, center)).toBeCloseTo(0, 6);
       expect(geo.vertices[o + 4]).toBe(c % 2); // v ∈ {0,1}：L=0 / R=1
     }
   });
 
   it('直角折线：共享点在两段 quad 中 side 各为本段方向（butt 拼接，无 miter）', () => {
     // a→b 沿 +x，b→c 沿 +y，radial≈+z：两段 side 分别为 −y 与 +x（互相垂直）。
+    // a / b / c 的模长是 √2 / 1 / √2：两段都跨壳（|ra − rb| > 0.1·max），不触发
+    // 沿地表加密，仍各是一个 quad。
     const a = new Cartesian3(-1, 0, 1);
     const b = new Cartesian3(0, 0, 1);
     const c = new Cartesian3(0, 1, 1);
