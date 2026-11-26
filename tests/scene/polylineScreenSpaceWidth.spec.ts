@@ -98,6 +98,10 @@ const fromDegrees = (lon: number, lat: number): Cartesian3 => {
 // ── 1. PolylineGeometry screenSpaceWidth 模式 ───────────────────────────────
 
 describe('PolylineGeometry screenSpaceWidth 模式（中心线 + 侧向向量）', () => {
+  // 下面前两个用例逐段核对中心线与法线，依赖「每段 4 顶点、段数 = 输入点数 − 1」。
+  // 相邻点相距 ~560 km，超过默认 50 km 的 maxEdgeLength，默认会被沿弧加密，
+  // 所以显式传 maxEdgeLength: 0 关掉加密保持原断言（加密见
+  // tests/geometry/surfaceDensify.spec.ts）。
   const line = [fromDegrees(100, 30), fromDegrees(104, 34), fromDegrees(108, 31)];
 
   const deinterleave = (buffers: InterleavedGeometryBuffers) => {
@@ -116,7 +120,7 @@ describe('PolylineGeometry screenSpaceWidth 模式（中心线 + 侧向向量）
 
   it('position 落在中心线上（L/R 对顶点重合，= 输入点），v ∈ {0,1}', () => {
     const { pos, uv } = deinterleave(
-      PolylineGeometry.fromCartesianPositions(line, { screenSpaceWidth: true })
+      PolylineGeometry.fromCartesianPositions(line, { screenSpaceWidth: true, maxEdgeLength: 0 })
     );
     // 每段 4 顶点 [L0,R0,L1,R1]：L 与 R 同一中心线点。
     for (let seg = 0; seg < line.length - 1; seg++) {
@@ -132,10 +136,10 @@ describe('PolylineGeometry screenSpaceWidth 模式（中心线 + 侧向向量）
 
   it('normal 槽 = 单位侧向向量（⊥ 径向、⊥ 段切向），与世界模式（径向）不同', () => {
     const screen = deinterleave(
-      PolylineGeometry.fromCartesianPositions(line, { screenSpaceWidth: true })
+      PolylineGeometry.fromCartesianPositions(line, { screenSpaceWidth: true, maxEdgeLength: 0 })
     );
     const world = deinterleave(
-      PolylineGeometry.fromCartesianPositions(line, { width: 0.01 })
+      PolylineGeometry.fromCartesianPositions(line, { width: 0.01, maxEdgeLength: 0 })
     );
     for (let seg = 0; seg < line.length - 1; seg++) {
       const tangent = new Cartesian3(

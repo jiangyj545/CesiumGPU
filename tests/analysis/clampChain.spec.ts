@@ -452,9 +452,15 @@ describe('PolygonGeometry clampToGround 接真实 TerrainLayer', () => {
     const buffers = PolygonGeometry.fromCartesianPositions(ring, {
       heightReference: 'clampToGround',
       sampleHeight: sampler,
+      // 本用例逐个核对环顶点的贴地高度；环边长 ~55 km 超过两种模式的默认上限
+      // （贴地按面的大小取 5–50 km，这个环是 5 km；不贴地 50 km），默认会最长边
+      // 细分出中点（顶点数 > 4），关掉加密保持原断言。加密中点的贴地见
+      // tests/geometry/surfaceDensify.spec.ts。显式传 0 在贴地模式下同样是关闭
+      // （不会被贴地缺省值覆盖）。
+      maxEdgeLength: 0,
     });
 
-    expect(buffers.vertexCount).toBe(4); // 仅环顶点贴地（内部三角化不加密）
+    expect(buffers.vertexCount).toBe(4); // 仅环顶点贴地（maxEdgeLength: 0，不细分）
     const stride = buffers.vertices.length / buffers.vertexCount;
     let maxErr = 0;
     const heights: number[] = [];

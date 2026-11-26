@@ -22,8 +22,9 @@ export interface PolygonGeometryOptions {
    * Vertex height mode.
    * - `'none'` (default): vertices sit at the flat `1 + height` shell.
    * - `'clampToGround'`: every ring vertex (outer ring and holes) is snapped
-   *   onto the terrain surface before triangulation. Note only the vertices
-   *   follow the terrain — the triangle interior stays a coarse shell.
+   *   onto the terrain surface before triangulation, and so is every midpoint
+   *   introduced by {@link maxEdgeLength}. 注意：贴地的只有顶点——顶点之间的
+   *   三角形内部仍是平面片，不跟随地形起伏。
    *
    * Requires {@link sampleHeight}; without it this behaves as `'none'`.
    */
@@ -35,6 +36,31 @@ export interface PolygonGeometryOptions {
    * clean. Required by `heightReference: 'clampToGround'`.
    */
   sampleHeight?: (lon: number, lat: number) => number;
+  /**
+   * 三角形的**最长边上限**（米）。不写时的缺省值随模式而定：
+   * - 默认模式：50000（50 公里，对应的弦高约 49 米）；
+   * - 贴地模式（{@link heightReference} 为 `'clampToGround'` 且给了
+   *   {@link sampleHeight}）：按多边形的大小自适应，5–50 公里，即
+   *   `min(50000, max(5000, L / 48))`，L 为外环与所有洞的顶点在首顶点东—北平面
+   *   上的包围盒对角线（米）。贴地的只有顶点，顶点之间的三角形内部仍是平面片；
+   *   50 公里的大平面片会整片沉在起伏的地形下面，内部采样要足够密才跟得住地形
+   *   起伏；面很大时再按比例放粗，免得切出几十万个三角形（贴地多边形会随地形
+   *   流送反复重建）。
+   *
+   * 写了就以写的为准，两个模式一样处理：有限正数 = 上限；`0`、负数、
+   * `Infinity`、`NaN` = 关闭（输出与不细分时逐位相同；贴地模式也不会被缺省值
+   * 覆盖）。
+   *
+   * earcut 只在环顶点之间连边，长边的弦会沉到球面下（弦高 = R·(1 − cos(θ/2))：
+   * 边长 100 / 200 / 300 公里分别低 196 / 785 / 1764 米），大平面的面心整片被
+   * 地表深度遮挡。开启后对 earcut 输出的三角形做「最长边中点细分」：任一边
+   * 超过上限 → 在三条边的中点处一分为四，递归到所有边都不超过上限。相邻
+   * 三角形公共边上的中点是同一个顶点，邻居按需补切，结果没有 T 形接缝。
+   *
+   * 新顶点 = 两端径向单位向量 slerp 的中点方向 × 两端半径的平均值（贴地模式
+   * 下再贴地形），法线 = 径向，uv = 两端 uv 的平均；环顶点原样保留。
+   */
+  maxEdgeLength?: number;
 }
 
 // ── Earcut (self-contained 2D triangulation, classic algorithm) ──────────────
@@ -479,6 +505,232 @@ export function earcut2D(coords: number[], holeIndices?: number[], dim: number =
   return new Uint32Array(triangles);
 }
 
+// ── 最长边中点细分（PolygonGeometryOptions.maxEdgeLength）────────────────────
+
+/** 默认模式下 `maxEdgeLength` 的缺省值（米）：三角形最长边 50 公里，对应的弦高约 49 米。 */
+const DEFAULT_MAX_EDGE_LENGTH = 50_000;
+/**
+ * 贴地模式（`heightReference: 'clampToGround'` 且有采样器）下 `maxEdgeLength` 的
+ * 缺省值随多边形的大小自适应（米），算法见 {@link clampedMaxEdgeLength}：
+ *
+ *     min(50000, max(5000, L / 48))     L = 输入环顶点在首顶点东—北平面上的包围盒对角线（米）
+ *
+ * - 下限（本常量，5000）：贴地的只有顶点，顶点之间的三角形内部仍是平面片；50
+ *   公里的大平面片会整片沉在起伏的地形下面（14 页真实地形实测：约 57×44 公里
+ *   的贴地多边形，按 50 公里切只看得见约 35%，按 5 公里切约 55%；再细收益很小，
+ *   按 1 公里切也只到约 56%）。对角线 ≤ 240 公里的面取这个值。
+ * - 除数（{@link CLAMPED_EDGE_DIVISOR}，48）：面越大缺省越粗。固定 5 公里时
+ *   三角形数随面积没有上限（1000 公里见方约 52 万个），而地形流送期间贴地多
+ *   边形会反复重建、每个新中点都要采一次地形。earcut 三角形的每条边都连着两个
+ *   环顶点，其弦长不超过包围盒对角线的量级，所以最长边二分细分的深度
+ *   = ceil(log2(48 × 最长边 / L)) ≤ 6：每个 earcut 三角形红细分至多 4^6 = 4096
+ *   个叶三角形，总数随 earcut 三角形数（即环顶点数）线性增长，不随面积爆炸；
+ *   同样 1000 公里见方的面只有 8192 个。取包围盒对角线而不是相邻顶点的最长
+ *   弦，是为了与环的顶点密度无关：按 2° 加密过的省界相邻边只有约 200 公里，
+ *   大面会落回 5000 下限，然后在内部的长对角线上切出几十万个三角形。
+ * - 上限（{@link DEFAULT_MAX_EDGE_LENGTH}，50000）：对角线 ≥ 2400 公里的面与
+ *   默认模式相同，再粗也不超过 50 公里。
+ *
+ * 仍可能触顶 {@link MAX_DENSIFIED_TRIANGLE_COUNT} 的情形：环顶点很多时（最坏
+ * 情况每个 earcut 三角形都切到深度 6，约 250 个环顶点就让 4096 × 三角形数
+ * 到 100 万），或跨越大半个地球、内部对角线远大于东—北范围的面（深度超过 6）。
+ */
+const CLAMPED_MIN_MAX_EDGE_LENGTH = 5_000;
+/** 贴地模式缺省上限的除数：缺省最长边 = 包围盒对角线 / 48（理由见上一个常量）。 */
+const CLAMPED_EDGE_DIVISOR = 48;
+/**
+ * 最长边中点细分的递归深度上限。每细分一层边长减半，深度 16 对应
+ * 「边长 / 上限 > 65536」的极端输入；单靠它挡不住内存爆掉（4^16 个三角形），
+ * 真正的规模兜底是 {@link MAX_DENSIFIED_TRIANGLE_COUNT}。
+ */
+const MAX_EDGE_SUBDIVISION_DEPTH = 16;
+/**
+ * 细分产生的叶三角形总数上限（安全阀）。默认模式（上限 50 公里）下整个地球
+ * 表面铺满约需 47 万个三角形，100 万留了一倍余量，正常数据碰不到。贴地模式的
+ * 缺省上限随面的大小在 5–50 公里之间（见 {@link clampedMaxEdgeLength}），顶点很多
+ * 的环（几百个顶点）仍可能触顶：触顶后剩余三角形不再细分（贴地模式下会沉在
+ * 地形下面），并 console.warn 一次。而把米制坐标误当归一化坐标传入时，单边就
+ * 超限约 640 万倍，没有这个上限会直接把内存耗尽。
+ */
+const MAX_DENSIFIED_TRIANGLE_COUNT = 1_000_000;
+/**
+ * 中点缓存键的进位：顶点索引 < 2^26（约 6700 万）时
+ * `lo * MIDPOINT_KEY_STRIDE + hi` 不碰撞。有总量上限兜底，索引远到不了这里。
+ */
+const MIDPOINT_KEY_STRIDE = 1 << 26;
+
+/**
+ * 解析 `maxEdgeLength`：缺省（`undefined`）取调用方按模式传入的默认值
+ * （默认模式 {@link DEFAULT_MAX_EDGE_LENGTH}，贴地模式
+ * {@link clampedMaxEdgeLength}）；有限正数原样使用（米）；0、负数、`Infinity`、
+ * `NaN` 一律视为关闭（返回 0）——显式关闭不会被贴地模式的默认值覆盖。
+ */
+function resolveMaxEdgeLength(
+  value: number | undefined,
+  fallback: number,
+): number {
+  if (value === undefined) {
+    return fallback;
+  }
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+/**
+ * 贴地模式下 `maxEdgeLength` 的缺省值（米）：
+ *
+ *     min(50000, max(5000, L / 48))
+ *
+ * L = **输入的（未贴地的）**外环与所有洞的顶点在首顶点东—北平面上的包围盒对角线
+ * hypot(东西范围, 南北范围)，单位米。三个数各管什么见
+ * {@link CLAMPED_MIN_MAX_EDGE_LENGTH} 的说明。
+ *
+ * 按输入坐标算、不用贴地后的坐标：贴地只沿径向（椭球法线）移动顶点，这样缺省值
+ * 不随地形流送变化——地形更新触发的重建只改顶点高度、不改拓扑。包围盒无意义
+ * （输入含 NaN / ∞）时退回默认模式的 50000。
+ */
+function clampedMaxEdgeLength(
+  positions: Cartesian3[],
+  holes: Cartesian3[][],
+): number {
+  const inverse = Matrix4.inverse(
+    Transforms.eastNorthUpToFixedFrame(positions[0]),
+    new Matrix4(),
+  );
+  const inv = inverse.values;
+  let eastMin = Infinity, eastMax = -Infinity;
+  let northMin = Infinity, northMax = -Infinity;
+  for (const ring of [positions, ...holes]) {
+    for (const p of ring) {
+      const east = inv[0] * p.x + inv[4] * p.y + inv[8] * p.z + inv[12];
+      const north = inv[1] * p.x + inv[5] * p.y + inv[9] * p.z + inv[13];
+      eastMin = Math.min(eastMin, east);
+      eastMax = Math.max(eastMax, east);
+      northMin = Math.min(northMin, north);
+      northMax = Math.max(northMax, north);
+    }
+  }
+  const diagonal =
+    Math.hypot(eastMax - eastMin, northMax - northMin) * Measure.EARTH_SCALE;
+  if (!Number.isFinite(diagonal)) {
+    return DEFAULT_MAX_EDGE_LENGTH;
+  }
+  return Math.min(
+    DEFAULT_MAX_EDGE_LENGTH,
+    Math.max(CLAMPED_MIN_MAX_EDGE_LENGTH, diagonal / CLAMPED_EDGE_DIVISOR),
+  );
+}
+
+/**
+ * 两顶点连线的「球面弧中点」：径向单位向量 slerp 的 t = 0.5 方向 × 两端半径的
+ * 平均值。单位向量的 slerp 中点就是 normalize(ua + ub)，与「近似对跖时退化
+ * 为 lerp 后归一化」是同一个向量；两端严格对跖时和为零向量，取垂直于 ua 的
+ * 任一单位方向（对跖两点间任一大圆弧的中点），避免除零产生 NaN。
+ * 零长度端点沿用环顶点的退化守卫方向 (0, 0, 1)。
+ */
+function arcMidpoint(
+  ax: number, ay: number, az: number,
+  bx: number, by: number, bz: number,
+): Cartesian3 {
+  const ra = Math.sqrt(ax * ax + ay * ay + az * az);
+  const rb = Math.sqrt(bx * bx + by * by + bz * bz);
+  const uax = ra > 1e-15 ? ax / ra : 0;
+  const uay = ra > 1e-15 ? ay / ra : 0;
+  const uaz = ra > 1e-15 ? az / ra : 1;
+  const ubx = rb > 1e-15 ? bx / rb : 0;
+  const uby = rb > 1e-15 ? by / rb : 0;
+  const ubz = rb > 1e-15 ? bz / rb : 1;
+
+  let mx = uax + ubx;
+  let my = uay + uby;
+  let mz = uaz + ubz;
+  let len = Math.sqrt(mx * mx + my * my + mz * mz);
+  if (len < 1e-12) {
+    // 严格对跖：叉乘与 ua 最不平行的坐标轴，得到垂直于 ua 的单位方向。
+    const absX = Math.abs(uax);
+    const absY = Math.abs(uay);
+    const absZ = Math.abs(uaz);
+    if (absX <= absY && absX <= absZ) {
+      mx = 0; my = uaz; mz = -uay;
+    } else if (absY <= absZ) {
+      mx = -uaz; my = 0; mz = uax;
+    } else {
+      mx = uay; my = -uax; mz = 0;
+    }
+    len = Math.sqrt(mx * mx + my * my + mz * mz);
+  }
+  const k = (ra + rb) / 2 / len;
+  return new Cartesian3(mx * k, my * k, mz * k);
+}
+
+/**
+ * 细分阶段的顶点属性暂存：全部双精度（边长判定与中点插值需要 f64），环顶点在
+ * 前、细分中点追加在后，下标即输出顶点索引；最后一次性落成 f32——直接写 f32
+ * 与经 f64 中转再落 f32 的舍入结果逐位相同，所以关闭细分时输出不变。
+ */
+interface SurfaceVertexAttributes {
+  readonly x: number[];
+  readonly y: number[];
+  readonly z: number[];
+  readonly nx: number[];
+  readonly ny: number[];
+  readonly nz: number[];
+  readonly u: number[];
+  readonly v: number[];
+}
+
+/**
+ * 球面朝向校正：earcut 在首顶点的局部东—北平面上三角化，三角形在那里是逆时针
+ * 的；但离首顶点超过 90° 的部分投影折了回来，那里的三角形放回球面后几何法向
+ * 可能翻到球内——这类三角形会被背面剔除，画面上是斜缝 / 空洞，而且最长边细分
+ * 会把 1 个翻转向的三角形放大成 4^深度 个后代。这里在**最终索引表**上逐个
+ * 三角形检查 `cross(b − a, c − a) · (a + b + c)`，小于 0 就对调 b、c 使其朝外；
+ * 等于 0 的退化三角形不动。
+ *
+ * - 只改绕序：不改顶点、不改边的邻接关系，网格连续性（T 形接缝）不受影响；
+ *   顶点数、索引数、三角形数都不变。
+ * - 位置按 f32 取值（{@link Math.fround}），与最终顶点缓冲、光栅化器看到的一致。
+ * - 细分与关闭两条路都过。没有需要翻转的三角形时原样返回输入数组，所以没有
+ *   朝内三角形的形状输出逐位不变。
+ */
+function fixSphericalWinding(
+  verts: SurfaceVertexAttributes,
+  indices: Uint32Array,
+): Uint32Array {
+  let fixed: Uint32Array | null = null;
+  for (let t = 0; t + 2 < indices.length; t += 3) {
+    const ia = indices[t];
+    const ib = indices[t + 1];
+    const ic = indices[t + 2];
+    const ax = Math.fround(verts.x[ia]);
+    const ay = Math.fround(verts.y[ia]);
+    const az = Math.fround(verts.z[ia]);
+    const bx = Math.fround(verts.x[ib]);
+    const by = Math.fround(verts.y[ib]);
+    const bz = Math.fround(verts.z[ib]);
+    const cx = Math.fround(verts.x[ic]);
+    const cy = Math.fround(verts.y[ic]);
+    const cz = Math.fround(verts.z[ic]);
+    const e1x = bx - ax;
+    const e1y = by - ay;
+    const e1z = bz - az;
+    const e2x = cx - ax;
+    const e2y = cy - ay;
+    const e2z = cz - az;
+    const nx = e1y * e2z - e1z * e2y;
+    const ny = e1z * e2x - e1x * e2z;
+    const nz = e1x * e2y - e1y * e2x;
+    const facing = nx * (ax + bx + cx) + ny * (ay + by + cy) + nz * (az + bz + cz);
+    // 只翻转明确朝内的（NaN 不小于 0，不会被误翻）。
+    if (!(facing < 0)) continue;
+    if (fixed === null) {
+      fixed = indices.slice();
+    }
+    fixed[t + 1] = ic;
+    fixed[t + 2] = ib;
+  }
+  return fixed ?? indices;
+}
+
 // ── PolygonGeometry ──────────────────────────────────────────────────────────
 
 /**
@@ -490,6 +742,14 @@ export function earcut2D(coords: number[], holeIndices?: number[], dim: number =
  * 2D with a self-implemented earcut, then the vertices are restored on the
  * sphere (radius `1 + height`, `height` in normalized units). Output normals
  * face outward from the globe; triangles wind CCW when seen from outside.
+ *
+ * 三角化之后按 {@link PolygonGeometryOptions.maxEdgeLength} 做最长边中点细分：
+ * earcut 只在环顶点之间连边，长边的弦会沉到球面下，细分把新顶点放回球面弧上。
+ *
+ * 最后过一道球面朝向校正（{@link fixSphericalWinding}）：earcut 的针状三角形
+ * 放回球面后可能朝内，这里把它翻回朝外。所以「从球外看逆时针」对任何形状都
+ * 成立；代价是原本朝内的三角形绕序会变——关闭细分时的输出与校正引入前
+ * 「除朝内三角形被翻转外逐位相同」，没有朝内三角形的形状逐位相同。
  */
 export class PolygonGeometry {
   /**
@@ -497,7 +757,7 @@ export class PolygonGeometry {
    *
    * @param positions - outer ring in normalized ECEF (Earth radius = 1),
    *                    either winding; output is winding-normalized.
-   * @param options   - height / holes
+   * @param options   - height / holes / maxEdgeLength 等
    */
   static fromCartesianPositions(
     positions: Cartesian3[],
@@ -562,9 +822,10 @@ export class PolygonGeometry {
     const eastRange = eastMax - eastMin > 1e-15 ? eastMax - eastMin : 1.0;
     const northRange = northMax - northMin > 1e-15 ? northMax - northMin : 1.0;
 
-    const positionsOut = new Float32Array(vertexCount * 3);
-    const normalsOut = new Float32Array(vertexCount * 3);
-    const uvsOut = new Float32Array(vertexCount * 2);
+    // 顶点属性先以 f64 暂存（见 SurfaceVertexAttributes），环顶点在前。
+    const verts: SurfaceVertexAttributes = {
+      x: [], y: [], z: [], nx: [], ny: [], nz: [], u: [], v: [],
+    };
 
     for (let i = 0; i < vertexCount; i++) {
       const src = sourcePoints[i];
@@ -577,23 +838,252 @@ export class PolygonGeometry {
       // clamped point, polar squash included); dir * len reproduces src.
       const radius = terrainClamped ? len : 1.0 + height;
 
-      positionsOut[i * 3] = dir.x * radius;
-      positionsOut[i * 3 + 1] = dir.y * radius;
-      positionsOut[i * 3 + 2] = dir.z * radius;
-      normalsOut[i * 3] = dir.x;
-      normalsOut[i * 3 + 1] = dir.y;
-      normalsOut[i * 3 + 2] = dir.z;
+      verts.x.push(dir.x * radius);
+      verts.y.push(dir.y * radius);
+      verts.z.push(dir.z * radius);
+      verts.nx.push(dir.x);
+      verts.ny.push(dir.y);
+      verts.nz.push(dir.z);
+      verts.u.push((flat[i * 2] - eastMin) / eastRange);
+      verts.v.push((flat[i * 2 + 1] - northMin) / northRange);
+    }
 
-      uvsOut[i * 2] = (flat[i * 2] - eastMin) / eastRange;
-      uvsOut[i * 2 + 1] = (flat[i * 2 + 1] - northMin) / northRange;
+    // 最长边中点细分：长边的弦沉在球面下，细分出的中点放回球面弧上。缺省上限
+    // 随模式而定：贴地模式按面的大小取 5–50 公里（内部三角要跟住地形起伏，又不
+    // 能让大面切出几十万个三角形），否则固定 50 公里；显式值（含 0 关闭）两个
+    // 模式都照用。
+    const maxEdgeLength = resolveMaxEdgeLength(
+      options.maxEdgeLength,
+      terrainClamped ? clampedMaxEdgeLength(positions, holes) : DEFAULT_MAX_EDGE_LENGTH,
+    );
+    const indices = maxEdgeLength > 0
+      ? PolygonGeometry._subdivideByMaxEdge(triangles, verts, maxEdgeLength, (a, b) => {
+          const mid = arcMidpoint(
+            verts.x[a], verts.y[a], verts.z[a],
+            verts.x[b], verts.y[b], verts.z[b],
+          );
+          // 贴地模式：中点同样贴地形（与「每个顶点贴地形」一致）；否则两端半径
+          // 相同，中点已落在同一个 `1 + height` 壳上。
+          return terrainClamped && sample ? Measure.clampToTerrain(mid, sample) : mid;
+        })
+      : triangles;
+
+    // 球面朝向校正：细分与关闭两条路都过（见 fixSphericalWinding）。没有朝内
+    // 三角形时原样返回 indices，输出逐位不变。
+    const outward = fixSphericalWinding(verts, indices);
+
+    const totalVertexCount = verts.x.length;
+    const positionsOut = new Float32Array(totalVertexCount * 3);
+    const normalsOut = new Float32Array(totalVertexCount * 3);
+    const uvsOut = new Float32Array(totalVertexCount * 2);
+    for (let i = 0; i < totalVertexCount; i++) {
+      const p = i * 3;
+      const t = i * 2;
+      positionsOut[p] = verts.x[i];
+      positionsOut[p + 1] = verts.y[i];
+      positionsOut[p + 2] = verts.z[i];
+      normalsOut[p] = verts.nx[i];
+      normalsOut[p + 1] = verts.ny[i];
+      normalsOut[p + 2] = verts.nz[i];
+      uvsOut[t] = verts.u[i];
+      uvsOut[t + 1] = verts.v[i];
     }
 
     return {
       vertices: GeometryPipeline.interleave(positionsOut, normalsOut, uvsOut),
-      indices: triangles,
-      vertexCount,
-      indexCount: triangles.length,
+      indices: outward,
+      vertexCount: totalVertexCount,
+      indexCount: outward.length,
     };
+  }
+
+  /**
+   * 最长边中点细分（{@link PolygonGeometryOptions.maxEdgeLength}）。分两步，
+   * 结果是没有 T 形接缝的连续网格：
+   *
+   * 1. **红细分**：三角形任一边（三维距离 × 地球半径）超过上限，就在三条边的
+   *    中点处一分为四，递归到所有边都不超过上限（或触及深度 / 总量上限）。
+   *    中点按「顶点索引对」缓存：公共边无论被哪个三角形先访问，拿到的都是
+   *    同一个中点顶点。
+   * 2. **绿细分**（补齐）：红细分的触发条件是「任一边」超限，所以 ≤ 上限的边
+   *    也会被切出中点；而公共边对面的邻居可能三条边都不超限、自己并没有细分
+   *    ——只靠中点缓存挡不住这种 T 形接缝。红细分结束后，凡是有边被切开的叶
+   *    三角形补切：1 条边被切开 → 中点连对面顶点，一分为二；2 条边 → 两个中点
+   *    相连，一分为三；3 条边 → 即红细分的一分为四。切出来的子三角形**再查一
+   *    遍**，直到没有被切开的边（**迭代到不动点**）：一条边在邻居那一侧可能被
+   *    切了不止一刀（邻居把半边再切一次时是「两个四分点 + 一个中点」），子
+   *    三角形的边是原子边的两半，两半在缓存里若有更深一层的中点，要靠下一轮
+   *    才查得到。
+   *
+   *    补切只用到叶三角形自己的边界点，新产生的边都在它内部、不会再碰到邻居；
+   *    补切不产生新顶点，没被切开的叶子以后也不会再被切；邻居的红细分深度
+   *    有限——所以迭代必然终止。
+   *
+   * 每个输出三角形都保持输入三角形的绕序（从球外看逆时针）。
+   *
+   * @param triangles        - earcut 输出的三角形表（索引指向 `verts` 的环顶点）
+   * @param verts            - 顶点属性暂存；细分中点追加在其后
+   * @param maxEdgeLength    - 最长边上限（米，> 0）
+   * @param midpointOf       - 生成边 (a, b) 的球面弧中点位置（贴地模式返回贴地点）
+   * @param maxTriangleCount - 细分产生的叶三角形总数上限（安全阀，见常量说明）
+   * @returns 细分后的三角形表；没有边超限时原样返回 `triangles`
+   */
+  private static _subdivideByMaxEdge(
+    triangles: Uint32Array,
+    verts: SurfaceVertexAttributes,
+    maxEdgeLength: number,
+    midpointOf: (a: number, b: number) => Cartesian3,
+    maxTriangleCount: number = MAX_DENSIFIED_TRIANGLE_COUNT,
+  ): Uint32Array {
+    const maxEdgeSq = (maxEdgeLength / Measure.EARTH_SCALE) ** 2;
+    // 「顶点索引对 → 中点索引」缓存，同时登记「这条边已被切开」。
+    const midpoints = new Map<number, number>();
+    // 红细分后的叶三角形（a、b、c 连续存放）。
+    const leaves: number[] = [];
+    let budgetExceeded = false;
+
+    const edgeKey = (p: number, q: number): number =>
+      Math.min(p, q) * MIDPOINT_KEY_STRIDE + Math.max(p, q);
+
+    const edgeTooLong = (p: number, q: number): boolean => {
+      const dx = verts.x[q] - verts.x[p];
+      const dy = verts.y[q] - verts.y[p];
+      const dz = verts.z[q] - verts.z[p];
+      const lengthSq = dx * dx + dy * dy + dz * dz;
+      // 非有限边长（输入含 NaN / ∞）细分也救不回来，按不超限处理。
+      return Number.isFinite(lengthSq) && lengthSq > maxEdgeSq;
+    };
+
+    const midpointIndex = (p: number, q: number): number => {
+      const key = edgeKey(p, q);
+      const cached = midpoints.get(key);
+      if (cached !== undefined) {
+        return cached;
+      }
+      const position = midpointOf(p, q);
+      const len = Math.sqrt(
+        position.x * position.x + position.y * position.y + position.z * position.z,
+      );
+      // 零向量守卫与环顶点一致：法线取 (0, 0, 1)。
+      const inv = len > 1e-15 ? 1 / len : 0;
+      const index = verts.x.length;
+      verts.x.push(position.x);
+      verts.y.push(position.y);
+      verts.z.push(position.z);
+      verts.nx.push(position.x * inv);
+      verts.ny.push(position.y * inv);
+      verts.nz.push(inv > 0 ? position.z * inv : 1);
+      verts.u.push((verts.u[p] + verts.u[q]) / 2);
+      verts.v.push((verts.v[p] + verts.v[q]) / 2);
+      midpoints.set(key, index);
+      return index;
+    };
+
+    const refine = (a: number, b: number, c: number, depth: number): void => {
+      if (!(edgeTooLong(a, b) || edgeTooLong(b, c) || edgeTooLong(c, a))) {
+        leaves.push(a, b, c);
+        return;
+      }
+      if (depth >= MAX_EDGE_SUBDIVISION_DEPTH) {
+        leaves.push(a, b, c);
+        return;
+      }
+      if (leaves.length >= maxTriangleCount * 3) {
+        budgetExceeded = true;
+        leaves.push(a, b, c);
+        return;
+      }
+      const ab = midpointIndex(a, b);
+      const bc = midpointIndex(b, c);
+      const ca = midpointIndex(c, a);
+      // 四个子三角形都沿用 a → b → c 的绕序。
+      refine(a, ab, ca, depth + 1);
+      refine(ab, b, bc, depth + 1);
+      refine(ca, bc, c, depth + 1);
+      refine(ab, bc, ca, depth + 1);
+    };
+
+    for (let t = 0; t < triangles.length; t += 3) {
+      refine(triangles[t], triangles[t + 1], triangles[t + 2], 0);
+    }
+
+    if (budgetExceeded) {
+      console.warn(
+        `[PolygonGeometry] 最长边细分触顶（超过 ${maxTriangleCount} 个三角形），` +
+        '剩余三角形不再细分；请检查坐标是否为归一化 ECEF，或调大 maxEdgeLength。',
+      );
+    }
+    if (midpoints.size === 0) {
+      return triangles; // 没有边超限：原样返回。
+    }
+
+    // ── 绿细分：给「有边被邻居切开」的叶三角形补切，迭代到不再有切开为止 ──
+    const mid = (p: number, q: number): number => midpoints.get(edgeKey(p, q)) ?? -1;
+    const out: number[] = [];
+
+    /**
+     * 补切一个叶三角形，并对切出来的子三角形**再查一遍**，直到没有被切开的边。
+     *
+     * 一条边在邻居那一侧可能被切了不止一刀：邻居把半边再切一次时，这条边上是
+     * 「两个四分点 + 一个中点」，只补一个中点的话四分点处仍留着 T 形接缝。子
+     * 三角形的边是原子边的两半，两半在缓存里若有更深一层的中点，下一层递归会
+     * 查到并继续切。补切不产生新顶点，所以没被切开的叶子以后也不会再被切；
+     * 邻居的红细分深度有限，递归必然终止。
+     *
+     * 这等价于「一遍遍对所有叶三角形补切，直到某一遍没有任何切开」，但只复查
+     * 被切开的叶子的子三角形。
+     */
+    const green = (a: number, b: number, c: number): void => {
+      const tri = [a, b, c];
+      // cut[i] = 边 (tri[i] → tri[(i + 1) % 3]) 上的中点（没被切开则为 -1）：
+      // cut[0] = b→c、cut[1] = c→a、cut[2] = a→b。
+      const cut = [mid(b, c), mid(c, a), mid(a, b)];
+      const cutCount = (cut[0] >= 0 ? 1 : 0) + (cut[1] >= 0 ? 1 : 0) + (cut[2] >= 0 ? 1 : 0);
+      if (cutCount === 0) {
+        out.push(a, b, c);
+        return;
+      }
+
+      // 轮换成 (A, B, C)，让被切开的边落在规范位置上（边 (tri[i] → tri[i+1])
+      // 对应 cut[(i + 2) % 3]）：
+      //   1 条边被切开 → 被切开的是 A–B；
+      //   2 条边被切开 → 没被切开的是 B–C（A 是两条被切边的公共顶点）；
+      //   3 条边被切开 → 不轮换。
+      let r = 0;
+      if (cutCount === 1) {
+        r = cut[0] >= 0 ? 1 : cut[1] >= 0 ? 2 : 0;
+      } else if (cutCount === 2) {
+        r = cut[0] < 0 ? 0 : cut[1] < 0 ? 1 : 2;
+      }
+      const A = tri[r];
+      const B = tri[(r + 1) % 3];
+      const C = tri[(r + 2) % 3];
+      const M = cut[(r + 2) % 3]; // A–B 的中点
+      const N = cut[(r + 1) % 3]; // C–A 的中点（只有 A–B 被切开时为 -1，用不到）
+      if (cutCount === 1) {
+        // 中点连对面顶点，一分为二。
+        green(A, M, C);
+        green(M, B, C);
+      } else if (cutCount === 2) {
+        // 两个中点相连，一分为三。
+        green(A, M, N);
+        green(M, B, N);
+        green(B, C, N);
+      } else {
+        // 三条边都被切开：即红细分的一分为四。
+        const K = cut[r]; // B–C 的中点
+        green(A, M, N);
+        green(M, B, K);
+        green(N, K, C);
+        green(M, K, N);
+      }
+    };
+
+    for (let t = 0; t < leaves.length; t += 3) {
+      green(leaves[t], leaves[t + 1], leaves[t + 2]);
+    }
+
+    return Uint32Array.from(out);
   }
 }
 

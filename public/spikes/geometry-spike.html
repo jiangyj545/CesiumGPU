@@ -224,11 +224,13 @@
       // 凹六边形（示意），不闭合（引擎输入约定）
       const ring = [[100, 20], [104, 22], [106, 20], [108, 24], [104, 26], [100, 24]];
       const cartRing = ring.map(([lo, la]) => latLon(lo, la));
-      const geo = PolygonGeometry.fromCartesianPositions(cartRing);
+      // 本组核对 earcut 接线（顶点数 = 环顶点数、三角形数 = n−2）。环边长 ~400 km，
+      // 超过默认 50 km 的 maxEdgeLength，默认会最长边细分出中点，这里关掉。
+      const geo = PolygonGeometry.fromCartesianPositions(cartRing, { maxEdgeLength: 0 });
 
       console.log(`[PolygonGeometry] vertexCount=${geo.vertexCount} indexCount=${geo.indexCount} triangles=${geo.indexCount / 3}`);
-      check('PolygonGeometry: 顶点数 = 环顶点数 (6)', geo.vertexCount === 6);
-      check('PolygonGeometry: 三角形数 = n-2 (4)', geo.indexCount === 12);
+      check('PolygonGeometry: 顶点数 = 环顶点数 (6)（maxEdgeLength: 0）', geo.vertexCount === 6);
+      check('PolygonGeometry: 三角形数 = n-2 (4)（maxEdgeLength: 0）', geo.indexCount === 12);
 
       const d = deinterleave(geo.vertices);
       const radiusOk = d.pos.every(p => approx(radiusOf(p), 1, 1e-5));
@@ -267,11 +269,13 @@
     {
       const line = [[100, 30], [104, 34], [108, 31], [112, 35], [116, 32], [120, 34]];
       const cartLine = line.map(([lo, la]) => latLon(lo, la));
-      const geo = PolylineGeometry.fromCartesianPositions(cartLine, { width: 0.05 });
+      // 本组核对「每段 4 顶点 / 2 三角形」。段长 ~560 km，超过默认 50 km 的
+      // maxEdgeLength，默认会沿弧加密，这里关掉。
+      const geo = PolylineGeometry.fromCartesianPositions(cartLine, { width: 0.05, maxEdgeLength: 0 });
 
       console.log(`[PolylineGeometry] vertexCount=${geo.vertexCount} indexCount=${geo.indexCount} (期望 ${4 * (line.length - 1)}v / ${6 * (line.length - 1)}i)`);
-      check('PolylineGeometry: 每段 4 顶点', geo.vertexCount === 4 * (line.length - 1));
-      check('PolylineGeometry: 每段 2 三角形', geo.indexCount === 6 * (line.length - 1));
+      check('PolylineGeometry: 每段 4 顶点（maxEdgeLength: 0）', geo.vertexCount === 4 * (line.length - 1));
+      check('PolylineGeometry: 每段 2 三角形（maxEdgeLength: 0）', geo.indexCount === 6 * (line.length - 1));
 
       const d = deinterleave(geo.vertices);
       const vOk = d.uv.every(u => u[1] === 0 || u[1] === 1);

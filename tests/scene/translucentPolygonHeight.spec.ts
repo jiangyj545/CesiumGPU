@@ -166,9 +166,13 @@ describe('height > 0 且 alpha < 1 的 polygon 实体 → 透明通道', () => {
 // ── 2. 几何 ─────────────────────────────────────────────────────────────────
 
 describe('PolygonGeometry height > 0：顶点半径 = 1 + h', () => {
-  it('4 顶点全部落在半径 1+h 壳上（误差 < 1e-6），8 float 全有限，索引 6', () => {
+  it('4 顶点全部落在半径 1+h 壳上（误差 < 1e-6），8 float 全有限，索引 6（maxEdgeLength: 0）', () => {
     const ring = squareRing(113.5, 28, 0.5);
-    const buffers = PolygonGeometry.fromCartesianPositions(ring, { height: HEIGHT });
+    // 本用例钉的是「环顶点半径 = 1 + h」的壳约定，与沿地表加密无关。方形边长
+    // ~100 km 超过默认的 50 km 最长边上限（maxEdgeLength），默认会细分出中点
+    // （顶点数 > 4），所以关掉加密保持原断言；加密本身见
+    // tests/geometry/surfaceDensify.spec.ts。
+    const buffers = PolygonGeometry.fromCartesianPositions(ring, { height: HEIGHT, maxEdgeLength: 0 });
     expect(buffers.vertexCount).toBe(4);
     expect(buffers.indexCount).toBe(6);
     for (let i = 0; i < buffers.vertexCount; i++) {
