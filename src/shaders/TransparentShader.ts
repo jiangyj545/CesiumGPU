@@ -1,3 +1,5 @@
+import { GROUND_DEPTH_BIAS_WGSL } from '../scene/groundDepthBias';
+
 /**
  * Transparent object rendering using Weighted Blended Order-Independent Transparency (WBOIT).
  *
@@ -9,22 +11,34 @@
 
 // ── Accumulation Pass ─────────────────────────────────────────────────────────
 export const TRANSPARENT_ACCUMULATION_SHADER = /* wgsl */`
-// 256B camera UBO — layout single source of truth: src/renderer/CameraUniforms.ts
-// (nearFar is pinned with @align(16): the uniform-space alignment of vec2 drifts by
-//  browser version — Chrome 157.0.8103.80 and later align it to 8 B, earlier builds to
-//  16 B. Pinned, nearFar stays at @224 on both, matching the CPU layout member by member.)
+// 336B 相机 UBO — 布局单一来源：src/renderer/CameraUniforms.ts
+// nearFar 必须显式 @align(16)：WGSL 对 uniform 存储 vec2 的对齐规则随浏览器
+// 版本漂移（本机 Chrome 157.0.8103.80 实测按 8B 自然对齐，此前版本 16B）。
+// 尾部三个成员（viewRotProj / camHi / camLo）与 GBufferShader 逐字相同；尾段的
+// 起点被钉在 nearFar @224、mat4x4 对齐 16 → viewRotProj 恒在 @240，两种对齐
+// 规则下偏移相同（不钉 nearFar 则尾段整体前移 16B 读到错位数据）。
+// 本管线的世界坐标图元裁剪走相机相对精度路径，读的正是这段尾段：相机缓冲由
+// TransparentPass.updateCamera 写全（尾段为 0 = 裁剪坐标全 0，半透明图元整片消失）。
 struct CameraUniforms {
   viewMatrix      : mat4x4<f32>,   // @0   (64B)
   projMatrix      : mat4x4<f32>,   // @64  (64B)
   viewProjMatrix  : mat4x4<f32>,   // @128 (64B)
   cameraPosition  : vec4<f32>,     // @192 (16B)
   viewportSize    : vec2<f32>,     // @208 (8B)
-  @align(16) nearFar : vec2<f32>, // @224 (8B) x = near, y = far
+  @align(16) nearFar : vec2<f32>,          // @224 (8B) x = near, y = far
+  viewRotProj     : mat4x4<f32>,   // @240 (64B) RTC: proj·viewRot（view 平移置零）
+  camHi           : vec4<f32>,     // @304 (16B) RTC: 相机位置 double-single 高位
+  camLo           : vec4<f32>,     // @320 (16B) RTC: 低位
 }
 
+// 模型 UBO（192B）：尾段两个 vec4 与 GBufferShader / PickShader 同款声明（CPU 侧
+// 一直在写）。本管线不分派 flag=1 / flag=2：顶点一律按世界坐标处理（modelMatrix ×
+// position → 相机相对精度路径），originHi / originLo 只读 originLo.w——地表深度偏置开关。
 struct ModelUniforms {
   modelMatrix  : mat4x4<f32>,
   normalMatrix : mat4x4<f32>,
+  originHi     : vec4<f32>,    // @128 RTC: 几何中心高位，w=flag(1=origin RTC, 2=矩阵 RTC)
+  originLo     : vec4<f32>,    // @144 RTC: 中心低位；顶点 = 相对中心偏移（flag=1）/ 矩阵平移低位（flag=2）
 }
 
 struct MaterialUniforms {
@@ -42,6 +56,7 @@ struct MaterialUniforms {
 @group(1) @binding(0) var<uniform> model    : ModelUniforms;
 @group(1) @binding(1) var<uniform> material : MaterialUniforms;
 
+${GROUND_DEPTH_BIAS_WGSL}
 struct VSIn {
   @location(0) position : vec3<f32>,
   @location(1) normal   : vec3<f32>,
@@ -64,6 +79,14 @@ fn vs_main(in: VSIn) -> VSOut {
   out.worldNormal = normalize(worldN4.xyz);
   out.uv          = in.uv;
 
+  // 世界坐标图元的相机相对精度路径：worldPos 与 camHi 同量级，f32 相减精确（Sterbenz），
+  // 再减低位、乘去掉平移的投影矩阵——不再有「约 1 的大数相乘相消」带来的米级深度噪声。
+  // 与 GBufferShader.vs_main 的 flag=0 分支同式：本管线拿这份裁剪深度去和 G-Buffer
+  // 深度（主相机缓冲算的）做 depthCompare 'less'，两侧同一把尺子，贴地图元的
+  // 深度偏置才真正够用。
+  let pRelEye = worldPos4.xyz - camera.camHi.xyz - camera.camLo.xyz;
+  let clip    = camera.viewRotProj * vec4<f32>(pRelEye, 1.0);
+
   if (material.screenHalfWidthPx > 0.0) {
     // Screen-space constant pixel width (CesiumJS polyline semantics —
     // same technique as FlowArrowShader): project the side vector to
@@ -71,8 +94,9 @@ fn vs_main(in: VSIn) -> VSOut {
     // normalise, scale to the uniform half width and offset the clip
     // position. The ribbon stays "width" px thick at ANY camera distance.
     let side     = normalize(worldN4.xyz);
-    let clip     = camera.viewProjMatrix * worldPos4;
-    let sideClip = (camera.viewProjMatrix * vec4<f32>(side, 0.0)).xy;
+    // 方向向量 w = 0：view 的平移列不参与，viewRotProj 与 viewProjMatrix 等价——
+    // 与上面的 clip 用同一份矩阵。
+    let sideClip = (camera.viewRotProj * vec4<f32>(side, 0.0)).xy;
     let w        = max(clip.w, 1e-6);
     let halfVp   = camera.viewportSize * 0.5;
     let dirPx    = sideClip / w * halfVp;
@@ -81,8 +105,11 @@ fn vs_main(in: VSIn) -> VSOut {
     let sgn      = in.uv.y * 2.0 - 1.0;
     out.clipPos  = vec4<f32>(clip.xy + sgn * offPx / halfVp * w, clip.z, clip.w);
   } else {
-    out.clipPos  = camera.viewProjMatrix * worldPos4;
+    out.clipPos  = clip;
   }
+  // 地表图元深度偏置（开关 = model.originLo.w > 0.5）：加在**最终**裁剪坐标上——
+  // 屏幕空间宽度分支已在视图空间展开到恒定像素宽度，偏置只动 z，线宽 / 位置不变。
+  out.clipPos = groundDepthBiasClip(out.clipPos, camera.nearFar.x, camera.nearFar.y, model.originLo.w > 0.5);
   return out;
 }
 

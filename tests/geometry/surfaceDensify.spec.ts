@@ -1,6 +1,6 @@
 /**
- * surfaceDensify.spec.ts – 几何沿地表加密（`maxEdgeLength`，默认 50 公里；
- * 贴地多边形按面的大小 5–50 公里）。
+ * surfaceDensify.spec.ts – 几何沿地表加密（`maxEdgeLength`，默认 50 公里、两端都
+ * 贴地的折线段 5 公里；贴地多边形按面的大小 5–50 公里）。
  *
  * 缺陷（2026-11-26 修复）：earcut 只在环顶点之间连边、折线默认不沿弧加密，
  * 长边的弦会沉到球面下（弦高 = R·(1 − cos(θ/2))：边长 100 / 200 / 300 公里
@@ -23,7 +23,10 @@
  *   不变；没有朝内三角形的形状索引表逐位不变；
  * - Polyline：顶点数 = 4 × ceil(弧长 / 上限)、uv.u 单调且末值 ≈ 弧长、子点角度
  *   均匀 + 半径线性、地面 → 卫星跨壳段不细分、贴地模式保持现状、关闭时逐位
- *   不变、步数安全阀生效。
+ *   不变、步数安全阀生效。2026-11-27 起折线缺省多一档「两端都贴地 → 5 公里」：
+ *   本文件的折线夹具里赤道上的点（`alongEquator`）大地高 = 0（单位球在赤道上与
+ *   椭球相切），缺省段数按 5 公里；30°N 的单位球点（`onUnitSphere`）大地高约
+ *   +5.4 公里（浮空），仍按 50 公里。近地规则本身见 polylineGroundDensify.spec.ts。
  *
  * 纯几何路径，node 直接跑，不触 WebGPU。
  */
@@ -39,6 +42,7 @@ import type { InterleavedGeometryBuffers } from '../../src/geometry/GeometryPipe
 
 const EARTH = Measure.EARTH_SCALE;             // 1 归一化单位 = 6378137 米
 const LIMIT = 50_000;                          // 默认模式的缺省 maxEdgeLength（米）
+const NEAR_GROUND_LIMIT = 5_000;               // 两端都贴地（|大地高| ≤ 100 m）的段的缺省上限（米）
 const CLAMPED_MIN_LIMIT = 5_000;               // 贴地模式缺省 maxEdgeLength 的下限（米）
 const CLAMPED_DIVISOR = 48;                    // 贴地模式缺省 maxEdgeLength = clamp(首顶点 ENU 包围盒对角线 / 48, 下限, LIMIT)
 const STRIDE = GeometryPipeline.VERTEX_STRIDE; // p3 n3 uv2 = 8 float
@@ -1152,13 +1156,16 @@ describe('PolylineGeometry maxEdgeLength：默认模式沿球面弧加密', () =
     return pts;
   };
 
-  it('3010 公里两点线段：顶点数 = 4 × ceil(弧长 / 50 公里)，uv.u 单调且末值 ≈ 弧长', () => {
+  it('3012.5 公里两点线段（赤道上，大地高 = 0 → 缺省走 5 公里近地规则）：顶点数 = 4 × ceil(弧长 / 5 公里)，uv.u 单调且末值 ≈ 弧长', () => {
+    // 口径（2026-11-27）：赤道上的两点大地高都是 0，两端都贴地 → 缺省上限是近地的
+    // 5 公里，不再是 50 公里。线长取 3012.5 公里：/ 5 = 602.5，远离整数边界
+    // （原 3010 / 5 = 602.0 恰在边界上，ceil 的结果随舍入翻 602 / 603）。
     const a = alongEquator(0);
-    const b = alongEquator(3010);
+    const b = alongEquator(3012.5);
     const buffers = PolylineGeometry.fromCartesianPositions([a, b], { screenSpaceWidth: true });
     const arc = groundArcMetres(a, b);
-    const steps = Math.ceil(arc / LIMIT);
-    expect(steps).toBe(61); // 3010 / 50 = 60.2，远离整数边界
+    const steps = Math.ceil(arc / NEAR_GROUND_LIMIT);
+    expect(steps).toBe(603);
     expect(buffers.vertexCount).toBe(4 * steps);
     expect(buffers.indexCount).toBe(6 * steps);
 
@@ -1174,6 +1181,11 @@ describe('PolylineGeometry maxEdgeLength：默认模式沿球面弧加密', () =
     }
     // 末值 = 各子段弦长之和 ≈ 真实弧长
     expect(Math.abs(lastU / (arc / EARTH) - 1)).toBeLessThan(1e-5);
+    // 对照：显式传 50 公里时不叠加近地规则 → ceil(3012.5 / 50) = 61 段
+    const byLimit = PolylineGeometry.fromCartesianPositions([a, b], {
+      screenSpaceWidth: true, maxEdgeLength: LIMIT,
+    });
+    expect(byLimit.vertexCount).toBe(4 * 61);
   });
 
   it('子点角度均匀、半径线性插值（1.0 → 1.08 的同壳段）', () => {
@@ -1215,7 +1227,11 @@ describe('PolylineGeometry maxEdgeLength：默认模式沿球面弧加密', () =
     expect(untouched.vertexCount).toBe(4);
   });
 
-  it('贴地模式保持现状（≥ 32 步 / ≤ 2° 的既有加密，maxEdgeLength 不生效）', () => {
+  it('贴地模式保持现状（本例 96 公里：≥ 32 步 / ≤ 2° / 每份 ≤ 5 公里三条规则里 32 最大，maxEdgeLength 不生效）', () => {
+    // 口径（2026-11-27）：贴地份数 = min(4096, max(ceil(夹角 / 2°), 32, ceil(地面弧长 / 5000)))。
+    // 1° 经差 @30°N（单位球，地心纬度 30°）：径向夹角 ≈ 0.866°、弧长 ≈ 96 公里 →
+    // ceil(96 / 5) = 20 < 32 → 仍是 32 份（1250 公里那种长段才由 5 公里规则接管，
+    // 见 polylineGroundDensify.spec.ts）。
     const a = onUnitSphere(110, 30);
     const b = onUnitSphere(111, 30);
     const clamped = PolylineGeometry.fromCartesianPositions([a, b], {
@@ -1246,9 +1262,11 @@ describe('PolylineGeometry maxEdgeLength：默认模式沿球面弧加密', () =
     }
   });
 
-  it('短线（10 公里）默认输出与关闭加密逐位相同', () => {
+  it('短线（4 公里）默认输出与关闭加密逐位相同（赤道上的线大地高 = 0，缺省上限是近地的 5 公里）', () => {
+    // 口径（2026-11-27）：这条线两端都贴地，缺省上限 5 公里（原用例的 10 公里现在会被
+    // 切成 2 份）；4 公里在 5 公里以内，不加密。
     const a = alongEquator(0);
-    const b = alongEquator(10);
+    const b = alongEquator(4);
     const off = PolylineGeometry.fromCartesianPositions([a, b], {
       screenSpaceWidth: true, maxEdgeLength: 0,
     });
@@ -1256,17 +1274,19 @@ describe('PolylineGeometry maxEdgeLength：默认模式沿球面弧加密', () =
     expect(Array.from(dense.vertices)).toEqual(Array.from(off.vertices));
   });
 
-  it('多段折线：各段独立加密，原折线点原样出现在接缝处', () => {
+  it('多段折线（赤道，大地高 = 0 → 缺省 5 公里）：各段独立加密，原折线点原样出现在接缝处', () => {
+    // 口径（2026-11-27）：赤道上的点两端都贴地，缺省上限 5 公里。段长取 412.5 / 732.5
+    // 公里：/ 5 = 82.5 / 146.5，远离整数边界（原 410 / 730 除以 5 恰是 82 / 146）。
     const p0 = alongEquator(0);
-    const p1 = alongEquator(410);
-    const p2 = alongEquator(1140);
+    const p1 = alongEquator(412.5);
+    const p2 = alongEquator(1145);
     const buffers = PolylineGeometry.fromCartesianPositions([p0, p1, p2], {
       screenSpaceWidth: true,
     });
-    const s1 = Math.ceil(groundArcMetres(p0, p1) / LIMIT);
-    const s2 = Math.ceil(groundArcMetres(p1, p2) / LIMIT);
-    expect(s1).toBe(9);  // 410 / 50 = 8.2
-    expect(s2).toBe(15); // 730 / 50 = 14.6
+    const s1 = Math.ceil(groundArcMetres(p0, p1) / NEAR_GROUND_LIMIT);
+    const s2 = Math.ceil(groundArcMetres(p1, p2) / NEAR_GROUND_LIMIT);
+    expect(s1).toBe(83);  // 412.5 / 5 = 82.5
+    expect(s2).toBe(147); // 732.5 / 5 = 146.5
     expect(buffers.vertexCount).toBe(4 * (s1 + s2));
     const pts = centreline(buffers);
     expect(pts.length).toBe(s1 + s2 + 1);

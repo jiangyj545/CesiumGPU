@@ -1,7 +1,9 @@
 import { Context } from '../renderer/Context';
 import { Scene } from './Scene';
 import { Primitive } from './Primitive';
+import { isNearGround } from './groundDepthBias';
 import { Matrix4 } from '../math/Matrix4';
+import { Cartesian3 } from '../math/Cartesian3';
 import { Color } from '../math/Color';
 import { GltfLoader, ParsedMeshPrimitive } from '../loader/GltfLoader';
 import { Ktx2Decoder } from '../loader/Ktx2Decoder';
@@ -210,11 +212,17 @@ export class Model {
   /**
    * Recompute all sub-primitive world matrices from the current `modelMatrix`.
    * Call this after modifying `modelMatrix` directly.
+   *
+   * 同时按「模型原点是否在地表附近」（{@link _originNearGround}，每次调用只算一次）
+   * 刷新全部子图元的地表深度偏置开关：先设矩阵、再设开关；开关没变的子图元不重传
+   * UBO，逐帧改位姿的模型不会多出下发。
    */
   applyModelMatrix(): void {
     for (let i = 0; i < this._primitives.length; i++) {
       this._primitives[i].modelMatrix = this._combinedMatrix(this._nodeMatrices[i]);
     }
+    const nearGround = this._originNearGround();
+    for (const prim of this._primitives) prim.groundDepthBias = nearGround;
   }
 
   /**
@@ -238,8 +246,11 @@ export class Model {
   /** Load the GLTF/GLB file and build all GPU primitives. */
   private async _load(url: string): Promise<void> {
     const parsed = await GltfLoader.load(url);
+    // 每个模型只算一次「原点是否在地表附近」：加载期新建的子图元带着开关出生
+    //（构造时即写进模型 UBO，不多一次下发）。
+    const nearGround = this._originNearGround();
     for (const meshPrim of parsed.primitives) {
-      await this._createPrimitive(meshPrim);
+      await this._createPrimitive(meshPrim, nearGround);
     }
     if (parsed.bounds) {
       const { min, max } = parsed.bounds;
@@ -250,7 +261,7 @@ export class Model {
     }
   }
 
-  private async _createPrimitive(meshPrim: ParsedMeshPrimitive): Promise<void> {
+  private async _createPrimitive(meshPrim: ParsedMeshPrimitive, groundDepthBias: boolean): Promise<void> {
     const mat  = meshPrim.material;
     const rgba = mat.baseColorFactor;
 
@@ -268,6 +279,9 @@ export class Model {
       // 量化网格打碎（102 页六足机体/腿碎片相实测）——走 encoded-camera
       // 相对化路径保持 f32 无损。
       transSplit:  true,
+      // 模型原点在地表附近 → 底面与回到 0 的影像壳共面，开地表深度偏置
+      //（半透明子图元同样开：透明管线读得到开关）。见 _originNearGround。
+      groundDepthBias,
     });
 
     // Apply the combined model × node matrix
@@ -316,6 +330,20 @@ export class Model {
 
     this._primitives.push(prim);
     this._nodeMatrices.push(meshPrim.nodeMatrix);
+  }
+
+  /**
+   * 模型原点是否贴着地表（|大地高| ≤ 100 m，判定见 `isNearGround`）：取
+   * `this.modelMatrix` 的平移，优先 f64 精确平移旁车，没有就取 f32 矩阵的
+   * values[12..14]（归一化 ECEF）。真 → 全部子图元（含半透明）开地表深度偏置：
+   * 模型底面与回到 0 的影像壳共面，会被它盖住；偏置只动裁剪 z，模型不会悬浮。
+   */
+  private _originNearGround(): boolean {
+    const m = this.modelMatrix;
+    const t = m.exactTranslation;
+    return isNearGround(t
+      ? new Cartesian3(t[0], t[1], t[2])
+      : new Cartesian3(m.values[12], m.values[13], m.values[14]));
   }
 
   /**

@@ -1,3 +1,5 @@
+import { GROUND_DEPTH_BIAS_WGSL } from '../scene/groundDepthBias';
+
 /**
  * Pick shader — id-encoding fragment for GPU picking (spike).
  *
@@ -18,6 +20,8 @@ export const PICK_SHADER = /* wgsl */`
 // 8B 自然对齐，此前版本 16B；不钉住则 RTC 尾段前移 16B 读到错位数据，RTC 图元
 // pick 视图整片消失/乱飞）——与 GBufferShader 同款钉法，保证 pick id 平面与
 // 深度平面逐像素同面。
+// 2026-11-27 起 flag=0 世界坐标图元（影像 / 地形瓦片、实体线面）的裁剪同样走
+// 尾段——三条裁剪路径全读它，相机缓冲（Scene / PickPass）必须写全尾段。
 struct CameraUniforms {
   viewMatrix      : mat4x4<f32>,   // @0   (64B)
   projMatrix      : mat4x4<f32>,   // @64  (64B)
@@ -45,6 +49,7 @@ struct PickIdUniform {
 @group(1) @binding(0) var<uniform> model  : ModelUniforms;
 @group(2) @binding(0) var<uniform> pickId : PickIdUniform;
 
+${GROUND_DEPTH_BIAS_WGSL}
 struct VertexInput {
   @location(0) position : vec3<f32>,
   @location(1) normal   : vec3<f32>,
@@ -81,21 +86,28 @@ fn transSplitClipPos(p3: vec3<f32>) -> vec4<f32> {
   return camera.viewRotProj * vec4<f32>(pRelEye, 1.0);
 }
 
-// 按模型 RTC flag 分派裁剪位置（2.0 须先于 0.5 判别）。
+// 按模型 RTC flag 分派裁剪位置（2.0 须先于 0.5 判别；flag=0 的世界坐标图元走相机
+// 相对精度路径——与 GBufferShader.vs_main 的 else 分支同式，pick id 平面与深度
+// 平面仍逐像素同面）。
 fn clipPosFor(inPos: vec3<f32>, worldPos: vec4<f32>) -> vec4<f32> {
   if (model.originHi.w > 1.5) {
     return transSplitClipPos(inPos);
   } else if (model.originHi.w > 0.5) {
     return rtcClipPos(inPos);
   }
-  return camera.viewProjMatrix * worldPos;
+  // 世界坐标图元的相机相对精度路径：worldPos 与 camHi 同量级，f32 相减精确（Sterbenz），
+  // 再减低位、乘去掉平移的投影矩阵——不再有「约 1 的大数相乘相消」带来的米级深度噪声。
+  let pRelEye = worldPos.xyz - camera.camHi.xyz - camera.camLo.xyz;
+  return camera.viewRotProj * vec4<f32>(pRelEye, 1.0);
 }
 
 @vertex
 fn vs_main(in: VertexInput) -> VertexOutput {
   var out: VertexOutput;
   let worldPos = model.modelMatrix * vec4<f32>(in.position, 1.0);
-  out.clipPosition = clipPosFor(in.position, worldPos);
+  // 地表图元深度偏置：与 GBufferShader.vs_main 同款（裁剪坐标的最后一步），这些
+  // 图元的 pick id 平面与深度平面仍然逐像素同面。
+  out.clipPosition = groundDepthBiasClip(clipPosFor(in.position, worldPos), camera.nearFar.x, camera.nearFar.y, model.originLo.w > 0.5);
   return out;
 }
 
@@ -141,7 +153,8 @@ struct InstancedVertexOutput {
 fn vs_instanced(in: InstancedVertexInput) -> InstancedVertexOutput {
   var out: InstancedVertexOutput;
   let worldPos = model.modelMatrix * vec4<f32>(in.position, 1.0);
-  out.clipPosition = clipPosFor(in.position, worldPos);
+  // 同 vs_main：实例级拾取与主拾取入口共用同一份 model UBO（含 originLo.w 开关）。
+  out.clipPosition = groundDepthBiasClip(clipPosFor(in.position, worldPos), camera.nearFar.x, camera.nearFar.y, model.originLo.w > 0.5);
   out.instanceId = in.instanceId;
   return out;
 }

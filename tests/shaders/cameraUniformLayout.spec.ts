@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { CAMERA_UBO_OFFSETS, CAMERA_UBO_SIZE } from '../../src/renderer/CameraUniforms';
 import { GBUFFER_SHADER } from '../../src/shaders/GBufferShader';
 import { PICK_SHADER } from '../../src/shaders/PickShader';
+import { TRANSPARENT_ACCUMULATION_SHADER } from '../../src/shaders/TransparentShader';
 import {
   LAYOUT_RULES,
   RULE_LABEL,
@@ -38,6 +39,14 @@ import {
  * 都必须等于 CAMERA_UBO_OFFSETS（钉法：nearFar 显式 `@align(16)`），struct 大小
  * 不超过 CAMERA_UBO_SIZE。2026-11-25 起不再按「读没读 RTC 尾段」区别对待——
  * 不读尾段的 11 份副本也钉住了；按「读没读」区分的断言会随改动悄悄失效。
+ *
+ * 2026-11-27：TransparentShader 也读 RTC 尾段了——三个图元着色器（GBuffer / Pick /
+ * Transparent）的世界坐标图元（flag=0：影像瓦片 / 地形瓦片 / 实体线面）裁剪从
+ * `viewProjMatrix × worldPos`（f32 大数相乘相消 → 米级深度噪声）改成相机相对精度
+ * 路径 `viewRotProj × (worldPos − camHi − camLo)`。本 spec 另钉两件事：
+ * TransparentShader 的 struct 声明全部 9 个成员（240 → 336 B）；三个着色器的
+ * flag=0 分支同式，且不再读 `camera.viewProjMatrix`（成员留在 struct 里当占位）。
+ * 尾段的写入方对账见 tests/scene/transparentCameraRtcTail.spec.ts。
  */
 
 const SRC_ROOT = join(__dirname, '../../src');
@@ -107,6 +116,22 @@ describe('相机 UBO WGSL struct 布局：两种 vec2 对齐规则下都必须�
     }
   });
 
+  it('TransparentShader（世界坐标图元 RTC 消费方，2026-11-27 起）两种规则下全部成员偏移 = CAMERA_UBO_OFFSETS，大小 336、不随规则变', () => {
+    const defs = collectWgslDefs(blankWgslComments(TRANSPARENT_ACCUMULATION_SHADER));
+    const def = structDef(defs, 'CameraUniforms');
+    // 旧版只声明前 6 个成员（240 B）：不读尾段，尾段缺失也不报错——正是漏写的温床
+    expect(declaredNames(def)).toEqual(CANONICAL_NAMES);
+    for (const rule of LAYOUT_RULES) {
+      const layout = layoutStruct(def, defs, rule);
+      expect(declaredDiff(layout), `${RULE_LABEL[rule]} 规则下 TransparentShader 偏移错位`).toEqual([]);
+      // 起点钉在 nearFar @224、mat4x4 对齐 16 → viewRotProj @240 → camHi @304 → camLo @320
+      expect(layout.offsets, `${RULE_LABEL[rule]} 规则下 TransparentShader 成员偏移`)
+        .toEqual({ viewMatrix: 0, projMatrix: 64, viewProjMatrix: 128, cameraPosition: 192, viewportSize: 208, nearFar: 224, viewRotProj: 240, camHi: 304, camLo: 320 });
+      expect(layout.size, `${RULE_LABEL[rule]} 规则下 TransparentShader CameraUniforms 大小`).toBe(CAMERA_UBO_SIZE);
+    }
+    expect(isRuleSensitive(ruleSensitivity(def, defs))).toBe(false);
+  });
+
   it('全部 CameraUniforms 副本（13 份）：声明的成员是规范顺序的前缀，两种规则下偏移都 = CAMERA_UBO_OFFSETS，大小 ≤ CAMERA_UBO_SIZE', () => {
     const copies = scan().bindings.filter((b) => b.typeName === 'CameraUniforms');
     expect(copies.length, 'CameraUniforms 副本数（G-Buffer / Pick + 11 份特效与背景 shader）').toBeGreaterThanOrEqual(13);
@@ -134,11 +159,13 @@ describe('相机 UBO WGSL struct 布局：两种 vec2 对齐规则下都必须�
     }
     expect(problems, `相机 UBO 布局随浏览器对齐规则漂移（nearFar 须钉 @align(16)）：\n${problems.join('\n')}`).toEqual([]);
 
-    // 至少 G-Buffer / Pick 两个 shader 读取 RTC 尾段，且都声明全部 9 个成员
+    // 至少 G-Buffer / Pick / Transparent 三个 shader 读取 RTC 尾段，且都声明全部 9 个成员
+    // （TransparentShader 2026-11-27 起：世界坐标图元的相机相对精度裁剪路径）
     const tailReaders = copies.filter((b) => readsRtcTail(b.readMembers));
     const tailReaderFiles = tailReaders.map((b) => b.file);
     expect(tailReaderFiles).toContain('shaders/GBufferShader.ts');
     expect(tailReaderFiles).toContain('shaders/PickShader.ts');
+    expect(tailReaderFiles).toContain('shaders/TransparentShader.ts');
     for (const b of tailReaders) {
       expect(declaredNames(b.def), b.file).toEqual(CANONICAL_NAMES);
     }
@@ -233,5 +260,100 @@ describe('PickShader 矩阵 RTC（flag=2）分派与 GBufferShader 同构', () =
     const expr = /let pRelEye = local \+ model\.originLo\.xyz\s*\+\s*\(model\.originHi\.xyz - camera\.camHi\.xyz\)\s*-\s*camera\.camLo\.xyz;/;
     expect(GBUFFER_SHADER).toMatch(expr);
     expect(PICK_SHADER).toMatch(expr);
+  });
+});
+
+describe('世界坐标图元（flag=0）的相机相对精度裁剪路径：三个图元着色器同式，不再读 camera.viewProjMatrix', () => {
+  // 2026-11-27：flag=0（影像瓦片 / 地形瓦片 / 实体线面 / GeoJSON / 风场箭头……）的裁剪
+  // 坐标原为 camera.viewProjMatrix × worldPos——f32 的视投影矩阵乘约 1 的绝对世界
+  // 坐标，大数相乘相消后只剩 1e-4 量级，舍入误差放大成米级深度噪声（检查 agent 用
+  // 真机 GPU 输入复算：3 km 机位 −3~+5 m、30 km −7~−0.4 m），贴地图元的深度偏置
+  // （米级）成了「噪声对噪声」。改成 viewRotProj × (worldPos − camHi − camLo)：worldPos
+  // 与 camHi 同量级，f32 相减精确（Sterbenz 引理），剩下的只有顶点自身的 f32 量化。
+  // 三个着色器读的都是相机 UBO 的 RTC 尾段——Scene / PickPass / TransparentPass 的
+  // 相机缓冲必须写全（TransparentPass 的尾段由 tests/scene/transparentCameraRtcTail.spec.ts
+  // 与 Scene 同帧逐位对账）。
+
+  /** 去注释后是否还在读 `camera.viewProjMatrix`（旧的粗裁剪路径）。struct 里的成员声明
+   *  不带 `camera.` 前缀，不算——成员留在布局里当占位，只是没人再读。 */
+  const readsViewProjMatrix = (wgsl: string): boolean =>
+    /camera\.viewProjMatrix\b/.test(blankWgslComments(wgsl));
+
+  /** flag=0 的相对相机坐标式（worldPos / worldPos4 两种变量名，各着色器按实际为准）。 */
+  const REL_EXPR = /let pRelEye = worldPos4?\.xyz - camera\.camHi\.xyz - camera\.camLo\.xyz;/g;
+  /** 相对相机坐标 → 裁剪坐标：去掉平移列的投影矩阵。 */
+  const CLIP_EXPR = /camera\.viewRotProj\s*\*\s*vec4<f32>\(pRelEye,\s*1\.0\)/;
+
+  /** 三个着色器里 flag=0 分支用的世界坐标变量名。 */
+  const WORLD_CLIP_SHADERS = [
+    { label: 'GBUFFER_SHADER', worldPos: 'worldPos4', wgsl: GBUFFER_SHADER },
+    { label: 'PICK_SHADER', worldPos: 'worldPos', wgsl: PICK_SHADER },
+    { label: 'TRANSPARENT_ACCUMULATION_SHADER', worldPos: 'worldPos4', wgsl: TRANSPARENT_ACCUMULATION_SHADER },
+  ] as const;
+
+  it.each(WORLD_CLIP_SHADERS)(
+    '$label：flag=0 裁剪 = viewRotProj × (worldPos − camHi − camLo, 1)，世界坐标式恰一处，不再读 camera.viewProjMatrix',
+    ({ worldPos, wgsl }) => {
+      const code = blankWgslComments(wgsl);
+      expect([...code.matchAll(REL_EXPR)].map((m) => m[0]))
+        .toEqual([`let pRelEye = ${worldPos}.xyz - camera.camHi.xyz - camera.camLo.xyz;`]);
+      expect(code).toMatch(CLIP_EXPR);
+      expect(readsViewProjMatrix(wgsl), '旧的粗裁剪路径 camera.viewProjMatrix × worldPos 又回来了').toBe(false);
+    },
+  );
+
+  it('GBufferShader：新路径落在 flag=0 的 else 分支里（flag=1 判别之后、深度偏置调用之前），flag=1 / flag=2 分支原样', () => {
+    const code = blankWgslComments(GBUFFER_SHADER);
+    const iFlag1 = code.indexOf('originHi.w > 0.5');
+    const iRel = code.indexOf('let pRelEye = worldPos4.xyz');
+    // 调用点而非定义：GROUND_DEPTH_BIAS_WGSL（含 fn groundDepthBiasClip 的定义）插在 vs_main 之前
+    const iBias = code.indexOf('groundDepthBiasClip(out.clipPosition');
+    expect(iFlag1).toBeGreaterThan(-1);
+    expect(iBias).toBeGreaterThan(-1);
+    expect(iRel).toBeGreaterThan(iFlag1);
+    expect(iBias).toBeGreaterThan(iRel);
+    // else 分支体（相对坐标式 → 收尾花括号）：裁剪坐标 = viewRotProj × (pRelEye, 1)
+    const body = code.slice(iRel, code.indexOf('}', iRel));
+    expect(body).toMatch(/out\.clipPosition\s*=\s*camera\.viewRotProj \* vec4<f32>\(pRelEye, 1\.0\);/);
+    // flag=1 / flag=2 分支的同名式各一处，仍是 hi/lo 差分（没被顺手改掉）
+    expect(code).toContain('let pRelEye = in.position + dHi + dLo;');
+    expect(code).toMatch(/let pRelEye = local \+ model\.originLo\.xyz\s*\+\s*\(model\.originHi\.xyz - camera\.camHi\.xyz\)\s*-\s*camera\.camLo\.xyz;/);
+  });
+
+  it('PickShader：新路径是 clipPosFor 的末尾返回（flag=1 返回之后），两个顶点入口都经 clipPosFor', () => {
+    const code = blankWgslComments(PICK_SHADER);
+    const iFlag1 = code.indexOf('originHi.w > 0.5');
+    const iRel = code.indexOf('let pRelEye = worldPos.xyz');
+    expect(iRel).toBeGreaterThan(iFlag1);
+    // 函数体收尾（相对坐标式 → 收尾花括号）：return viewRotProj × (pRelEye, 1)
+    const body = code.slice(iRel, code.indexOf('}', iRel));
+    expect(body).toMatch(/return camera\.viewRotProj \* vec4<f32>\(pRelEye, 1\.0\);/);
+    // vs_main / vs_instanced 两个入口：裁剪坐标都来自 clipPosFor(in.position, worldPos)
+    expect(code).toContain('fn vs_main(');
+    expect(code).toContain('fn vs_instanced(');
+    expect(code.match(/groundDepthBiasClip\(clipPosFor\(in\.position, worldPos\)/g)).toHaveLength(2);
+  });
+
+  it('TransparentShader：普通网格与屏幕空间 ribbon 两个分支都从同一份 clip（viewRotProj）出发，侧向量同样经 viewRotProj', () => {
+    const code = blankWgslComments(TRANSPARENT_ACCUMULATION_SHADER);
+    expect(code).toMatch(/let\s+clip\s*=\s*camera\.viewRotProj\s*\*\s*vec4<f32>\(pRelEye,\s*1\.0\);/);
+    // 方向向量 w = 0：平移列不参与，与 viewProjMatrix 等价，但只留一份投影矩阵
+    expect(code).toMatch(/let\s+sideClip\s*=\s*\(camera\.viewRotProj\s*\*\s*vec4<f32>\(side,\s*0\.0\)\)\.xy;/);
+    // ribbon：只在 clip.xy 上做像素展开，z / w 原样（深度不被动）
+    expect(code).toMatch(/out\.clipPos\s*=\s*vec4<f32>\(clip\.xy \+ sgn \* offPx \/ halfVp \* w,\s*clip\.z,\s*clip\.w\);/);
+    // 普通网格：直接用 clip
+    expect(code).toMatch(/out\.clipPos\s*=\s*clip;/);
+  });
+
+  it('守卫自检：把 flag=0 分支换回旧写法（camera.viewProjMatrix × worldPos）会被抓', () => {
+    const current = blankWgslComments(GBUFFER_SHADER);
+    expect(readsViewProjMatrix(current)).toBe(false);
+    // 只换 flag=0 那一处：它的赋值是三条路径里唯一后面直接跟收尾花括号、且花括号后
+    // 不接 else 的（flag=2 / flag=1 的后面分别是 `} else if` / `} else {`）。
+    const flag0Assign = /out\.clipPosition\s*=\s*camera\.viewRotProj \* vec4<f32>\(pRelEye, 1\.0\);(\s*\n\s*\})(?!\s*else)/g;
+    expect([...current.matchAll(flag0Assign)]).toHaveLength(1);
+    const reverted = current.replace(flag0Assign, (_m, tail: string) => `out.clipPosition = camera.viewProjMatrix * worldPos4;${tail}`);
+    expect(reverted).not.toBe(current);
+    expect(readsViewProjMatrix(reverted)).toBe(true);
   });
 });

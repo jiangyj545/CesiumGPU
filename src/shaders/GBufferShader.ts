@@ -1,3 +1,5 @@
+import { GROUND_DEPTH_BIAS_WGSL } from '../scene/groundDepthBias';
+
 /**
  * G-Buffer shader for opaque objects (Earth surface).
  * Outputs: albedo, normal (encoded), world position to G-Buffer render targets.
@@ -12,6 +14,8 @@ export const GBUFFER_SHADER = /* wgsl */`
 // 16B 读到错位数据——flag=1/2 RTC 图元（Model、带 origin 图元）裁剪坐标全错、
 // 整片消失（2026-11-24 真机回读实锤）。viewportSize 紧随 vec4，两种规则下
 // 都在 @208，无需钉。
+// 2026-11-27 起 flag=0 世界坐标图元（影像 / 地形瓦片、实体线面）的裁剪同样走
+// 尾段——三条裁剪路径全读它，相机缓冲（Scene / PickPass）必须写全尾段。
 struct CameraUniforms {
   viewMatrix      : mat4x4<f32>,   // @0   (64B)
   projMatrix      : mat4x4<f32>,   // @64  (64B)
@@ -35,6 +39,8 @@ struct ModelUniforms {
 @group(1) @binding(0) var<uniform> model  : ModelUniforms;
 @group(1) @binding(1) var baseColorTexture : texture_2d<f32>;
 @group(1) @binding(2) var baseColorSampler : sampler;
+
+${GROUND_DEPTH_BIAS_WGSL}
 
 // ── Vertex I/O ────────────────────────────────────────────────────────────────
 
@@ -93,8 +99,14 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     out.worldPosition = model.originHi.xyz + in.position;  // worldPos RT（光照用）
     out.clipPosition  = camera.viewRotProj * vec4<f32>(pRelEye, 1.0);
   } else {
-    out.clipPosition  = camera.viewProjMatrix * worldPos4;
+    // 世界坐标图元的相机相对精度路径：worldPos 与 camHi 同量级，f32 相减精确（Sterbenz），
+    // 再减低位、乘去掉平移的投影矩阵——不再有「约 1 的大数相乘相消」带来的米级深度噪声。
+    let pRelEye = worldPos4.xyz - camera.camHi.xyz - camera.camLo.xyz;
+    out.clipPosition  = camera.viewRotProj * vec4<f32>(pRelEye, 1.0);
   }
+  // 地表图元深度偏置（开关 = model.originLo.w > 0.5）：三条裁剪路径之后统一施加——
+  // 只动裁剪 z，屏幕位置与 worldPosition 不变。
+  out.clipPosition = groundDepthBiasClip(out.clipPosition, camera.nearFar.x, camera.nearFar.y, model.originLo.w > 0.5);
   return out;
 }
 
