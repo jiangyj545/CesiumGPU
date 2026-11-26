@@ -1,13 +1,19 @@
 import { Context } from '../renderer/Context';
 import { Primitive, PrimitiveCollection } from './Primitive';
 import { PolygonGeometry } from '../geometry/PolygonGeometry';
+import type { PolygonGeometryOptions } from '../geometry/PolygonGeometry';
 import { PolylineGeometry } from '../geometry/PolylineGeometry';
 import type { InterleavedGeometryBuffers } from '../geometry/GeometryPipeline';
 import { Color } from '../math/Color';
 import { Cartesian3 } from '../math/Cartesian3';
-import type { Entity } from '../dataSource/Entity';
+import type {
+  Entity,
+  PolygonGraphics,
+  PolylineGraphics,
+} from '../dataSource/Entity';
 import { EntityCollection } from '../dataSource/EntityCollection';
 import { CylinderGeometry } from '../geometry/CylinderGeometry';
+import { Measure } from '../analysis/Measure';
 import { composeEntityFrameMatrix } from './EntityModelMatrix';
 import { isProperty, resolveProperty } from '../dataSource/CallbackProperty';
 import { applyHeightReference, depthTestDisabled } from '../dataSource/BillboardStyle';
@@ -32,7 +38,11 @@ export interface EntityVisualizerHost {
   readonly camera: { position: Cartesian3; frustum: { fov: number } };
   /** CSS-pixel viewport height for `minimumPixelSize`. */
   readonly viewportHeightPx: number;
-  /** Terrain height sampler for entity HeightReference (P2-4); optional. */
+  /**
+   * Terrain height sampler (degrees → metres): entity HeightReference (P2-4)
+   * and the default sampler for polyline / polygon
+   * `heightReference: 'clampToGround'`; optional.
+   */
   readonly sampleTerrainHeight?: (lon: number, lat: number) => number;
   /** EffectManager-shaped mount point for FlowArrow polylines (P2-6); optional. */
   readonly effects?: { add(effect: unknown): unknown; remove(effect: unknown): boolean };
@@ -42,6 +52,80 @@ export interface EntityVisualizerHost {
 
 /** Rebuild threshold for path polyline updates (normalised units, ~6 cm). */
 const PATH_EPSILON = 1e-8;
+
+/** 地形高程采样回调（度 → 米）：图形级 `sampleHeight` 与场景缺省采样器同形。 */
+type TerrainSampler = (lon: number, lat: number) => number;
+
+/**
+ * 两个几何工厂选项里与贴地有关的同名字段：按 `PolygonGeometryOptions` 取，
+ * `PolylineGeometryOptions` 里这三个字段同名同义（两个接口没有公共基类）。
+ * `_buildInto` 只写出图形上已定义的字段再展开进各自的选项对象——不带贴地
+ * 字段的实体传给几何的选项与旧实现逐键相同。
+ */
+type ClampGeometryOptions = Pick<
+  PolygonGeometryOptions,
+  'heightReference' | 'sampleHeight' | 'maxEdgeLength'
+>;
+
+/** 贴地实体的地形轮询间隔（秒）：每个实体最多每 500 ms 重采一次探针。 */
+const CLAMP_POLL_INTERVAL_SEC = 0.5;
+/** 地形签名的高程分桶（米）：同桶内的高程变化不触发重建。 */
+const CLAMP_HEIGHT_BUCKET_M = 0.5;
+/** 地形签名的最大采样点数：输入顶点更多时按步长抽稀到不超过这个数。 */
+const CLAMP_MAX_SAMPLES = 64;
+/**
+ * 采样回调抛异常时记下的签名：与任何有效签名（数字 / 逗号 / 'x'）都不相等。
+ * 建几何时记下它，采样器恢复后下一次轮询的签名必然不同 → 重建一次。
+ */
+const CLAMP_SIGNATURE_FAILED = '!';
+
+/**
+ * 地形轮询探针：上次建几何时某个贴地图形用到的采样器 + 输入顶点（polygon
+ * 的外环 + 洞，或 polyline 的 positions）。轮询只对这些固定的点重采，所以
+ * 签名只反映地形变化，不受之后某帧图形 / 位置解析结果的影响。
+ */
+interface ClampProbe {
+  sample: TerrainSampler;
+  rings: readonly (readonly Cartesian3[])[];
+}
+
+/**
+ * 输入顶点处的地形高程签名：各环顶点按顺序展开成一个序列，超过
+ * {@link CLAMP_MAX_SAMPLES} 个时按步长抽稀（每轮询的采样调用次数封顶）；
+ * 每个采样点的高程按 {@link CLAMP_HEIGHT_BUCKET_M} 分桶取整，以 ',' 拼接。
+ *
+ * 经纬度与 `Measure.clampToTerrain` 同式（lon = atan2(y, x)、
+ * tanφ = z / ((1−e²)·hypot(x, y))，单位向量在 atan2 里约掉，输出度）——
+ * 签名的采样点就是几何贴地时实际采样的点。非有限高程同样按 0 记，零向量
+ * 不采样（记 'x'）。`sample` 抛出的异常原样上抛，由调用方按「不变」处理。
+ */
+function terrainSignature(
+  rings: readonly (readonly Cartesian3[])[],
+  sample: TerrainSampler,
+): string {
+  let total = 0;
+  for (const ring of rings) total += ring.length;
+  const stride = Math.max(1, Math.ceil(total / CLAMP_MAX_SAMPLES));
+  const e2 = 1.0 - Measure.POLAR_RATIO * Measure.POLAR_RATIO;
+  const buckets: string[] = [];
+  let index = 0;
+  for (const ring of rings) {
+    for (const p of ring) {
+      const i = index++;
+      if (i % stride !== 0) continue;
+      const magnitude = Cartesian3.magnitude(p);
+      if (magnitude < 1e-15) {
+        buckets.push('x'); // clampToTerrain 对零向量原样返回、不采样
+        continue;
+      }
+      const lonDeg = (Math.atan2(p.y, p.x) * 180) / Math.PI;
+      const latDeg = (Math.atan2(p.z / (1.0 - e2), Math.hypot(p.x, p.y)) * 180) / Math.PI;
+      const height = sample(lonDeg, latDeg);
+      buckets.push(String(Math.round((Number.isFinite(height) ? height : 0) / CLAMP_HEIGHT_BUCKET_M)));
+    }
+  }
+  return buckets.join(',');
+}
 
 /**
  * FlowArrow 实例的重建签名：材质**内容**（不比对象引用）+ 线宽。页面每帧新建
@@ -100,6 +184,18 @@ interface EntityPrimitives {
    */
   cylinderLastPos: Cartesian3 | null;
   cylinderLastOrient: string | null;
+  /**
+   * 实体级贴地（polyline / polygon 的 `heightReference: 'clampToGround'`）的地形
+   * 轮询探针（见 `ClampProbe`），建几何时记下。null = 没有可轮询的贴地图形
+   *（非贴地，或没有可用采样器）→ 不轮询、不重建。
+   */
+  clampProbes: ClampProbe[] | null;
+  /** 探针处的地形高程签名（见 `terrainSignature`）：建几何时记初值，轮询到不同值即 `_rebuild`。 */
+  clampSignature: string | null;
+  /** 上次地形轮询的时刻（秒）；-Infinity = 尚未轮询（建几何后下一帧即轮询）。 */
+  clampLastPoll: number;
+  /** 采样回调抛异常时是否已警告过（每个实体只警告一次）。 */
+  clampWarned: boolean;
 }
 
 /**
@@ -138,6 +234,14 @@ interface EntityPrimitives {
  * at its last pose; a `type: 'flow'` material is compared by content and its
  * FlowArrow instance rebuilt only when the signature changes; a cylinder whose
  * resolved `length` is ≤ 0 or non-finite is removed from the scene.
+ *
+ * 图形级贴地（`polyline.heightReference` / `polygon.heightReference` =
+ * `'clampToGround'`，2026-11-26）：`heightReference` / `maxEdgeLength` 原样透传
+ * 给几何工厂，`sampleHeight` 只在贴地模式下给出（缺省取
+ * host.sampleTerrainHeight；没有可用采样器时按 `'none'`）。地形异步流送，
+ * `update` 对贴地实体做 500 ms 节流轮询（只采建几何时的输入顶点、高程按
+ * 0.5 m 分桶成签名），签名变化即 `_rebuild`
+ * （tests/scene/entityClampToGround.spec.ts）。
  *
  * Entity positions and polygon heights are consumed **as-is** in the
  * normalised ECEF convention documented on `Entity` (Earth radius = 1).
@@ -255,6 +359,12 @@ export class EntityVisualizer {
         }
       }
 
+      // 实体级贴地：地形异步流送——实体比地形先到时贴地结果停在高度 0，地形
+      // 到了之后线 / 面被埋在山下。节流轮询建几何时记下的探针处的高程签名，
+      // 变化即重建（只重建 polygon / polyline，见 _rebuild）；同帧新图元继续
+      // 走下方的显隐 / 距离门控。
+      this._pollTerrainClamp(entity, entry, nowSec);
+
       this._updateModel(entity, entry, position, nowSec);
       this._updatePath(entity, entry, position, nowSec);
       this._updateCylinder(entity, entry, position);
@@ -335,6 +445,10 @@ export class EntityVisualizer {
       cylinderSignature: null,
       cylinderLastPos: null,
       cylinderLastOrient: null,
+      clampProbes: null,
+      clampSignature: null,
+      clampLastPoll: Number.NEGATIVE_INFINITY,
+      clampWarned: false,
       polylinePrimitives: [],
       polygonPrimitives: [],
       flowArrow: null,
@@ -343,7 +457,9 @@ export class EntityVisualizer {
     };
     entity.definitionChanged.addListener(definitionListener);
     this._visuals.set(entity, entry);
-    this._buildInto(entity, primitives, entry.polylinePrimitives, entry.polygonPrimitives);
+    this._buildInto(
+      entity, entry, primitives, entry.polylinePrimitives, entry.polygonPrimitives
+    );
     entry.lastPolylinePositions = resolveProperty(entity.polyline?.positions) ?? null;
   }
 
@@ -385,7 +501,9 @@ export class EntityVisualizer {
     entry.primitives.length = 0;
     entry.polylinePrimitives.length = 0;
     entry.polygonPrimitives.length = 0;
-    this._buildInto(entity, entry.primitives, entry.polylinePrimitives, entry.polygonPrimitives);
+    this._buildInto(
+      entity, entry, entry.primitives, entry.polylinePrimitives, entry.polygonPrimitives
+    );
     this._changed = true;
   }
 
@@ -393,23 +511,33 @@ export class EntityVisualizer {
    * Build polygon / polyline visuals for an entity into `out`.  Polyline
    * primitives are additionally listed in `outPolyline`, polygon primitives in
    * `outPolygon` (both consumed by the per-frame gates in {@link update}).
+   *
+   * 图形级贴地选项（`heightReference` / `sampleHeight` / `maxEdgeLength`）透传给
+   * 两个几何工厂；建完后把贴地图形的采样器 + 输入顶点记成探针，并记下探针处的
+   * 地形签名（地形轮询的初值）。
    */
   private _buildInto(
     entity: Entity,
+    entry: EntityPrimitives,
     out: Primitive[],
-    outPolyline: Primitive[] = [],
-    outPolygon: Primitive[] = [],
+    outPolyline: Primitive[],
+    outPolygon: Primitive[],
   ): void {
+    const probes: ClampProbe[] = [];
     const polygon = entity.polygon;
     const hierarchy = resolveProperty(polygon?.hierarchy);
     if (polygon && hierarchy && hierarchy.positions.length >= 3) {
-      const buffers = PolygonGeometry.fromCartesianPositions(
-        hierarchy.positions,
-        {
+      const clamp = this._clampOptions(polygon);
+      const buffers = this._buildGeometry(entity, entry, clamp, (options) =>
+        PolygonGeometry.fromCartesianPositions(hierarchy.positions, {
           height: polygon.height ?? 0,
           holes:  hierarchy.holes ?? [],
-        }
+          ...options,
+        })
       );
+      if (clamp.sampleHeight) {
+        probes.push({ sample: clamp.sampleHeight, rings: [hierarchy.positions, ...(hierarchy.holes ?? [])] });
+      }
       const polygonPrimitive = this._addPrimitive(buffers, polygon.color ?? Color.CYAN, out);
       // 新建即对齐实体总开关（隐藏实体的重建不闪现一帧）；逐帧同步见 update()。
       if (polygonPrimitive) {
@@ -426,16 +554,141 @@ export class EntityVisualizer {
       const width = resolveProperty(entity.polyline?.width) ?? 1;
       // width is in pixels (CesiumJS semantics): centreline ribbon, expanded
       // to a constant on-screen width by the transparent pipeline.
-      const buffers = PolylineGeometry.fromCartesianPositions(
-        positions,
-        { screenSpaceWidth: true }
+      const clamp = this._clampOptions(entity.polyline);
+      const buffers = this._buildGeometry(
+        entity, entry, clamp,
+        (options) => PolylineGeometry.fromCartesianPositions(positions, { screenSpaceWidth: true, ...options })
       );
+      if (clamp.sampleHeight) probes.push({ sample: clamp.sampleHeight, rings: [positions] });
       // Ribbons hug the globe → usually semi-transparent, WBOIT queue.
       const prim = this._addPrimitive(
         buffers, entity.polyline?.color ?? Color.WHITE, out, true, outPolyline, width / 2
       );
       void prim;
     }
+
+    // 地形轮询的探针与签名初值；没有贴地图形的实体记 null → 不轮询。
+    if (probes.length === 0) {
+      entry.clampProbes = null;
+      entry.clampSignature = null;
+      return;
+    }
+    entry.clampProbes = probes;
+    entry.clampSignature = this._probeSignature(entity, entry, probes);
+  }
+
+  /**
+   * 图形级贴地选项 → 几何工厂选项子集：只写出已定义的字段。`heightReference`
+   * 原样透传；采样器见 {@link _clampSampler}（仅 `'clampToGround'` 模式给出，
+   * `'none'` 下采样器无意义、不传）；`maxEdgeLength` 不写则不传（用几何类默认值）。
+   */
+  private _clampOptions(
+    graphics: PolylineGraphics | PolygonGraphics | undefined,
+  ): ClampGeometryOptions {
+    const sample = this._clampSampler(graphics);
+    return {
+      ...(graphics?.heightReference !== undefined ? { heightReference: graphics.heightReference } : {}),
+      ...(sample ? { sampleHeight: sample } : {}),
+      ...(graphics?.maxEdgeLength !== undefined ? { maxEdgeLength: graphics.maxEdgeLength } : {}),
+    };
+  }
+
+  /**
+   * 图形级贴地采样器：只在 `heightReference === 'clampToGround'` 时给出，取
+   * `graphics.sampleHeight`，缺省回落到场景地形层（host.sampleTerrainHeight）；
+   * undefined = 没有可用采样器——`'clampToGround'` 按 `'none'` 处理，与几何类
+   * 「没有采样器等同 none」的既有行为一致，不抛错。
+   */
+  private _clampSampler(
+    graphics: PolylineGraphics | PolygonGraphics | undefined,
+  ): TerrainSampler | undefined {
+    if (!graphics || graphics.heightReference !== 'clampToGround') return undefined;
+    const sample = graphics.sampleHeight ?? this._host.sampleTerrainHeight;
+    return typeof sample === 'function' ? sample : undefined;
+  }
+
+  /**
+   * 构建带贴地选项的几何。采样回调抛异常时按「没有可用采样器」的既有语义退回
+   * `'none'` 再建一次（不贴地总比整帧渲染中断好），并 console.warn（每实体
+   * 一次）；非贴地构建的异常原样抛出。
+   */
+  private _buildGeometry(
+    entity: Entity,
+    entry: EntityPrimitives,
+    clamp: ClampGeometryOptions,
+    build: (clamp: ClampGeometryOptions) => InterleavedGeometryBuffers,
+  ): InterleavedGeometryBuffers {
+    if (!clamp.sampleHeight) return build(clamp);
+    try {
+      return build(clamp);
+    } catch (error) {
+      this._warnClampSampler(entity, entry, error);
+      return build({
+        heightReference: 'none',
+        ...(clamp.maxEdgeLength !== undefined ? { maxEdgeLength: clamp.maxEdgeLength } : {}),
+      });
+    }
+  }
+
+  /**
+   * 探针处的地形签名：每个贴地图形一段、以 ';' 拼接（建几何与轮询共用同一
+   * 实现）。采样回调抛异常的图形记失败哨兵 {@link CLAMP_SIGNATURE_FAILED}
+   * 并（每实体一次）警告——轮询据此按「不变」处理。
+   */
+  private _probeSignature(
+    entity: Entity,
+    entry: EntityPrimitives,
+    probes: readonly ClampProbe[],
+  ): string {
+    const parts: string[] = [];
+    for (const { sample, rings } of probes) {
+      try {
+        parts.push(terrainSignature(rings, sample));
+      } catch (error) {
+        this._warnClampSampler(entity, entry, error);
+        parts.push(CLAMP_SIGNATURE_FAILED);
+      }
+    }
+    return parts.join(';');
+  }
+
+  /** 采样回调抛异常的告警：每个实体只警告一次（轮询每 500 ms 一次，否则刷屏）。 */
+  private _warnClampSampler(entity: Entity, entry: EntityPrimitives, error: unknown): void {
+    if (entry.clampWarned) return;
+    entry.clampWarned = true;
+    console.warn(
+      '[EntityVisualizer] terrain sampleHeight callback threw; ' +
+        'clampToGround falls back to unclamped / unchanged geometry. entity:',
+      entity.id,
+      error
+    );
+  }
+
+  /**
+   * 贴地实体的地形变化轮询：每实体最多每 {@link CLAMP_POLL_INTERVAL_SEC} 一次，
+   * 重采建几何时记下的探针并比较签名，不同即 `_rebuild`（内部重录签名并置脏，
+   * 故不会连续重建）。非贴地 / 无采样器的实体（clampProbes === null）直接返回；
+   * 采样回调抛异常按「不变」处理（见 {@link _probeSignature}），不让一帧的
+   * 异常中断整个场景渲染。
+   *
+   * 前提：`update` 每个 tick 都被调用。按需渲染（requestRenderMode）下场景
+   * 空闲时 Viewer 跳过的只是 `Scene.render`，`Scene.updateDynamicEntities` 仍在
+   * 渲染决策之前每 tick 执行（Viewer._pollDirtySources），所以空闲场景的轮询
+   * 不会被饿死；轮询触发重建后 `consumeChange()` 置脏 → 调度器出一帧。若今后
+   * 空闲时不再推进 `update`，这里的轮询必须改由定时器 / 地形层变更事件驱动。
+   */
+  private _pollTerrainClamp(
+    entity: Entity,
+    entry: EntityPrimitives,
+    nowSec: number,
+  ): void {
+    const probes = entry.clampProbes;
+    if (!probes) return;
+    if (nowSec - entry.clampLastPoll < CLAMP_POLL_INTERVAL_SEC) return;
+    entry.clampLastPoll = nowSec;
+    const signature = this._probeSignature(entity, entry, probes);
+    if (signature === entry.clampSignature || signature.includes(CLAMP_SIGNATURE_FAILED)) return;
+    this._rebuild(entity);
   }
 
 
