@@ -1,4 +1,5 @@
 import { TileKey } from './TileKey';
+import { PLACEHOLDER_TILE } from './ImageryProvider';
 import type { ImageryProvider } from './ImageryProvider';
 import type { ImageryLayer } from './ImageryLayer';
 
@@ -79,7 +80,7 @@ export function blendBufferSourceOver(
 /** 单个子层的取瓦片结局（fetchChildTiles 产物，canvas-free 便于 node 测试）。 */
 export type ChildTileResult =
   | { ok: true; layer: ImageryLayer; bitmap: ImageBitmap | HTMLCanvasElement | OffscreenCanvas }
-  | { ok: false; layer: ImageryLayer };
+  | { ok: false; layer: ImageryLayer; placeholder?: true };
 
 /**
  * 子层瓦片请求的超时上限（ms）。慢源截断为子层失败（透明洞），避免拖死
@@ -135,7 +136,7 @@ function withChildTimeout(
   layer: ImageryLayer,
   key: TileKey,
   timeoutMs: number
-): Promise<ImageBitmap | HTMLCanvasElement | OffscreenCanvas | null> {
+): Promise<ImageBitmap | HTMLCanvasElement | OffscreenCanvas | null | typeof PLACEHOLDER_TILE> {
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
       markTimedOut(layer.provider, performance.now());
@@ -144,6 +145,13 @@ function withChildTimeout(
     layer.provider.requestTile(key).then(
       (value) => {
         clearTimeout(timer);
+        // 占位哨兵是「这一层级没有数据」的事实，不是源故障：不计冷却，原样透传，
+        // 由 fetchChildTiles 记成 placeholder 结局。
+        if (value === PLACEHOLDER_TILE) {
+          markHealthy(layer.provider);
+          resolve(PLACEHOLDER_TILE);
+          return;
+        }
         markHealthy(layer.provider);
         resolve(value);
       },
@@ -175,7 +183,11 @@ export async function fetchChildTiles(
   const out: ChildTileResult[] = [];
   for (let i = 0; i < layers.length; i++) {
     const r = settled[i];
-    if (r.status === 'fulfilled' && r.value !== null) {
+    if (r.status === 'fulfilled' && r.value === PLACEHOLDER_TILE) {
+      // 子层在这一层级没有数据（「无影像」占位图）：记成 placeholder 结局，
+      // 合成层据此决定是停止细化（底层）还是跳过这一层（叠加层）。
+      out.push({ ok: false, layer: layers[i], placeholder: true });
+    } else if (r.status === 'fulfilled' && r.value !== null && r.value !== PLACEHOLDER_TILE) {
       out.push({ ok: true, layer: layers[i], bitmap: r.value });
     } else {
       out.push({ ok: false, layer: layers[i] });
@@ -220,8 +232,17 @@ export class CompositeImageryProvider implements ImageryProvider {
    * 源的组合行为，独立诊断无 mip 生成测不到）。同浏览器同 profile A/B
    * 铁证：8def4b0（本路径）正常 / f2a86d6（blob）黑球。
    */
-  async requestTile(key: TileKey): Promise<ImageBitmap | HTMLCanvasElement | OffscreenCanvas | null> {
+  async requestTile(key: TileKey): Promise<ImageBitmap | HTMLCanvasElement | OffscreenCanvas | null | typeof PLACEHOLDER_TILE> {
     const children = await fetchChildTiles(this.layers, key);
+    // 底层子层在这一层级没有数据（占位图）→ 合成层也没有底图：原样返回占位哨兵，
+    // 影像层据此停止细分、保留上一层的合成瓦片。叠加层是占位则只跳过该层。
+    const base = children[0];
+    if (base !== undefined && !base.ok && base.placeholder === true) {
+      for (const c of children) {
+        if (c.ok && 'close' in c.bitmap) (c.bitmap as ImageBitmap).close();
+      }
+      return PLACEHOLDER_TILE;
+    }
     const hits = children.filter((c): c is Extract<ChildTileResult, { ok: true }> => c.ok);
     if (hits.length === 0) return null;
 

@@ -45,7 +45,8 @@
  * DemoUtils.createFPS() -> { stop() }         FPS HUD（requestAnimationFrame 计数）
  * DemoUtils.highlight(code) -> html           JS 语法高亮（门户与代码面板共用）
  * DemoUtils.probeUrl(url) -> Promise<boolean> URL 可用性探测（HEAD 不 ok/抛错且非 404 → GET 复核；两次都 no-store 绕过缓存）
- * DemoUtils.IMAGERY_PRESETS                   底图预设参数表
+ * DemoUtils.IMAGERY_PRESETS                   底图预设参数表（tianditu 预置带 detectPlaceholderTile
+ *                                             开关，由 startup() 换成引擎的占位图判定 isPlaceholderTile）
  * DemoUtils.DEFAULT_VIEW                      默认初始视角 [105, 36, 12_000_000]
  *
  * ── 自动化 harness 协议（__ready / __errors） ─────────────────
@@ -78,6 +79,12 @@
       subdomains: ['0', '1', '2', '3', '4', '5', '6', '7'],
       maximumLevel: 18,
       tileSize: 256,
+      // 天地图从 L15 起在没有高清影像覆盖的区域（渤海湾等海域）返回同一张浅灰
+      // 「此级别下无影像」占位图。true = startup() 构造 provider 时挂上引擎的
+      // 占位图判定（engine.XyzImageryProvider.isUniformLightGreyTile）：命中即停在
+      // 该级、保留上一层真实影像。判定函数在引擎里，本文件不 import 引擎，
+      // 所以这里只放开关，由 startup() 换成函数。
+      detectPlaceholderTile: true,
     },
     // 高德卫星影像
     'gaode-sat': {
@@ -484,7 +491,17 @@
       } else if (!viewer.globe || !viewer.globe.layers) {
         console.error('[DemoUtils] viewer.globe.layers 缺失，跳过底图加载');
       } else {
-        viewer.globe.layers.addImageryProvider(new engine.XyzImageryProvider(preset));
+        // 预置里的 detectPlaceholderTile 开关在这里换成引擎的判定函数（见预设表注）。
+        // 引擎版本没有这个静态属性时原样构造，等于不判定——旧行为。
+        var params = preset;
+        if (preset.detectPlaceholderTile
+            && engine.XyzImageryProvider
+            && typeof engine.XyzImageryProvider.isUniformLightGreyTile === 'function') {
+          params = Object.assign({}, preset, {
+            isPlaceholderTile: engine.XyzImageryProvider.isUniformLightGreyTile,
+          });
+        }
+        viewer.globe.layers.addImageryProvider(new engine.XyzImageryProvider(params));
       }
     }
 
