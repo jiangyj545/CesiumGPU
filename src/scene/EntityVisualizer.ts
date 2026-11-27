@@ -25,6 +25,7 @@ import { FlowArrowPolyline } from '../effect/FlowArrowPolyline';
 import type { FlowArrowPolylineMaterial } from '../effect/FlowArrowMath';
 import type { Camera } from './Camera';
 import { PathHistory, sampleLeadPositions } from './PathHistory';
+import type { TerrainTileBounds } from '../terrain/TerrainLayer';
 
 /**
  * Host capability the visualizer needs from the Scene.  `Scene` satisfies
@@ -46,6 +47,22 @@ export interface EntityVisualizerHost {
    * `heightReference: 'clampToGround'`; optional.
    */
   readonly sampleTerrainHeight?: (lon: number, lat: number) => number;
+  /**
+   * 被渲染地形瓦片的成员版本号提供者：LOD 切换 / 粗层回退块进出时递增
+   * （`Scene.terrainRenderVersion`）。贴地轮询把它拼进探针签名的开头——
+   * 换层后探针处的高程可能恰好落在同一分桶里，只看采样值不会重贴地；optional。
+   */
+  readonly terrainRenderVersion?: () => number;
+  /**
+   * 自某版本号以来地形渲染集每次成员变化涉及到的瓦片范围（经纬度、度；
+   * `Scene.terrainRenderChanges` → `TerrainLayer.renderChangesSince`）。贴地轮询在
+   * 版本号变了时用它判定这次变化是否涉及本实体的输入顶点范围：不涉及就只把签名
+   * 里的版本号换掉、不重建（渲染集任何一块瓦片进出——哪怕在地球另一头——都让
+   * 全部贴地实体重贴地的话，相机移动时每秒重建一次）。返回 `null` = 无法断定
+   * （日志已淘汰 / 没挂地形），按「可能受影响」重建；optional，不提供 = 版本号
+   * 一变就重建。
+   */
+  readonly terrainRenderChanges?: (sinceVersion: number) => TerrainTileBounds[] | null;
   /** EffectManager-shaped mount point for FlowArrow polylines (P2-6); optional. */
   readonly effects?: { add(effect: unknown): unknown; remove(effect: unknown): boolean };
   /** Scene depth view provider for depth-tested entity effects (FlowArrow occlusion); optional. */
@@ -94,6 +111,12 @@ const GROUND_MAX_SAMPLES = 64;
 interface ClampProbe {
   sample: TerrainSampler;
   rings: readonly (readonly Cartesian3[])[];
+  /**
+   * 贴地几何实际采样地形的位置，决定 {@link clampProbeBounds} 的外扩量：
+   * `'line'` = 折线，只采样相邻顶点之间的球面弧；`'area'` = 多边形，环边、
+   * 三角化对角线及其细分中点都采样（即顶点球面凸包内的弧）。
+   */
+  region: 'line' | 'area';
 }
 
 /**
@@ -132,6 +155,152 @@ function terrainSignature(
     }
   }
   return buckets.join(',');
+}
+
+/**
+ * 包住一组经度的最短经度弧（度）：相邻经度间最大空隙之外的那一段。跨 ±180° 的
+ * 一组点（如 −179.9 与 179.9）给出 west > east 的反向包围盒（= 从 west 向东绕过
+ * 180° 到 east）；`width` 是弧宽。
+ */
+function longitudeArc(lons: number[]): { west: number; east: number; width: number } {
+  lons.sort((a, b) => a - b);
+  const n = lons.length;
+  let bestGap = Number.NEGATIVE_INFINITY;
+  let bestIndex = 0;
+  for (let i = 0; i < n; i++) {
+    const next = i + 1 < n ? lons[i + 1] : lons[0] + 360;
+    const gap = next - lons[i];
+    if (gap > bestGap) {
+      bestGap = gap;
+      bestIndex = i;
+    }
+  }
+  return { west: lons[(bestIndex + 1) % n], east: lons[bestIndex], width: 360 - bestGap };
+}
+
+/**
+ * 贴地探针全部输入顶点的经纬度包围盒（度）——实体「可能受哪些地形变化影响」的
+ * 判定范围（见 `_pollTerrainClamp`）。经纬度换算与 {@link terrainSignature}
+ * 同式；对全部顶点算、不抽稀。零向量 / 非有限坐标的顶点不计（贴地时原样返回、
+ * 不采样）；没有有效顶点 → null（= 无法判定，按可能受影响处理）。
+ *
+ * 贴地几何不只采样输入顶点：折线沿球面弧加密后逐点采样，多边形的环边、三角化
+ * 对角线及其细分中点都采样。这些中间点在两端顶点的大圆弧上，弧会向高纬度鼓出、
+ * 越过顶点包围盒，所以包围盒按弧长外扩（宁可多重建，不能漏）：
+ * - 纬度：大圆弧上 sin φ = sin φ_V · cos d（φ_V = 弧的最高纬度，d = 到该点的
+ *   弧长），故长度 ≤ θ 的弧最高到 asin(sin φ_hi / cos θ)，φ_hi = 顶点最大 |纬度|。
+ *   θ 折线取相邻顶点间最长的一段；多边形取任意两点的距离上界（经度跨度 ×
+ *   cos φ_hi + 纬度跨度：大圆弧是短程线，不长于沿经纬线走的折线）。cos θ <
+ *   sin φ_hi 时弧可及极点 → 纬度扩到极点、经度取整圈。
+ * - 经度：大圆弧上经度单调（不过极点），弧上任一点的经度在两端顶点经度之间，
+ *   不必外扩。顶点经度按 {@link longitudeArc} 取最短弧包住；弧宽 > 180° 时两点
+ *   间的短弧可能绕出包围盒 → 经度取整圈。
+ */
+function clampProbeBounds(probes: readonly ClampProbe[]): TerrainTileBounds | null {
+  const e2 = 1.0 - Measure.POLAR_RATIO * Measure.POLAR_RATIO;
+  const DEG = 180 / Math.PI;
+  let south = Infinity;
+  let north = -Infinity;
+  let maxAbsLat = 0;
+  let maxArcDeg = 0;
+  const lons: number[] = [];
+  for (const { rings, region } of probes) {
+    // 本探针自己的跨度（'area' 的任意两点距离上界用它算）
+    let probeSouth = Infinity;
+    let probeNorth = -Infinity;
+    let probeMaxAbsLat = 0;
+    const probeLons: number[] = [];
+    let prevX = 0;
+    let prevY = 0;
+    let prevZ = 0;
+    let hasPrev = false;
+    for (const ring of rings) {
+      hasPrev = false; // 环与环之间没有边（洞与外环只在三角化的桥上相连，'area' 不依赖相邻关系）
+      for (const p of ring) {
+        const magnitude = Cartesian3.magnitude(p);
+        if (!(Number.isFinite(magnitude) && magnitude >= 1e-15)) {
+          hasPrev = false;
+          continue;
+        }
+        const ux = p.x / magnitude;
+        const uy = p.y / magnitude;
+        const uz = p.z / magnitude;
+        const lon = Math.atan2(p.y, p.x) * DEG;
+        const lat = Math.atan2(p.z / (1.0 - e2), Math.hypot(p.x, p.y)) * DEG;
+        probeLons.push(lon);
+        if (lat < probeSouth) probeSouth = lat;
+        if (lat > probeNorth) probeNorth = lat;
+        const absLat = Math.abs(lat);
+        if (absLat > probeMaxAbsLat) probeMaxAbsLat = absLat;
+        if (hasPrev && region === 'line') {
+          const dot = ux * prevX + uy * prevY + uz * prevZ;
+          const arcDeg = Math.acos(dot < -1 ? -1 : dot > 1 ? 1 : dot) * DEG;
+          if (arcDeg > maxArcDeg) maxArcDeg = arcDeg;
+        }
+        prevX = ux;
+        prevY = uy;
+        prevZ = uz;
+        hasPrev = true;
+      }
+    }
+    if (probeLons.length === 0) continue;
+    if (region === 'area') {
+      const arc = longitudeArc(probeLons);
+      const diagonalDeg =
+        (probeNorth - probeSouth) + Math.cos(probeMaxAbsLat / DEG) * arc.width;
+      if (diagonalDeg > maxArcDeg) maxArcDeg = diagonalDeg;
+    }
+    for (const lon of probeLons) lons.push(lon);
+    if (probeSouth < south) south = probeSouth;
+    if (probeNorth > north) north = probeNorth;
+    if (probeMaxAbsLat > maxAbsLat) maxAbsLat = probeMaxAbsLat;
+  }
+  if (lons.length === 0) return null;
+
+  // 纬度外扩：长度 ≤ θ 的弧相对端点纬度的上冲
+  const reachesPole = Math.cos(maxArcDeg / DEG) < Math.sin(maxAbsLat / DEG);
+  const overshootDeg = reachesPole
+    ? 90 - maxAbsLat
+    : Math.asin(Math.min(1, Math.sin(maxAbsLat / DEG) / Math.cos(maxArcDeg / DEG))) * DEG - maxAbsLat;
+  const arc = longitudeArc(lons);
+  const fullLongitude = reachesPole || arc.width > 180;
+  return {
+    west:  fullLongitude ? -180 : arc.west,
+    east:  fullLongitude ? 180 : arc.east,
+    south: Math.max(-90, south - overshootDeg),
+    north: Math.min(90, north + overshootDeg),
+  };
+}
+
+/**
+ * `changes` 里是否有任一范围与 `box` 相交（经纬度矩形，边界相触算相交）。
+ * west > east 的矩形 = 跨 ±180°（从 west 向东绕过 180° 到 east），拆成
+ * [west, 180] 与 [−180, east] 两段分别比。
+ */
+function overlapsAny(changes: readonly TerrainTileBounds[], box: TerrainTileBounds): boolean {
+  for (const change of changes) {
+    if (change.south > box.north || change.north < box.south) continue;
+    if (longitudeOverlap(change.west, change.east, box.west, box.east)) return true;
+  }
+  return false;
+}
+
+/** 两个经度区间的相交判定（含相触）；west > east = 跨 ±180°，拆成两段再比。 */
+function longitudeOverlap(westA: number, eastA: number, westB: number, eastB: number): boolean {
+  const rangesA: [number, number][] = westA <= eastA ? [[westA, eastA]] : [[westA, 180], [-180, eastA]];
+  const rangesB: [number, number][] = westB <= eastB ? [[westB, eastB]] : [[westB, 180], [-180, eastB]];
+  for (const [a0, a1] of rangesA) {
+    for (const [b0, b1] of rangesB) {
+      if (a0 <= b1 && a1 >= b0) return true;
+    }
+  }
+  return false;
+}
+
+/** 探针签名的高程部分：去掉开头的 `<version>|`（没有版本前缀时就是整个签名）。 */
+function heightsOf(signature: string): string {
+  const bar = signature.indexOf('|');
+  return bar < 0 ? signature : signature.slice(bar + 1);
 }
 
 /**
@@ -223,8 +392,22 @@ interface EntityPrimitives {
    *（非贴地，或没有可用采样器）→ 不轮询、不重建。
    */
   clampProbes: ClampProbe[] | null;
-  /** 探针处的地形高程签名（见 `terrainSignature`）：建几何时记初值，轮询到不同值即 `_rebuild`。 */
+  /**
+   * 探针处的地形签名（见 `terrainSignature`）：建几何时记初值，轮询到不同值
+   * 即 `_rebuild`。host 提供地形渲染集版本号时签名以 `<version>|` 开头。
+   */
   clampSignature: string | null;
+  /**
+   * 上次建几何 / 上次范围判定时的地形渲染集版本号（host.terrainRenderVersion）。
+   * 轮询发现它变了才查变化范围（见 `clampProbeBounds`）；与签名开头的版本号同步。
+   */
+  clampRenderVersion: number;
+  /**
+   * 全部贴地图形输入顶点的经纬度包围盒（{@link clampProbeBounds}，已按采样弧外扩）
+   * ——渲染集变化的范围与它不相交就不重贴地。null = 没有可判定的范围（非贴地，
+   * 或顶点全部无效）→ 版本号一变就重建。
+   */
+  clampProbeBounds: TerrainTileBounds | null;
   /** 上次地形轮询的时刻（秒）；-Infinity = 尚未轮询（建几何后下一帧即轮询）。 */
   clampLastPoll: number;
   /** 采样回调抛异常时是否已警告过（每个实体只警告一次）。 */
@@ -273,7 +456,9 @@ interface EntityPrimitives {
  * 给几何工厂，`sampleHeight` 只在贴地模式下给出（缺省取
  * host.sampleTerrainHeight；没有可用采样器时按 `'none'`）。地形异步流送，
  * `update` 对贴地实体做 500 ms 节流轮询（只采建几何时的输入顶点、高程按
- * 0.5 m 分桶成签名），签名变化即 `_rebuild`
+ * 0.5 m 分桶成签名），签名变化即 `_rebuild`。host 给出地形渲染集版本号时签名以
+ * `<version>|` 开头；版本号变了先按变化范围判定（`terrainRenderChanges` × 输入
+ * 顶点包围盒），不涉及本实体的变化只换签名里的版本号、不重建
  * （tests/scene/entityClampToGround.spec.ts）。
  *
  * 地表深度偏置（2026-11-26）：贴着地表的 polygon / polyline / path 图元开
@@ -488,6 +673,8 @@ export class EntityVisualizer {
       cylinderLastOrient: null,
       clampProbes: null,
       clampSignature: null,
+      clampRenderVersion: 0,
+      clampProbeBounds: null,
       clampLastPoll: Number.NEGATIVE_INFINITY,
       clampWarned: false,
       polylinePrimitives: [],
@@ -577,7 +764,7 @@ export class EntityVisualizer {
         })
       );
       if (clamp.sampleHeight) {
-        probes.push({ sample: clamp.sampleHeight, rings: [hierarchy.positions, ...(hierarchy.holes ?? [])] });
+        probes.push({ sample: clamp.sampleHeight, rings: [hierarchy.positions, ...(hierarchy.holes ?? [])], region: 'area' });
       }
       // 地表图元 → 开深度偏置：贴地模式（给出了采样器）直接算，否则抽查输出顶点。
       const polygonPrimitive = this._addPrimitive(
@@ -605,7 +792,7 @@ export class EntityVisualizer {
         entity, entry, clamp,
         (options) => PolylineGeometry.fromCartesianPositions(positions, { screenSpaceWidth: true, ...options })
       );
-      if (clamp.sampleHeight) probes.push({ sample: clamp.sampleHeight, rings: [positions] });
+      if (clamp.sampleHeight) probes.push({ sample: clamp.sampleHeight, rings: [positions], region: 'line' });
       // Ribbons hug the globe → usually semi-transparent, WBOIT queue.
       // 地表图元（贴地模式，或输出顶点贴着椭球面）→ 开深度偏置，同上方多边形。
       const prim = this._addPrimitive(
@@ -619,10 +806,16 @@ export class EntityVisualizer {
     if (probes.length === 0) {
       entry.clampProbes = null;
       entry.clampSignature = null;
+      entry.clampRenderVersion = 0;
+      entry.clampProbeBounds = null;
       return;
     }
     entry.clampProbes = probes;
     entry.clampSignature = this._probeSignature(entity, entry, probes);
+    // 渲染集版本号与判定范围跟签名同时记（轮询的范围判定以建几何时为准，
+    // 见 `_pollTerrainClamp`）。
+    entry.clampRenderVersion = this._host.terrainRenderVersion?.() ?? 0;
+    entry.clampProbeBounds = clampProbeBounds(probes);
   }
 
   /**
@@ -680,14 +873,20 @@ export class EntityVisualizer {
 
   /**
    * 探针处的地形签名：每个贴地图形一段、以 ';' 拼接（建几何与轮询共用同一
-   * 实现）。采样回调抛异常的图形记失败哨兵 {@link CLAMP_SIGNATURE_FAILED}
-   * 并（每实体一次）警告——轮询据此按「不变」处理。
+   * 实现）。host 提供了 `terrainRenderVersion` 时在开头拼上
+   * `<version>|`——被渲染的地形换层（粗层回退块离开 / LOD 切换）时，即使
+   * 探针处的高程分桶恰好没变，签名也不同 → 重建一次，让线 / 面贴到新的
+   * 被渲染面上（`_rebuild` 重录签名后不会再连续重建）。采样回调抛异常的
+   * 图形记失败哨兵 {@link CLAMP_SIGNATURE_FAILED} 并（每实体一次）警告——
+   * 轮询据此按「不变」处理。
    */
   private _probeSignature(
     entity: Entity,
     entry: EntityPrimitives,
     probes: readonly ClampProbe[],
   ): string {
+    const version = this._host.terrainRenderVersion;
+    const prefix = version ? `${version()}|` : '';
     const parts: string[] = [];
     for (const { sample, rings } of probes) {
       try {
@@ -697,7 +896,7 @@ export class EntityVisualizer {
         parts.push(CLAMP_SIGNATURE_FAILED);
       }
     }
-    return parts.join(';');
+    return prefix + parts.join(';');
   }
 
   /** 采样回调抛异常的告警：每个实体只警告一次（轮询每 500 ms 一次，否则刷屏）。 */
@@ -724,6 +923,15 @@ export class EntityVisualizer {
    * 渲染决策之前每 tick 执行（Viewer._pollDirtySources），所以空闲场景的轮询
    * 不会被饿死；轮询触发重建后 `consumeChange()` 置脏 → 调度器出一帧。若今后
    * 空闲时不再推进 `update`，这里的轮询必须改由定时器 / 地形层变更事件驱动。
+   *
+   * 渲染集版本号变了时先做范围判定：host 给出「自上次判定以来的变化范围」
+   * （`terrainRenderChanges`），与本实体的输入顶点包围盒（`clampProbeBounds`）
+   * 不相交 = 这次变化不涉及本实体被画在其上的地形面 → 只把签名里的版本号换掉、
+   * 不重建（高程部分照比：地形后到 / 探针处换层与版本号无关）。变化范围取不到
+   * （null：日志已淘汰 / 没挂地形 / host 不提供）、包围盒为 null、或相交 → 照常
+   * 「签名不同 → `_rebuild`」。只按版本号判定的话，相机移动时渲染集每秒变好
+   * 几次，全部贴地实体（含几十万三角形的面）都跟着重建，而每次重建后屏幕位移
+   * 是 0 像素（14 页实测）。
    */
   private _pollTerrainClamp(
     entity: Entity,
@@ -734,7 +942,33 @@ export class EntityVisualizer {
     if (!probes) return;
     if (nowSec - entry.clampLastPoll < CLAMP_POLL_INTERVAL_SEC) return;
     entry.clampLastPoll = nowSec;
+
     const signature = this._probeSignature(entity, entry, probes);
+    const versionProvider = this._host.terrainRenderVersion;
+    if (versionProvider) {
+      const version = versionProvider();
+      // 非有限的版本号无法判定（签名仍按字符串比较，与之前一致）
+      if (Number.isFinite(version) && version !== entry.clampRenderVersion) {
+        const changes = this._host.terrainRenderChanges?.(entry.clampRenderVersion) ?? null;
+        const affected =
+          changes === null ||
+          entry.clampProbeBounds === null ||
+          overlapsAny(changes, entry.clampProbeBounds);
+        entry.clampRenderVersion = version;
+        if (!affected) {
+          // 不受影响：高程签名也没变（或本次采样失败、按「不变」处理）→ 只换版本号。
+          const previous = entry.clampSignature;
+          const heightsUnchanged =
+            previous !== null && heightsOf(signature) === heightsOf(previous);
+          if (heightsUnchanged || signature.includes(CLAMP_SIGNATURE_FAILED)) {
+            entry.clampSignature = previous === null ? signature : `${version}|${heightsOf(previous)}`;
+            return;
+          }
+          // 高程变了：落到下方按「签名不同 → _rebuild」处理（内部重录签名与版本号）
+        }
+        // 受影响：不在这里改签名，下方「签名不同 → _rebuild」照常触发（版本号已变，签名必不同）
+      }
+    }
     if (signature === entry.clampSignature || signature.includes(CLAMP_SIGNATURE_FAILED)) return;
     this._rebuild(entity);
   }

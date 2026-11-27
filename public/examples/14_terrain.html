@@ -94,9 +94,11 @@
         log('地形服务不可用，已降级为 0 高椭球：' + err.message);
       }
 
-      // 贴地采样回调（几何 / 量测共用；geometry 不 import terrain 模块，保持分层）
+      // 贴地采样回调（几何 / 量测共用；geometry 不 import terrain 模块，保持分层）。
+      // 按被渲染的地形面取高（sampleRenderedHeight）：细瓦片没到时引擎把最近的
+      // 祖先整块画出来，按「缓存里最细」采样的线 / 面会落在被画出来的面之下。
       const sampleHeight = terrainOk
-        ? (lon, lat) => viewer.globe.terrainLayer.sampleHeight(lon, lat)
+        ? (lon, lat) => viewer.globe.terrainLayer.sampleRenderedHeight(lon, lat)
         : () => 0;
 
       // 度制经纬度 → 归一化 ECEF（引擎内部地球半径 = 1）
