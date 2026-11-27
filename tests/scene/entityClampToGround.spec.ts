@@ -23,7 +23,15 @@
  *   ⑬ 签名在顶点的真实（大地）经纬度处采样；
  *   ⑭ maxEdgeLength 透传给几何工厂（写了原样传、不写不传；多边形传 0 与默认
  *      加密的索引数不同）；
- *   ⑮ 轮询只重采建几何时记下的探针：折线 positions 本帧解析为空不触发重建。
+ *   ⑮ 轮询只重采建几何时记下的探针：折线 positions 本帧解析为空不触发重建；
+ *   ⑯ host 提供 terrainRenderVersion 时版本号拼在探针签名开头：探针采样值不变、
+ *      版本号变 → 轮询重建一次；不提供时签名不带前缀（与之前逐位相同）；
+ *   ⑰ 渲染集变化只在涉及到实体所在范围时才重贴地（方案 A 收尾）：host 提供
+ *      terrainRenderChanges 时，版本号变了先按「变化范围 × 输入顶点包围盒」判定
+ *      ——不相交（地球另一头）只换签名里的版本号、不重建；相交（含边界相触）
+ *      重建一次；变化范围取不到（host 不提供 / 返回 null）→ 版本号一变就重建；
+ *      同一次轮询里高程也变了仍重建；包围盒跨 ±180° 取最短经度弧（west > east
+ *      不算不相交）；包围盒按贴地几何实际采样的球面弧外扩。
  *
  * 断言对象是「仍在场的图元」，并读回顶点数据：Context 用记录型桩，writeBuffer
  * 按目标 buffer 记下数据快照，经图元的私有 `_vertexBuffer` 取回（录制思路同
@@ -42,6 +50,7 @@ import { Context } from '../../src/renderer/Context';
 import { Cartesian3 } from '../../src/math/Cartesian3';
 import { PolygonGeometry } from '../../src/geometry/PolygonGeometry';
 import { PolylineGeometry } from '../../src/geometry/PolylineGeometry';
+import type { TerrainTileBounds } from '../../src/terrain/TerrainLayer';
 
 const EARTH = 6378137.0;
 const POLAR_RATIO = 6356752.3142 / 6378137.0;
@@ -199,10 +208,16 @@ interface Harness {
   writes: Writes;
 }
 
-/** 记录型 host：add* 入 added、primitives.remove 入 removed；`hostSample` 即场景缺省采样器。 */
+/**
+ * 记录型 host：add* 入 added、primitives.remove 入 removed；`hostSample` 即场景缺省
+ * 采样器，`hostVersion` 即地形渲染集版本号提供者，`hostChanges` 即「自某版本以来的
+ * 渲染集变化范围」提供者——都可选，不传 = host 没有这项能力。
+ */
 function makeVisualizer(
   collection: EntityCollection,
-  hostSample?: (lon: number, lat: number) => number
+  hostSample?: (lon: number, lat: number) => number,
+  hostVersion?: () => number,
+  hostChanges?: (sinceVersion: number) => TerrainTileBounds[] | null
 ): Harness {
   const { context, writes } = stubContext();
   const added: Primitive[] = [];
@@ -218,6 +233,8 @@ function makeVisualizer(
     camera: { position: new Cartesian3(2, 0, 0), frustum: { fov: 1 } },
     viewportHeightPx: 800,
     ...(hostSample ? { sampleTerrainHeight: hostSample } : {}),
+    ...(hostVersion ? { terrainRenderVersion: hostVersion } : {}),
+    ...(hostChanges ? { terrainRenderChanges: hostChanges } : {}),
   };
   const visualizer = new EntityVisualizer(context, collection, host);
   const live = (): Primitive[] => added.filter((p) => !removed.includes(p));
@@ -225,10 +242,15 @@ function makeVisualizer(
 }
 
 /** 建集合 + 可视化器并挂上实体（构造即建几何：added 此刻已有图元）。 */
-function setup(entities: Entity[], hostSample?: (lon: number, lat: number) => number): Harness {
+function setup(
+  entities: Entity[],
+  hostSample?: (lon: number, lat: number) => number,
+  hostVersion?: () => number,
+  hostChanges?: (sinceVersion: number) => TerrainTileBounds[] | null
+): Harness {
   const collection = new EntityCollection();
   for (const entity of entities) collection.add(entity);
-  return makeVisualizer(collection, hostSample);
+  return makeVisualizer(collection, hostSample, hostVersion, hostChanges);
 }
 
 /** 唯一在场的图元。 */
@@ -829,5 +851,307 @@ describe('⑮ 折线 positions 本帧解析为空：地形轮询不受影响', (
 
     expect(added).toHaveLength(1);
     expect(removed).toHaveLength(0);
+  });
+});
+
+// ── ⑯ 地形渲染集版本号进签名 ────────────────────────────────────────────────
+
+describe('⑯ 地形渲染集版本号（host.terrainRenderVersion）拼进探针签名', () => {
+  /** 白盒：实体建几何 / 上次轮询时记下的地形签名（见 `EntityPrimitives.clampSignature`）。 */
+  const signatureOf = (visualizer: EntityVisualizer, entity: Entity): string | null =>
+    (
+      visualizer as unknown as { _visuals: Map<Entity, { clampSignature: string | null }> }
+    )._visuals.get(entity)?.clampSignature ?? null;
+
+  it('探针采样值不变、版本号变 → 轮询重建一次；重建重录签名后不再重建', () => {
+    // 背景：贴地按被渲染的地形面采样，但高程签名按 0.5 m 分桶——LOD 换层后
+    // 探针处的高程可能恰好没变（这里干脆恒为 1500），只看采样值线就留在旧面上。
+    let version = 3;
+    const sample = vi.fn((): number => 1500);
+    const { visualizer, added, removed, live, writes } = setup(
+      [
+        new Entity({
+          polyline: { positions: SHORT_LINE, heightReference: 'clampToGround', sampleHeight: sample },
+        }),
+      ],
+      undefined,
+      () => version
+    );
+    const first = onlyLive(live());
+    visualizer.consumeChange(); // 清掉初始构建的脏标记
+
+    visualizer.update(T0); // 首帧轮询：版本与采样都没变
+    expect(added).toHaveLength(1);
+
+    version = 4; // LOD 切换 / 粗层回退块离开：被渲染的面换了
+    visualizer.update(T1);
+    const second = onlyLive(live());
+    expect(second).not.toBe(first);
+    expect(removed).toEqual([first]);
+    expect(added).toHaveLength(2);
+    expect(visualizer.consumeChange()).toBe(true); // 重建置脏（按需渲染重绘一帧）
+    expectHeights(vertexPositions(second, writes), () => 1500, '版本变化后重建');
+
+    for (const t of LATER) visualizer.update(t); // 版本稳定：重建时重录的签名不再触发
+    expect(added).toHaveLength(2);
+  });
+
+  it('版本号在签名开头（`<version>|<高程签名>`）；host 不提供时签名不带前缀，与之前逐位相同', () => {
+    const clampedLine = (): Entity =>
+      new Entity({
+        polyline: { positions: SHORT_LINE, heightReference: 'clampToGround', sampleHeight: () => 1500 },
+      });
+
+    const plain = clampedLine();
+    const without = setup([plain]);
+    const signatureWithout = signatureOf(without.visualizer, plain);
+    if (signatureWithout === null) throw new Error('贴地折线应记下地形签名');
+    expect(signatureWithout).not.toContain('|'); // 没有版本前缀：签名就是高程签名本身
+
+    const versioned = clampedLine();
+    const withVersion = setup([versioned], undefined, () => 7);
+    expect(signatureOf(withVersion.visualizer, versioned)).toBe(`7|${signatureWithout}`);
+  });
+});
+
+// ── ⑰ 渲染集变化按范围判定 ──────────────────────────────────────────────────
+
+describe('⑰ 渲染集变化只在涉及到实体所在范围时才重贴地', () => {
+  /** 白盒：实体的地形签名 / 上次判定时的渲染集版本号 / 判定范围（见 `EntityPrimitives`）。 */
+  type ClampEntry = { clampSignature: string | null; clampRenderVersion: number; clampProbeBounds: TerrainTileBounds | null };
+  const entryOf = (visualizer: EntityVisualizer, entity: Entity): ClampEntry | undefined =>
+    (visualizer as unknown as { _visuals: Map<Entity, ClampEntry> })._visuals.get(entity);
+  const signatureOf = (visualizer: EntityVisualizer, entity: Entity): string | null =>
+    entryOf(visualizer, entity)?.clampSignature ?? null;
+  const renderVersionOf = (visualizer: EntityVisualizer, entity: Entity): number | undefined =>
+    entryOf(visualizer, entity)?.clampRenderVersion;
+  const boundsOf = (visualizer: EntityVisualizer, entity: Entity): TerrainTileBounds | null | undefined =>
+    entryOf(visualizer, entity)?.clampProbeBounds;
+
+  /** 赤道上的短折线：三个顶点的经纬度都是精确值（atan2(0, x) = 0），包围盒恰为 [0, 0.4]° × {0}°。 */
+  const EQUATOR_LINE = [onSphere(0, 0), onSphere(0.2, 0), onSphere(0.4, 0)];
+  /** 地球另一头的一块（与上面几条线都不相交）。 */
+  const FAR_AWAY: TerrainTileBounds = { west: -70, south: -31, east: -69, north: -30 };
+  const clamped = (positions: Cartesian3[], sample: (lon: number, lat: number) => number): Entity =>
+    new Entity({ polyline: { positions, heightReference: 'clampToGround', sampleHeight: sample } });
+
+  it('变化范围与输入顶点包围盒不相交（地球另一头）→ 不重建，只把签名里的版本号换掉', () => {
+    let version = 1;
+    const changes = vi.fn((): TerrainTileBounds[] | null => [FAR_AWAY]);
+    const entity = clamped(EQUATOR_LINE, () => 1500);
+    const { visualizer, added, removed, live, writes } = setup([entity], undefined, () => version, changes);
+    const first = onlyLive(live());
+    visualizer.consumeChange(); // 清掉初始构建的脏标记
+
+    visualizer.update(T0); // 首帧轮询：版本没变，不查变化范围
+    expect(added).toHaveLength(1);
+    expect(changes).not.toHaveBeenCalled();
+
+    version = 2; // 渲染集变了，但进出的是地球另一头的瓦片
+    visualizer.update(T1);
+    expect(changes).toHaveBeenCalledTimes(1);
+    expect(changes).toHaveBeenCalledWith(1); // 自上次建几何时的版本号起
+    expect(added).toHaveLength(1);
+    expect(removed).toHaveLength(0);
+    expect(onlyLive(live())).toBe(first);
+    expect(visualizer.consumeChange()).toBe(false); // 没重建 → 不置脏（按需渲染不出帧）
+    expectHeights(vertexPositions(first, writes), () => 1500, '图元没动');
+    expect(signatureOf(visualizer, entity)?.startsWith('2|')).toBe(true); // 签名里的版本号已更新
+    expect(renderVersionOf(visualizer, entity)).toBe(2);
+
+    version = 3; // 又一次无关变化：从 2 起（上一轮的版本号已被消化，不再因它触发）
+    visualizer.update(LATER[0]);
+    expect(changes).toHaveBeenLastCalledWith(2);
+    expect(added).toHaveLength(1);
+  });
+
+  it('变化范围与包围盒相交（线中段正下方的一块）→ 重建一次；重建后版本稳定不再重建', () => {
+    let version = 1;
+    let changed: TerrainTileBounds[] = [];
+    const entity = clamped(EQUATOR_LINE, () => 1500);
+    const { visualizer, added, removed, live, writes } = setup(
+      [entity],
+      undefined,
+      () => version,
+      () => changed
+    );
+    const first = onlyLive(live());
+    visualizer.update(T0);
+    expect(added).toHaveLength(1);
+
+    version = 2;
+    changed = [{ west: 0.15, south: -0.05, east: 0.25, north: 0.05 }]; // 线中段正下方、跨赤道
+    visualizer.update(T1);
+    const second = onlyLive(live());
+    expect(second).not.toBe(first);
+    expect(removed).toEqual([first]);
+    expect(added).toHaveLength(2);
+    expect(visualizer.consumeChange()).toBe(true); // 重建置脏
+    expectHeights(vertexPositions(second, writes), () => 1500, '重建后仍贴地');
+    expect(renderVersionOf(visualizer, entity)).toBe(2); // 重建重录版本号
+    expect(signatureOf(visualizer, entity)?.startsWith('2|')).toBe(true);
+
+    for (const t of LATER) visualizer.update(t); // 版本稳定：不再重建
+    expect(added).toHaveLength(2);
+  });
+
+  it('边界相触算相交（经度边、纬度边各验一次），差 1e-6° 才算不相交', () => {
+    let version = 1;
+    let changed: TerrainTileBounds[] = [];
+    const { visualizer, added } = setup(
+      [clamped(EQUATOR_LINE, () => 1500)],
+      undefined,
+      () => version,
+      () => changed
+    );
+    visualizer.update(T0);
+    expect(added).toHaveLength(1);
+
+    // 包围盒西边界 = 经度 0：变化范围的东边界恰为 0 → 相触 → 重建
+    version = 2;
+    changed = [{ west: -1, south: -0.1, east: 0, north: 0.1 }];
+    visualizer.update(T1);
+    expect(added).toHaveLength(2);
+    // 东边界差 1e-6° → 不相交 → 不重建（纬度方向是重叠的，只有经度在判）
+    version = 3;
+    changed = [{ west: -1, south: -0.1, east: -1e-6, north: 0.1 }];
+    visualizer.update(LATER[0]);
+    expect(added).toHaveLength(2);
+    // 包围盒南 / 北边界 = 纬度 0：变化范围的北边界恰为 0 → 相触 → 重建
+    version = 4;
+    changed = [{ west: 0.1, south: -0.1, east: 0.2, north: 0 }];
+    visualizer.update(LATER[1]);
+    expect(added).toHaveLength(3);
+    // 北边界差 1e-6° → 不相交 → 不重建
+    version = 5;
+    changed = [{ west: 0.1, south: -0.1, east: 0.2, north: -1e-6 }];
+    visualizer.update(LATER[2]);
+    expect(added).toHaveLength(3);
+  });
+
+  it('变化范围取不到（host 不提供 terrainRenderChanges / 它返回 null）→ 版本号一变就重建（只按版本号判定）', () => {
+    for (const mode of ['absent', 'null'] as const) {
+      let version = 1;
+      const hostChanges = mode === 'null' ? (): TerrainTileBounds[] | null => null : undefined;
+      const { visualizer, added } = setup(
+        [clamped(EQUATOR_LINE, () => 1500)],
+        undefined,
+        () => version,
+        hostChanges
+      );
+      visualizer.update(T0);
+      expect(added, mode).toHaveLength(1);
+      version = 2;
+      visualizer.update(T1);
+      expect(added, mode).toHaveLength(2); // 重建一次
+      for (const t of LATER) visualizer.update(t);
+      expect(added, mode).toHaveLength(2); // 重建重录签名后不再重建
+    }
+  });
+
+  it('包围盒跨 ±180°：按最短经度弧包住（west > east），与同样跨 180° 的变化范围相交 → 重建；经度 0 处的变化不相交 → 不重建', () => {
+    const DATE_LINE = [onSphere(-179.9, 0.5), onSphere(179.9, 0.5)];
+    let version = 1;
+    let changed: TerrainTileBounds[] = [];
+    const entity = clamped(DATE_LINE, () => 1500);
+    const { visualizer, added } = setup([entity], undefined, () => version, () => changed);
+    const box = boundsOf(visualizer, entity);
+    if (!box) throw new Error('贴地折线应有判定范围');
+    expect(box.west, '反向包围盒：west > east').toBeGreaterThan(box.east);
+    expect(box.west).toBeGreaterThan(179.8); // 从 179.9 …
+    expect(box.east).toBeLessThan(-179.8); // … 向东绕过 180° 到 −179.9
+    visualizer.update(T0);
+
+    version = 2;
+    changed = [{ west: -1, south: -1, east: 1, north: 1 }]; // 经度 0：不在最短弧上
+    visualizer.update(T1);
+    expect(added).toHaveLength(1); // 按朴素的 min/max（−179.9 → 179.9）包住会误判为相交
+    version = 3;
+    changed = [{ west: 175, south: -1, east: -175, north: 1 }]; // 变化范围自己也跨 180°
+    visualizer.update(LATER[0]);
+    expect(added).toHaveLength(2);
+  });
+
+  it('包围盒按贴地几何实际采样的球面弧外扩：70°N 的长段，弧中点鼓出到顶点纬度以北——那里的变化 → 重建；外扩之外的 → 不重建', () => {
+    const HIGH_LINE = [onSphere(0, 70), onSphere(20, 70)];
+    let version = 1;
+    let changed: TerrainTileBounds[] = [];
+    const entity = clamped(HIGH_LINE, () => 1500);
+    const { visualizer, added } = setup([entity], undefined, () => version, () => changed);
+    const box = boundsOf(visualizer, entity);
+    if (!box) throw new Error('贴地折线应有判定范围');
+    // 顶点的大地纬度约 70.12°，弧中点约 70.42°；外扩上界 asin(sin 70.12° / cos 6.8°) ≈ 71.3°
+    expect(box.north).toBeGreaterThan(70.45);
+    expect(box.north).toBeLessThan(71.6);
+    visualizer.update(T0);
+
+    version = 2;
+    changed = [{ west: 9, south: 70.3, east: 11, north: 70.45 }]; // 顶点纬度之外、弧中点之上
+    visualizer.update(T1);
+    expect(added).toHaveLength(2);
+    version = 3;
+    changed = [{ west: 9, south: 72, east: 11, north: 73 }]; // 外扩上界之外
+    visualizer.update(LATER[0]);
+    expect(added).toHaveLength(2);
+  });
+
+  it('同一次轮询里高程签名也变了（地形后到）：即使变化范围不相交也重建，不被「只换版本号」吞掉', () => {
+    let terrain = 0;
+    let version = 1;
+    const entity = clamped(EQUATOR_LINE, () => terrain);
+    const { visualizer, added, removed, live, writes } = setup(
+      [entity], undefined, () => version, () => [FAR_AWAY]
+    );
+    const first = onlyLive(live());
+    expectHeights(vertexPositions(first, writes), () => 0, '地形未到');
+    visualizer.update(T0);
+
+    terrain = 1500;
+    version = 2;
+    visualizer.update(T1);
+    const second = onlyLive(live());
+    expect(second).not.toBe(first);
+    expect(removed).toEqual([first]);
+    expect(added).toHaveLength(2);
+    expectHeights(vertexPositions(second, writes), () => 1500, '地形到后');
+    expect(renderVersionOf(visualizer, entity)).toBe(2);
+  });
+
+  it('多边形同样按范围判定：地球另一头的变化不重建，压在面下的一块重建', () => {
+    let version = 1;
+    let changed: TerrainTileBounds[] = [FAR_AWAY];
+    const entity = new Entity({
+      polygon: { hierarchy: { positions: RING }, heightReference: 'clampToGround', sampleHeight: () => 800 },
+    });
+    const { visualizer, added, live, writes } = setup([entity], undefined, () => version, () => changed);
+    const box = boundsOf(visualizer, entity);
+    if (!box) throw new Error('贴地多边形应有判定范围');
+    expect(box.west).toBeLessThan(109.95); // 包住外环（110 ± 0.1，大地纬度约 30.07–30.27）
+    expect(box.east).toBeGreaterThan(110.05);
+    expect(box.south).toBeLessThan(30.1);
+    expect(box.north).toBeGreaterThan(30.2);
+    visualizer.update(T0);
+
+    version = 2;
+    visualizer.update(T1);
+    expect(added).toHaveLength(1);
+
+    version = 3;
+    changed = [{ west: 110.05, south: 30.05, east: 110.15, north: 30.15 }];
+    visualizer.update(LATER[0]);
+    expect(added).toHaveLength(2);
+    expectHeights(vertexPositions(polygonOf(live()), writes), () => 800, '重建后仍贴地');
+  });
+
+  it('非贴地实体：没有判定范围，版本号怎么变都不重建、也不查变化范围', () => {
+    const plain = new Entity({ polyline: { positions: SHORT_LINE } });
+    let version = 1;
+    const changes = vi.fn((): TerrainTileBounds[] | null => [{ west: -180, south: -90, east: 180, north: 90 }]);
+    const { visualizer, added } = setup([plain], undefined, () => version, changes);
+    expect(boundsOf(visualizer, plain)).toBeNull();
+    version = 2;
+    for (const t of [T0, T1, ...LATER]) visualizer.update(t);
+    expect(added).toHaveLength(1);
+    expect(changes).not.toHaveBeenCalled();
   });
 });

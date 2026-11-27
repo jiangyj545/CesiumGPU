@@ -33,6 +33,9 @@ import {
  * {@link sampleHeight} reads the loaded meshes directly: the tile containing
  * the query point (finest level first) is interpolated with barycentric
  * coordinates over its triangles. Returns `0` when nothing is loaded.
+ * {@link sampleRenderedHeight} interpolates the same way but only over the
+ * tiles that are actually being rendered (highest surface wins), for clamping
+ * geometry onto the surface the viewer sees.
  */
 export class TerrainLayer {
   /** The terrain source backing this layer. */
@@ -44,6 +47,8 @@ export class TerrainLayer {
   private readonly _cacheCapacity: number;
   private readonly _maxConcurrentRequests: number;
   private readonly _onTileReady: TerrainLayerOptions['onTileReady'];
+  /** 渲染集变化日志容量（条），见 {@link _renderChanges}。 */
+  private readonly _renderChangeCapacity: number;
 
   /** LRU mesh cache keyed by `"{z}/{x}/{y}"` (insertion order = recency). */
   private readonly _meshes = new Map<string, TerrainCacheEntry>();
@@ -90,6 +95,25 @@ export class TerrainLayer {
    * Render set derived from the selection: tiles with a usable mesh.
    */
   private _renderTiles: TerrainRenderTile[] = [];
+
+  /**
+   * 渲染集成员版本号：`_buildRenderSet` 发现成员键集合变化（LOD 切换、粗层
+   * 回退块进出）时 +1，`destroy` 清空时也 +1；成员相同、只是缝合位置 /
+   * ancestorLevels 变化不加。供「按被渲染面贴地」的采样方（见
+   * {@link sampleRenderedHeight}）判断是否要重贴地——只看采样值不够：LOD
+   * 换层后探针处的高程可能恰好落在同一分桶里。
+   */
+  private _renderSetVersion = 0;
+
+  /**
+   * 渲染集变化日志（按版本升序）：每次 `_renderSetVersion` 递增记一条——本次
+   * 新增 + 移出的渲染瓦片的经纬度范围（清空时记全球）。供贴地方按范围判定
+   * 「这次变化是否涉及我」（{@link renderChangesSince}）。只按版本号判定的话，
+   * 渲染集任何一块瓦片进出（哪怕在地球另一头）都会让全部贴地实体重贴地——
+   * 相机移动时同一条线 15 秒内被重建 24 次、每次屏幕位移都是 0 像素。
+   * 超过 {@link RENDER_CHANGE_LOG_CAPACITY} 条移除最旧的。
+   */
+  private _renderChanges: RenderSetChange[] = [];
 
   /**
    * Render-set membership (same keys as `_renderTiles`), consulted by
@@ -146,6 +170,7 @@ export class TerrainLayer {
     this._cacheCapacity           = options.cacheCapacity ?? DEFAULT_CACHE_CAPACITY;
     this._maxConcurrentRequests   = options.maxConcurrentRequests ?? 10;
     this._onTileReady             = options.onTileReady;
+    this._renderChangeCapacity    = options.renderChangeLogCapacity ?? RENDER_CHANGE_LOG_CAPACITY;
   }
 
   /** Root level the quadtree selection starts from. */
@@ -170,6 +195,49 @@ export class TerrainLayer {
   /** Tiles selected for rendering by the last {@link update}. */
   get renderTiles(): readonly TerrainRenderTile[] {
     return this._renderTiles;
+  }
+
+  /** 渲染集成员版本号（见 `_renderSetVersion`）：成员集合每变化一次 +1。 */
+  get renderSetVersion(): number {
+    return this._renderSetVersion;
+  }
+
+  /**
+   * 自版本 `sinceVersion` 之后每一次成员变化涉及到的瓦片范围（合并成一个数组）。
+   * 返回 `null` = 日志已被淘汰、无法断定「没受影响」，调用方按「可能受影响」处理。
+   * `sinceVersion` 等于当前版本 → 空数组。
+   *
+   * 每次版本递增都记一条，所以保留下来的最早一条若不紧接在 `sinceVersion` 之后，
+   * 中间必有被淘汰的变化 → `null`。负数 / 非有限 / 大于当前版本（不是本层给过的
+   * 版本号，例如地形层被换过）同样 `null`。
+   */
+  renderChangesSince(sinceVersion: number): TerrainTileBounds[] | null {
+    if (!Number.isFinite(sinceVersion) || sinceVersion < 0 || sinceVersion > this._renderSetVersion) {
+      return null;
+    }
+    const log = this._renderChanges;
+    let start = 0;
+    while (start < log.length && log[start].version <= sinceVersion) start++;
+    if (start === log.length) {
+      // 日志里没有 sinceVersion 之后的条目：sinceVersion 就是当前版本 → 没有变化；
+      // 否则（日志为空而版本号已前进）说明条目已被淘汰，无法断定。
+      return sinceVersion === this._renderSetVersion ? [] : null;
+    }
+    // 被淘汰的条目只可能是日志开头之前的历史：保留下来的最早一条必须紧接在
+    // sinceVersion 之后（start > 0 时前面还有更早的条目，自然满足）。
+    if (start === 0 && log[0].version > sinceVersion + 1) return null;
+    const merged: TerrainTileBounds[] = [];
+    for (let i = start; i < log.length; i++) {
+      const bounds = log[i].bounds;
+      for (let j = 0; j < bounds.length; j++) merged.push(bounds[j]);
+    }
+    return merged;
+  }
+
+  /** 记一条渲染集变化（调用方已递增 `_renderSetVersion`）；超过容量移除最旧的。 */
+  private _recordRenderChange(bounds: TerrainTileBounds[]): void {
+    this._renderChanges.push({ version: this._renderSetVersion, bounds });
+    while (this._renderChanges.length > this._renderChangeCapacity) this._renderChanges.shift();
   }
 
   /**
@@ -215,6 +283,38 @@ export class TerrainLayer {
     return this._interpolateHeight(best, lon, lat);
   }
 
+  /**
+   * 被渲染面上的高程（米）：在上一帧的渲染集（{@link renderTiles}）里找范围
+   * 覆盖该点的地形图元，取各自网格在该点插值高程的**最大值**。回退图元按
+   * 祖先自己的坐标登记，`renderTileKey` 就是 LRU 缓存里那份网格的键。
+   *
+   * 为什么取最大：对在地形上方的相机，「粗面高于细面」处（山谷——粗网格把
+   * 几公里宽的谷整个跨过去）粗面之下看不见细面，可见面就是最高的那张；
+   * 山脊处细面高于粗面时最大值仍是细面。而 {@link sampleHeight} 取「缓存里
+   * 最细的一级」——细瓦片没到时引擎把最近的祖先整块画出来，贴到细地形上的
+   * 线 / 面就真的落在被画出来的面之下（14 页 60 km 斜视实测粗面高出
+   * 80–315 m，深度偏置盖不住）。
+   *
+   * - 点在图元 bounds 内却落在网格三角形之外（`_sampleMeshHeight` 返回
+   *   `null`）的图元不参与：未命中的 0 不是高程，不能把结果压低；
+   * - 没有任何图元命中（渲染集为空：首帧 / 已清空 / 没跑过 update；或点在
+   *   所有渲染图元范围之外）→ 退回 {@link sampleHeight}（缓存里最细的）；
+   * - 不 `_touch`：采样不改变 LRU 顺序（与缝合 pass 一样只用 `Map.get`）。
+   */
+  sampleRenderedHeight(lon: number, lat: number): number {
+    let best: number | null = null;
+    for (const tile of this._renderTiles) {
+      const entry = this._meshes.get(renderTileKey(tile.z, tile.x, tile.y));
+      if (entry === undefined) continue;
+      if (lon < entry.bounds.west || lon > entry.bounds.east) continue;
+      if (lat < entry.bounds.south || lat > entry.bounds.north) continue;
+      const h = this._sampleMeshHeight(entry, lon, lat, null, SAMPLE_BARYCENTRIC_EPSILON);
+      if (h === null) continue; // bounds 内、三角形外：未命中不是高程 0
+      if (best === null || h > best) best = h;
+    }
+    return best === null ? this.sampleHeight(lon, lat) : best;
+  }
+
   /** Release everything and abort activity. In-flight fetches drain to no-ops. */
   destroy(): void {
     if (this._destroyed) return;
@@ -231,6 +331,10 @@ export class TerrainLayer {
     this._enterFrames.clear();
     this._selected = [];
     this._renderTiles = [];
+    // 清空 = 渲染集成员变了：版本号同样 +1（贴地轮询据此重贴地，此时采样
+    // 退回 sampleHeight 的 0）。范围记全球：任何实体都可能受影响。
+    this._renderSetVersion++;
+    this._recordRenderChange([GLOBAL_TILE_BOUNDS]);
     this._volumes.clear();
   }
 
@@ -668,6 +772,12 @@ export class TerrainLayer {
     const candidateKeys = new Set<string>();
     for (const tile of candidates) candidateKeys.add(renderTileKey(tile.z, tile.x, tile.y));
 
+    // 渲染集版本号 / 变化范围用：下方滞回会就地增删 `_membership`（并就地改写
+    // 留任成员的 tile），先快照本帧生效前的成员（键 → 渲染瓦片），末尾与新集合
+    // 比较（变了才递增 `_renderSetVersion`）；移出瓦片的范围也从这份快照取。
+    const previousMembers = new Map<string, TerrainRenderTile>();
+    for (const [key, member] of this._membership) previousMembers.set(key, member.tile);
+
     // 退出侧：缺席计数
     for (const [key, member] of this._membership) {
       if (candidateKeys.has(key)) {
@@ -715,6 +825,33 @@ export class TerrainLayer {
     // between frames) so the eviction scan sees the set this frame decided.
     this._renderKeys.clear();
     for (const tile of renderTiles) this._renderKeys.add(renderTileKey(tile.z, tile.x, tile.y));
+    // 成员键集合变了才递增版本号：只换缝合位置 / ancestorLevels（键相同）不算
+    // ——贴地采样只关心「哪些网格在被画」，不关心它们怎么被缝合。
+    let membershipChanged = renderTiles.length !== previousMembers.size;
+    if (!membershipChanged) {
+      for (const tile of renderTiles) {
+        if (!previousMembers.has(renderTileKey(tile.z, tile.x, tile.y))) {
+          membershipChanged = true;
+          break;
+        }
+      }
+    }
+    if (membershipChanged) {
+      this._renderSetVersion++;
+      // 本次变化涉及的范围 = 本帧新增（在新集合、不在快照）+ 本帧移出（在快照、
+      // 不在新集合——`_renderKeys` 刚按 renderTiles 重建，就是新集合）的瓦片。
+      // 范围按 provider 的切片方案算（与采样命中判定用的 entry.bounds 同源）。
+      const changedBounds: TerrainTileBounds[] = [];
+      for (const tile of renderTiles) {
+        if (!previousMembers.has(renderTileKey(tile.z, tile.x, tile.y))) {
+          changedBounds.push(this._boundsOf(tile.z, tile.x, tile.y));
+        }
+      }
+      for (const [key, tile] of previousMembers) {
+        if (!this._renderKeys.has(key)) changedBounds.push(this._boundsOf(tile.z, tile.x, tile.y));
+      }
+      this._recordRenderChange(changedBounds);
+    }
     // 成员豁免已接管在途瓦片 → 清理在途豁免集（防无界增长）。
     for (const key of [...this._requestedKeys]) {
       if (this._renderKeys.has(key)) this._requestedKeys.delete(key);
@@ -1418,6 +1555,9 @@ export interface TerrainTileBounds {
   north: number;
 }
 
+/** 渲染集一次成员变化涉及到的瓦片范围（新增 + 移除，经纬度、度）。 */
+export interface RenderSetChange { version: number; bounds: TerrainTileBounds[] }
+
 /**
  * Tile selected for rendering (own mesh, or an ancestor's — see
  * `ancestorLevels`), plus the crack-stitching result for this frame's
@@ -1460,6 +1600,12 @@ export interface TerrainLayerOptions {
   maxConcurrentRequests?: number;
   /** Invoked once when a tile mesh arrives (globe rebuilds its primitive). */
   onTileReady?: (z: number, x: number, y: number, mesh: TerrainMeshData) => void;
+  /**
+   * 渲染集变化日志容量（条），缺省 256（{@link RENDER_CHANGE_LOG_CAPACITY}）。
+   * 只为测试淘汰逻辑而设；生产不要调小——日志被淘汰后贴地方只能按「可能受
+   * 影响」重建。
+   */
+  renderChangeLogCapacity?: number;
 }
 
 export interface TerrainLayerStats {
@@ -1506,6 +1652,17 @@ const DEFAULT_MAXIMUM_SSE = 1.0;
 
 /** Ancestor levels walked for the parent-mesh fallback. */
 const MAX_FALLBACK_LEVELS = 6;
+
+/**
+ * 渲染集变化日志容量（条）：每次成员变化记一条，超过后移除最旧的。贴地方按
+ * 「自某版本以来的变化范围」判定是否重贴地（{@link TerrainLayer.renderChangesSince}）；
+ * 实体每 500 ms 轮询一次，256 条覆盖远超轮询间隔的一段历史，日志被淘汰时
+ * 返回 null（按「可能受影响」重建一次），不会漏。
+ */
+const RENDER_CHANGE_LOG_CAPACITY = 256;
+
+/** 清空渲染集时记下的变化范围：全球（经纬度、度）——任何实体都可能受影响。 */
+const GLOBAL_TILE_BOUNDS: TerrainTileBounds = { west: -180, south: -90, east: 180, north: 90 };
 
 /**
  * 案十一（2026-11-01）粗层 mesh pin 层级：z≤6 的网格在 LRU 驱逐中容量豁免

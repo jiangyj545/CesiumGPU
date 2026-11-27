@@ -15,6 +15,7 @@ import { PickPass } from '../picking/PickPass';
 import type { PickPassDeps, PickResult } from '../picking/PickPass';
 import { OverlayPass } from './passes/OverlayPass';
 import type { IPass } from './passes/IPass';
+import type { TerrainTileBounds } from '../terrain/TerrainLayer';
 import { EntityVisualizer } from './EntityVisualizer';
 import { EntityCollection } from '../dataSource/EntityCollection';
 import { EffectManager } from '../effect/EffectManager';
@@ -664,9 +665,34 @@ export class Scene {
   /**
    * Terrain height sampler handed to EntityVisualizer (P2-4
    * HeightReference); returns 0 while no terrain layer is attached.
+   *
+   * 取的是「被渲染的面」（`sampleRenderedHeight`），不是缓存里最细的一级：
+   * 贴地要贴到画面上实际画出来的面上。细瓦片没到时引擎把最近的祖先整块
+   * 画出来，粗面在山谷处比细地形高几十到几百米，按最细一级贴地的线 / 面会
+   * 真的落在被画出来的面之下（深度偏置盖不住）。
    */
   get sampleTerrainHeight(): (lon: number, lat: number) => number {
-    return (lon, lat) => this.globe.terrainLayer?.sampleHeight(lon, lat) ?? 0;
+    return (lon, lat) => this.globe.terrainLayer?.sampleRenderedHeight(lon, lat) ?? 0;
+  }
+
+  /**
+   * 被渲染地形瓦片的成员版本号（`TerrainLayer.renderSetVersion`）：LOD 切换 /
+   * 粗层回退块进出时递增。EntityVisualizer 把它拼进贴地轮询的探针签名——
+   * 换层后探针处的高程可能恰好没变（同一分桶），只看采样值不会重贴地。
+   * 未挂地形层时恒为 0。
+   */
+  get terrainRenderVersion(): () => number {
+    return () => this.globe.terrainLayer?.renderSetVersion ?? 0;
+  }
+
+  /**
+   * 自某版本号以来地形渲染集每次成员变化涉及到的瓦片范围
+   * （`TerrainLayer.renderChangesSince`）。EntityVisualizer 在版本号变了时用它
+   * 判定这次变化是否涉及某个贴地实体的输入顶点范围：不涉及就只更新签名里的
+   * 版本号、不重建。未挂地形层时恒为 null（= 可能受影响）。
+   */
+  get terrainRenderChanges(): (sinceVersion: number) => TerrainTileBounds[] | null {
+    return (sinceVersion) => this.globe.terrainLayer?.renderChangesSince(sinceVersion) ?? null;
   }
 
   /**

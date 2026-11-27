@@ -100,7 +100,10 @@
             width: 3,
             color: new engine.Color(1, 0.5, 0.15, 1),
             heightReference: 'clampToGround',
-            sampleHeight: (lon, lat) => globe.terrainLayer?.sampleHeight(lon, lat) ?? 0,
+            // 按被渲染的地形面取高：线要贴在画面上实际画出来的面上（细瓦片没到时
+            // 粗层回退面更高，按缓存里最细一级贴地会被盖住）。剖面图的数据另走
+            // sampleTerrain（最细可用数据），两者用途不同。
+            sampleHeight: (lon, lat) => globe.terrainLayer?.sampleRenderedHeight(lon, lat) ?? 0,
           },
         });
       }
