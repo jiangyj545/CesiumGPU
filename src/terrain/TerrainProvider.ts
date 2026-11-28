@@ -40,6 +40,15 @@ export interface TerrainMeshData {
    * real terrain).
    */
   skirtVertexStart?: number;
+  /**
+   * 规则高程格网的行列数（2026-11-28，`triangulateHeightGrid` 产出的网格——LERC 与
+   * Terrarium 都走它）：顶点 `index = r·cols + c`，r 为行（0 行 = 北边）、c 为列，
+   * 格 (r, c) 的两个三角形在索引表 `(r·(cols−1) + c)·6` 起。有了它
+   * `TerrainLayer._sampleMeshHeight` 由 (lon, lat) 直接算出所在格、只测它及 8 邻格的
+   * 三角形，不再对整块网格（LERC 257×257 = 13 万个三角形）线性扫描。
+   * 不规则 TIN（量化网格）没有格网信息，不设此字段、仍走线性扫描。
+   */
+  heightGrid?: { rows: number; cols: number };
 }
 
 /**

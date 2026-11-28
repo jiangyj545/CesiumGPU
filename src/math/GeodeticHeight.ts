@@ -1,5 +1,6 @@
 import { Cartesian3 } from './Cartesian3';
 import { Cartographic } from './Cartographic';
+import { Ellipsoid } from './Ellipsoid';
 
 /**
  * 「贴着地表」判定与贴地线段地面弦长上限的唯一事实来源（2026-11-27 从
@@ -54,4 +55,128 @@ export function geodeticHeightMetres(x: number, y: number, z: number, result?: C
  */
 export function isNearGround(position: Cartesian3, result?: Cartographic): boolean {
   return Math.abs(geodeticHeightMetres(position.x, position.y, position.z, result)) <= GROUND_HEIGHT_LIMIT_METRES;
+}
+
+// ── 贴地图元按地形起伏自适应细分（2026-11-28）─────────────────────────────────
+//
+// 大白话：贴地的线 / 面是「在一些点上量地形高度、把点贴到地表、点与点之间连直线」。
+// 固定间距的加密（折线每段 ≥ 32 份且每份 ≤ 5 公里、多边形按最长边）只管「每份多长」，
+// 不管地形起伏：两个点之间若隔着一道山脊，直线就从山体内部穿过去，被地形埋掉
+// （22 公里正俯视下，山地里的贴地线是一道明显的虚线）。自适应细分只在地形弯得
+// 厉害的地方加点——看一段线 / 一个三角形「两端（角）贴地后连出来的直线 / 平面」
+// 在中点（质心）处离真实地形多远（偏差），超过阈值就一分为二（四），递归到不
+// 超过为止；平地上偏差恒为 0，一个点都不加。
+//
+// 术语：
+// - 采样器：`sampleHeight(lon, lat) → 米`（经纬度为度）；
+// - 中点 / 质心偏差：|真实地形高程 − 两端（角）高程的线性插值|，即直线 / 平面片
+//   在该处的高度误差；
+// - 预算：每条折线 / 每个多边形允许的采样点 / 三角形上限，用完即停（保留较粗结果）。
+//
+// 常量放这里（而不是各自的几何文件）与 `GROUND_CHORD_MAX_LENGTH_METRES` 同理：
+// 几何模块与 `src/scene/` 的检查 / 页面探针都可能引用，数学层谁都能 import。
+
+/**
+ * 折线：一段在四分点 / 中点 / 四分之三点三处探针（第三轮起；原只测中点）任一的偏差
+ * （米）超过它就把这一段一分为二。第三轮起 1.0 → 0.5：独立检查实测 P4 机位有一个点比
+ * 渲染面低 0.7 米——所在段的中点偏差 1.07 米刚过 1.0 没细分；对凸 / 凹剖面和单峰地形，
+ * 三处探针都在阈值内时整段弦离地形的最大误差约为阈值的 1.1–1.4 倍（≤ 0.7 米），落在
+ * 地表图元深度偏置 δ_min（1.5 米，见 `src/scene/groundDepthBias.ts`）盖得住的范围内。
+ * 采样器已是微秒级直查，收紧可承受。
+ */
+export const CLAMP_DEVIATION_METRES = 0.5;
+/**
+ * 折线：地面长度不超过它的段不再细分（米）。是细分的下限：长 L 的段中点偏差 ≈
+ * 横跨这段的坡度变化 × L / 8（h″·L²/8），25 米的段要坡度变化 16% 才到 0.5 米阈值
+ * ——继续切只是白白加顶点；也保证尖峰地形下递归会停。第三轮起 50 → 25：西陵峡陡坡
+ * 上 35–60 米短段的弦中点偏差仍有 1–5 米（ArcGIS z12 格距约 130 米，一格内两个三角形
+ * 不共面），下限收到 25 米才切得动。
+ */
+export const CLAMP_MIN_SEGMENT_METRES = 25;
+/**
+ * 折线：自适应细分的递归深度上限（相对均匀细分的子段计）。均匀子段 ≤ 5 公里，
+ * 切 10 层后 ≤ 4.9 米，早于深度触顶就落到最小段长上——这里是安全阀。
+ */
+export const CLAMP_MAX_DEPTH = 10;
+/**
+ * 折线：每条折线的采样预算（次，含均匀细分）。每次采样 = 一次采样器调用；用完就
+ * 停止细分、保留较粗的结果，点数与采样器调用都不会无限增长。
+ */
+export const CLAMP_MAX_SAMPLES = 16_384;
+/**
+ * 多边形：三角形的探针（第三轮起：质心 + 三条边中点共 4 处；原只测质心）任一的偏差
+ * （米）超过它就一分为四。比折线的阈值宽：面在屏幕上是一块颜色，平面片离地形几米仍能
+ * 盖住；且多边形的三角形数随面积增长，贴地面还会随地形流送反复重建，阈值不能太紧。
+ * 边中点与切点同一位置、相邻三角形共享，经记忆化平均每个三角形只多约 1.5 次采样。
+ */
+export const CLAMP_TRIANGLE_DEVIATION_METRES = 3.0;
+/**
+ * 多边形：地面尺寸（最长边，米）不超过它的三角形不再细分。同 {@link CLAMP_MIN_SEGMENT_METRES}
+ * 是细分下限：边长 s 的三角形质心偏差 ≈ 横跨它的坡度变化 × s / 6，150 米的三角形
+ * 要坡度变化 12% 才到 3 米阈值——再细已无意义。
+ */
+export const CLAMP_MIN_TRIANGLE_METRES = 150;
+/**
+ * 多边形：**主预算**——每个多边形每次建几何期间采样器的调用上限（次，环顶点贴地、
+ * 最长边细分的中点、质心偏差细分的质心与切点都算；同一点记忆化只采一次）。用完就
+ * 停止细分、剩余三角形保持，不整轮重采。第三轮（2026-11-28）起取代「三角形数 ≤
+ * 120000 否则阈值翻倍从头再来」：那种按三角形计的预算让 14 页 0.6°×0.4° 的面首建
+ * 12 秒 / 9 万次采样、换机位后重建 480 秒。60000 次 × 微秒级采样 ≈ 几十毫秒。
+ */
+export const CLAMP_MAX_POLYGON_SAMPLES = 60_000;
+/**
+ * 多边形：叶三角形数的**硬上限**（安全阀，与采样预算并行生效）：质心偏差细分
+ * 每轮开始前与红细分中都查。约为最长边细分安全阀（100 万）的 1/8：一个面 12 万个
+ * 三角形，重建一次的采样与内存都可控。
+ */
+export const CLAMP_MAX_TRIANGLES = 120_000;
+/**
+ * 多边形：一轮质心偏差细分里「红判定 + 绿补切」反复进行的轮数上限。绿补切切出的
+ * 子三角形不是红三角形的后代、没被判定过偏差，所以要从当前索引表出发再跑一轮红
+ * 判定；每轮变红的叶三角形一分为四、子三角形地面尺寸减半，尺寸下限保证有限轮内
+ * 收敛（5 公里切到 150 米 ≤ 6 轮）。这里是防死循环的安全阀，触到即停（剩余叶子保持）。
+ */
+export const CLAMP_TRIANGLE_MAX_ROUNDS = 16;
+/**
+ * 贴地自适应细分的**墙钟时间上限**（毫秒，折线与多边形共用，第四轮起）：进入细分时记
+ * `performance.now()`，之后每做一次探针 / 红判定前检查已用时间，达到上限就按「不细分」
+ * 处理（剩余段 / 叶子保持）。与采样预算并行、谁先到谁停：采样预算决定最坏采样次数，
+ * 时间上限决定最坏耗时——与机器速度、采样器单次成本的解耦靠后者（第四轮复检：60 公里
+ * 机位流送期多边形每次重建最大 414 毫秒 = 60000 次采样 × 7 微秒，上限要求 100 毫秒）。
+ * 可用 `clampTimeBudgetMs` 选项覆盖；`Infinity` 关闭（测试用它保证确定性），`0` = 不做
+ * 自适应细分。
+ */
+export const CLAMP_TIME_BUDGET_MS = 80;
+/**
+ * 时间上限的时钟检查间隔：每做这么多次探针 / 红判定才读一次 `performance.now()`
+ * （读时钟本身约 0.1 微秒，但也不必每次读；64 次探针远小于 1 毫秒）。
+ */
+export const CLAMP_TIME_CHECK_INTERVAL = 64;
+
+/**
+ * 贴地点的「径向高」（米）：`Measure.clampToTerrain` 输出的点 = 椭球面点（参数
+ * 纬度）× (1 + h / 赤道半径)，这里按同一式子从坐标反推 h——它正是采样器返回的
+ * 高程。自适应细分要比较「两端（角）高程的平均」与「中点（质心）处的高程」，
+ * 用本函数从贴地点取高程就不必把采样过的点再采一遍。
+ *
+ * 与 {@link geodeticHeightMetres} 的大地高不是一个口径（径向缩放 ≠ 沿法线抬升，
+ * 且那边走 `Cartographic.fromCartesian` 的牛顿迭代）；贴地链路的对账要按这一口径。
+ * 零向量 / 非有限坐标返回 NaN：细分判定里 `NaN > 阈值` 恒为假 = 不细分。
+ * 本函数只依赖 `src/math/`：第一偏心率平方取 `Ellipsoid.WGS84` 的两半径之比
+ * （6356752.3142 / 6378137.0，与 `Measure.POLAR_RATIO` 同式同值）。
+ */
+export function radialHeightMetres(x: number, y: number, z: number): number {
+  const magnitude = Math.sqrt(x * x + y * y + z * z);
+  if (!Number.isFinite(magnitude) || magnitude <= 1e-15) {
+    return Number.NaN;
+  }
+  const radii = Ellipsoid.WGS84.radii;
+  const ratio = radii.z / radii.x; // = Measure.POLAR_RATIO
+  const e2 = 1 - ratio * ratio;
+  // 参数纬度（与 clampToTerrain 同式：tanφ = z / ((1−e²)·hypot(x, y))，模长因子约掉）。
+  const sinLat = Math.sin(Math.atan2(z / (1 - e2), Math.hypot(x, y)));
+  const n = 1 / Math.sqrt(1 - e2 * sinLat * sinLat);
+  // 该纬度椭球面点的模长 |q| = N·√(cos²φ + (1−e²)²·sin²φ) = N·√(1 − e²(2 − e²)·sin²φ)。
+  const surfaceRadius = n * Math.sqrt(1 - e2 * (2 - e2) * sinLat * sinLat);
+  return (magnitude / surfaceRadius - 1) * Cartesian3.EARTH_RADIUS;
 }
