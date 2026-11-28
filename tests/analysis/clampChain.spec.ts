@@ -378,6 +378,14 @@ describe('PolylineGeometry clampToGround 接真实 TerrainLayer', () => {
       heightReference: 'clampToGround',
       sampleHeight: sampler,
       ...NARROW,
+      // 口径（2026-11-28）：贴地折线在 32 份均匀细分之后还会按地形起伏做中点偏差驱动的
+      // 自适应细分（PolylineGeometry._refineClampedMidpoints，阈值第三轮起 0.5 米）。这份
+      // 网格上每份子段（约 2 公里）的中点偏差解析值就有 0.99 米（第二轮阈值 1 米时加上
+      // 节点高程由 f32 位置反算的 ±0.4 米噪声也正好压线），顶点数不再确定地等于 32 × 4。
+      // 本用例钉的是「贴地链路 + 32 份均匀加密」，显式关闭自适应细分保持原断言；自适应
+      // 细分本身见 tests/geometry/polylineClampAdaptive.spec.ts，下一个用例（跨出瓦片边界）
+      // 仍带着它跑。
+      clampDeviationMetres: Number.POSITIVE_INFINITY,
     });
 
     // 32 细分 × 每段 4 顶点（ribbon 左右各一）
@@ -454,14 +462,28 @@ describe('PolygonGeometry clampToGround 接真实 TerrainLayer', () => {
       sampleHeight: sampler,
       // 本用例逐个核对环顶点的贴地高度；环边长 ~55 km 超过两种模式的默认上限
       // （贴地按面的大小取 5–50 km，这个环是 5 km；不贴地 50 km），默认会最长边
-      // 细分出中点（顶点数 > 4），关掉加密保持原断言。加密中点的贴地见
-      // tests/geometry/surfaceDensify.spec.ts。显式传 0 在贴地模式下同样是关闭
-      // （不会被贴地缺省值覆盖）。
+      // 细分出中点，关掉加密。加密中点的贴地见 tests/geometry/surfaceDensify.spec.ts。
+      // 显式传 0 在贴地模式下同样是关闭（不会被贴地缺省值覆盖）。
       maxEdgeLength: 0,
     });
 
-    expect(buffers.vertexCount).toBe(4); // 仅环顶点贴地（maxEdgeLength: 0，不细分）
+    // 口径（2026-11-28）：maxEdgeLength: 0 只关掉最长边细分；贴地多边形此后还会按
+    // 地形起伏做质心偏差驱动的自适应细分（PolygonGeometry._refineByClampDeviation）。
+    // 这个面的两个 earcut 三角形跨了高度场的大半个波长（lon 500·π/180、lat 450·π/180），
+    // 质心偏差约 265 米 ≫ 3 米阈值 → 一定被细分，顶点数 > 4（原来钉的「仅环顶点 = 4」
+    // 不再成立）。本用例钉的是贴地链路：前 4 个顶点就是环顶点，且每个顶点（含细分出的
+    // 中点）都贴在 sampleHeight 上。
+    expect(buffers.vertexCount).toBeGreaterThan(4);
     const stride = buffers.vertices.length / buffers.vertexCount;
+    for (let i = 0; i < ring.length; i++) {
+      const direction = Cartesian3.normalize(new Cartesian3(
+        buffers.vertices[i * stride], buffers.vertices[i * stride + 1], buffers.vertices[i * stride + 2],
+      ), new Cartesian3());
+      expect(
+        Cartesian3.distance(direction, Cartesian3.normalize(ring[i], new Cartesian3())),
+        `顶点 ${i} 应是环顶点 ${i}`,
+      ).toBeLessThan(1e-6);
+    }
     let maxErr = 0;
     const heights: number[] = [];
     for (let i = 0; i < buffers.vertexCount; i++) {

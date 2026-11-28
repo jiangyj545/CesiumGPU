@@ -28,6 +28,11 @@
  *   椭球相切），缺省段数按 5 公里；30°N 的单位球点（`onUnitSphere`）大地高约
  *   +5.4 公里（浮空），仍按 50 公里。近地规则本身见 polylineGroundDensify.spec.ts。
  *
+ * 2026-11-28 起贴地多边形 / 折线在上述细分之后还会按地形起伏自适应细分
+ * （质心 / 中点偏差驱动，见 polygonClampAdaptive.spec.ts / polylineClampAdaptive.spec.ts）。
+ * 本文件里用起伏采样器的贴地用例因此只在「两份构建相同」的意义上钉索引表；要钉
+ * 「索引表只由 maxEdgeLength 决定」的用例改用常量采样器（平地上自适应细分不加点）。
+ *
  * 纯几何路径，node 直接跑，不触 WebGPU。
  */
 import { describe, expect, it, vi } from 'vitest';
@@ -851,10 +856,13 @@ describe('PolygonGeometry maxEdgeLength：最长边中点细分', () => {
   it('贴地缺省随面的大小放粗（包围盒对角线 / 48）：约 1000 km 见方的面只有 8192 个三角形，显式传 5000 仍以显式值为准', () => {
     const sampler = (lon: number, lat: number): number =>
       1500 + 800 * Math.sin(lon * 0.7) * Math.cos(lat * 0.9);
+    // 本用例钉的是 maxEdgeLength 语义；自适应细分默认带 80 ms 墙钟上限（CLAMP_TIME_BUDGET_MS），
+    // 大面两次构建会在不同的三角形处被截停 → 这里关闭时间闸保证逐位可重复。
     const build = (ring: Cartesian3[], maxEdgeLength?: number) =>
       PolygonGeometry.fromCartesianPositions(ring, {
         heightReference: 'clampToGround',
         sampleHeight: sampler,
+        clampTimeBudgetMs: Infinity,
         ...(maxEdgeLength !== undefined ? { maxEdgeLength } : {}),
       });
 
@@ -905,9 +913,15 @@ describe('PolygonGeometry maxEdgeLength：最长边中点细分', () => {
     // （见上面「大四边形」用例）；贴地缺省对这个面约 24.9 km（包围盒对角线
     // ~1197 km / 48），会切到 2 × 4^6 = 8192 个。显式的 50000 / 0 都不被贴地
     // 缺省覆盖。
+    //
+    // 采样器取常量（2026-11-28 起）：贴地多边形在最长边细分之后还会按地形起伏做质心
+    // 偏差驱动的自适应细分（PolygonGeometry._refineByClampDeviation，阈值 3 米）——这个
+    // 面按 50 公里切出的三角形在起伏采样器 1500 + 800·sin(0.7·lon)·cos(0.9·lat) 下质心
+    // 偏差达 7.2 米，索引表不再只由 maxEdgeLength 决定。本用例钉的是「显式 maxEdgeLength
+    // 不被贴地缺省覆盖」，所以用平地采样器把自适应细分排除在外（平地上它一个三角形都
+    // 不加）；起伏采样器下的自适应细分见 polygonClampAdaptive.spec.ts。
     const ring = squareRing(114, 33, 4);
-    const sampler = (lon: number, lat: number): number =>
-      1500 + 800 * Math.sin(lon * 0.7) * Math.cos(lat * 0.9);
+    const sampler = (): number => 1500;
     const clamped = PolygonGeometry.fromCartesianPositions(ring, {
       heightReference: 'clampToGround',
       sampleHeight: sampler,
@@ -921,7 +935,7 @@ describe('PolygonGeometry maxEdgeLength：最长边中点细分', () => {
     const [lon0, lat0] = lonLatOf(ring[0]);
     const first = meshOf(clamped).pos[0];
     expect(Math.abs(heightOf(first) - sampler(lon0, lat0))).toBeLessThan(1.0);
-    // 反证「以显式值为准」：不传的话走贴地缺省（这个面约 18.5 km），三角形数不同。
+    // 反证「以显式值为准」：不传的话走贴地缺省（这个面约 24.9 km），三角形数不同。
     const withoutExplicit = PolygonGeometry.fromCartesianPositions(ring, {
       heightReference: 'clampToGround',
       sampleHeight: sampler,

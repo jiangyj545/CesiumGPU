@@ -1,6 +1,16 @@
 import { Cartesian3 } from '../math/Cartesian3';
 import { Cartographic } from '../math/Cartographic';
-import { GROUND_CHORD_MAX_LENGTH_METRES, isNearGround } from '../math/GeodeticHeight';
+import {
+  CLAMP_DEVIATION_METRES,
+  CLAMP_MAX_DEPTH,
+  CLAMP_MAX_SAMPLES,
+  CLAMP_MIN_SEGMENT_METRES,
+  CLAMP_TIME_BUDGET_MS,
+  CLAMP_TIME_CHECK_INTERVAL,
+  GROUND_CHORD_MAX_LENGTH_METRES,
+  isNearGround,
+  radialHeightMetres,
+} from '../math/GeodeticHeight';
 import { Measure } from '../analysis/Measure';
 import { GeometryPipeline } from './GeometryPipeline';
 import type { InterleavedGeometryBuffers } from './GeometryPipeline';
@@ -31,7 +41,10 @@ export interface PolylineGeometryOptions {
    *   the line follows valleys between vertices instead of cutting through
    *   them. 贴地模式沿用这套既有加密规则，{@link maxEdgeLength} 不生效；2026-11-27
    *   起每份子段的地面弧长也不超过 5 公里（`GROUND_CHORD_MAX_LENGTH_METRES`，见
-   *   `_clampForTerrain`）。
+   *   `_clampForTerrain`）。2026-11-28 起，均匀细分之后再按地形起伏做**探针偏差
+   *   驱动的递归细分**（四分点 / 中点 / 四分之三点三处探针，见 `_refineClampedMidpoints`）：
+   *   两个贴地点之间隔着一道山脊时，直线不再从山体内部穿过去；平地（采样器返回常量）
+   *   下一个点都不加。
    *
    * Requires {@link sampleHeight}; without it this behaves as `'none'`.
    */
@@ -43,6 +56,37 @@ export interface PolylineGeometryOptions {
    * clean. Required by `heightReference: 'clampToGround'`.
    */
   sampleHeight?: (lon: number, lat: number) => number;
+  /**
+   * 贴地模式下自适应细分的**探针偏差阈值**（米），缺省 `CLAMP_DEVIATION_METRES`
+   * （0.5，`src/math/GeodeticHeight.ts`）。均匀细分之后，对每对相邻贴地点 a、b 在段上
+   * t = 0.25 / 0.5 / 0.75 三处（四分点、中点、四分之三点）各取 slerp 点贴地采样：任一
+   * 处的真实地形高程与两端高程线性插值 (1−t)·ha + t·hb 之差超过阈值，就在中点处一分为二
+   * 并对两半递归（四分点随之成为子段的中点探针，不重复采样）。只测中点保证不了整段弦
+   * 的最大偏差——四分点处可以比中点大。其余停止条件：段地面长度 ≤
+   * {@link clampMinSegmentMetres}、递归深度 ≥ 10、整条折线的采样预算（16384 次采样器
+   * 调用，含均匀细分）用完。
+   *
+   * 原样参与比较：`Infinity` / `NaN` = 永不超阈 = 关闭自适应细分（输出与只有均匀
+   * 细分时逐点相同）；`0` / 负数 = 只要偏差非零就细分（仍受另外三个停止条件约束）。
+   * 只在 `heightReference: 'clampToGround'` 且有采样器时生效。
+   */
+  clampDeviationMetres?: number;
+  /**
+   * 贴地模式下自适应中点细分的**最小段地面长度**（米），缺省
+   * `CLAMP_MIN_SEGMENT_METRES`（25）：地面长度不超过它的段不再细分（地面长度 =
+   * 两端径向夹角 × 平均模长 × 地球半径，与均匀细分同一定义）。`0` / 负数 = 不设
+   * 下限（只受深度与预算约束）。只在 `'clampToGround'` 且有采样器时生效。
+   */
+  clampMinSegmentMetres?: number;
+  /**
+   * 贴地模式下自适应细分的**墙钟时间上限**（毫秒），缺省 `CLAMP_TIME_BUDGET_MS`（80，
+   * `src/math/GeodeticHeight.ts`）。进入细分时开始计时，之后每做一次探针前检查已用时间
+   * （每 64 次探针读一次时钟），达到上限就按「不细分」处理——剩余段保持，采样预算的
+   * 计数逻辑不变，谁先到谁停。与机器速度 / 采样器单次成本解耦靠它：采样预算只管最坏
+   * 采样次数。`Infinity` 关闭（测试用它保证确定性）；`0` = 不做自适应细分（输出与只有
+   * 均匀细分时逐点相同）；`NaN` 视同关闭。只在 `'clampToGround'` 且有采样器时生效。
+   */
+  clampTimeBudgetMs?: number;
   /**
    * 每段的**地面弧长上限**（米），默认 50000（50 公里；两端都贴地的段缺省 5 公里，
    * 见下）。
@@ -343,6 +387,9 @@ export class PolylineGeometry {
    * {@link densifyAlongSurface} 同一定义），5000 米 = `GROUND_CHORD_MAX_LENGTH_METRES`。
    * 2026-11-27 起加第三项：一段 1250 公里的贴地线原先只切 32 份 = 每份 39 公里，
    * 弦高 30 米，贴着平地画时中段同样沉到影像壳以下、盖不住地表图元的深度偏置。
+   * 2026-11-28 起均匀细分之后再做一遍**探针偏差驱动的递归细分**
+   * （{@link _refineClampedMidpoints}）：固定间距不管地形起伏，两个贴地点之间隔着
+   * 一道山脊时直线会从山体内部穿过去；平地采样器下这一遍一个点都不加。
    * No-op when the options leave the default `'none'` mode or omit the
    * sampler; the input array is never modified.
    */
@@ -355,8 +402,19 @@ export class PolylineGeometry {
     }
     const sample = options.sampleHeight;
 
-    const out: Cartesian3[] = [];
-    out.push(Measure.clampToTerrain(positions[0], sample));
+    // 均匀细分的贴地点，连同各自的采样高程（从贴地点反推，见 radialHeightMetres）。
+    // 采样计数含均匀细分：自适应细分与它共用每条折线的预算。
+    const points: Cartesian3[] = [];
+    const heights: number[] = [];
+    const samples = { used: 0 };
+    const clamp = (direction: Cartesian3): void => {
+      const clamped = Measure.clampToTerrain(direction, sample);
+      points.push(clamped);
+      heights.push(radialHeightMetres(clamped.x, clamped.y, clamped.z));
+      samples.used++;
+    };
+
+    clamp(positions[0]);
     for (let i = 1; i < positions.length; i++) {
       const a = positions[i - 1];
       const b = positions[i];
@@ -380,13 +438,10 @@ export class PolylineGeometry {
         // Degenerate arc: slerp falls back to a plain lerp + normalize.
         for (let s = 1; s < steps; s++) {
           const t = s / steps;
-          out.push(Measure.clampToTerrain(
-            new Cartesian3(
-              ua.x + (ub.x - ua.x) * t,
-              ua.y + (ub.y - ua.y) * t,
-              ua.z + (ub.z - ua.z) * t,
-            ),
-            sample,
+          clamp(new Cartesian3(
+            ua.x + (ub.x - ua.x) * t,
+            ua.y + (ub.y - ua.y) * t,
+            ua.z + (ub.z - ua.z) * t,
           ));
         }
       } else {
@@ -395,16 +450,166 @@ export class PolylineGeometry {
           const t = s / steps;
           const k0 = Math.sin((1 - t) * angle) / sinAngle;
           const k1 = Math.sin(t * angle) / sinAngle;
-          out.push(Measure.clampToTerrain(new Cartesian3(
+          clamp(new Cartesian3(
             ua.x * k0 + ub.x * k1,
             ua.y * k0 + ub.y * k1,
             ua.z * k0 + ub.z * k1,
-          ), sample));
+          ));
         }
       }
-      out.push(Measure.clampToTerrain(b, sample));
+      clamp(b);
     }
-    return out;
+
+    // 均匀细分就把采样预算用完（米制坐标误传之类）：不再自适应细分。
+    if (samples.used >= CLAMP_MAX_SAMPLES) {
+      return points;
+    }
+    return PolylineGeometry._refineClampedMidpoints(
+      points,
+      heights,
+      sample,
+      options.clampDeviationMetres ?? CLAMP_DEVIATION_METRES,
+      options.clampMinSegmentMetres ?? CLAMP_MIN_SEGMENT_METRES,
+      options.clampTimeBudgetMs ?? CLAMP_TIME_BUDGET_MS,
+      samples,
+    );
+  }
+
+  /**
+   * 贴地折线的自适应细分（2026-11-28，`heightReference: 'clampToGround'`；第三轮起判据
+   * 从单个中点探针扩到 3 个探针）。
+   *
+   * 大白话：对均匀细分后的每一对相邻贴地点 a、b（高程 ha、hb 已知），在段上
+   * t = 0.25（四分点）、0.5（中点）、0.75（四分之三点）三处各取球面 slerp 点贴地采样，
+   * 看该处地形高程与「两端高程的线性插值 (1−t)·ha + t·hb」差多少；**任一处**超过阈值
+   * 就在中点处一分为二，对 (a, m)、(m, b) 递归；三处都不超则这段保持原样。只测中点
+   * 保证不了整段弦的最大偏差——四分点处可以比中点大（独立检查在真机找到的线比渲染面
+   * 低 0.7 米的点就是这类），三处都压到阈值内，平滑地形下整段最大偏差就落在阈值附近。
+   *
+   * - 停止条件（任一满足即不再细分）：3 个探针偏差都 ≤ 阈值；段的地面长度 ≤ 最小段长；
+   *   递归深度 ≥ {@link CLAMP_MAX_DEPTH}（相对均匀子段计）；采样预算（整条折线
+   *   {@link CLAMP_MAX_SAMPLES} 次采样器调用，含均匀细分）用完；墙钟时间达到
+   *   `timeBudgetMs`（每 {@link CLAMP_TIME_CHECK_INTERVAL} 次探针读一次时钟）——都保留
+   *   较粗的结果；
+   * - 采样顺序「中点优先」，探针不浪费：中点已超阈 → 直接二分，不再采四分点（两个
+   *   子段各采自己的中点，恰是原段的四分点）；中点未超 → 再采两个四分点，若因此二分，
+   *   两个四分点作为子段的**中点探针随段携带**（子段不再采中点）。每次二分恰好 3 次采样，
+   *   与单探针时相同；平地（采样器返回常量）三处偏差恒为 0，一个点都不加；
+   * - 端点高程随点传递、探针只采一次；深度优先、按线序输出：预算中途用完时，后面的
+   *   段保持均匀细分的粗度。
+   * - 探针 = 两端径向单位向量 slerp 的方向再贴地（与均匀细分同一公式），加密点仍在这段
+   *   的大圆弧上。
+   *
+   * @param points            均匀细分后的贴地点（不会被修改）
+   * @param heights           各点的采样高程（米），与 `points` 一一对应
+   * @param sample            地形采样器
+   * @param deviationMetres   探针偏差阈值（米）；`Infinity` / `NaN` 永不超阈
+   * @param minSegmentMetres  不再细分的最小段地面长度（米）
+   * @param timeBudgetMs      细分的墙钟时间上限（毫秒）；`Infinity` / `NaN` 关闭，`0` = 不细分
+   * @param samples           采样计数（已用次数；本函数每次采样加一），上限 CLAMP_MAX_SAMPLES
+   * @returns 细分后的点列；一个点都没插入时原样返回 `points`
+   */
+  private static _refineClampedMidpoints(
+    points: Cartesian3[],
+    heights: number[],
+    sample: (lon: number, lat: number) => number,
+    deviationMetres: number,
+    minSegmentMetres: number,
+    timeBudgetMs: number,
+    samples: { used: number },
+  ): Cartesian3[] {
+    const out: Cartesian3[] = [points[0]];
+    let inserted = false;
+
+    // 墙钟时间上限：进入细分时开始计时，每 CLAMP_TIME_CHECK_INTERVAL 次探针读一次时钟；
+    // 已用时间达到上限后探针一律按「不细分」处理（与采样预算并行，谁先到谁停）。
+    const startMs = performance.now();
+    let sinceClock = 0;
+    let elapsedMs = 0;
+    const timeExceeded = (): boolean => {
+      if (++sinceClock >= CLAMP_TIME_CHECK_INTERVAL) {
+        sinceClock = 0;
+        elapsedMs = performance.now() - startMs;
+      }
+      return elapsedMs >= timeBudgetMs;
+    };
+
+    /** 段上一个已采样的探针：贴地点与它的采样高程。 */
+    interface Probe {
+      point: Cartesian3;
+      height: number;
+    }
+
+    /**
+     * (a → b) 之间按需插入细网点（不含 a、b 本身），按线序追加到 out。`mid` 是父段
+     * 二分时留给本段的中点探针（父段的四分点，已采样），没有则本段自己采。
+     */
+    const refine = (a: Cartesian3, ha: number, b: Cartesian3, hb: number, depth: number, mid: Probe | undefined): void => {
+      if (depth >= CLAMP_MAX_DEPTH || samples.used >= CLAMP_MAX_SAMPLES) {
+        return;
+      }
+      const ua = PolylineGeometry._radial(a);
+      const ub = PolylineGeometry._radial(b);
+      const dot = Cartesian3.dot(ua, ub);
+      const angle = Math.acos(dot < -1 ? -1 : dot > 1 ? 1 : dot);
+      const ra = Cartesian3.magnitude(a);
+      const rb = Cartesian3.magnitude(b);
+      // 地面长度与均匀细分同一定义：径向夹角 × 平均模长 × 地球半径。
+      if (!(angle * ((ra + rb) / 2) * Measure.EARTH_SCALE > minSegmentMetres)) {
+        return;
+      }
+      const sinAngle = Math.sin(angle);
+      if (sinAngle < 1e-12) {
+        return; // 退化弧（两端重合，上面的长度判定本该已排除）
+      }
+      /** 段上参数 t 处的探针（slerp 方向贴地采样一次）；预算 / 时间用完返回 undefined。 */
+      const probe = (t: number): Probe | undefined => {
+        if (samples.used >= CLAMP_MAX_SAMPLES || timeExceeded()) {
+          return undefined;
+        }
+        const k0 = Math.sin((1 - t) * angle) / sinAngle;
+        const k1 = Math.sin(t * angle) / sinAngle;
+        const point = Measure.clampToTerrain(new Cartesian3(
+          ua.x * k0 + ub.x * k1,
+          ua.y * k0 + ub.y * k1,
+          ua.z * k0 + ub.z * k1,
+        ), sample);
+        samples.used++;
+        return { point, height: radialHeightMetres(point.x, point.y, point.z) };
+      };
+
+      const m = mid ?? probe(0.5);
+      if (m === undefined) {
+        return; // 预算 / 时间用完：按不细分处理
+      }
+      let exceeds = Math.abs(m.height - (ha + hb) / 2) > deviationMetres;
+      let quarter: Probe | undefined;
+      let threeQuarters: Probe | undefined;
+      if (!exceeds) {
+        quarter = probe(0.25);
+        threeQuarters = probe(0.75);
+        if (quarter === undefined || threeQuarters === undefined) {
+          return; // 预算 / 时间用完：按不细分处理
+        }
+        exceeds =
+          Math.abs(quarter.height - (0.75 * ha + 0.25 * hb)) > deviationMetres ||
+          Math.abs(threeQuarters.height - (0.25 * ha + 0.75 * hb)) > deviationMetres;
+      }
+      if (!exceeds) {
+        return;
+      }
+      // 二分：两个四分点（若已采样）成为子段的中点探针。
+      refine(a, ha, m.point, m.height, depth + 1, quarter);
+      out.push(m.point);
+      refine(m.point, m.height, b, hb, depth + 1, threeQuarters);
+      inserted = true;
+    };
+
+    for (let i = 1; i < points.length; i++) {
+      refine(points[i - 1], heights[i - 1], points[i], heights[i], 0, undefined);
+      out.push(points[i]);
+    }
+    return inserted ? out : points;
   }
 
   /**

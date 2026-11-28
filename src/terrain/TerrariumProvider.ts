@@ -125,6 +125,13 @@ export class TerrariumProvider extends HttpTerrainProviderBase {
  * CPU-triangulate a regular height grid into tile geometry. Adjacent grid
  * points form triangle pairs; heights fold into the normalised ECEF radius.
  * No NoData skipping: oceans carry negative heights and are kept.
+ *
+ * 顶点 / 三角形的排布（`TerrainLayer._sampleMeshHeight` 的格网直查按同一公式反算
+ * 所在格，改这里必须同步改那里）：顶点 `index = r·grid + c`，r = 行（0 行 = 北边，
+ * `lat = north + (south − north)·r/(grid−1)`），c = 列（`lon = west + (east − west)·c/(grid−1)`）；
+ * 格 (r, c)（r, c ∈ [0, grid−2]）的两个三角形按 `(a, b, d)`、`(b, e, d)` 写入，a = r·grid + c、
+ * b = a + grid、d = a + 1、e = b + 1；索引按 r、c 双循环顺序写入，格 (r, c) 从
+ * `(r·(grid−1) + c)·6` 起。产出的网格带 `heightGrid`，高程采样据此直查。
  */
 export function triangulateHeightGrid(
   heights: Float32Array,
@@ -185,5 +192,6 @@ export function triangulateHeightGrid(
     minHeight,
     maxHeight,
     center: ecefMetersFromLonLat(centerLon, centerLat),
+    heightGrid: { rows: grid, cols: grid },
   };
 }

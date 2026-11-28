@@ -1260,6 +1260,15 @@ export class TerrainLayer {
    * (hypot(x, y) / (n·cosφ) − 1) × 6378137 with n the normalised prime
    * vertical radius of curvature. Skirt triangles project to (near-)degenerate
    * 2D triangles and are rejected by the denominator test.
+   *
+   * 2026-11-28 起有两条路径，结果逐位相同（同一个三角形的判定是同一份算术，见
+   * {@link barycentricMeshHeight}）：
+   * - **规则格网直查**：网格带 `heightGrid`（LERC / Terrarium）且 `triangles === null`
+   *   时，由 (lon, lat) 算出所在格，只按索引顺序测它及 8 邻格的三角形
+   *   （{@link _sampleHeightGrid}），命中即返回——不再对整块网格（LERC 257×257 =
+   *   13 万个三角形）线性扫描，单次采样从 0.2–2.5 毫秒降到微秒级；
+   * - **线性扫描**（TIN、缝合路径的边三角形表、直查未命中时的兜底）：按索引顺序
+   *   扫全部（或 `triangles` 限定的）非裙边三角形，返回第一个含该点的。
    */
   private _sampleMeshHeight(
     entry: TerrainCacheEntry,
@@ -1284,38 +1293,74 @@ export class TerrainLayer {
     const px = lonDeg - ox;
     const py = latDeg - oy;
 
+    // 规则格网直查：命中即返回；未命中（点在格网之外 / 行列算出非有限值）退回线性扫描。
+    const grid = entry.mesh.heightGrid;
+    if (triangles === null && grid !== undefined) {
+      const hit = this._sampleHeightGrid(
+        entry, grid, lonDeg, latDeg, px, py, epsilon, llh, indices, skirtStart, ox, oy,
+      );
+      if (hit !== null) return hit;
+    }
+
     const triCount = triangles === null ? indices.length / 3 : triangles.length;
     for (let t = 0; t < triCount; t++) {
       const i = triangles === null ? t * 3 : triangles[t];
-      const ia = indices[i], ib = indices[i + 1], ic = indices[i + 2];
-      if (ia >= skirtStart || ib >= skirtStart || ic >= skirtStart) continue; // skirt wall
-      const a = ia * 3;
-      const b = ib * 3;
-      const c = ic * 3;
-
-      const ax = llh[a] - ox, ay = llh[a + 1] - oy;
-      const e0x = llh[b] - ox - ax, e0y = llh[b + 1] - oy - ay;
-      const e1x = llh[c] - ox - ax, e1y = llh[c + 1] - oy - ay;
-      const v0x = px - ax,          v0y = py - ay;
-
-      const d00 = e0x * e0x + e0y * e0y;
-      const d01 = e0x * e1x + e0y * e1y;
-      const d11 = e1x * e1x + e1y * e1y;
-      const d20 = v0x * e0x + v0y * e0y;
-      const d21 = v0x * e1x + v0y * e1y;
-
-      const denom = d00 * d11 - d01 * d01;
-      const denomAbs = Math.abs(denom);
-      if (denomAbs < 1e-18) continue; // degenerate (skirt wall / pole pinch)
-
-      const u = (d11 * d20 - d01 * d21) / denom;
-      const v = (d00 * d21 - d01 * d20) / denom;
-      if (u < epsilon || v < epsilon || u + v > 1 - epsilon) continue;
-
-      const h = llh[a + 2] + u * (llh[b + 2] - llh[a + 2]) + v * (llh[c + 2] - llh[a + 2]);
-      return Number.isFinite(h) ? h : null;
+      const h = barycentricMeshHeight(llh, indices, skirtStart, i, ox, oy, px, py, epsilon);
+      if (h !== null) return h;
     }
     return null; // point fell in a skirt seam / outside the mesh
+  }
+
+  /**
+   * 规则格网直查（{@link _sampleMeshHeight} 的快路径）：由 (lon, lat) 算出所在格，
+   * 只测它及 8 邻格的三角形，按格索引升序（= 线性扫描的索引顺序）返回第一个命中的
+   * 高程；都没命中返回 `null`（调用方退回线性扫描）。
+   *
+   * 行列公式与 `triangulateHeightGrid` 相同：顶点 lon = west + (east − west)·c/(cols − 1)、
+   * lat = north + (south − north)·r/(rows − 1)（r = 行，0 行 =北边），反解后向下取整并
+   * 夹到 [0, cols/rows − 2]；格 (r, c) 的两个三角形从索引 `(r·(cols − 1) + c)·6` 起，
+   * 先 `(a, b, d)` 再 `(b, e, d)`。
+   *
+   * 为什么是 9 格而不是 1 格：重心容差（sampleHeight 用 −2e-3）把每个三角形的命中区
+   * 向外扩约 0.2%，点落在格边 / 格点附近时可能被索引更靠前的邻格先命中——线性扫描
+   * 返回的就是那个；邻格之外的三角形离点至少一格，不可能命中。所以按格索引升序
+   * 扫 9 格与全扫描的第一个命中完全一致，含瓦片边缘与格点上的点。
+   */
+  private _sampleHeightGrid(
+    entry: TerrainCacheEntry,
+    grid: { rows: number; cols: number },
+    lonDeg: number,
+    latDeg: number,
+    px: number,
+    py: number,
+    epsilon: number,
+    llh: Float64Array,
+    indices: ArrayLike<number>,
+    skirtStart: number,
+    ox: number,
+    oy: number,
+  ): number | null {
+    const rows = grid.rows;
+    const cellsPerRow = grid.cols - 1;
+    if (rows < 2 || cellsPerRow < 1) return null;
+    const b = entry.bounds;
+    const cf = ((lonDeg - b.west) / (b.east - b.west)) * cellsPerRow;
+    const rf = ((latDeg - b.north) / (b.south - b.north)) * (rows - 1);
+    if (!Number.isFinite(cf) || !Number.isFinite(rf)) return null;
+    const c = Math.min(Math.max(Math.floor(cf), 0), cellsPerRow - 1);
+    const r = Math.min(Math.max(Math.floor(rf), 0), rows - 2);
+    for (let rr = r - 1; rr <= r + 1; rr++) {
+      if (rr < 0 || rr > rows - 2) continue;
+      for (let cc = c - 1; cc <= c + 1; cc++) {
+        if (cc < 0 || cc > cellsPerRow - 1) continue;
+        const i = (rr * cellsPerRow + cc) * 6;
+        const first = barycentricMeshHeight(llh, indices, skirtStart, i, ox, oy, px, py, epsilon);
+        if (first !== null) return first;
+        const second = barycentricMeshHeight(llh, indices, skirtStart, i + 3, ox, oy, px, py, epsilon);
+        if (second !== null) return second;
+      }
+    }
+    return null;
   }
 
   /** Per-vertex [lonDeg, latDeg, heightM] triplets derived from positions. */
@@ -1565,6 +1610,53 @@ interface FetchCandidate {
   x: number;
   y: number;
   key: string;
+}
+
+/**
+ * 网格上一个三角形的重心插值高——`_sampleMeshHeight` 的单三角形判定，线性扫描与
+ * 格网直查共用这一份算术，两条路径对同一三角形的结果逐位相同。
+ *
+ * 返回 `null`：裙边墙（含裙边顶点）/ 退化（分母 ≈ 0）/ 点不在容差扩大后的三角形内 /
+ * 插值高程非有限。坐标都在瓦片局部（减去 bounds 西南角）。
+ */
+function barycentricMeshHeight(
+  llh: Float64Array,
+  indices: ArrayLike<number>,
+  skirtStart: number,
+  i: number,
+  ox: number,
+  oy: number,
+  px: number,
+  py: number,
+  epsilon: number,
+): number | null {
+  const ia = indices[i], ib = indices[i + 1], ic = indices[i + 2];
+  if (ia >= skirtStart || ib >= skirtStart || ic >= skirtStart) return null; // skirt wall
+  const a = ia * 3;
+  const b = ib * 3;
+  const c = ic * 3;
+
+  const ax = llh[a] - ox, ay = llh[a + 1] - oy;
+  const e0x = llh[b] - ox - ax, e0y = llh[b + 1] - oy - ay;
+  const e1x = llh[c] - ox - ax, e1y = llh[c + 1] - oy - ay;
+  const v0x = px - ax,          v0y = py - ay;
+
+  const d00 = e0x * e0x + e0y * e0y;
+  const d01 = e0x * e1x + e0y * e1y;
+  const d11 = e1x * e1x + e1y * e1y;
+  const d20 = v0x * e0x + v0y * e0y;
+  const d21 = v0x * e1x + v0y * e1y;
+
+  const denom = d00 * d11 - d01 * d01;
+  const denomAbs = Math.abs(denom);
+  if (denomAbs < 1e-18) return null; // degenerate (skirt wall / pole pinch)
+
+  const u = (d11 * d20 - d01 * d21) / denom;
+  const v = (d00 * d21 - d01 * d20) / denom;
+  if (u < epsilon || v < epsilon || u + v > 1 - epsilon) return null;
+
+  const h = llh[a + 2] + u * (llh[b + 2] - llh[a + 2]) + v * (llh[c + 2] - llh[a + 2]);
+  return Number.isFinite(h) ? h : null;
 }
 
 /** @internal Cached mesh plus the metadata height sampling needs. */

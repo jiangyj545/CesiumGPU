@@ -1,6 +1,16 @@
 import { Cartesian3 } from '../math/Cartesian3';
 import { Matrix4 } from '../math/Matrix4';
 import { Transforms } from '../math/Transforms';
+import {
+  CLAMP_MAX_POLYGON_SAMPLES,
+  CLAMP_MAX_TRIANGLES,
+  CLAMP_MIN_TRIANGLE_METRES,
+  CLAMP_TIME_BUDGET_MS,
+  CLAMP_TIME_CHECK_INTERVAL,
+  CLAMP_TRIANGLE_DEVIATION_METRES,
+  CLAMP_TRIANGLE_MAX_ROUNDS,
+  radialHeightMetres,
+} from '../math/GeodeticHeight';
 import { Measure } from '../analysis/Measure';
 import { GeometryPipeline } from './GeometryPipeline';
 import type { InterleavedGeometryBuffers } from './GeometryPipeline';
@@ -24,7 +34,14 @@ export interface PolygonGeometryOptions {
    * - `'clampToGround'`: every ring vertex (outer ring and holes) is snapped
    *   onto the terrain surface before triangulation, and so is every midpoint
    *   introduced by {@link maxEdgeLength}. 注意：贴地的只有顶点——顶点之间的
-   *   三角形内部仍是平面片，不跟随地形起伏。
+   *   三角形内部仍是平面片。2026-11-28 起最长边细分之后再按地形起伏做**探针偏差
+   *   驱动的细分**（`_refineByClampDeviation`）：三角形的质心与三条边中点共 4 个探针
+   *   （各贴地采样）处，地形高程与平面片高度之差任一超过 `CLAMP_TRIANGLE_DEVIATION_METRES`
+   *   （3 米）就一分为四，直到各探针都在阈值内或三角形地面尺寸小于
+   *   `CLAMP_MIN_TRIANGLE_METRES`（150 米）；绿补切切出的子三角形同样再判定，收敛后每个
+   *   大于下限的三角形都在阈值内。整个建几何期间采样器最多调用
+   *   `CLAMP_MAX_POLYGON_SAMPLES`（60000）次（记忆化，同一点只采一次），用完即停止细分、
+   *   剩余三角形保持原样。平地采样器下一个三角形都不加。
    *
    * Requires {@link sampleHeight}; without it this behaves as `'none'`.
    */
@@ -61,6 +78,16 @@ export interface PolygonGeometryOptions {
    * 下再贴地形），法线 = 径向，uv = 两端 uv 的平均；环顶点原样保留。
    */
   maxEdgeLength?: number;
+  /**
+   * 贴地模式下质心偏差细分的**墙钟时间上限**（毫秒），缺省 `CLAMP_TIME_BUDGET_MS`（80，
+   * `src/math/GeodeticHeight.ts`）。进入细分时开始计时，之后每做一次红判定 / 探针前
+   * 检查已用时间（每 64 次读一次时钟），达到上限就按「不细分」处理——剩余叶三角形保持，
+   * 采样预算的计数逻辑不变，谁先到谁停。与机器速度 / 采样器单次成本解耦靠它：采样预算
+   * 只管最坏采样次数。`Infinity` 关闭（测试用它保证确定性）；`0` = 不做质心偏差细分
+   * （输出与只做最长边细分时逐位相同）；`NaN` 视同关闭。只在 `'clampToGround'` 且有
+   * 采样器时生效。
+   */
+  clampTimeBudgetMs?: number;
 }
 
 // ── Earcut (self-contained 2D triangulation, classic algorithm) ──────────────
@@ -575,6 +602,77 @@ function resolveMaxEdgeLength(
   return Number.isFinite(value) && value > 0 ? value : 0;
 }
 
+// ── 建几何期间的采样器：记忆化 + 采样次数预算（2026-11-28）────────────────────
+
+/**
+ * 贴地多边形建几何期间的采样器包装（{@link createClampSampleBudget}）。
+ *
+ * 大白话：建一个贴地多边形要向地形「问高度」很多次（环顶点、最长边细分的中点、
+ * 质心偏差细分的质心与切点）。每次问都有代价，所以（1）同一个点问过一次就记住，
+ * （2）总共最多问 `limit` 次——超了就停止细分，剩下的三角形保持原样。
+ *
+ * 术语：记忆化（memoization）= 按量化后的经纬度缓存采样结果；预算（budget）=
+ * 采样器实际调用次数的上限，缓存命中不计。
+ */
+export interface ClampSampleBudget {
+  /** 包装后的采样器（传给 `Measure.clampToTerrain` 等）：先查缓存，未命中才调原采样器并计数。 */
+  readonly sample: (lon: number, lat: number) => number;
+  /** 采样器实际调用次数（缓存命中不计）。 */
+  callCount(): number;
+  /** 剩余可调用次数（≥ 0）。 */
+  remaining(): number;
+  /** 预算已用完（剩余 0）：细分判定此后一律不再采样。 */
+  exhausted(): boolean;
+}
+
+/** 记忆化的经纬度量化步长（度）：1e-7° ≈ 1.1 厘米，远小于任何地形特征。 */
+const CLAMP_SAMPLE_QUANTUM_DEG = 1e-7;
+/**
+ * 一次红判定最多消耗的采样次数：4 个探针（质心 + 三条边中点）+ 最多 3 个切点。红判定
+ * 要求剩余预算不少于它，预算耗尽那一刻正在切分的三角形才不会把调用次数顶过上限
+ * （实际上三个边中点探针就是切点的位置，切点经记忆化缓存命中，通常只花 4 次）。
+ */
+const CLAMP_SAMPLES_PER_RED_CHECK = 7;
+
+/**
+ * 给地形采样器套上记忆化与采样次数预算。缓存按量化后的经纬度两级数值 Map
+ * （外层经度、内层纬度），不拼字符串键——采样器本身已是微秒级，缓存查找不能更贵。
+ * 预算只计数不拦截：拦截由细分判定按 {@link ClampSampleBudget.remaining} 自己做
+ * （最长边细分沿用它自己的安全阀，不受此预算限制）。
+ *
+ * @param sample - 原地形采样器（度 → 米）
+ * @param limit  - 采样器调用上限（次）
+ */
+export function createClampSampleBudget(
+  sample: (lon: number, lat: number) => number,
+  limit: number,
+): ClampSampleBudget {
+  const memo = new Map<number, Map<number, number>>();
+  let calls = 0;
+  return {
+    sample(lon: number, lat: number): number {
+      const qLon = Math.round((lon + 180) / CLAMP_SAMPLE_QUANTUM_DEG);
+      const qLat = Math.round((lat + 90) / CLAMP_SAMPLE_QUANTUM_DEG);
+      let byLat = memo.get(qLon);
+      if (byLat === undefined) {
+        byLat = new Map<number, number>();
+        memo.set(qLon, byLat);
+      }
+      const cached = byLat.get(qLat);
+      if (cached !== undefined) {
+        return cached;
+      }
+      calls++;
+      const height = sample(lon, lat);
+      byLat.set(qLat, height);
+      return height;
+    },
+    callCount: (): number => calls,
+    remaining: (): number => Math.max(0, limit - calls),
+    exhausted: (): boolean => calls >= limit,
+  };
+}
+
 /**
  * 贴地模式下 `maxEdgeLength` 的缺省值（米）：
  *
@@ -745,6 +843,9 @@ function fixSphericalWinding(
  *
  * 三角化之后按 {@link PolygonGeometryOptions.maxEdgeLength} 做最长边中点细分：
  * earcut 只在环顶点之间连边，长边的弦会沉到球面下，细分把新顶点放回球面弧上。
+ * 贴地模式（`heightReference: 'clampToGround'`）在此之后再按地形起伏做质心偏差
+ * 驱动的细分（{@link _refineByClampDeviation}）：平面片离地形超过 3 米的三角形
+ * 一分为四，直到跟住地形或三角形小于 150 米。
  *
  * 最后过一道球面朝向校正（{@link fixSphericalWinding}）：earcut 的针状三角形
  * 放回球面后可能朝内，这里把它翻回朝外。所以「从球外看逆时针」对任何形状都
@@ -776,9 +877,15 @@ export class PolygonGeometry {
     const sample = options.sampleHeight;
     const terrainClamped =
       options.heightReference === 'clampToGround' && typeof sample === 'function';
+    // 建几何期间的采样器：记忆化 + 采样次数预算，环顶点贴地 / 最长边细分的中点 /
+    // 质心偏差细分共用一份（见 createClampSampleBudget）。
+    const budget = terrainClamped && sample
+      ? createClampSampleBudget(sample, CLAMP_MAX_POLYGON_SAMPLES)
+      : null;
+    const clampSample = budget !== null ? budget.sample : undefined;
     const rings: Cartesian3[][] = [positions, ...holes].map((ring) =>
-      terrainClamped && sample
-        ? ring.map((p) => Measure.clampToTerrain(p, sample))
+      terrainClamped && clampSample
+        ? ring.map((p) => Measure.clampToTerrain(p, clampSample))
         : ring,
     );
 
@@ -856,17 +963,33 @@ export class PolygonGeometry {
       options.maxEdgeLength,
       terrainClamped ? clampedMaxEdgeLength(positions, holes) : DEFAULT_MAX_EDGE_LENGTH,
     );
-    const indices = maxEdgeLength > 0
+    let indices = maxEdgeLength > 0
       ? PolygonGeometry._subdivideByMaxEdge(triangles, verts, maxEdgeLength, (a, b) => {
           const mid = arcMidpoint(
             verts.x[a], verts.y[a], verts.z[a],
             verts.x[b], verts.y[b], verts.z[b],
           );
-          // 贴地模式：中点同样贴地形（与「每个顶点贴地形」一致）；否则两端半径
-          // 相同，中点已落在同一个 `1 + height` 壳上。
-          return terrainClamped && sample ? Measure.clampToTerrain(mid, sample) : mid;
+          // 贴地模式：中点同样贴地形（与「每个顶点贴地形」一致，走记忆化采样器）；
+          // 否则两端半径相同，中点已落在同一个 `1 + height` 壳上。
+          return clampSample ? Measure.clampToTerrain(mid, clampSample) : mid;
         })
       : triangles;
+
+    // 贴地模式：最长边细分之后再按地形起伏做探针偏差驱动的细分（红—绿，无 T 形
+    // 接缝），采样次数以 CLAMP_MAX_POLYGON_SAMPLES 为上限、墙钟时间以
+    // clampTimeBudgetMs 为上限、单遍不重采；平地采样器下一个三角形都不加，输出与只做
+    // 最长边细分时逐位相同。
+    if (terrainClamped && budget) {
+      indices = PolygonGeometry._refineByClampDeviation(
+        indices,
+        verts,
+        budget,
+        CLAMP_TRIANGLE_DEVIATION_METRES,
+        CLAMP_MIN_TRIANGLE_METRES,
+        CLAMP_MAX_TRIANGLES,
+        options.clampTimeBudgetMs ?? CLAMP_TIME_BUDGET_MS,
+      );
+    }
 
     // 球面朝向校正：细分与关闭两条路都过（见 fixSphericalWinding）。没有朝内
     // 三角形时原样返回 indices，输出逐位不变。
@@ -898,28 +1021,9 @@ export class PolygonGeometry {
   }
 
   /**
-   * 最长边中点细分（{@link PolygonGeometryOptions.maxEdgeLength}）。分两步，
-   * 结果是没有 T 形接缝的连续网格：
-   *
-   * 1. **红细分**：三角形任一边（三维距离 × 地球半径）超过上限，就在三条边的
-   *    中点处一分为四，递归到所有边都不超过上限（或触及深度 / 总量上限）。
-   *    中点按「顶点索引对」缓存：公共边无论被哪个三角形先访问，拿到的都是
-   *    同一个中点顶点。
-   * 2. **绿细分**（补齐）：红细分的触发条件是「任一边」超限，所以 ≤ 上限的边
-   *    也会被切出中点；而公共边对面的邻居可能三条边都不超限、自己并没有细分
-   *    ——只靠中点缓存挡不住这种 T 形接缝。红细分结束后，凡是有边被切开的叶
-   *    三角形补切：1 条边被切开 → 中点连对面顶点，一分为二；2 条边 → 两个中点
-   *    相连，一分为三；3 条边 → 即红细分的一分为四。切出来的子三角形**再查一
-   *    遍**，直到没有被切开的边（**迭代到不动点**）：一条边在邻居那一侧可能被
-   *    切了不止一刀（邻居把半边再切一次时是「两个四分点 + 一个中点」），子
-   *    三角形的边是原子边的两半，两半在缓存里若有更深一层的中点，要靠下一轮
-   *    才查得到。
-   *
-   *    补切只用到叶三角形自己的边界点，新产生的边都在它内部、不会再碰到邻居；
-   *    补切不产生新顶点，没被切开的叶子以后也不会再被切；邻居的红细分深度
-   *    有限——所以迭代必然终止。
-   *
-   * 每个输出三角形都保持输入三角形的绕序（从球外看逆时针）。
+   * 最长边中点细分（{@link PolygonGeometryOptions.maxEdgeLength}）：红细分触发条件为
+   * 「任一边（三维距离 × 地球半径）超过上限」，红—绿细分的机制见
+   * {@link _subdivideWith}。触顶（叶三角形超过 `maxTriangleCount`）时 console.warn 一次。
    *
    * @param triangles        - earcut 输出的三角形表（索引指向 `verts` 的环顶点）
    * @param verts            - 顶点属性暂存；细分中点追加在其后
@@ -936,15 +1040,6 @@ export class PolygonGeometry {
     maxTriangleCount: number = MAX_DENSIFIED_TRIANGLE_COUNT,
   ): Uint32Array {
     const maxEdgeSq = (maxEdgeLength / Measure.EARTH_SCALE) ** 2;
-    // 「顶点索引对 → 中点索引」缓存，同时登记「这条边已被切开」。
-    const midpoints = new Map<number, number>();
-    // 红细分后的叶三角形（a、b、c 连续存放）。
-    const leaves: number[] = [];
-    let budgetExceeded = false;
-
-    const edgeKey = (p: number, q: number): number =>
-      Math.min(p, q) * MIDPOINT_KEY_STRIDE + Math.max(p, q);
-
     const edgeTooLong = (p: number, q: number): boolean => {
       const dx = verts.x[q] - verts.x[p];
       const dy = verts.y[q] - verts.y[p];
@@ -953,6 +1048,71 @@ export class PolygonGeometry {
       // 非有限边长（输入含 NaN / ∞）细分也救不回来，按不超限处理。
       return Number.isFinite(lengthSq) && lengthSq > maxEdgeSq;
     };
+    const result = PolygonGeometry._subdivideWith(
+      triangles,
+      verts,
+      (a, b, c) => edgeTooLong(a, b) || edgeTooLong(b, c) || edgeTooLong(c, a),
+      midpointOf,
+      maxTriangleCount,
+    );
+    if (result.budgetExceeded) {
+      console.warn(
+        `[PolygonGeometry] 最长边细分触顶（超过 ${maxTriangleCount} 个三角形），` +
+        '剩余三角形不再细分；请检查坐标是否为归一化 ECEF，或调大 maxEdgeLength。',
+      );
+    }
+    return result.indices;
+  }
+
+  /**
+   * 红—绿细分的核心（最长边细分与贴地质心偏差细分共用，触发条件由调用方给出）。
+   * 分两步，结果是没有 T 形接缝的连续网格：
+   *
+   * 1. **红细分**：`isRed(a, b, c)` 为真的三角形在三条边的中点处一分为四，递归到
+   *    不再为红（或触及深度 / 总量上限）。中点按「顶点索引对」缓存：公共边无论被
+   *    哪个三角形先访问，拿到的都是同一个中点顶点。
+   * 2. **绿细分**（补齐）：红细分会把 ≤ 上限的边也切出中点；而公共边对面的邻居
+   *    可能自己并没有细分——只靠中点缓存挡不住这种 T 形接缝。红细分结束后，凡是
+   *    有边被切开的叶三角形补切：1 条边被切开 → 中点连对面顶点，一分为二；2 条边
+   *    → 两个中点相连，一分为三；3 条边 → 即红细分的一分为四。切出来的子三角形
+   *    **再查一遍**，直到没有被切开的边（**迭代到不动点**）：一条边在邻居那一侧
+   *    可能被切了不止一刀（邻居把半边再切一次时是「两个四分点 + 一个中点」），子
+   *    三角形的边是原子边的两半，两半在缓存里若有更深一层的中点，要靠下一轮
+   *    才查得到。
+   *
+   *    补切只用到叶三角形自己的边界点，新产生的边都在它内部、不会再碰到邻居；
+   *    补切不产生新顶点，没被切开的叶子以后也不会再被切；邻居的红细分深度
+   *    有限——所以迭代必然终止。
+   *
+   * 每个输出三角形都保持输入三角形的绕序（从球外看逆时针）。
+   *
+   * 深度 / 预算两项检查排在 `isRed` **之前**：预算用完之后剩下的三角形一律直接
+   * 落为叶子，不再做细分判定——贴地质心偏差判定要采样一次地形，白做会成倍
+   * 浪费采样器调用。
+   *
+   * @param triangles        - 输入三角形表（索引指向 `verts` 的顶点）
+   * @param verts            - 顶点属性暂存；细分中点追加在其后
+   * @param isRed            - 红细分触发条件（a、b、c 为顶点下标）
+   * @param midpointOf       - 生成边 (a, b) 的中点位置（贴地模式返回贴地点）
+   * @param maxTriangleCount - 细分产生的叶三角形总数上限
+   * @returns 细分后的三角形表（没有一个中点时原样返回 `triangles`）、是否触顶，以及
+   *          绿补切追加的三角形数（> 0 表示有叶子是绿切出来的、未经 `isRed` 判定）
+   */
+  private static _subdivideWith(
+    triangles: Uint32Array,
+    verts: SurfaceVertexAttributes,
+    isRed: (a: number, b: number, c: number) => boolean,
+    midpointOf: (a: number, b: number) => Cartesian3,
+    maxTriangleCount: number,
+  ): { indices: Uint32Array; budgetExceeded: boolean; greenCuts: number } {
+    // 「顶点索引对 → 中点索引」缓存，同时登记「这条边已被切开」。
+    const midpoints = new Map<number, number>();
+    // 红细分后的叶三角形（a、b、c 连续存放）。
+    const leaves: number[] = [];
+    let budgetExceeded = false;
+
+    const edgeKey = (p: number, q: number): number =>
+      Math.min(p, q) * MIDPOINT_KEY_STRIDE + Math.max(p, q);
 
     const midpointIndex = (p: number, q: number): number => {
       const key = edgeKey(p, q);
@@ -980,16 +1140,17 @@ export class PolygonGeometry {
     };
 
     const refine = (a: number, b: number, c: number, depth: number): void => {
-      if (!(edgeTooLong(a, b) || edgeTooLong(b, c) || edgeTooLong(c, a))) {
-        leaves.push(a, b, c);
-        return;
-      }
       if (depth >= MAX_EDGE_SUBDIVISION_DEPTH) {
         leaves.push(a, b, c);
         return;
       }
       if (leaves.length >= maxTriangleCount * 3) {
+        // 预算用完：排在 isRed 之前，剩余三角形不再做细分判定（见方法注释）。
         budgetExceeded = true;
+        leaves.push(a, b, c);
+        return;
+      }
+      if (!isRed(a, b, c)) {
         leaves.push(a, b, c);
         return;
       }
@@ -1007,14 +1168,8 @@ export class PolygonGeometry {
       refine(triangles[t], triangles[t + 1], triangles[t + 2], 0);
     }
 
-    if (budgetExceeded) {
-      console.warn(
-        `[PolygonGeometry] 最长边细分触顶（超过 ${maxTriangleCount} 个三角形），` +
-        '剩余三角形不再细分；请检查坐标是否为归一化 ECEF，或调大 maxEdgeLength。',
-      );
-    }
     if (midpoints.size === 0) {
-      return triangles; // 没有边超限：原样返回。
+      return { indices: triangles, budgetExceeded, greenCuts: 0 }; // 没有三角形变红：原样返回。
     }
 
     // ── 绿细分：给「有边被邻居切开」的叶三角形补切，迭代到不再有切开为止 ──
@@ -1083,7 +1238,190 @@ export class PolygonGeometry {
       green(leaves[t], leaves[t + 1], leaves[t + 2]);
     }
 
-    return Uint32Array.from(out);
+    // 绿补切追加的三角形数：> 0 说明有叶子是绿切出来的（不是红三角形的后代）。
+    const greenCuts = out.length / 3 - leaves.length / 3;
+    return { indices: Uint32Array.from(out), budgetExceeded, greenCuts };
+  }
+
+  /**
+   * 贴地多边形的质心偏差驱动细分（2026-11-28，`heightReference: 'clampToGround'`）。
+   * 接在最长边细分之后，对当前每个叶三角形（各顶点已贴地，高程 ha / hb / hc 由
+   * 贴地点反推）检查：
+   *
+   *     |h(质心) − (ha + hb + hc) / 3| > deviationMetres        或
+   *     |h(边中点) − (两端高程平均)| > deviationMetres           （三条边任一）
+   *
+   * 第三轮起 4 个探针：质心 = 三顶点方向之和的方向（球面质心），h 在那里贴地采样一次，
+   * (ha + hb + hc) / 3 是平面片在质心处的高度；三条边的中点各采一次（与切点同一函数
+   * `midpointOf`，相邻三角形共享的边第二次走记忆化缓存），与两端高程平均比较。只测质心
+   * 保证不了整块平面片的最大偏差。任一探针超过阈值且三角形地面尺寸（最长边的地面长度：
+   * 两端径向夹角 × 平均模长 × 地球半径，与折线 `_refineClampedMidpoints` 的段长同一定义）
+   * > minTriangleMetres → 红色一分为四，邻居按既有红—绿机制补切。不用三维弦长当尺寸：
+   * 贴地点的高差会把它撑大，150 米的下限应按地面范围算。
+   *
+   * 大白话：固定间距的最长边细分只管三角形多大，不管地形起伏；一块平面片跨过
+   * 山脊时整个面都在地形之下或之上。这里只在平面片离地形太远的地方继续切。
+   *
+   * **后置条件：采样预算未触顶时，收敛后每个地面尺寸 > 下限的叶三角形，4 个探针处的
+   * 偏差都 ≤ 阈值。** 红三角形的子三角形在递归里已判定过，但绿补切切出来的子三角形没有
+   * ——所以一轮「红判定 + 绿补切」之后，只要有绿切出的叶子，就从当前索引表出发
+   * （新的中点缓存）再跑一轮，直到没有叶三角形变红或没有绿切出为止（见轮询）。
+   *
+   * 预算（第三轮起按采样次数计、单遍不重采）：采样走 `budget`（记忆化 + 调用计数，
+   * 见 {@link createClampSampleBudget}）；红判定要求剩余预算 ≥ 4 个探针 + 最多 3 个
+   * 切点（{@link CLAMP_SAMPLES_PER_RED_CHECK}），不够即返回 false（不再采样），本轮结束
+   * 即停——剩余叶三角形保持原样，**不告警**（大多边形触顶是预期行为，且地形流送期间
+   * 每 500 ms 重建一次，打日志会刷屏）。墙钟时间上限（第四轮起）与采样预算并行、谁先到
+   * 谁停：进入细分时开始计时，每做一次探针前检查已用时间（每
+   * {@link CLAMP_TIME_CHECK_INTERVAL} 次读一次时钟），达到上限同样按不细分处理。
+   * 叶三角形总数另以 `maxTriangleCount` 为硬上限（每轮开始前与红细分中都查）。不再
+   * 「阈值翻倍 → 从头来」：那种整轮重采让 14 页 0.6°×0.4° 的面首建 12 秒、换机位后
+   * 重建 480 秒。最长边细分已把采样预算用完 / 三角形数已占满时不做。
+   *
+   * 平地采样器下各探针偏差恒为 0：一个三角形都不变红，原样返回输入（逐位相同）。
+   *
+   * @param triangles        - 最长边细分后的三角形表（索引指向 `verts`）
+   * @param verts            - 顶点属性暂存；细分中点追加在其后
+   * @param budget           - 建几何期间的记忆化采样器与采样次数预算
+   * @param deviationMetres  - 探针偏差阈值（米）
+   * @param minTriangleMetres- 不再细分的三角形地面尺寸下限（米，最长边的地面长度）
+   * @param maxTriangleCount - 三角形数硬上限（叶三角形数）
+   * @param timeBudgetMs     - 细分的墙钟时间上限（毫秒）；`Infinity` / `NaN` 关闭，`0` = 不细分
+   * @returns 细分后的三角形表；没有三角形变红时原样返回 `triangles`
+   */
+  private static _refineByClampDeviation(
+    triangles: Uint32Array,
+    verts: SurfaceVertexAttributes,
+    budget: ClampSampleBudget,
+    deviationMetres: number,
+    minTriangleMetres: number,
+    maxTriangleCount: number,
+    timeBudgetMs: number,
+  ): Uint32Array {
+    const budgetEntries = maxTriangleCount * 3;
+    if (triangles.length >= budgetEntries || budget.exhausted()) {
+      return triangles;
+    }
+    const sample = budget.sample;
+    // 尺寸下限（米）；非正 / 非有限 = 不设下限（任何非退化三角形都参与判定）。
+    const minSizeMetres =
+      Number.isFinite(minTriangleMetres) && minTriangleMetres > 0 ? minTriangleMetres : 0;
+    // 墙钟时间上限：进入细分时开始计时，每 CLAMP_TIME_CHECK_INTERVAL 次探针读一次时钟；
+    // 已用时间达到上限后红判定一律按「不细分」处理（与采样预算并行，谁先到谁停）。
+    const startMs = performance.now();
+    let sinceClock = 0;
+    let elapsedMs = 0;
+    const timeExceeded = (): boolean => {
+      if (++sinceClock >= CLAMP_TIME_CHECK_INTERVAL) {
+        sinceClock = 0;
+        elapsedMs = performance.now() - startMs;
+      }
+      return elapsedMs >= timeBudgetMs;
+    };
+    const midpointOf = (a: number, b: number): Cartesian3 =>
+      Measure.clampToTerrain(
+        arcMidpoint(
+          verts.x[a], verts.y[a], verts.z[a],
+          verts.x[b], verts.y[b], verts.z[b],
+        ),
+        sample,
+      );
+
+    // 顶点高程按需从贴地点反推（一个顶点被多个三角形共用，算一次就缓存）。
+    const heights: number[] = [];
+    const heightOf = (i: number): number => {
+      const cached = heights[i];
+      if (cached !== undefined) {
+        return cached;
+      }
+      const height = radialHeightMetres(verts.x[i], verts.y[i], verts.z[i]);
+      heights[i] = height;
+      return height;
+    };
+    /** 边 (p, q) 的地面长度（米）：两端径向夹角 × 平均模长 × 地球半径。 */
+    const groundEdgeMetres = (p: number, q: number): number => {
+      const px = verts.x[p];
+      const py = verts.y[p];
+      const pz = verts.z[p];
+      const qx = verts.x[q];
+      const qy = verts.y[q];
+      const qz = verts.z[q];
+      const rp = Math.sqrt(px * px + py * py + pz * pz);
+      const rq = Math.sqrt(qx * qx + qy * qy + qz * qz);
+      const dot = (px * qx + py * qy + pz * qz) / (rp * rq);
+      const angle = Math.acos(dot < -1 ? -1 : dot > 1 ? 1 : dot);
+      return angle * ((rp + rq) / 2) * Measure.EARTH_SCALE;
+    };
+    /** 边 (p, q) 的中点探针：与切点同一函数（`midpointOf`）采样，切分时缓存命中、不重复采。 */
+    const edgeMidpointExceeds = (p: number, q: number, hp: number, hq: number): boolean => {
+      if (timeExceeded()) {
+        return false; // 时间用完：按不细分处理
+      }
+      const mid = midpointOf(p, q);
+      const midHeight = radialHeightMetres(mid.x, mid.y, mid.z);
+      return Math.abs(midHeight - (hp + hq) / 2) > deviationMetres;
+    };
+    const isRed = (a: number, b: number, c: number): boolean => {
+      // 墙钟时间用完：按不细分处理（剩余叶三角形保持原样）。
+      if (timeExceeded()) {
+        return false;
+      }
+      // 地面尺寸 = 最长边的地面长度。非有限（退化顶点）比较为假 = 不细分。
+      const groundSize = Math.max(
+        groundEdgeMetres(a, b), groundEdgeMetres(b, c), groundEdgeMetres(c, a),
+      );
+      if (!(groundSize > minSizeMetres)) {
+        return false;
+      }
+      // 采样预算：剩余不够「4 个探针 + 最多 3 个切点」就不再采样，按不细分处理
+      // （剩余叶三角形保持原样）。
+      if (budget.remaining() < CLAMP_SAMPLES_PER_RED_CHECK) {
+        return false;
+      }
+      const ha = heightOf(a);
+      const hb = heightOf(b);
+      const hc = heightOf(c);
+      // 探针 1：质心（球面质心方向贴地采样）vs 平面片在质心处的高度 (ha + hb + hc) / 3。
+      const centroid = Measure.clampToTerrain(new Cartesian3(
+        verts.x[a] + verts.x[b] + verts.x[c],
+        verts.y[a] + verts.y[b] + verts.y[c],
+        verts.z[a] + verts.z[b] + verts.z[c],
+      ), sample);
+      const centroidHeight = radialHeightMetres(centroid.x, centroid.y, centroid.z);
+      if (Math.abs(centroidHeight - (ha + hb + hc) / 3) > deviationMetres) {
+        return true;
+      }
+      // 探针 2–4：三条边的中点 vs 两端高程平均；相邻三角形共享同一条边，第二次走缓存。
+      return (
+        edgeMidpointExceeds(a, b, ha, hb) ||
+        edgeMidpointExceeds(b, c, hb, hc) ||
+        edgeMidpointExceeds(c, a, hc, ha)
+      );
+    };
+
+    // ── 轮询：对当前全部叶三角形（含上一轮绿切出的）做红判定 + 绿补切 ──
+    // 停止条件：本轮没有叶三角形变红，或没有绿切出的叶子（全部叶子都是红三角形的
+    // 后代，递归里已判定过）；或采样预算 / 墙钟时间 / 三角形数触顶（剩余叶子保持）。
+    // 轮数上限是安全阀：每轮变红的叶子一分为四、子三角形地面尺寸减半，尺寸下限保证
+    // 有限轮内必收敛。
+    let current = triangles;
+    for (let round = 0; round < CLAMP_TRIANGLE_MAX_ROUNDS; round++) {
+      if (current.length >= budgetEntries || budget.exhausted() || timeExceeded()) {
+        break;
+      }
+      const input = current;
+      const result = PolygonGeometry._subdivideWith(
+        current, verts, isRed, midpointOf, maxTriangleCount,
+      );
+      current = result.indices;
+      if (result.budgetExceeded) {
+        break; // 三角形数触顶：剩余叶子不再细分。
+      }
+      if (current === input || result.greenCuts === 0) {
+        break; // 收敛。
+      }
+    }
+    return current;
   }
 }
 
