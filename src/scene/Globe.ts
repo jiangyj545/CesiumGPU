@@ -33,14 +33,20 @@ export class Globe {
 
   /**
    * Sun-light shading on the globe surface (CesiumJS `globe.enableLighting`
-   * semantics). Default `false`: imagery renders at uniform brightness —
-   * with the default sun light the back-lit hemisphere falls to
-   * `ambient × albedo` (≈5% for ocean), visually indistinguishable from the
-   * space background, which reads as holes. When false the base sphere,
-   * imagery tiles and terrain tiles all draw through the unlit
-   * G-Buffer pipeline (raw albedo, no shading / haze / tone map).
+   * semantics). 默认 `true`（与 CesiumJS `globe.enableLighting = true` 的默认
+   * 一致）：球面（底座椭球 + 影像瓦片 + 地形瓦片 + 极地填充）走 globe 专用
+   * 管线（GBufferShader 的 fs_globe 入口，法线 w 通道写地表标记），光照 pass
+   * 据标记处理地表像素——地表照常走光照循环 / CSSM 阴影 / 云影 / AP 雾 / limb
+   * haze（与模型同口径），只有三处地表特例：镜面项置零（gGlobeSpecScale = 0）+
+   * 循环后总系数下限 ≥ 反照率×0.3（GLOBE_AMBIENT_FLOOR，夜面 / 阴影内不再黑成洞）
+   * + LDR 尾段跳过 Reinhard/gamma（影像是 sRGB 显示色数据，正对光的平地画面 ≈
+   * 反照率原样，±10% 曝光校准，见 LightingShader 地表特例与 globeShade 纯函数）。
+   *
+   * 设为 `false`：球面整体走 unlit 管线输出原始反照率（全球均匀亮，排查光照
+   * 问题 / 想要纯影像底图时用）。原默认 false 的理由——固定太阳把背光半球压到
+   * `ambient × albedo`（≈5%），与太空背景分不清黑成洞——已由夜面下限解决。
    */
-  enableLighting = false;
+  enableLighting = true;
 
   /** Base colour (ocean/land) shown when no imagery layer is loaded. */
   baseColor: Color;
