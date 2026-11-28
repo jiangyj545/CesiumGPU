@@ -1,18 +1,24 @@
 import {
   HttpTerrainProviderBase,
+  TERRAIN_PUBLIC_REQUEST_LIMITS,
   webmercatorTileBounds,
   type TerrainMeshData,
+  type TerrainRequestLimits,
+  type TerrainThroughputOptions,
   type TerrainTilingScheme,
 } from './TerrainProvider';
 import { triangulateHeightGrid } from './TerrariumProvider';
 import { decodeLerc1 } from './LercDecoder';
 
-export interface LercTerrainProviderOptions {
+export interface LercTerrainProviderOptions extends TerrainThroughputOptions {
   /**
    * URL template of an ArcGIS ImageServer LERC tile endpoint. Default: the
    * ArcGIS World Elevation (Terrain3D) service
    * `…/tile/{z}/{y}/{x}`（注意 y/x 顺序与一般 XYZ 模板相反，对齐
    * mapController.js 的 ArcGISTiledElevationTerrainProvider 用法）。
+   *
+   * 默认请求吞吐按公网源档（并发 12 / 突发 48 / 补充 12/秒，见
+   * {@link TERRAIN_PUBLIC_REQUEST_LIMITS}）；显式选项永远优先。
    */
   url?: string;
   /** Highest available level. Default: 15 */
@@ -42,8 +48,26 @@ export class LercTerrainProvider extends HttpTerrainProviderBase {
       tilingScheme: 'webmercator' as TerrainTilingScheme,
       maximumLevel: options.maximumLevel ?? 15,
       headers: options.headers,
+      maxConcurrentRequests: options.maxConcurrentRequests,
+      requestBurstCapacity: options.requestBurstCapacity,
+      requestRefillPerSec: options.requestRefillPerSec,
     });
   }
+
+  /**
+   * 公网源默认吞吐档：并发 12 / 突发 48 / 补充 12/秒（CesiumJS 公网地形服务
+   * 默认 18 并发，公网档按此放宽；7777 镜像限流形状只保留给本地源）。
+   */
+  protected override defaultRequestLimits(): TerrainRequestLimits {
+    return TERRAIN_PUBLIC_REQUEST_LIMITS;
+  }
+
+  /**
+   * 每瓦 257×257 采样格网（含共享边）：ArcGIS Terrain3D LERC1 文件头 u32
+   * width 实测 257（与 CesiumJS ArcGISTiledElevationTerrainProvider 的 257
+   * 格网一致）；decodeTile 的 tile.width 即该值，SSE 按 257 取 texel 尺寸。
+   */
+  readonly tileSampleCount = 257;
 
   protected override async decodeTile(
     response: Response,

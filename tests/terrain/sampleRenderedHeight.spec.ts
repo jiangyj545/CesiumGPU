@@ -32,9 +32,9 @@
  *                               FINE 不再被选中，z8 块回退到 COARSE；
  *     FAR  0.5   (≈ 3189 km) → z5 细化 (sse≈2.8)、z6 停 (sse≈1.4)：选中 COARSE 自己。
  *   三个高度到各自相邻阈值的余量都 ≥ 25%。
- * - 选择级覆盖剪枝（`isTileInCoverage`）把选择限制在目标子树：地形选择是东北
- *   优先的 DFS 且选中上限 512，不剪枝的话远处无关块会先占满名额、目标块停在
- *   粗层级（见 stitchHysteresis.spec 对 512 上限的说明）。
+ * - 选择级覆盖剪枝（`isTileInCoverage`）把选择限制在目标子树：地形选择按
+ *   SSE 降序的优先队列处理且选中上限 512（缺省），不剪枝的话低误差块照样
+ *   占满名额、目标块停在粗层级。
  *
  * 时序同 stitchHysteresis.spec：桩 provider 立即 resolve，但网格在 update 之后的
  * microtask 才落地——每帧 update 前先冲刷 microtask。

@@ -75,6 +75,21 @@ export interface TerrainProvider {
   isRateLimited?(): boolean;
 
   /**
+   * 可选：本 provider 生效的请求吞吐（并发/突发/补充率）。TerrainLayer 层侧
+   * 并发缺省取 `Math.max(10, requestLimits.maxConcurrentRequests)`；未声明
+   * 的桩 provider 保持原缺省 10，零改动。
+   */
+  readonly requestLimits?: TerrainRequestLimits;
+
+  /**
+   * 可选：每瓦片一维采样数（格网边长顶点数）。SSE 公式的「texel 尺寸」
+   * 分母：缺省 65（quantized-mesh 的 65×65 格网）；257 格网（ArcGIS LERC）
+   * 按 65 算会把几何误差高估约 4 倍、多细分约 2 级。实现者按解码格网的
+   * 实际宽度声明；不实现则按 65，行为不变。
+   */
+  readonly tileSampleCount?: number;
+
+  /**
    * 第十二案第五轮（可选）：纯数据覆盖判定（不含 maximumLevel/TTL/失败态）。
    * 供 TerrainLayer 的 _selectTiles 在 SSE 细分前做**选择级子树剪枝**：
    * available[] 范围按层级嵌套（z6 湖北盒 ⊂ z5 盒），节点无数据 ⇒ 全部后代
@@ -89,7 +104,7 @@ export interface TerrainProvider {
 }
 
 /** Options shared by all HTTP-backed terrain providers. */
-export interface HttpTerrainProviderOptions {
+export interface HttpTerrainProviderOptions extends TerrainThroughputOptions {
   /**
    * URL template. Supported placeholders: `{z}`, `{x}`, `{y}` and the
    * optional `{s}` subdomain (rotated from `subdomains`).
@@ -106,17 +121,44 @@ export interface HttpTerrainProviderOptions {
   headers?: Record<string, string>;
   /** Subdomains for `{s}` rotation. Default: `[]` (no rotation). */
   subdomains?: readonly string[];
-  /**
-   * 第十二案：客户端令牌桶容量（默认 {@link TERRAIN_REQUEST_BURST_CAPACITY}）。
-   * 仅供测试注入小桶；生产代码不传，走镜像服务端限流形状的默认值。
-   */
+}
+
+/**
+ * 请求吞吐三参数（并发 / 令牌桶容量 / 补充率）的透传子集。
+ * {@link HttpTerrainProviderOptions} 与各具体 provider 的选项接口按需
+ * extends 它——调用方可显式覆写任一参数，显式选项永远优先。
+ */
+export interface TerrainThroughputOptions {
+  /** provider 内部并发信号量宽度（同时在飞的 HTTP 请求上限）。 */
+  maxConcurrentRequests?: number;
+  /** 第十二案：客户端令牌桶容量（突发深度）。默认按数据源类别：公网源 48、本地 7777 源 120。 */
   requestBurstCapacity?: number;
-  /**
-   * 第十二案：客户端令牌补充速率/秒（默认 {@link TERRAIN_REQUEST_REFILL_PER_SEC}）。
-   * 仅供测试注入快补充；生产代码不传。
-   */
+  /** 第十二案：客户端令牌补充速率/秒。默认按数据源类别：公网源 12/秒、本地 7777 源 3/秒。 */
   requestRefillPerSec?: number;
 }
+
+/**
+ * 每个数据源类别的默认请求吞吐（并发 / 令牌桶容量 / 补充率）的形状。
+ * {@link HttpTerrainProviderBase.defaultRequestLimits} 的返回类型。
+ */
+export interface TerrainRequestLimits {
+  maxConcurrentRequests: number;
+  requestBurstCapacity: number;
+  requestRefillPerSec: number;
+}
+
+/**
+ * 公网源默认请求吞吐（并发 12 / 突发 48 / 补充 12/秒）。依据：ArcGIS 高程
+ * 服务等公网 CDN 没有客户端可镜像的共享服务端令牌桶（120/3.0 的镜像形状
+ * 来自 7777 单进程 Node 服务的 ~5 req/s 共享桶），CesiumJS 对同类公网源
+ * 默认每服务器 18 并发、无令牌桶；这里取略保守的 12 并发，48 突发 +
+ * 12/s 补充只防瞬时洪峰，不把长会话持续速率压到并发管道上限之下。
+ */
+export const TERRAIN_PUBLIC_REQUEST_LIMITS: TerrainRequestLimits = {
+  maxConcurrentRequests: 12,
+  requestBurstCapacity: 48,
+  requestRefillPerSec: 12.0,
+};
 
 /** WGS84 polar / equatorial semi-axis ratio (mirrors EllipsoidGeometry). */
 const WGS84_POLAR_RATIO = 6356752.3142 / 6378137.0;
@@ -295,7 +337,8 @@ export function ecefMetersFromLonLat(
 /**
  * HttpTerrainProviderBase - shared plumbing for HTTP terrain services:
  * URL templating, per-session failure cache (a failed tile is never
- * re-requested), bounded concurrency (4) and cooperative destroy
+ * re-requested), bounded concurrency（默认按数据源类别，见
+ * {@link defaultRequestLimits}）and cooperative destroy
  * (abort in-flight fetches, drain the queue).
  */
 export abstract class HttpTerrainProviderBase implements TerrainProvider {
@@ -306,7 +349,11 @@ export abstract class HttpTerrainProviderBase implements TerrainProvider {
   /** Auth headers attached to every tile request (see options.headers). */
   readonly headers: Record<string, string> | undefined;
 
-  private readonly _maxConcurrent = 4;
+  /**
+   * provider 内部并发信号量宽度（同时在飞的 HTTP 请求上限）。默认按数据源
+   * 类别（{@link defaultRequestLimits}），显式选项永远优先。
+   */
+  private readonly _maxConcurrent: number;
   /**
    * 案十一（2026-11-01）：失败键 → 失败时间戳（ms），TTL 退避后可重试。
    * 此前是永久 Set——瞬态失败（429 限流/超时/连接中断）被会话级标死，
@@ -354,11 +401,36 @@ export abstract class HttpTerrainProviderBase implements TerrainProvider {
     this.maximumLevel = options.maximumLevel;
     this.subdomains   = options.subdomains ?? [];
     this.headers      = options.headers;
-    // 第十二案：令牌桶参数可注入（测试小桶；生产默认镜像服务端限流形状）
-    this._burstCapacity = options.requestBurstCapacity ?? TERRAIN_REQUEST_BURST_CAPACITY;
-    this._refillPerSec  = options.requestRefillPerSec ?? TERRAIN_REQUEST_REFILL_PER_SEC;
+    // 吞吐参数默认按数据源类别（defaultRequestLimits）；显式选项永远优先。
+    const limits = this.defaultRequestLimits();
+    this._maxConcurrent = options.maxConcurrentRequests ?? limits.maxConcurrentRequests;
+    this._burstCapacity = options.requestBurstCapacity ?? limits.requestBurstCapacity;
+    this._refillPerSec  = options.requestRefillPerSec ?? limits.requestRefillPerSec;
     this._tokens        = this._burstCapacity;
     this._lastRefillTime = performance.now();
+  }
+
+  /**
+   * 本 provider 的默认请求吞吐（并发/桶容量/补充率），在基类构造期调用
+   * （原型链已就绪，super() 期间即分派到子类覆写）。子类公网源覆写放宽、
+   * 本地 7777 源保持镜像服务端限流形状（第十二案结论，不能退）。
+   * 显式选项永远优先于这里的默认值（构造函数里 options.x ?? limits.x）。
+   */
+  protected defaultRequestLimits(): TerrainRequestLimits {
+    return {
+      maxConcurrentRequests: 4,
+      requestBurstCapacity: TERRAIN_REQUEST_BURST_CAPACITY,
+      requestRefillPerSec: TERRAIN_REQUEST_REFILL_PER_SEC,
+    };
+  }
+
+  /** 本 provider 生效的吞吐参数——诊断与测试探测口。 */
+  get requestLimits(): TerrainRequestLimits {
+    return {
+      maxConcurrentRequests: this._maxConcurrent,
+      requestBurstCapacity: this._burstCapacity,
+      requestRefillPerSec: this._refillPerSec,
+    };
   }
 
   /** HTTP template services need no metadata negotiation — ready at once. */

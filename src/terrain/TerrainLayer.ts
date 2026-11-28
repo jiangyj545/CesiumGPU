@@ -23,7 +23,7 @@ import {
  * 2. Bounded, distance-ordered `requestTileGeometry` fetches (deduped; the
  *    provider's own failure cache prevents re-requesting missing tiles).
  * 3. Ready meshes land in an LRU sized to the selection cap (default 1024 =
- *    2×MAX_SELECTED_TILES). Tiles whose own mesh is missing render with the
+ *    2×DEFAULT_MAX_SELECTED_TILES). Tiles whose own mesh is missing render with the
  *    nearest loaded ancestor mesh (parent fallback); the z≤PINNED_COARSE_LEVEL
  *    ancestors of the selection are fetched proactively (coarse-shell round
  *    in `_launchRequests`) so the fallback chain is never empty.
@@ -46,6 +46,9 @@ export class TerrainLayer {
   private readonly _rootLevel: number;
   private readonly _cacheCapacity: number;
   private readonly _maxConcurrentRequests: number;
+  /** 每帧细分操作预算（选项 maxSelectedTiles，缺省 512；预算满后 sse>1
+   *  块直选进选中集，选择集可超此值——keep-remaining 无空洞语义）。 */
+  private readonly _maxSelectedTiles: number;
   private readonly _onTileReady: TerrainLayerOptions['onTileReady'];
   /** 渲染集变化日志容量（条），见 {@link _renderChanges}。 */
   private readonly _renderChangeCapacity: number;
@@ -168,7 +171,12 @@ export class TerrainLayer {
     this._maximumLevel            = options.maximumLevel ?? this.provider.maximumLevel;
     this._rootLevel               = options.rootLevel ?? TerrainLayer.ROOT_LEVEL;
     this._cacheCapacity           = options.cacheCapacity ?? DEFAULT_CACHE_CAPACITY;
-    this._maxConcurrentRequests   = options.maxConcurrentRequests ?? 10;
+    // 层侧并发缺省抬到 max(10, provider 并发)：公网源 provider 并发 12 →
+    // 层侧 12；provider 未暴露并发（旧桩 provider）→ 保持 10。
+    this._maxConcurrentRequests   =
+      options.maxConcurrentRequests ??
+      Math.max(10, options.provider.requestLimits?.maxConcurrentRequests ?? 10);
+    this._maxSelectedTiles        = options.maxSelectedTiles ?? DEFAULT_MAX_SELECTED_TILES;
     this._onTileReady             = options.onTileReady;
     this._renderChangeCapacity    = options.renderChangeLogCapacity ?? RENDER_CHANGE_LOG_CAPACITY;
   }
@@ -490,8 +498,10 @@ export class TerrainLayer {
   }
 
   /**
-   * Quadtree selection with view-frustum and horizon culling (iterative,
-   * explicit stack). Grid geometry depends on the provider's tiling scheme:
+   * Quadtree selection with view-frustum and horizon culling, traversed by a
+   * max-heap priority queue (SSE 降序出队：误差最大的块先细分、先占名额，
+   * 根遍历顺序不再决定结果；同误差按插入先后 FIFO 平局打破，确定性)。
+   * Grid geometry depends on the provider's tiling scheme:
    * geographic = `2^(z+1)` × `2^z` (TMS, y south-up), webmercator = standard
    * `2^z` × `2^z` XYZ (y north-up). Children of (z, x, y) are
    * (z+1, 2x..2x+1, 2y..2y+1) in both.
@@ -512,21 +522,22 @@ export class TerrainLayer {
     const tanHalfFov = Math.tan(camera.frustum.fov * 0.5);
 
     const selected: SelectedTerrainTile[] = [];
-    const stack: TerrainTileRef[] = [];
+    const queue = new SelectQueue();
+    // 细分预算计数器（每帧重置）：PQ 下祖先块 SSE 恒大于深层块（同位置
+    // 祖先 = 2× 子块），出队顺序天然「粗层先」，`selected.length` 门控会
+    // 失效（选中事件都在细分阶段之后）——名额必须直接计细分操作：误差最大
+    // 的块先细分、先占名额；预算满后出队的 sse>1 块直选进选中集
+    // （keep-remaining：叶子与 z==maximumLevel 强制选中不受预算影响，
+    // 选择集可超 maxSelectedTiles——与旧实现「预算满后直选」语义一致）。
+    let expanded = 0;
 
     const rootCols = this._columnsAtLevel(rootLevel);
     const rootRows = 2 ** rootLevel;
-    for (let y = 0; y < rootRows; y++) {
-      for (let x = 0; x < rootCols; x++) {
-        stack.push({ z: rootLevel, x, y, key: `${rootLevel}/${x}/${y}` });
-      }
-    }
-
-    while (stack.length > 0) {
-      const tile   = stack.pop() as TerrainTileRef;
+    const pushEntry = (tile: TerrainTileRef): void => {
+      // 剪枝与 SSE 都在入队时算（每节点一次，决策等价）：视锥/地平线/覆盖
+      // 剪枝是瓦片几何的纯函数，与遍历顺序无关；SSE 在入队时定死，出队时
+      // 只做「细分 or 选中」判定。剪掉的节点不进队列。
       const volume = this._getVolume(tile);
-
-      // ── View-frustum culling (6 planes) ────────────────────────────────
       let outside = false;
       for (let i = 0; i < 6; i++) {
         const o = i * 4;
@@ -539,48 +550,60 @@ export class TerrainLayer {
           break;
         }
       }
-      if (outside) continue;
-
-      // ── Horizon culling (simplified cone test with tile angular margin) ─
+      if (outside) return;
       const centerLen = Cartesian3.magnitude(volume.center);
       const facingDot = Cartesian3.dot(volume.center, camDir) / Math.max(centerLen, 1e-9);
       const sinAngle  = Math.min(0.99, volume.radius);
       const cosAngle  = Math.sqrt(Math.max(0.0, 1.0 - sinAngle * sinAngle));
-      if (facingDot < horizonCos * cosAngle - horizonSin * sinAngle) continue;
+      if (facingDot < horizonCos * cosAngle - horizonSin * sinAngle) return;
+      // ── 覆盖子树剪枝（第十二案第五轮，选择级）────────────────────────
+      // `=== false` 三值判定——undefined（provider 无覆盖数据）→ 不剪，
+      // 零回归。available[] 范围按层级嵌套（z6 湖北盒 ⊂ z5 盒），节点无数据
+      // ⇒ 全部后代无数据，return = 剪枝整个子树（子结点不会被入队）：省外
+      // 子树不进选择集、不占 maxSelectedTiles 名额。刻意不用
+      // getTileDataAvailable：它混入瞬态失败窗（TTL），用于选择剪枝会把瞬态
+      // 失败的子树剪掉——地形塌 5s 后又弹回。空窗不变式不受影响：视口无任何
+      // 覆盖时选择集为空 → 影像壳兜底（既有语义）。
+      if (this.provider.isTileInCoverage?.(tile.z, tile.x, tile.y) === false) return;
 
-      // ── Coverage subtree pruning (Case 12, Round 5, selection level) ────────────────────
-      // Inserted after frustum/horizon culling, before SSE refinement: `=== false` three-valued
-      // determination——undefined (provider without coverage data) → no pruning, zero regression.
-      // available[] ranges nest by level (z6 Hubei box ⊂ z5 box), node out of coverage ⇒
-      // all descendants out of coverage, continue = pruning the entire subtree (children are never pushed onto the stack):
-      // out-of-province subtrees do not enter the selection set, do not occupy the MAX_SELECTED_TILES quota;
-      // near-camera off-province-boundary keys disappear from the selection source (streaming convergence).
-      // Deliberately do not use getTileDataAvailable: it mixes in the transient failure window (TTL), pruning a subtree
-      // would collapse terrain for 5s and pop back after a transient failure. Void-window invariant unaffected: with no coverage at all
-      // of viewport selection set is empty → imagery shell acts as base (existing semantics).
-      if (this.provider.isTileInCoverage?.(tile.z, tile.x, tile.y) === false) continue;
-
-      // ── Screen-space error refinement ──────────────────────────────────
       const distance = Math.max(Cartesian3.distance(camPos, volume.center), 1e-3);
+      // SSE 的「texel 尺寸」分母按 provider 实际格网取值（缺省 65）：
+      // LERC 257 格网按 65 算会把几何误差高估约 4 倍、多细分约 2 级。
       const sse =
-        (volume.worldSize / TERRAIN_TILE_SIZE) *
+        (volume.worldSize / (this.provider.tileSampleCount ?? TERRAIN_TILE_SIZE)) *
         (viewportHeight / (distance * 2.0 * tanHalfFov));
+      queue.push(tile, sse, distance);
+    };
 
+    for (let y = 0; y < rootRows; y++) {
+      for (let x = 0; x < rootCols; x++) {
+        pushEntry({ z: rootLevel, x, y, key: `${rootLevel}/${x}/${y}` });
+      }
+    }
+
+    while (queue.size > 0) {
+      const entry = queue.pop();
+      if (!entry) break;
+      const tile = entry.tile;
       if (
-        sse > this._maximumScreenSpaceError &&
+        entry.sse > this._maximumScreenSpaceError &&
         tile.z < maxLevel &&
-        selected.length < MAX_SELECTED_TILES
+        expanded < this._maxSelectedTiles
       ) {
+        expanded++;
+        const z = tile.z + 1;
         for (let dy = 0; dy < 2; dy++) {
           for (let dx = 0; dx < 2; dx++) {
-            const z = tile.z + 1;
-            const x = tile.x * 2 + dx;
-            const y = tile.y * 2 + dy;
-            stack.push({ z, x, y, key: `${z}/${x}/${y}` });
+            pushEntry({
+              z,
+              x: tile.x * 2 + dx,
+              y: tile.y * 2 + dy,
+              key: `${z}/${tile.x * 2 + dx}/${tile.y * 2 + dy}`,
+            });
           }
         }
       } else {
-        selected.push({ z: tile.z, x: tile.x, y: tile.y, key: tile.key, distance });
+        selected.push({ z: tile.z, x: tile.x, y: tile.y, key: tile.key, distance: entry.distance });
       }
     }
 
@@ -1168,7 +1191,8 @@ export class TerrainLayer {
       // 邻居 stitch 签名随之翻转 → Globe 按帧率毁+重建（实测 rt 28..64 逐帧
       // 摆动而 sel/msh/cam/inflight 恒定）。豁免使邻域判定只读稳定状态；
       // 超限容纳不设硬顶——增长上界由各豁免集自身界定（分析 pin≤
-      // MAX_PINNED_TILES、渲染成员≤MAX_SELECTED_TILES、粗层≤全局 z≤
+      // MAX_PINNED_TILES、渲染成员=选中集（细分≤maxSelectedTiles + 预算满后
+      // 直选块，可超 cap；见 _selectTiles 头注释）、粗层≤全局 z≤
       // PINNED_COARSE_LEVEL 片数、在途≤并发上限）；强制硬顶去逐最旧成员
       // 会重新打开 W5 振荡（被逐成员下一帧翻到祖先回退 → 缝合签名翻转）。
       // 在途请求的瓦片同样豁免（_requestedKeys）：mesh 落地到进渲染集之间
@@ -1466,6 +1490,75 @@ interface SelectedTerrainTile {
   distance: number;
 }
 
+/** @internal _selectTiles 优先队列条目：瓦片引用 + 入队时的 SSE 与距离 + 插入序号。 */
+interface SelectQueueEntry {
+  tile: TerrainTileRef;
+  sse: number;
+  distance: number;
+  /** 同 SSE 平局打破：按插入先后（FIFO），保证确定性。 */
+  seq: number;
+}
+
+/**
+ * @internal _selectTiles 用的二叉最大堆优先队列：SSE 降序出队，同误差按
+ * 插入先后（FIFO）平局比较（同误差谁先入队谁先出队），保证确定性。
+ */
+class SelectQueue {
+  private _a: SelectQueueEntry[] = [];
+  private _seq = 0;
+
+  get size(): number {
+    return this._a.length;
+  }
+
+  /** SSE 降序 + FIFO 平局：a 是否排在 b 前（先出队）。 */
+  private _before(a: SelectQueueEntry, b: SelectQueueEntry): boolean {
+    return a.sse > b.sse || (a.sse === b.sse && a.seq < b.seq);
+  }
+
+  push(tile: TerrainTileRef, sse: number, distance: number): void {
+    const e: SelectQueueEntry = { tile, sse, distance, seq: this._seq++ };
+    this._a.push(e);
+    // 上浮：与父节点比较，父小则换。
+    let i = this._a.length - 1;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (this._before(e, this._a[p])) {
+        this._a[i] = this._a[p];
+        i = p;
+      } else {
+        break;
+      }
+    }
+    this._a[i] = e;
+  }
+
+  /** 取出 SSE 最大的条目（队列空返回 undefined）。 */
+  pop(): SelectQueueEntry | undefined {
+    const top = this._a[0];
+    const last = this._a.pop();
+    if (this._a.length === 0 || top === last) return top;
+    this._a[0] = last as SelectQueueEntry;
+    // 下沉：hole 写法（与 push 上浮对称），选更大的孩子换位。
+    const e = last as SelectQueueEntry;
+    let i = 0;
+    for (;;) {
+      const l = 2 * i + 1;
+      const r = l + 1;
+      let m = i;
+      if (l < this._a.length && this._before(this._a[l], this._a[m])) m = l;
+      if (r < this._a.length && this._before(this._a[r], this._a[m])) m = r;
+      if (m === i) break;
+      this._a[i] = this._a[m];
+      i = m;
+    }
+    this._a[i] = e;
+    // 漏 return 会让所有走下沉路径的 pop（队列剩 ≥2 元素）返回 undefined，
+    // 主循环第一轮就退出、选中集恒空——主工作区实测 36 条失败的根因。
+    return top;
+  }
+}
+
 /** @internal Fetch candidate (a selected tile or a coarse-shell ancestor). */
 interface FetchCandidate {
   z: number;
@@ -1594,10 +1687,12 @@ export interface TerrainLayerOptions {
   maximumLevel?: number;
   /** Quadtree root level. Default: 1 */
   rootLevel?: number;
-  /** LRU mesh pool capacity. Default: 2×MAX_SELECTED_TILES (= 1024) */
+  /** LRU mesh pool capacity. Default: 2×DEFAULT_MAX_SELECTED_TILES (= 1024) */
   cacheCapacity?: number;
-  /** Concurrent fetch cap for this layer. Default: 10 */
+  /** Concurrent fetch cap for this layer. Default: max(10, provider 并发) */
   maxConcurrentRequests?: number;
+  /** 每帧细分操作预算（SSE 降序优先队列下，预算满后剩余块直选）。Default: 512（DEFAULT_MAX_SELECTED_TILES） */
+  maxSelectedTiles?: number;
   /** Invoked once when a tile mesh arrives (globe rebuilds its primitive). */
   onTileReady?: (z: number, x: number, y: number, mesh: TerrainMeshData) => void;
   /**
@@ -1622,13 +1717,14 @@ export interface TerrainLayerStats {
 }
 
 /**
- * Reference vertex count of a quantized-mesh grid (65 × 65); the "texel
- * size" used by the SSE test. A coarser constant just over/under-refines.
+ * SSE 公式「texel 尺寸」分母的缺省采样数：quantized-mesh 的 65×65 格网。
+ * 有 tileSampleCount 的 provider（如 LERC 257 格网）按 provider 值取；此常量
+ * 作缺省值保留：LocalQuantizedMeshProvider 不声明 → 行为逐位不变。
  */
 const TERRAIN_TILE_SIZE = 65;
 
-/** Safety cap on the selected set (guards against SSE blowups). */
-const MAX_SELECTED_TILES = 512;
+/** maxSelectedTiles 选项的缺省值（每帧细分预算，防 SSE 爆炸兜底）。 */
+const DEFAULT_MAX_SELECTED_TILES = 512;
 
 /**
  * Default LRU mesh pool capacity: 2× the selection cap (floor 1024). The old
@@ -1641,7 +1737,7 @@ const MAX_SELECTED_TILES = 512;
  * tiles, coarse shells, analysis pins), so raising capacity only widens the
  * evictable tail and cannot reintroduce the 2026-11-04 eviction oscillation.
  */
-const DEFAULT_CACHE_CAPACITY = Math.max(1024, 2 * MAX_SELECTED_TILES);
+const DEFAULT_CACHE_CAPACITY = Math.max(1024, 2 * DEFAULT_MAX_SELECTED_TILES);
 
 /**
  * Default SSE refine threshold — same "screen pixels per texel" semantics as
