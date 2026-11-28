@@ -30,7 +30,13 @@
  * Therefore the in-tile fraction maps directly: lat = south + (north -
  * south) * (v / 32767) — v = 0 is the SOUTH edge, v = 32767 the north edge.
  *
- * Heights: h / 32767 * (maxHeight - minHeight) + minHeight.
+ * Heights: the header f32 pair at +24/+28 is the ONLY trusted elevation
+ * source (official spec position). Restoring formula:
+ * h / 32767 * (maxHeight - minHeight) + minHeight. `min == max` is a legal
+ * constant-elevation tile (platform / lake / nodata). The f64 fields at
+ * +56/+64 are the bounding-sphere radius and horizon-occlusion point in the
+ * official layout — they are NEVER elevations, and are not read as a
+ * fallback any more (since 2026-11-27).
  *
  * ECEF: normalised true-WGS84 ellipsoid position of (lon, lat) at h = 0
  * (via `ecefFromLonLatHeight`: N = a / √(1 − e²·sin²lat), equatorial radius
@@ -62,12 +68,6 @@ const OFFSET = {
 
 /** Quantized u/v/h full-scale value. */
 const QUANT_MAX = 32767;
-/**
- * Highest elevation any real DEM on Earth reaches (Everest 8849 m) plus
- * margin; header scale values beyond this are per-level quantisation
- * artefacts of the source service, not real elevations.
- */
-const PHYSICAL_MAX_ELEVATION = 9000;
 /** Maximum vertices addressable with 16-bit indices. */
 const INDEX_WATERMARK = 65536;
 /** WGS84 semi-major axis (meters). */
@@ -123,7 +123,7 @@ export function decodeQuantizedMesh(
   const u8 = data instanceof Uint8Array ? data : new Uint8Array(data);
   const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
 
-  const heights = readHeightRange(view, z);
+  const heights = readHeightRange(view);
   // MIN_SKIRT_DEPTH floor (400 m) must stay deeper than the imagery shell's
   // 300 m IMAGERY_LIFT sink (Globe.ts) — coverage-boundary skirts otherwise
   // leave a ~267 m gutter down to the shell (glancing black band). The sink is
@@ -323,48 +323,44 @@ export function decodeQuantizedMesh(
 }
 
 /**
- * Read the elevation range. The official spec position is the f32 pair at
- * +24/+28 (verified live: the Hubei service carries e.g. 0/964 or 488/1572
- * there, and coarse-level tiles carry per-level scales ~12886 at z10 that
- * exceed any physical elevation). The legacy f64 pair at +56/+64 (which is
- * actually the bounding-sphere radius in the official layout) is kept as a
- * fallback for tiles whose f32 pair is implausible.
+ * Read the elevation range from the official f32 pair at +24/+28 — the only
+ * trusted source (verified live: the Hubei service carries e.g. 0/964 or
+ * 488/1572 there). `min == max` is a legal constant-elevation tile (200 m
+ * platform, lake surface, or a nodata tile writing 0/0): restoring via
+ * `h = min + hq / 32767 * (max - min)` yields that constant for any hq.
+ * Constant tiles must STILL fall inside the physical window to count as
+ * valid — an equal-valued corrupt pair (e.g. 99999/99999) is treated exactly
+ * like a non-constant corrupt one: warn once and fall back to 0/0.
+ *
+ * The f64 fields at +56/+64 are the bounding-sphere radius and the first
+ * horizon-occlusion-point coordinate in the official layout — they are NOT
+ * elevations. A legacy fallback used to misread them (z11/z12 nodata tiles
+ * yielded [−0.30, 6440] / [−0.30, 3220] — literally radius / occluder.x);
+ * removed on 2026-11-27.
  */
-function readHeightRange(view: DataView, z: number): { min: number; max: number } {
-  // Primary: official spec f32 pair at +24/+28.
+function readHeightRange(view: DataView): { min: number; max: number } {
   const a = view.getFloat32(OFFSET.MIN_HEIGHT, true);
   const b = view.getFloat32(OFFSET.MAX_HEIGHT, true);
-  const loF32 = Math.min(a, b);
-  const hiF32 = Math.max(a, b);
-  if (isPlausible(loF32, hiF32) && hiF32 - loF32 > 1e-3) {
-    return { min: loF32, max: hiF32 };
+  // 顺序颠倒时仍取较小者为 min、较大者为 max。
+  const min = Math.min(a, b);
+  const max = Math.max(a, b);
+  if (isPlausible(min, max)) {
+    return { min, max };
   }
-
-  // Fallback: f64 pair at +56/+64 (observed on some tiles). Coarse levels
-  // store a per-level scale (~2x per level above z12) that no real
-  // elevation reaches — normalise it back.
-  const c = view.getFloat64(56, true);
-  const d = view.getFloat64(64, true);
-  let loF64 = Math.min(c, d);
-  let hiF64 = Math.max(c, d);
-  if (isPlausible(loF64, hiF64) && hiF64 - loF64 > 1e-3) {
-    if (hiF64 > PHYSICAL_MAX_ELEVATION && z < 12) {
-      hiF64 = hiF64 / 2 ** (12 - z);
-      loF64 = Math.min(loF64, 0);
-    }
-    return { min: loF64, max: hiF64 };
-  }
-
   console.warn('QuantizedMeshDecoder: implausible elevation range, using 0/0');
   return { min: 0, max: 0 };
 }
 
-/** Plausibility window covers Earth's elevation extremes with margin. */
+/**
+ * Plausibility window covers Earth's elevation extremes with margin.
+ * Deliberately does NOT require max > min: a constant-elevation tile
+ * (min == max, e.g. a 200 m platform or a 0/0 nodata tile) is legal as long
+ * as both values sit inside this window.
+ */
 function isPlausible(min: number, max: number): boolean {
   return (
     Number.isFinite(min) &&
     Number.isFinite(max) &&
-    max > min &&
     max < 10000 &&
     min > -12000
   );

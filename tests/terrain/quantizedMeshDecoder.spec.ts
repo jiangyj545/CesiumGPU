@@ -1,11 +1,14 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { gzipSync } from 'node:zlib';
 import {
   zigzagDecode,
   decompressGzip,
   decodeQuantizedMesh,
 } from '../../src/terrain/QuantizedMeshDecoder';
-import { geographicTileBounds } from '../../src/terrain/TerrainProvider';
+import {
+  geographicTileBounds,
+  ecefFromLonLatHeight,
+} from '../../src/terrain/TerrainProvider';
 
 /** 与解码器互逆的 zigzag 编码（delta 编码前的单值变换）。 */
 function zigzagEncode(value: number): number {
@@ -22,8 +25,13 @@ interface SyntheticTile {
   maxH: number;
   /** 宣称的索引数（默认 = indices.length；真实服务只写第一段）。 */
   declaredIndexCount?: number;
-  /** 高程范围写法：官方 f32 对 @+24（默认）或 f64 对 @+56/+64 回退布局。 */
-  heightEncoding?: 'f32' | 'f64';
+  /** 覆写 +24/+28 官方 f32 对的原始值（缺省写 minH/maxH，可写 99999、NaN、颠倒顺序）。 */
+  headerMinH?: number;
+  headerMaxH?: number;
+  /** +56 包围球半径（缺省 1234.5）。 */
+  bsRadius?: number;
+  /** +64/+72/+80 水平遮挡点 3×f64（缺省 0.5）。 */
+  occluder?: [number, number, number];
 }
 
 /**
@@ -58,26 +66,18 @@ function packTile(tile: SyntheticTile): Uint8Array {
   view.setFloat64(0, tile.center[0], true);
   view.setFloat64(8, tile.center[1], true);
   view.setFloat64(16, tile.center[2], true);
-  // +24 minHeight / maxHeight（官方规范的 f32 对）
-  if ((tile.heightEncoding ?? 'f32') === 'f32') {
-    view.setFloat32(24, tile.minH, true);
-    view.setFloat32(28, tile.maxH, true);
-  } else {
-    // 官方位置写入非法值触发回退；真实值写在 +56/+64 的 f64 对
-    view.setFloat32(24, 99999, true);
-    view.setFloat32(28, 99999, true);
-    view.setFloat64(56, tile.maxH, true);
-    view.setFloat64(64, tile.minH, true);
-  }
+  // +24 minHeight / maxHeight（官方规范的 f32 对；header* 可覆写原始值）
+  view.setFloat32(24, tile.headerMinH ?? tile.minH, true);
+  view.setFloat32(28, tile.headerMaxH ?? tile.maxH, true);
   // +32 boundingSphere center 3 x f64 + radius f64
   view.setFloat64(32, tile.center[0], true);
   view.setFloat64(40, tile.center[1], true);
   view.setFloat64(48, tile.center[2], true);
-  view.setFloat64(56, tile.heightEncoding === 'f64' ? tile.maxH : 1234.5, true);
-  // +64 horizonOcclusion 3 x f64（f64 布局时 +64 被复用为 minH）
-  view.setFloat64(64, tile.heightEncoding === 'f64' ? tile.minH : 0.5, true);
-  view.setFloat64(72, 0.5, true);
-  view.setFloat64(80, 0.5, true);
+  view.setFloat64(56, tile.bsRadius ?? 1234.5, true);
+  // +64 horizonOcclusion 3 x f64
+  view.setFloat64(64, tile.occluder?.[0] ?? 0.5, true);
+  view.setFloat64(72, tile.occluder?.[1] ?? 0.5, true);
+  view.setFloat64(80, tile.occluder?.[2] ?? 0.5, true);
   // +88 vertexCount
   view.setUint32(88, vCount, true);
 
@@ -254,17 +254,147 @@ describe('quantizedMeshDecoder', () => {
       expect(Math.max(...base)).toBeLessThan(9);
     });
 
-    it('高程官方 f32 对非法时回退 +56/+64 的 f64 对', () => {
+    it('min == max 是合法的常量高程瓦片：不告警、顶点全部落在 200m 高度', () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      // h 码故意取 0 / 16383 / 32767：常量跨度下任何 hq 都还原为同一高程
       const tile: SyntheticTile = {
-        ...cornerTile,
-        heightEncoding: 'f64',
-        minH: -9.5,
-        maxH: 3373.004,
+        center: [0, 0, 0],
+        vertices: [
+          { u: 0, v: 0, h: 0 },
+          { u: 32767, v: 0, h: 16383 },
+          { u: 0, v: 32767, h: 32767 },
+          { u: 32767, v: 32767, h: 16383 },
+        ],
+        indices: [0, 1, 2, 1, 3, 2],
+        minH: 200,
+        maxH: 200,
       };
       const mesh = decodeQuantizedMesh(packTile(tile), 10, 100, 200);
-      expect(mesh.minHeight).toBeGreaterThan(-9.6);
-      expect(mesh.minHeight).toBeLessThan(-9.4);
-      expect(mesh.maxHeight).toBeCloseTo(3373.004, 3);
+      expect(mesh.minHeight).toBe(200);
+      expect(mesh.maxHeight).toBe(200);
+
+      // 四个主顶点的 |p| / |p0| ≈ 1 + 200/6378137（p0 = h=0 的椭球位置）
+      const bounds = geographicTileBounds(10, 100, 200);
+      const fUs = [0, 1, 0, 1];
+      const fVs = [0, 0, 1, 1];
+      const expected = 1 + 200 / 6378137;
+      const p0: [number, number, number] = [0, 0, 0];
+      for (let i = 0; i < 4; i++) {
+        const lon = bounds.west + (bounds.east - bounds.west) * fUs[i];
+        const lat = bounds.south + (bounds.north - bounds.south) * fVs[i];
+        ecefFromLonLatHeight(lon, lat, 0, p0);
+        const norm0 = Math.hypot(p0[0], p0[1], p0[2]);
+        const norm = Math.hypot(
+          mesh.positions[i * 3],
+          mesh.positions[i * 3 + 1],
+          mesh.positions[i * 3 + 2]
+        );
+        expect(norm / norm0).toBeCloseTo(expected, 5);
+      }
+      expect(warnSpy).not.toHaveBeenCalled();
+      warnSpy.mockRestore();
+    });
+
+    it('服务端无数据瓦片（min==max==0、真包围球半径/遮挡点）解为 0/0 且不告警', () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      // 内网地形服务实测形态：全 0 高程增量、+56=包围球半径、+64=遮挡点 x
+      const makeTile = (bsRadius: number): SyntheticTile => ({
+        center: [0, 0, 0],
+        vertices: [
+          { u: 0, v: 0, h: 0 },
+          { u: 32767, v: 0, h: 0 },
+          { u: 0, v: 32767, h: 0 },
+          { u: 32767, v: 32767, h: 0 },
+        ],
+        indices: [0, 1, 2, 1, 3, 2],
+        minH: 0,
+        maxH: 0,
+        bsRadius,
+        occluder: [-0.3, 0.5, 0.5],
+      });
+      const mesh12 = decodeQuantizedMesh(packTile(makeTile(3219.98)), 12, 6553, 2707);
+      expect(mesh12.minHeight).toBe(0);
+      expect(mesh12.maxHeight).toBe(0);
+      const mesh11 = decodeQuantizedMesh(packTile(makeTile(6440.2)), 11, 3276, 1353);
+      expect(mesh11.minHeight).toBe(0);
+      expect(mesh11.maxHeight).toBe(0);
+      expect(warnSpy).not.toHaveBeenCalled();
+      warnSpy.mockRestore();
+    });
+
+    it('f32 对写 99999：告警一次并落回 0/0，包围球半径 1234.5 不漏进高程', () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const tile: SyntheticTile = {
+        ...cornerTile,
+        headerMinH: 99999,
+        headerMaxH: 99999,
+        bsRadius: 1234.5,
+      };
+      const mesh = decodeQuantizedMesh(packTile(tile), 10, 100, 200);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(String(warnSpy.mock.calls[0][0])).toContain(
+        'implausible elevation range'
+      );
+      expect(mesh.minHeight).toBe(0);
+      expect(mesh.maxHeight).toBe(0);
+
+      // 主顶点半径 = h=0 的椭球半径（+56 的 1234.5 若被当高程读会差 ~1.9e-4）
+      const bounds = geographicTileBounds(10, 100, 200);
+      const p0: [number, number, number] = [0, 0, 0];
+      ecefFromLonLatHeight(bounds.west, bounds.south, 0, p0);
+      const norm0 = Math.hypot(p0[0], p0[1], p0[2]);
+      const norm = Math.hypot(
+        mesh.positions[0],
+        mesh.positions[1],
+        mesh.positions[2]
+      );
+      expect(norm / norm0).toBeCloseTo(1, 5);
+      warnSpy.mockRestore();
+    });
+
+    it('f32 对写 NaN：告警一次并落回 0/0', () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const tile: SyntheticTile = {
+        ...cornerTile,
+        headerMinH: NaN,
+        headerMaxH: NaN,
+      };
+      const mesh = decodeQuantizedMesh(packTile(tile), 10, 100, 200);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(String(warnSpy.mock.calls[0][0])).toContain(
+        'implausible elevation range'
+      );
+      expect(mesh.minHeight).toBe(0);
+      expect(mesh.maxHeight).toBe(0);
+      warnSpy.mockRestore();
+    });
+
+    it('f32 对写等高的 99999：常量瓦片也要过物理窗口，告警一次并落回 0/0', () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const tile: SyntheticTile = {
+        ...cornerTile,
+        headerMinH: 99999,
+        headerMaxH: 99999,
+      };
+      const mesh = decodeQuantizedMesh(packTile(tile), 10, 100, 200);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(mesh.minHeight).toBe(0);
+      expect(mesh.maxHeight).toBe(0);
+      warnSpy.mockRestore();
+    });
+
+    it('f32 对顺序颠倒（+24=1100、+28=100）：取较小者为 min、较大者为 max', () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const tile: SyntheticTile = {
+        ...cornerTile,
+        headerMinH: 1100,
+        headerMaxH: 100,
+      };
+      const mesh = decodeQuantizedMesh(packTile(tile), 10, 100, 200);
+      expect(mesh.minHeight).toBeCloseTo(100, 3);
+      expect(mesh.maxHeight).toBeCloseTo(1100, 3);
+      expect(warnSpy).not.toHaveBeenCalled();
+      warnSpy.mockRestore();
     });
   });
 
