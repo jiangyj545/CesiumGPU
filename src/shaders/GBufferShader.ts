@@ -1,6 +1,19 @@
 import { GROUND_DEPTH_BIAS_WGSL } from '../scene/groundDepthBias';
 
 /**
+ * 地球表面标记：`fs_globe` 片段入口写进法线 RT 的 w 通道（rgba16float）。
+ * 约定（光照 pass LightingShader 据此分路）：1.0 = lit 图元（fs_main）、
+ * 0.5 = 地球表面（本入口）、0.0 + 零向量 = unlit（fs_unlit）。
+ */
+export const GLOBE_SURFACE_MARKER = 0.5;
+
+/**
+ * 光照 pass 区分「地球表面」与「lit 图元」的法线 w 阈值——介于地表标记 0.5
+ * 与 lit 的 1.0 之间。单一来源：LightingShader 的地表分支插值本常量。
+ */
+export const GLOBE_MARKER_THRESHOLD = 0.75;
+
+/**
  * G-Buffer shader for opaque objects (Earth surface).
  * Outputs: albedo, normal (encoded), world position to G-Buffer render targets.
  */
@@ -135,6 +148,26 @@ fn fs_main(in: VertexOutput) -> GBufferOutput {
   return out;
 }
 
+// ── 地球表面片段入口（影像 / 地形瓦片、底座椭球、极地填充专用管线）──────────
+// 与 fs_main 同顶点阶段、同 G-Buffer 目标，仅在法线 RT 的 w 通道写地表标记
+// （1.0 = lit、${GLOBE_SURFACE_MARKER} = 地表、0.0 + 零向量 = unlit）。
+// 光照 pass 把地表像素与模型同口径走光照循环 / 雾，只有三处地表特例：无镜面
+// （gGlobeSpecScale = 0）+ 循环后总系数下限 ≥ 反照率×0.3 + LDR 尾段跳过
+// Reinhard/gamma——影像纹理是 sRGB 显示色数据，管线全程按显示色搬运，
+// 正对光的平地画面 ≈ 反照率原样（±10% 曝光校准，见 LightingShader 的地表特例）。
+@fragment
+fn fs_globe(in: VertexOutput) -> GBufferOutput {
+  var out: GBufferOutput;
+
+  let texColor = textureSample(baseColorTexture, baseColorSampler, in.uv);
+
+  out.albedo   = texColor;
+  out.normal   = vec4<f32>(normalize(in.worldNormal), ${GLOBE_SURFACE_MARKER});
+  out.worldPos = vec4<f32>(in.worldPosition, 1.0);
+
+  return out;
+}
+
 // ── Unlit fragment entry (effect/emissive geometry, T3.1) ─────────────────────
 // Same vertex stage, same G-Buffer targets as fs_main, but writes a
 // zero-length normal as the "unlit" marker.  The lighting pass detects
@@ -153,6 +186,9 @@ fn fs_unlit(in: VertexOutput) -> GBufferOutput {
   return out;
 }
 `;
+
+/** Fragment entry point for the globe-surface G-Buffer pipeline variant. */
+export const GBUFFER_GLOBE_ENTRY_POINT = 'fs_globe';
 
 /** Fragment entry point for the unlit G-Buffer pipeline variant. */
 export const GBUFFER_UNLIT_ENTRY_POINT = 'fs_unlit';

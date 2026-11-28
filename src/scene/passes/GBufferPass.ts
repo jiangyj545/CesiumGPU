@@ -35,6 +35,12 @@ export interface GBufferDrawInputs {
   opaquePipeline: GPURenderPipeline;
   /** Unlit (emissive) G-Buffer pipeline variant, or null when unused. */
   unlitPipeline: GPURenderPipeline | null;
+  /**
+   * 地球表面专用 G-Buffer 管线（fs_globe 入口，法线 w 通道写地表标记）。
+   * `enableLighting = true`（新默认）时球面（底座 + 瓦片 + 极地填充）走它，
+   * 光照 pass 据标记做三处地表特例（无镜面 + 循环后下限 + 跳过 Reinhard/gamma）；`false` 仍走 unlit 管线（原始反照率）。
+   */
+  globePipeline: GPURenderPipeline;
   /** Whether execute() frustum-culls the opaque primitives (Scene.debugFrustumCulling). */
   frustumCullingEnabled: () => boolean;
 }
@@ -158,10 +164,13 @@ export class GBufferPass implements IPass {
         < Camera.surfaceRadius(this._camera.position);
     if (inputs.globe.show && !camUnder) {
       const gp = inputs.globe.primitive;
-      const globePipeline =
-        inputs.globe.enableLighting || !inputs.unlitPipeline
-          ? inputs.opaquePipeline
-          : inputs.unlitPipeline;
+      // 地球表面管线选择：enableLighting=true → globe 专用管线（fs_globe 地表
+      // 标记，光照 pass 地表分支：N·L + 环境光 + 夜面下限，无镜面/雾/色调映射/
+      // gamma）；false → unlit 管线（原始反照率，与旧行为一致）。unlit 为 null
+      //（未就绪）时回退 opaque，保持旧回退语义（不崩溃）。
+      const globePipeline = inputs.globe.enableLighting
+        ? inputs.globePipeline
+        : (inputs.unlitPipeline ?? inputs.opaquePipeline);
       pass.setPipeline(globePipeline);
       if (gp && !inputs.globe.surfaceIsQuadtree) {
         gp.drawOpaque(pass, inputs.cameraBindGroup);

@@ -4,18 +4,51 @@
  * Full-screen triangle approach.
  *
  * P2 后处理双路径（见 LightingPass.setHdrOutput）：
- *  - LIGHTING_SHADER     LDR：内嵌 Reinhard + gamma（旧路径，WGSL 逐字节不变）。
+ *  - LIGHTING_SHADER     LDR：内嵌 Reinhard + gamma（旧路径；地表像素跳过这两步）。
  *  - LIGHTING_SHADER_HDR HDR：线性直通（Reinhard/gamma 交给后处理
  *    ToneMappingPass），供 postProcess.enabled 时使用。
  * 两变体共享 SHADER_CORE —— 主体只有一份，尾段分叉。
  */
 import { SHADOW_RECEIVER_MODULE } from './ShadowShader';
 import { CLOUD_SHADOW_RECEIVER_MODULE } from './CloudShader';
+import { GLOBE_MARKER_THRESHOLD, GLOBE_SURFACE_MARKER } from './GBufferShader';
 import {
   ATMO_PARAMS_STRUCT_WGSL,
   AERIAL_PARAMS_STRUCT_WGSL,
   ATMO_AERIAL_WGSL,
 } from './AtmosphereSkyShader';
+
+/**
+ * 地表环境光下限：地球表面（影像 / 地形瓦片、底座椭球、极地填充）在光照循环后
+ * 的总着色系数每通道下限——夜面（及 CSSM 阴影内）总系数 0.08×lightColor 被抬到
+ * 0.3，画面 ≥ 反照率×0.3，不再黑成洞（这是 Globe.enableLighting 能放心默认
+ * true 的前提，见 Globe.ts 注释）。等价形式：shade = max(Σ max(N·L,0)×color +
+ * ambient, floor)（TS 镜像 = 同文件 globeShade()）。注意下限**不在** per-light
+ * 的 ambient 行取 max(·, 0.3)：0.08 < 0.3 恒等于 0.3，会把向光面抬到
+ * 0.96+0.3 = 1.26，破坏 ±10% 曝光校准（正对光平地须 ≈ 1.04）。
+ */
+export const GLOBE_AMBIENT_FLOOR = 0.3;
+
+/**
+ * 地球表面着色 TS 镜像（与 LightingShader 地表行为一致，白光特例：
+ * light.color = [1,1,1] 时逐通道结果相等）。着色器行为：地表照常走光照循环
+ * （镜面项 ×gGlobeSpecScale=0）+ 循环后总系数下限 max(·, GLOBE_AMBIENT_FLOOR)，
+ * LDR 尾段跳过 Reinhard/gamma——即 shade_total = max(max(N·L,0)×intensity +
+ * ambient, floor)，本函数为标量版。
+ *
+ * 曝光校准：默认灯 intensity 1.2 下 N·L=0.8（默认灯在湖北上空正俯视平地的
+ * N·L）→ max(0.8×1.2+0.08, 0.3) = 1.04，正对光的平地画面 ≈ 反照率原样（±10%）；
+ * 背光（N·L=−1）→ max(0.08, 0.3) = 0.3。
+ */
+export function globeShade(
+  ndotl: number,
+  intensity: number,
+  ambient: number,
+  floor: number = GLOBE_AMBIENT_FLOOR,
+): number {
+  const direct = Math.max(ndotl, 0) * intensity;
+  return Math.max(direct + ambient, floor);
+}
 
 const SHADER_CORE = /* wgsl */`
 // ── Uniforms ──────────────────────────────────────────────────────────────────
@@ -86,6 +119,13 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VSOut {
 
 // ── Deferred lighting fragment shader ─────────────────────────────────────────
 
+// 地表像素（fs_globe 在法线 w 通道打 ${GLOBE_SURFACE_MARKER} 标记）的镜面开关：
+// fs_main 检出地表标记后置 0，computeDirectionalLight 的 specular 项随之归零
+// （地形/影像是漫反射表面，不该有 Blinn-Phong 高光）。模型/实体像素保持 1.0
+// 不受影响。模块级 var<private> 逐片段私有——WGSL 里 fs_main 的 let 无法被
+// computeDirectionalLight 读到，只能走模块变量传递。
+var<private> gGlobeSpecScale : f32 = 1.0;
+
 fn computeDirectionalLight(
   light    : DirectionalLight,
   normal   : vec3<f32>,
@@ -101,7 +141,7 @@ fn computeDirectionalLight(
 
   // Blinn-Phong specular (simple)
   let NdotH = max(dot(normal, H), 0.0);
-  let specular = pow(NdotH, 32.0) * 0.3;
+  let specular = pow(NdotH, 32.0) * 0.3 * gGlobeSpecScale;
 
   let ambient = albedo * light.ambientIntensity;
 
@@ -134,10 +174,32 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   let worldPos = worldPos4.xyz;
   let viewDir  = normalize(camera.cameraPosition.xyz - worldPos);
 
+  // ── 地表像素（fs_globe 在法线 w 通道打的 ${GLOBE_SURFACE_MARKER} 地表标记）─────
+  // 影像/地形纹理是 sRGB 显示色数据（rgba8unorm 原样存储，全程未做 sRGB→linear
+  // 解码），管线全程按显示色搬运：地表照常走光照循环 / CSSM 阴影 / 云影 / AP 雾 /
+  // limb haze（与模型同口径），只有三处地表特例：镜面项置零（地形是漫反射）+
+  // 循环后总系数下限（夜面 ≥ 反照率×0.3，见循环后的 max 块）+ LDR 尾段跳过
+  // 色调映射/gamma（显示色数据不再二次提亮——这是开光照后画面 2 倍变亮的根因）。
+  // 正对光平地 = 0.8×1.2×lightColor + 0.08 ≈ 1.04×反照率（±10% 曝光校准）。
+  // 0.25 = 地表标记 0.5 的下半带；unlit/背景像素已提前返回/丢弃，此处双保险。
+  let isGlobe = normal4.w > 0.25 && normal4.w < ${GLOBE_MARKER_THRESHOLD};
+  if (isGlobe) {
+    gGlobeSpecScale = 0.0;
+  }
+
   var color = vec3<f32>(0.0);
 
   for (var i: u32 = 0u; i < lighting.lightCount; i++) {
     color += computeDirectionalLight(lighting.lights[i], normal, viewDir, albedo);
+  }
+
+  // ── 夜面/阴影兜底下限（仅地表像素）──────────────────────────────────────
+  // 地表像素总着色系数的每通道下限 ≥ 反照率×0.3（夜面 0.08×lightColor、CSSM
+  // 阴影内 shadowFactor 乘整个 light 项含 ambient，都会被这里抬回 0.3）。放在
+  // 循环后而不是 per-light ambient 行取 max：0.08<0.3 恒等于 0.3，向光面会被
+  // 抬到 0.96+0.3=1.26，破坏 ±10% 曝光校准（正对光平地 0.8×1.2+0.08=1.04）。
+  if (isGlobe) {
+    color = max(color, albedo * vec3<f32>(${GLOBE_AMBIENT_FLOOR}));
   }
 
   // Atmospheric haze: slight blue tint near limb
@@ -149,13 +211,17 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   color = color + haze;
 `;
 
-// ── LDR 尾段：旧内嵌 Reinhard + gamma（与拆分前逐字节一致）─────────────────
+// ── LDR 尾段：内嵌 Reinhard + gamma（地表像素带 !isGlobe 守卫跳过）─────────
 const TAIL_LDR = /* wgsl */`
-  // Tone mapping (Reinhard)
-  color = color / (color + vec3<f32>(1.0));
+  // Tone mapping (Reinhard) — 地表像素跳过（显示色数据直通，见 fs_main isGlobe 注释）
+  if (!isGlobe) {
+    color = color / (color + vec3<f32>(1.0));
+  }
 
-  // Gamma correction
-  color = pow(color, vec3<f32>(1.0 / 2.2));
+  // Gamma correction — 地表像素跳过
+  if (!isGlobe) {
+    color = pow(color, vec3<f32>(1.0 / 2.2));
+  }
 
   return vec4<f32>(color, 1.0);
 }
@@ -210,7 +276,7 @@ export function injectShadowCore(core: string): string {
     .replace(LOOP_ANCHOR, LOOP_SHADOWED);
 }
 
-/** CSSM 阴影 + LDR 尾段（旧内嵌 Reinhard + gamma）。 */
+/** CSSM 阴影 + LDR 尾段（地表像素带 !isGlobe 守卫跳过 Reinhard + gamma）。 */
 export const LIGHTING_SHADER_SHADOW = injectShadowCore(SHADER_CORE) + TAIL_LDR;
 
 /** CSSM 阴影 + HDR 直通尾段（配 ToneMappingPass）。 */

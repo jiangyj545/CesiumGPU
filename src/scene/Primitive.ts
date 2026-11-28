@@ -2,7 +2,7 @@ import { Context } from '../renderer/Context';
 import { Matrix4 } from '../math/Matrix4';
 import { Cartesian3 } from '../math/Cartesian3';
 import { Color } from '../math/Color';
-import { GBUFFER_SHADER, GBUFFER_UNLIT_ENTRY_POINT } from '../shaders/GBufferShader';
+import { GBUFFER_SHADER, GBUFFER_GLOBE_ENTRY_POINT, GBUFFER_UNLIT_ENTRY_POINT } from '../shaders/GBufferShader';
 
 export interface PrimitiveOptions {
   /** Interleaved vertex buffer: [position(3), normal(3), uv(2)] per vertex */
@@ -729,6 +729,60 @@ export function buildUnlitPipeline(
         { format: 'rgba8unorm'  }, // albedo   — base colour written as-is
         { format: 'rgba16float' }, // normal   — zero vector (unlit marker)
         { format: 'rgba32float' }, // worldPos — kept for picking / depth
+      ],
+    },
+    primitive:    { topology: 'triangle-list', cullMode: 'back' },
+    depthStencil: { format: depthFormat, depthWriteEnabled: true, depthCompare: 'less' },
+  });
+}
+
+/**
+ * Build the globe-surface G-Buffer pipeline variant：影像 / 地形瓦片、底座椭球、
+ * 极地填充在 `enableLighting = true` 时走的专用管线。与 {@link buildUnlitPipeline}
+ * 同款「身份复用」套路：从 opaquePipeline 提取同一身份的 BGL（WebGPU 按对象
+ * 身份比较 bind group layout）——瓦片图元用 opaque 管线建的绑定组对 globe 管线
+ * 依然有效（先例 buildUnlitPipeline / ShadowMap）。片段入口 fs_globe 在法线 RT
+ * 的 w 通道写地表标记（GLOBE_SURFACE_MARKER），光照 pass 据标记做三处地表特例
+ * （与模型同口径走光照循环 / 雾，三处特例：无镜面 + 循环后总系数下限 ≥ 反照率×0.3 + LDR 尾段跳过 Reinhard/gamma，见 LightingShader 地表特例）。
+ *
+ * @param context        - renderer context
+ * @param depthFormat    - depth format of the G-Buffer ('depth32float')
+ * @param opaquePipeline - the pipeline built by {@link buildOpaquePipeline}
+ */
+export function buildGlobePipeline(
+  context: Context,
+  depthFormat: GPUTextureFormat,
+  opaquePipeline: GPURenderPipeline
+): GPURenderPipeline {
+  const device = context.device;
+  const shader = device.createShaderModule({ code: GBUFFER_SHADER, label: 'GBufferShader' });
+
+  // Identity-preserving layout reuse (see doc comment above).
+  const cameraBGL = opaquePipeline.getBindGroupLayout(0);
+  const modelBGL  = opaquePipeline.getBindGroupLayout(1);
+
+  return device.createRenderPipeline({
+    label:  'GlobePipeline',
+    layout: device.createPipelineLayout({ bindGroupLayouts: [cameraBGL, modelBGL] }),
+    vertex: {
+      module:     shader,
+      entryPoint: 'vs_main',
+      buffers: [{
+        arrayStride: 32, // 8 floats × 4 bytes
+        attributes: [
+          { shaderLocation: 0, offset: 0,  format: 'float32x3' }, // position
+          { shaderLocation: 1, offset: 12, format: 'float32x3' }, // normal
+          { shaderLocation: 2, offset: 24, format: 'float32x2' }, // uv
+        ],
+      }],
+    },
+    fragment: {
+      module:     shader,
+      entryPoint: GBUFFER_GLOBE_ENTRY_POINT,
+      targets: [
+        { format: 'rgba8unorm'  }, // albedo — 影像纹理原样（显示色数据）
+        { format: 'rgba16float' }, // normal — 法线 + w=地表标记
+        { format: 'rgba32float' }, // worldPos
       ],
     },
     primitive:    { topology: 'triangle-list', cullMode: 'back' },

@@ -114,3 +114,13 @@
 6. **无头验证环境**：有头 Chrome + `--remote-debugging-port=9444` +
    `Emulation.setFocusEmulationEnabled`（无头拿不到 WebGPU adapter；后台标签 rAF 停）。
    WebGPU canvas 用 `Page.captureScreenshot`（2D drawImage 读回全黑）。
+
+## 2026-11-28 修订：enableLighting 默认改回 true，夜面由地表下限兜底
+
+原第 5 项把 `Globe.enableLighting` 2026-09-06 定为默认 false，是为绕开「背光半球黑成洞」。本批次重新实现默认光照，推翻该决定：
+
+- `Globe.enableLighting` 默认 **true**（与 CesiumJS 默认一致）；设 false 仍走 unlit 管线直出反照率，旧行为保留。
+- 夜面黑成洞不再靠关光照规避，改为给地表像素加**循环后总系数下限**：`color = max(color, albedo × 0.3)`（`GLOBE_AMBIENT_FLOOR`，仅 fs_globe 标记的地表像素，光照循环后、雾前）。向光面不受影响（0.8×1.2+0.08 = 1.04 > 0.3），夜面 / CSSM 阴影内 ≥ 反照率×0.3。下限不在 per-light 的 ambient 行取 max——0.08 < 0.3 恒等于 0.3，会把向光面抬到 0.96+0.3 = 1.26，破坏 ±10% 曝光校准。
+- 地表照常走光照循环 / CSSM 阴影 / 云影 / AP 雾 / limb haze（与模型同口径），只有三处地表特例：镜面项置零（gGlobeSpecScale = 0）+ 循环后下限 + LDR 尾段跳过 Reinhard/gamma。影像/地形纹理是 sRGB 显示色数据（rgba8unorm 原样存储、全程未做 sRGB→linear 解码），被当线性值着色后输出端再叠 Reinhard+gamma 会二次提亮约 2 倍——这是开光照后过曝发白的根因。HDR 尾段（postProcess.enabled）不经此守卫，ToneMappingPass 仍会对地表做 Reinhard+gamma——已知限制，HDR 页面开光照仍偏亮。
+- 开光照后地面会多出 AP 雾 / limb haze 混合——与 CesiumJS 一致的预期变化，不是回归。
+- 测试与曝光校准见 `tests/scene/globeLighting.spec.ts` 与 `globeShade` 纯函数（正对光 ≈1.04、背光 = 0.3、单调）。

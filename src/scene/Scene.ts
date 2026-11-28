@@ -8,6 +8,7 @@ import { TransparentPass } from './passes/TransparentPass';
 import {
   Primitive,
   PrimitiveCollection,
+  buildGlobePipeline,
   buildOpaquePipeline,
   buildUnlitPipeline,
 } from './Primitive';
@@ -166,6 +167,8 @@ export class Scene {
 
   private _opaquePipeline: GPURenderPipeline | null = null;
   private _unlitPipeline: GPURenderPipeline | null = null;
+  /** 地球表面专用 G-Buffer 管线（fs_globe 地表标记；enableLighting=true 时瓦片/底座走它）。 */
+  private _globePipeline: GPURenderPipeline | null = null;
   private _cameraUniformBuffer: GPUBuffer | null = null;
   private _cameraBindGroup: GPUBindGroup | null = null;
 
@@ -263,6 +266,13 @@ export class Scene {
       // bind groups stay valid when switching pipelines mid-pass.
       this._unlitPipeline = buildUnlitPipeline(this._context, 'depth32float', this._opaquePipeline);
 
+      // 地球表面专用 G-Buffer 管线变体（影像 / 地形瓦片、底座椭球、极地填充，
+      // enableLighting=true 时走它）：fs_globe 入口在法线 w 通道写地表标记，
+      // 光照 pass 据标记做三处地表特例（无镜面 + 循环后下限 ≥ 反照率×0.3 + LDR 尾段跳过 Reinhard/gamma），曝光 ≈ 反照率原样。
+      // 同 buildUnlitPipeline：从 opaquePipeline 提取同一身份的 BGL，瓦片绑定组
+      //（经 setOpaquePipeline 的 opaque 管线构建）对 globe 管线依然有效。
+      this._globePipeline = buildGlobePipeline(this._context, 'depth32float', this._opaquePipeline);
+
       // Build per-primitive bind groups
       globePrimitive.buildOpaqueBindGroup(this._opaquePipeline);
 
@@ -285,6 +295,7 @@ export class Scene {
         cameraBindGroup:      this._cameraBindGroup,
         opaquePipeline:       this._opaquePipeline,
         unlitPipeline:        this._unlitPipeline,
+        globePipeline:        this._globePipeline!,
         frustumCullingEnabled: () => this.debugFrustumCulling,
       });
       this._gbufferPass.prepare();
