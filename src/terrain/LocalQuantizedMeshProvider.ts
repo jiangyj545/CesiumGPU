@@ -18,7 +18,11 @@
  * 请求可能仍 404）由 404→60s 退避兜住，不做阻塞。
  */
 
-import { HttpTerrainProviderBase, TerrainMeshData } from './TerrainProvider';
+import {
+  HttpTerrainProviderBase,
+  TerrainMeshData,
+  type TerrainThroughputOptions,
+} from './TerrainProvider';
 import { decompressGzip, decodeQuantizedMesh } from './QuantizedMeshDecoder';
 
 /** layer.json available[] 的单条范围（startX..endX / startY..endY 均为闭区间）。 */
@@ -29,8 +33,9 @@ interface CoverageRange {
   endY: number;
 }
 
-export interface LocalQuantizedMeshProviderOptions {
-  /** URL template. Default: local terrain_hubei service. */
+export interface LocalQuantizedMeshProviderOptions extends TerrainThroughputOptions {
+  /** URL template. Default: local terrain_hubei service. 7777 默认吞吐
+   *  保持第十二案镜像档（并发 4 / 突发 120 / 补充 3/秒，基类默认）。 */
   url?: string;
   /** Highest available level. Default: 12 */
   maximumLevel?: number;
@@ -56,6 +61,10 @@ export class LocalQuantizedMeshProvider extends HttpTerrainProviderBase {
       tilingScheme: 'geographic',
       maximumLevel: options.maximumLevel ?? 12, // 7777 terrain_hubei 构建范围 max_zoom=12
       headers: options.headers,
+      // 吞吐选项透传（默认值不覆写：7777 本地源继承基类镜像档 4/120/3）。
+      maxConcurrentRequests: options.maxConcurrentRequests,
+      requestBurstCapacity: options.requestBurstCapacity,
+      requestRefillPerSec: options.requestRefillPerSec,
     });
     // 第十二案第四轮：后台拉取覆盖元数据（fire-and-forget，不阻塞构造；
     // 失败静默降级为「无覆盖信息 → 全部放行」，行为等同接入覆盖过滤前）。

@@ -14,10 +14,13 @@
 
 import {
   HttpTerrainProviderBase,
+  TERRAIN_PUBLIC_REQUEST_LIMITS,
   TerrainMeshData,
   webmercatorTileBounds,
   ecefFromLonLatHeight,
   ecefMetersFromLonLat,
+  type TerrainRequestLimits,
+  type TerrainThroughputOptions,
 } from './TerrainProvider';
 
 /**
@@ -28,8 +31,9 @@ export function decodeTerrariumPixel(r: number, g: number, b: number): number {
   return r * 256 + g + b / 256 - 32768;
 }
 
-export interface TerrariumProviderOptions {
-  /** URL template. Default: AWS elevation-tiles-prod terrarium bucket. */
+export interface TerrariumProviderOptions extends TerrainThroughputOptions {
+  /** URL template. Default: AWS elevation-tiles-prod terrarium bucket.
+   *  默认吞吐按公网源档（并发 12 / 突发 48 / 补充 12/秒）；显式选项永远优先。 */
   url?: string;
   /** Highest available level. Default: 15 */
   maximumLevel?: number;
@@ -47,8 +51,27 @@ export class TerrariumProvider extends HttpTerrainProviderBase {
       tilingScheme: 'webmercator',
       maximumLevel: options.maximumLevel ?? 15,
       headers: options.headers,
+      // 吞吐选项透传：公网源默认档由本类覆写 defaultRequestLimits 提供。
+      maxConcurrentRequests: options.maxConcurrentRequests,
+      requestBurstCapacity: options.requestBurstCapacity,
+      requestRefillPerSec: options.requestRefillPerSec,
     });
   }
+
+  /**
+   * 公网源默认吞吐档：并发 12 / 突发 48 / 补充 12/秒（与 LercTerrainProvider
+   * 同档；7777 镜像限流形状只保留给本地源）。
+   */
+  protected override defaultRequestLimits(): TerrainRequestLimits {
+    return TERRAIN_PUBLIC_REQUEST_LIMITS;
+  }
+
+  /**
+   * 每瓦 256×256 像素、每像素一采样（AWS Terrarium 标准瓦片尺寸）；解码
+   * grid = bitmap.width，SSE 按 256 取 texel 尺寸（LERC 的 257 是含共享边
+   * 的格网点数；Terrarium 256 独立像素、相邻瓦不共享格网点）。
+   */
+  readonly tileSampleCount = 256;
 
   protected override async decodeTile(
     response: Response,
