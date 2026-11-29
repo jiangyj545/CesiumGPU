@@ -17,7 +17,7 @@ import { Matrix4 } from '../math/Matrix4';
 import { Cartesian3 } from '../math/Cartesian3';
 import { TerrainLayer } from '../terrain/TerrainLayer';
 import type { TerrainRenderTile } from '../terrain/TerrainLayer';
-import type { TerrainProvider, TerrainMeshData } from '../terrain/TerrainProvider';
+import type { TerrainProvider, TerrainMeshData, TerrainTilingScheme } from '../terrain/TerrainProvider';
 import { geographicTileBounds, webmercatorTileBounds } from '../terrain/TerrainProvider';
 
 export interface GlobeOptions {
@@ -37,8 +37,17 @@ export interface GlobeOptions {
 
 /** {@link Globe.terrainDrapeStats} 的返回值（只读统计，供检查 agent / HUD 用）。 */
 export interface TerrainDrapeStats {
-  /** 走多纹理披覆的地形条目数（webmercator 不拆段：一块地形一个条目）。 */
+  /**
+   * 走多纹理披覆的地形条目数。按条目计：webmercator 一块地形一个条目；geographic
+   * 跨 mercator 行界的块拆成 `#n` / `#s` 两个条目各算一个（未拆的整块算一个）。
+   */
   tiles: number;
+  /**
+   * 按地形方案的条目数：`webmercator`（ArcGIS LERC / Terrarium）/ `geographic`
+   * （7777 量化网格）。同一时刻 Globe 只挂一个地形层，所以其中一项恒为 tiles、
+   * 另一项为 0——分两项是为了 HUD / 检查脚本不必再去读 provider。
+   */
+  byScheme: { webmercator: number; geographic: number };
   /**
    * 按「绑定层级 L − 地形层级 z」的**条目**直方图（键 = 差值 0/1/2）。口径：L 是网格
    * 层级——这块地形想要多细（SSE 规则 + 滞回的结果），按条目计；它不反映槽位此刻
@@ -60,6 +69,12 @@ export interface TerrainDrapeStats {
    * 按实际纹理用本表，两种口径都算得出来。
    */
   bySlotLevelDelta: Record<number, number>;
+  /**
+   * 同一块地形同时有整块条目与段条目的块数。keep 集精确到当前模式后，只在拆段 / 整块
+   * 模式切换的 keep-stale 宽限帧（≤ TERRAIN_STALE_GRACE_FRAMES 帧）内短暂 > 0；
+   * 稳定画面里持续 > 0 就是异常（两种几何重叠着画 → 深度打架 / 暗带）。geographic 以外恒 0。
+   */
+  overlappingTiles: number;
 }
 
 /**
@@ -99,8 +114,10 @@ export class Globe {
    *
    * **术语**：SSE（screen space error）= 纹素的屏幕投影像素数；阈值 1.0 = 纹素与
    * 像素 1:1。0.5 = 推荐缺省（近场 +1/+2 级、远场自然落回 z 级一张，显存可控）；
-   * 0.25 ≈ CesiumJS 对齐档（显存约 ×2）。只作用于 webmercator 地形（ArcGIS LERC /
-   * Terrarium）；geographic 地形（7777 量化网格）仍走单纹理参考瓦片路径。
+   * 0.25 = CesiumJS 对齐档（近场几乎全部顶到 z+2，显存约 ×2；评估报告里 9 km 机位
+   * 预测 258 → 576 张）；再小没有收益——子瓦片数已被 z+2 封顶。作用于接入地形管线
+   * 后的全部地形（webmercator：ArcGIS LERC / Terrarium；geographic：7777 量化网格，
+   * 拆段各按段矩形算）；未接入地形管线时两种方案都走单纹理路径，本值不参与。
    */
   terrainDrapingScreenSpaceError: number;
 
@@ -543,10 +560,11 @@ export class Globe {
   }
 
   /**
-   * 地形多纹理披覆的只读统计（供检查 agent / HUD）：走多纹理路径的条目数、按
-   * 「绑定层级 − 地形层级」的条目直方图（想要多细）、槽位总数与其中绑到真实影像 /
-   * 子瓦片自己纹理 / 兜底的槽数，以及按「槽位实际绑定纹理层级 − 地形层级」的槽直方图
-   * （实际到位多少）。两种口径的含义见 {@link TerrainDrapeStats}。
+   * 地形多纹理披覆的只读统计（供检查 agent / HUD）：走多纹理路径的条目数（按方案分
+   * `byScheme`；geographic 拆段的 `#n` / `#s` 各算一个条目）、按「绑定层级 − 地形层级」
+   * 的条目直方图（想要多细）、槽位总数与其中绑到真实影像 / 子瓦片自己纹理 / 兜底的槽数，
+   * 以及按「槽位实际绑定纹理层级 − 地形层级」的槽直方图（实际到位多少）。两种口径的
+   * 含义见 {@link TerrainDrapeStats}。
    */
   terrainDrapeStats(): TerrainDrapeStats {
     const byLevelDelta: Record<number, number> = {};
@@ -556,10 +574,16 @@ export class Globe {
     let realSlots = 0;
     let ownSlots = 0;
     let fallbackSlots = 0;
-    for (const entry of this._terrainPrimitives.values()) {
+    const byScheme = { webmercator: 0, geographic: 0 };
+    const wholeBases = new Set<string>();
+    const segmentBases = new Set<string>();
+    for (const [key, entry] of this._terrainPrimitives) {
       const drape = entry.drape;
       if (drape === undefined) continue;
       tiles++;
+      byScheme[drape.scheme]++;
+      const hash = key.indexOf('#');
+      if (hash === -1) wholeBases.add(key); else segmentBases.add(key.slice(0, hash));
       const delta = drape.level - drape.terrainLevel;
       byLevelDelta[delta] = (byLevelDelta[delta] ?? 0) + 1;
       slots += drape.slots.length;
@@ -576,7 +600,11 @@ export class Globe {
         bySlotLevelDelta[slotDelta] = (bySlotLevelDelta[slotDelta] ?? 0) + 1;
       }
     }
-    return { tiles, byLevelDelta, slots, realSlots, ownSlots, fallbackSlots, bySlotLevelDelta };
+    let overlappingTiles = 0;
+    for (const base of wholeBases) if (segmentBases.has(base)) overlappingTiles++;
+    return {
+      tiles, byScheme, byLevelDelta, slots, realSlots, ownSlots, fallbackSlots, bySlotLevelDelta, overlappingTiles,
+    };
   }
 
   /**
@@ -1141,28 +1169,49 @@ export class Globe {
    * Synchronise terrain primitives with the layer's render set (selected
    * tiles backed by an own or ancestor mesh). Mirrors the imagery sync.
    *
-   * 多纹理披覆（2026-11-28；webmercator 地形且已接入地形管线——ArcGIS LERC /
-   * Terrarium）：每块地形的纹理解析与几何解耦，见 {@link _syncTerrainDrapeTile}。
-   * geographic 地形（7777 量化网格）与未接入地形管线的 webmercator 地形保持下面
-   * 的单纹理路径（现状）：条目只有一张纹理、UV 随所绑纹理的子矩形变、纹理换了
-   * 就重建几何。
+   * 多纹理披覆（2026-11-28 webmercator；2026-11-29 第二步起 geographic 同样）：接入
+   * 地形管线后每个条目（webmercator 整块；geographic 整块或 `#n`/`#s` 段）用自己的
+   * 矩形走 drape 路径，见 {@link _syncTerrainDrapeTile}。未接入地形管线时两种方案
+   * 都保持下面的单纹理路径（现状）：条目只有一张纹理、UV 随所绑纹理的子矩形变、
+   * 纹理换了就重建几何。
    */
   private _syncTerrainPrimitives(layer: ImageryLayer | null, camera: Camera): void {
     const terrainLayer = this._terrainLayer;
     if (terrainLayer === null) return;
 
+    // 第十案（按行拆段）：geographic 地形块跨 mercator 行界时拆 2 段 sub-primitive，
+    // 条目 key 带 `#n`/`#s` 段后缀。keep 集**精确**到当前模式（2026-11-29）：拆不拆
+    // 不只由网格数学决定，还取决于当前渲染的网格——稀疏网格闸门 shouldSplitTerrainSegments
+    // 对祖先回退网格（密）和自己的网格（稀，河面 / 平原 4~6 顶点）结论不同，同一块地形
+    // 在两种网格间切换（祖先链落地 / 换代）时会从拆段变整块或反过来。此前 keep 集无条件
+    // 放入三个 key，另一种模式的旧条目永远不会退役，与新条目重叠着画（几何不同 → 深度
+    // 打架）。现在对每块 renderTile 按同步循环同一个判定算 segments：拆段时只 keep 两个段
+    // key，整块时只 keep 基 key；另一种模式的旧条目走既有 keep-stale → 宽限 → 退役通道。
+    // 网格在选中与同步之间被逐出（mesh === null）时无法判定 → 三个 key 全 keep（保守，
+    // 与旧行为一致；下一帧会有结论）。
     const keep = new Set<string>();
-    // 第十案（按行拆段）：geographic 地形块跨 mercator 行界时拆 2 段
-    // sub-primitive，条目 key 带 `#n`/`#s` 段后缀。段的存在性由网格数学
-    // 决定（同 key 的块要么恒跨界、要么恒不跨），keep 集无条件放入两个段
-    // key 即可——不存在的 key 不匹配任何条目，零开销。
     const geoSplit = layer !== null && terrainLayer.provider.tilingScheme === 'geographic';
+    /** 每块 renderTile 的段表（按基 key），同步循环直接复用——与 keep 集同一判定。 */
+    const segmentsByTile = new Map<string, TerrainDrapingSegment[]>();
     for (const tile of terrainLayer.renderTiles) {
       const baseKey = `${tile.z}/${tile.x}/${tile.y}`;
-      keep.add(baseKey);
-      if (geoSplit) {
+      const mesh = terrainLayer.getMesh(tile.z, tile.x, tile.y);
+      if (mesh === null) {
+        keep.add(baseKey);
         keep.add(`${baseKey}#n`);
         keep.add(`${baseKey}#s`);
+        segmentsByTile.set(baseKey, []);
+        continue;
+      }
+      const segments = geoSplit && shouldSplitTerrainSegments(mesh)
+        ? terrainDrapingSegments(tile.z, tile.x, tile.y)
+        : [];
+      segmentsByTile.set(baseKey, segments);
+      if (segments.length > 0) {
+        keep.add(`${baseKey}#n`);
+        keep.add(`${baseKey}#s`);
+      } else {
+        keep.add(baseKey);
       }
     }
 
@@ -1204,9 +1253,9 @@ export class Globe {
     // ── 多纹理披覆：本帧是否整批重新解析 ──────────────────────────────────
     // 相机 / 影像层 / 地形层 / 渲染集版本 / 纹理缓存代数都没变、且没有滞回候选
     // 待落定 → 已有条目直接沿用上帧的槽位解析（静止机位 O(1)），只有需要
-    // （重）建的条目单独解析。
-    const drapeEnabled = this._terrainPipelines !== null && layer !== null &&
-      terrainLayer.provider.tilingScheme === 'webmercator';
+    // （重）建的条目单独解析。接入地形管线即启用（webmercator 与 geographic 都走，
+    // 第二步 2026-11-29 起）；未接入时两种方案都退回下面的单纹理路径。
+    const drapeEnabled = this._terrainPipelines !== null && layer !== null;
     let drapeResolve = false;
     if (drapeEnabled && layer !== null) {
       const camPos = camera.position;
@@ -1241,12 +1290,28 @@ export class Globe {
       const mesh = terrainLayer.getMesh(tile.z, tile.x, tile.y);
       if (mesh === null) continue; // evicted between selection and sync
 
+      // 第十案拆段（只对 geographic）：跨 mercator 行界的块沿行界切成南 / 北两个
+      // 子矩形，每段各自解析纹理；稀疏网格（真顶点数 < 8）不拆段走整块（见下方长注）。
+      // 段表来自上面 keep 集的同一判定（同一帧内网格不变）。
+      const segments = segmentsByTile.get(`${tile.z}/${tile.x}/${tile.y}`) ?? [];
+
       if (drapeEnabled && layer !== null) {
-        // webmercator 网格与影像 1:1 对齐、永不拆段（geoSplit 为假）。
-        this._syncTerrainDrapeTile(layer, tile, mesh, camera, drapeResolve);
+        // 多纹理披覆：每个条目（段或整块）用自己的矩形走层级 / 子瓦片枚举。
+        // webmercator 网格与影像 1:1 对齐、永不拆段（geoSplit 为假）→ 整块矩形；
+        // geographic 整块矩形 = geographicTileBounds，段矩形 = 块的经度范围 × 段纬度范围。
+        const tileRect = terrainLayer.provider.tilingScheme === 'geographic'
+          ? geographicTileBounds(tile.z, tile.x, tile.y)
+          : webmercatorTileBounds(tile.z, tile.x, tile.y);
+        for (const seg of segments.length === 0 ? NO_SEGMENT : segments) {
+          const rect: DrapeGeoRect = seg === null
+            ? tileRect
+            : { west: tileRect.west, east: tileRect.east, south: seg.south, north: seg.north };
+          this._syncTerrainDrapeTile(layer, tile, mesh, camera, drapeResolve, seg, rect);
+        }
         continue;
       }
 
+      // ── 以下为未接入地形管线的单纹理路径（两种方案；现状保留）──────────────
       // Textures: the webmercator terrain grid aligns 1:1 with imagery
       // TileKeys, so tile textures are reused there. Geographic terrain
       // (EPSG:4326 TMS) drapes WEB-MERCATOR imagery through a reference
@@ -1277,9 +1342,6 @@ export class Globe {
       // 拖影成大暗楔（18 页河弯撕裂实证：4/6 顶点瓦片恰跨行界 → 拆段后河面
       // 出现 4-5 个暗色大三角）。整块路径 refMerc 覆盖全瓦片，渲染正确。
       // 阈值：真顶点数（裙边副本除外）≥ 8 才拆；密集瓦片不受影响。
-      const segments = geoSplit && shouldSplitTerrainSegments(mesh)
-        ? terrainDrapingSegments(tile.z, tile.x, tile.y)
-        : [];
       for (const seg of segments.length === 0 ? NO_SEGMENT : segments) {
         let texture: GPUTexture;
         let textureLevels = -1; // -1 → fallback texture, full [0,1] uv
@@ -1338,6 +1400,7 @@ export class Globe {
           // （stitch 签名变化场景）新条目先 pin、旧条目 unpin 对账时扫描到
           // 同 pinKey 的新持有者 → 不真 unpin，纹理槽全程受保护。
           const rebuilt = this._createTerrainPrimitive(tile, mesh, texture, textureLevels, geometryKey, refMerc, pinKey, seg ?? undefined);
+          if (rebuilt === null) continue; // 三角形全被非有限位置守卫跳过：保留原条目（无则由平面影像壳垫底）
           if (rebuilt.pinKey !== undefined && layer !== null) {
             layer.textureCache.pin(rebuilt.pinKey); // bind-time pin (flicker fix)
             rebuilt.pinCache = layer.textureCache;
@@ -1446,11 +1509,13 @@ export class Globe {
   // ── 多纹理披覆：逐地形瓦片的解析 / 绑定（webmercator 地形）────────────────
 
   /**
-   * 一块 webmercator 地形的同步（见 {@link _syncTerrainPrimitives} 头注）：
+   * 一个地形条目（webmercator 整块，或 geographic 的整块 / 拆段）的同步（见
+   * {@link _syncTerrainPrimitives} 头注）：
    *  - 整帧跳过帧：条目已有 drape 且几何键没变 → 直接沿用；
-   *  - 否则解析（层级 / 子瓦片 / 逐槽纹理 / 签名），按 {@link terrainRebuildPlan}：
-   *    keep / rebind（只换槽位、参数 UBO、组 2）/ create·rebuild（先建后换画，
-   *    契约与单纹理路径相同：新条目完整构建 → set 即刻入画 → 旧条目延迟销毁）。
+   *  - 否则用条目自己的矩形 `rect` 解析（层级 / 子瓦片 / 逐槽纹理 / 签名），按
+   *    {@link terrainRebuildPlan}：keep / rebind（只换槽位、参数 UBO、组 2）/
+   *    create·rebuild（先建后换画，契约与单纹理路径相同：新条目完整构建 → set 即刻
+   *    入画 → 旧条目延迟销毁）。条目 key：段 = `z/x/y#n|s`，整块 = `z/x/y`。
    */
   private _syncTerrainDrapeTile(
     layer: ImageryLayer,
@@ -1458,15 +1523,17 @@ export class Globe {
     mesh: TerrainMeshData,
     camera: Camera,
     resolve: boolean,
+    seg: TerrainDrapingSegment | null,
+    rect: DrapeGeoRect,
   ): void {
-    const key = `${tile.z}/${tile.x}/${tile.y}`;
+    const key = seg === null ? `${tile.z}/${tile.x}/${tile.y}` : `${tile.z}/${tile.x}/${tile.y}#${seg.id}`;
     const entry = this._terrainPrimitives.get(key);
-    const geometryKey = this._terrainGeometryKey(tile, null);
+    const geometryKey = this._terrainGeometryKey(tile, null, undefined, seg?.id);
     // 已有 drape 记录的条目才算多纹理条目（旧路径建的条目无 drape → 走 create/rebuild 换掉）
     const prior = entry !== undefined && entry.drape !== undefined ? entry.drape : undefined;
     if (!resolve && entry !== undefined && prior !== undefined && entry.geometryKey === geometryKey) return;
 
-    const resolution = this._resolveTerrainDrape(layer, tile, camera, prior);
+    const resolution = this._resolveTerrainDrape(layer, tile, camera, prior, rect);
     // keep / rebind 的最终判定以**每个槽位的纹理对象身份**为准（sig 串只是快速路径）：
     // TileTextureCache.put 对已存在的 key 是替换（旧纹理排队销毁、新纹理入缓存），此时
     // key / 祖先层数 / sig 都不变、只有纹理对象变了——不比身份就会把已销毁的旧纹理留在
@@ -1485,37 +1552,43 @@ export class Globe {
     }
     const slot0 = resolution.slots[0];
     const rebuilt = this._createTerrainPrimitive(
-      tile, mesh, slot0.texture, null, geometryKey, undefined, slot0.key, undefined, true);
+      tile, mesh, slot0.texture, null, geometryKey, undefined, slot0.key, seg ?? undefined, true);
+    if (rebuilt === null) return; // 三角形全被非有限位置守卫跳过：保留原条目（无则由平面影像壳垫底）
     this._applyDrape(rebuilt, this._createDrapeBinding(resolution), layer);
     this._terrainPrimitives.set(key, rebuilt); // atomic swap: the new entry draws from this frame
     if (entry !== undefined) this._destroyTilePrimitive(entry); // old leaves the draw set; GPU buffers die on the retire queue
   }
 
   /**
-   * 解析一块地形的披覆：层级（影像层同一 SSE 公式 + 2 帧滞回）→ 子瓦片（≤16）→
-   * 逐槽 resolveTexture（复用祖先链；null → 1×1 兜底）→ 槽位签名。想要而未驻留
-   * 的子瓦片按「父块未驻留不请求子块」折算成渐进请求目标，记入 `_drapeRequests`。
+   * 解析一个条目的披覆：层级（影像层同一 SSE 公式在 `rect` 中心 + 2 帧滞回）→ 子瓦片
+   * （`rect` 在该层级下相交的 mercator 瓦片，≤16）→ 逐槽 resolveTexture（复用祖先链；
+   * null → 1×1 兜底）→ 槽位签名。想要而未驻留的子瓦片按「父块未驻留不请求子块」折算
+   * 成渐进请求目标，记入 `_drapeRequests`。
+   *
+   * L_sse 的「瓦片中心」= 影像四叉树里包含 `rect` 中心、层级与地形相同（低于树根则
+   * 抬到树根）的那块 mercator 瓦片——`mercatorDrapingKey` 对 webmercator 地形正好
+   * 就是 1:1 对齐的同号瓦片，对 geographic 地形 / 段则是含中心点的 mercator 瓦片。
    */
   private _resolveTerrainDrape(
     layer: ImageryLayer,
     tile: TerrainRenderTile,
     camera: Camera,
     prior: TerrainDrapeBinding | undefined,
+    rect: DrapeGeoRect,
   ): DrapeResolution {
     // 滞回状态直接记在条目的 drape 记录上（它本身就是 DrapeLevelTracker 的形状）：
     // keep 帧也要推进候选计数，否则层级永远切不过去。
     const tracker: DrapeLevelTracker = prior ?? { level: tile.z, candidate: tile.z, candidateFrames: 0 };
+    const sseTile = mercatorDrapingKey(tile.z, (rect.west + rect.east) / 2, (rect.south + rect.north) / 2);
     const sseLevel = layer.screenSpaceErrorLevel(
-      new TileKey(tile.z, tile.x, tile.y), camera, this._context.drawingBufferHeight,
-      this.terrainDrapingScreenSpaceError);
+      sseTile, camera, this._context.drawingBufferHeight, this.terrainDrapingScreenSpaceError);
     const level = trackDrapeLevel(tracker, drapeLevel(sseLevel, tile.z));
     if (tracker.candidateFrames > 0) this._drapePendingSwitches++;
 
-    const rect = webmercatorTileBounds(tile.z, tile.x, tile.y);
     const grid = drapeSubTiles(rect, level);
     const cache = layer.textureCache;
     const fallback = this._getTerrainFallbackTexture();
-    const priority = this._tileCenterDistance(tile.z, tile.x, tile.y, camera);
+    const priority = rectCenterDistance(rect, camera);
     const slots: DrapeSlot[] = [];
     const sigParts: string[] = [String(level)];
     for (const subTile of grid.tiles) {
@@ -1553,6 +1626,7 @@ export class Globe {
       sigParts.push(`${a}:${key}`);
     }
     return {
+      scheme: (this._terrainLayer as TerrainLayer).provider.tilingScheme,
       level,
       terrainLevel: tile.z,
       candidate: tracker.candidate,
@@ -1563,13 +1637,6 @@ export class Globe {
     };
   }
 
-  /** 相机到瓦片中心（真 WGS84 归一化 ECEF）的距离——子瓦片请求的排序优先级。 */
-  private _tileCenterDistance(z: number, x: number, y: number, camera: Camera): number {
-    const c = tileRTCOrigin(new TileKey(z, x, y));
-    const p = camera.position;
-    return Math.hypot(c[0] - p.x, c[1] - p.y, c[2] - p.z);
-  }
-
   /** 新建 drape 记录：参数 UBO + 组 2（槽位纹理视图 + UBO）。 */
   private _createDrapeBinding(resolution: DrapeResolution): TerrainDrapeBinding {
     const params = this._context.device.createBuffer({
@@ -1578,6 +1645,7 @@ export class Globe {
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     const drape: TerrainDrapeBinding = {
+      scheme:         resolution.scheme,
       level:          resolution.level,
       terrainLevel:   resolution.terrainLevel,
       candidate:      resolution.candidate,
@@ -1671,10 +1739,11 @@ export class Globe {
   /**
    * Geometry cache key for a terrain render tile (includes the stitch signature).
    *
-   * 多纹理披覆（`textureLevels === null`）：顶点 UV 是瓦片矩形相对的 mercator
-   * 归一化坐标，与所绑纹理无关 → key 只含 tile / ancestorLevels / stitchSignature /
-   * 段号，纹理流送不再重建几何。单纹理路径（geographic / 未接入地形管线）UV 随
-   * 所绑纹理的子矩形变，仍把 textureLevels / refMerc 编进 key。
+   * 多纹理披覆（`textureLevels === null`）：顶点 UV 是条目矩形（webmercator 瓦片 /
+   * geographic 整块 / geographic 段）相对的 mercator 归一化坐标，与所绑纹理无关 →
+   * key 只含 tile / ancestorLevels / stitchSignature / 段号，纹理流送不再重建几何。
+   * 单纹理路径（未接入地形管线）UV 随所绑纹理的子矩形变，仍把 textureLevels / refMerc
+   * 编进 key。
    */
   private _terrainGeometryKey(
     tile: TerrainRenderTile,
@@ -1696,6 +1765,8 @@ export class Globe {
    * Build one terrain primitive (displaced mesh geometry + tile texture).
    * `mercatorUv` = 多纹理披覆路径：顶点 UV 按瓦片矩形相对的 mercator 坐标生成
    * （与所绑纹理无关），`texture` 只是槽 0（组 1）的纹理。
+   * 返回 null = 几何里一个三角形都没剩（全部顶点位置非有限被跳过）：不建图元、
+   * 不建零长索引缓冲，调用方保留原条目不动（没有原条目则该块由平面影像壳垫底）。
    */
   private _createTerrainPrimitive(
     tile: TerrainRenderTile,
@@ -1707,13 +1778,14 @@ export class Globe {
     pinKey?: string,
     seg?: TerrainDrapingSegment,
     mercatorUv: boolean = false,
-  ): TilePrimitiveEntry {
+  ): TilePrimitiveEntry | null {
     // uvRect（线性子矩形）仅用于 webmercator 同网格的单纹理路径；geographic 地形
     // 走 refMerc 的逐顶点 mercator 投影 UV；多纹理披覆路径 UV 与纹理无关。
     const uvRect = !mercatorUv && refMerc === undefined && textureLevels !== null && textureLevels > 0
       ? this._tileUvRect(tile.x, tile.y, textureLevels)
       : undefined;
     const geometry = this._getTerrainGeometry(tile, mesh, uvRect, textureLevels, refMerc, seg, mercatorUv);
+    if (geometry.indices.length === 0) return null;
     const primitive = new Primitive(this._context, {
       vertices:    geometry.vertices,
       indices:     geometry.indices,
@@ -1755,10 +1827,10 @@ export class Globe {
     seg?: TerrainDrapingSegment,
     mercatorUv: boolean = false,
   ): CachedTileGeometry {
-    // 第十案拆段路径：按段生成独立几何（不同 refMerc → 不同 UV，必须
+    // 第十案拆段路径：按段生成独立几何（不同 refMerc / 段矩形 → 不同 UV，必须
     // 分开缓存/上传）；不拆段走原有整块路径，逐字节零变化。
     if (seg !== undefined) {
-      return this._getSplitTerrainGeometry(tile, mesh, textureLevels, refMerc, seg);
+      return this._getSplitTerrainGeometry(tile, mesh, textureLevels, refMerc, seg, mercatorUv);
     }
     const cacheKey = this._terrainGeometryKey(tile, textureLevels, refMerc);
     const cached = this._terrainGeometryCache.get(cacheKey);
@@ -1769,8 +1841,11 @@ export class Globe {
       ? geographicTileBounds(tile.z, tile.x, tile.y)
       : webmercatorTileBounds(tile.z, tile.x, tile.y);
 
-    const positions = tile.stitchedPositions ?? mesh.positions;
-    const indices   = Uint32Array.from(mesh.indices);
+    // 非有限位置守卫（见 guardTerrainPositions）：缝合瞬态的 NaN 顶点回退到原网格位置，
+    // 原位置也非有限的顶点所在三角形跳过。
+    const guarded = guardTerrainPositions(tile, mesh);
+    const positions = guarded.positions;
+    const indices   = dropInvalidTriangles(Uint32Array.from(mesh.indices), guarded.invalid);
     const vertexCount = positions.length / 3;
     const vertices    = new Float32Array(vertexCount * 8); // [pos(3), normal(3), uv(2)]
     const normals     = new Float32Array(vertexCount * 3);
@@ -1806,6 +1881,12 @@ export class Globe {
     const vSouth = mercatorUv ? mercatorVOf(rect.south) : 1;
 
     for (let i = 0; i < vertexCount; i++) {
+      // 无效顶点（原位置也非有限，所在三角形已跳过）：交错缓冲里对应槽位整体置 0——
+      // 顶点数与下标不变，只清内容，保证上传的缓冲全有限（没有任何三角形引用它）。
+      if (guarded.invalid !== null && guarded.invalid[i] === 1) {
+        vertices.fill(0, i * 8, i * 8 + 8);
+        continue;
+      }
       // True-ellipsoid inverse (matches ecefFromLonLatHeight, 2026-10-22):
       // x = n·nx·s, y = n·ny·s, z = n(1−e²)·nz·s → n cancels, closed form
       // tanφ = z / ((1−e²)·hypot(x, y)). Legacy `y/ρ, z/ρ` undo belonged to
@@ -1836,11 +1917,10 @@ export class Globe {
         if (v < 0) v = 0; else if (v > 1) v = 1;
       } else if (mercatorUv) {
         // 多纹理披覆：瓦片矩形相对的 mercator 归一化坐标（行 0 = 北边），与所绑
-        // 纹理层级无关。顶点本就落在瓦片矩形内，钳制只修浮点残差（同 refMerc 分支）。
-        u = (lon - rect.west) / lonSpan;
-        v = (mercatorVOf(lat) - vNorth) / (vSouth - vNorth);
-        if (u < 0) u = 0; else if (u > 1) u = 1;
-        if (v < 0) v = 0; else if (v > 1) v = 1;
+        // 纹理层级无关。顶点本就落在瓦片矩形内，钳制只修浮点残差（同 refMerc 分支）；
+        // 非有限值守卫：NaN 不得进着色器（见 clampUnitUv）。
+        u = clampUnitUv((lon - rect.west) / lonSpan);
+        v = clampUnitUv((mercatorVOf(lat) - vNorth) / (vSouth - vNorth));
       } else {
         u = u0 + du * (lon - rect.west) / lonSpan;
         v = v0 + dv * (rect.north - lat) / latSpan; // row 0 = north edge
@@ -1881,21 +1961,31 @@ export class Globe {
    * 拆分零缝、光照连续。顶点按段压缩（引用了才上传）：两段各自绑定不同
    * 的 refMerc UV，必须独立顶点缓冲。UV 映射与整块路径同公式；refMerc
    * 缺省（fallback 纹理）时线性映射按**段矩形**归一。
+   *
+   * `mercatorUv`（多纹理披覆路径，2026-11-29 第二步）：UV 改为**段矩形**相对的
+   * mercator 归一化坐标——经度按块的经度范围、纬度按段的纬度范围 [seg.south,
+   * seg.north] 归一（行 0 = 段的北边）。段界两侧的相邻三角形各自落在自己的段矩形里，
+   * 界线上的点在北段是南边 v = 1、在南段是北边 v = 0，对应同一行影像 → 影像内容跨界
+   * 连续；按重心纬度归段时个别顶点会略越过段界（所在三角形跨界的另一侧），与整块
+   * 路径同样钳到 [0,1]。
    */
   private _getSplitTerrainGeometry(
     tile: TerrainRenderTile,
     mesh: TerrainMeshData,
     textureLevels: number | null,
     refMerc: { z: number; x: number; y: number } | undefined,
-    seg: TerrainDrapingSegment
+    seg: TerrainDrapingSegment,
+    mercatorUv: boolean = false,
   ): CachedTileGeometry {
     const cacheKey = this._terrainGeometryKey(tile, textureLevels, refMerc, seg.id);
     const cached = this._terrainGeometryCache.get(cacheKey);
     if (cached) return cached;
 
     const rect = geographicTileBounds(tile.z, tile.x, tile.y);
-    const positions = tile.stitchedPositions ?? mesh.positions;
-    const indices   = mesh.indices;
+    // 非有限位置守卫（见 guardTerrainPositions）：与整块路径同一处理
+    const guarded = guardTerrainPositions(tile, mesh);
+    const positions = guarded.positions;
+    const indices   = guarded.invalid === null ? mesh.indices : dropInvalidTriangles(Uint32Array.from(mesh.indices), guarded.invalid);
     const vertexCount = positions.length / 3;
     const rad = 180.0 / Math.PI;
     const e2 = 1.0 - WGS84_POLAR_RATIO * WGS84_POLAR_RATIO;
@@ -1957,10 +2047,15 @@ export class Globe {
     let w = 0;
     const lonSpan = rect.east - rect.west;
     const segLatSpan = seg.north - seg.south;
+    // 多纹理披覆的 v 归一化基准：段南北边的 mercator v（与 mercatorDrapingRef 同式）
+    const vSegNorth = mercatorUv ? mercatorVOf(seg.north) : 0;
+    const vSegSouth = mercatorUv ? mercatorVOf(seg.south) : 1;
     let mn = 0;
     if (refMerc !== undefined) mn = 2 ** refMerc.z;
     for (let i = 0; i < vertexCount; i++) {
-      if (!used[i]) continue;
+      // 无效顶点（原位置也非有限）所在三角形已被跳过 → 不会被任何段引用；这里再显式
+      // 排除一次，保证写进交错缓冲的内容全有限。
+      if (!used[i] || (guarded.invalid !== null && guarded.invalid[i] === 1)) continue;
       remap[i] = w++;
       const vi = remap[i] * 8;
       vertices[vi]     = positions[i * 3];
@@ -1985,6 +2080,11 @@ export class Globe {
         v = m * mn - refMerc.y;
         if (u < 0) u = 0; else if (u > 1) u = 1;
         if (v < 0) v = 0; else if (v > 1) v = 1;
+      } else if (mercatorUv) {
+        // 多纹理披覆：段矩形相对的 mercator 归一化坐标（经度按块、纬度按段），与所绑
+        // 纹理层级无关；略越界的顶点钳到 [0,1]，非有限值守卫见 clampUnitUv（见函数头注）。
+        u = clampUnitUv((lons[i] - rect.west) / lonSpan);
+        v = clampUnitUv((mercatorVOf(lats[i]) - vSegNorth) / (vSegSouth - vSegNorth));
       } else {
         // Fallback 1×1 texture: linear normalisation across the SEGMENT rect
         // (uniform colour regardless, kept consistent with the whole path).
@@ -2225,6 +2325,8 @@ interface DrapeSlot {
 
 /** @internal 条目级 drape 记录：解析结果 + GPU 资源（参数 UBO、组 2）。 */
 interface TerrainDrapeBinding {
+  /** 所属地形方案（统计 byScheme 用）。 */
+  scheme: TerrainTilingScheme;
   /** 当前绑定层级（含滞回）。 */
   level: number;
   /** 地形瓦片层级（统计用：绑定层级 − 地形层级）。 */
@@ -2246,6 +2348,7 @@ interface TerrainDrapeBinding {
 
 /** @internal 一帧解析出的 drape 结果（未触 GPU）。 */
 interface DrapeResolution {
+  scheme: TerrainTilingScheme;
   level: number;
   terrainLevel: number;
   candidate: number;
@@ -2529,6 +2632,84 @@ const NO_SEGMENT: readonly (TerrainDrapingSegment | null)[] = [null];
 /** mercator v（0=北极，1=南极）——与 mercatorDrapingRef 同式。 */
 function mercatorVOf(latDeg: number): number {
   return (1 - Math.log(Math.tan(Math.PI / 4 + (latDeg * Math.PI / 180) / 2)) / Math.PI) / 2;
+}
+
+/**
+ * 多纹理披覆 UV 的 [0,1] 钳制 + 非有限值守卫：±∞ → 最近端 0 / 1；NaN 无方向 → 落到
+ * 矩形中心 0.5。普通的 `if (v < 0) … else if (v > 1) …` 对 NaN 两边都不成立、原样放进
+ * 顶点缓冲，片元插值出一串 NaN → textureSampleGrad 坐标 NaN → 多数 GPU 返回 0 → 整个
+ * 三角形采黑（2026-11-29 一次性黑带现象的候选来源，与 guardTerrainPositions 配套）。
+ */
+function clampUnitUv(v: number): number {
+  if (v !== v) return 0.5;
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+/** 非有限位置守卫的结果：可直接用于几何构建的位置数组 + 无效顶点掩码（null = 全部有效）。 */
+interface GuardedPositions {
+  positions: Float32Array;
+  /** 1 = 缝合位置与原网格位置都非有限（所在三角形须跳过）；null = 全部有效。 */
+  invalid: Uint8Array | null;
+}
+
+/** 已报过「非有限位置」警告的地形块（console.warn 合并同类项，不逐帧刷）；超限整体清空。 */
+const NONFINITE_POSITION_WARNED = new Set<string>();
+
+/**
+ * 非有限位置守卫（2026-11-29）：地形几何取 `tile.stitchedPositions ?? mesh.positions`。
+ * 缝合瞬态（邻域半加载）可能给出 NaN 顶点：位置 NaN → 经纬度 NaN → UV NaN → 稀疏瓦片
+ * 仅有的两个大三角形整块采黑。处理：
+ *  - 缝合位置非有限 → 用 mesh.positions 同下标的原位置（缝合本身只是亚米级几何修正）；
+ *  - 原位置也非有限 → 该顶点无效，所在三角形由 dropInvalidTriangles 跳过，
+ *    console.warn 每块地形只报一次（合并同类项）。
+ * 全部有限时原数组直接返回（不拷贝，常规路径零开销）。
+ */
+function guardTerrainPositions(tile: TerrainRenderTile, mesh: TerrainMeshData): GuardedPositions {
+  const effective = tile.stitchedPositions ?? mesh.positions;
+  const raw = mesh.positions;
+  let firstBad = -1;
+  for (let i = 0; i < effective.length; i++) {
+    if (!Number.isFinite(effective[i])) { firstBad = i; break; }
+  }
+  if (firstBad === -1) return { positions: effective, invalid: null };
+  const positions = Float32Array.from(effective);
+  const vertexCount = positions.length / 3;
+  const invalid = new Uint8Array(vertexCount);
+  let invalidCount = 0;
+  const finiteAt = (array: Float32Array, o: number): boolean =>
+    o + 2 < array.length && Number.isFinite(array[o]) && Number.isFinite(array[o + 1]) && Number.isFinite(array[o + 2]);
+  for (let v = 0; v < vertexCount; v++) {
+    const o = v * 3;
+    if (finiteAt(positions, o)) continue;
+    if (finiteAt(raw, o)) {
+      positions[o] = raw[o];
+      positions[o + 1] = raw[o + 1];
+      positions[o + 2] = raw[o + 2];
+    } else {
+      invalid[v] = 1;
+      invalidCount++;
+    }
+  }
+  if (invalidCount > 0) {
+    const key = `terrain:${tile.z}/${tile.x}/${tile.y}`;
+    if (!NONFINITE_POSITION_WARNED.has(key)) {
+      NONFINITE_POSITION_WARNED.add(key);
+      if (NONFINITE_POSITION_WARNED.size > 256) NONFINITE_POSITION_WARNED.clear();
+      console.warn(`Globe: terrain tile ${tile.z}/${tile.x}/${tile.y}: ${invalidCount} vertex/vertices have non-finite positions (mesh and stitch); their triangles are skipped`);
+    }
+  }
+  return { positions, invalid: invalidCount > 0 ? invalid : null };
+}
+
+/** 丢掉引用了无效顶点的三角形（invalid === null 原样返回）。 */
+function dropInvalidTriangles(indices: Uint32Array, invalid: Uint8Array | null): Uint32Array {
+  if (invalid === null) return indices;
+  const kept: number[] = [];
+  for (let i = 0; i < indices.length; i += 3) {
+    if (invalid[indices[i]] === 1 || invalid[indices[i + 1]] === 1 || invalid[indices[i + 2]] === 1) continue;
+    kept.push(indices[i], indices[i + 1], indices[i + 2]);
+  }
+  return Uint32Array.from(kept);
 }
 
 /**
@@ -3008,6 +3189,11 @@ function tileRTCOrigin(tile: TileKey): [number, number, number] {
   const rect = tile.rectangle();
   const lat = (rect.north + rect.south) / 2;
   const lon = (rect.west + rect.east) / 2;
+  return unitEcefOfLatLon(lat, lon);
+}
+
+/** 真 WGS84 归一化 ECEF 上的地表点（纬度 / 经度为弧度；与 tileRTCOrigin 同式）。 */
+function unitEcefOfLatLon(lat: number, lon: number): [number, number, number] {
   const ratio = WGS84_POLAR_RATIO;
   const e2 = 1 - ratio * ratio;
   const sinLat = Math.sin(lat);
@@ -3018,6 +3204,19 @@ function tileRTCOrigin(tile: TileKey): [number, number, number] {
     n * cosLat * Math.sin(lon),
     n * (1 - e2) * sinLat,
   ];
+}
+
+/**
+ * 相机到经纬度矩形中心（真 WGS84 归一化 ECEF）的距离——多纹理披覆子瓦片请求的
+ * 排序优先级。对 webmercator 瓦片矩形即瓦片中心；对 geographic 块 / 段是各自矩形的
+ * 中心（段用段中心，不再借用同号 mercator 瓦片——那在别处）。
+ */
+function rectCenterDistance(rect: DrapeGeoRect, camera: Camera): number {
+  const c = unitEcefOfLatLon(
+    ((rect.north + rect.south) / 2) * Math.PI / 180,
+    ((rect.east + rect.west) / 2) * Math.PI / 180);
+  const p = camera.position;
+  return Math.hypot(c[0] - p.x, c[1] - p.y, c[2] - p.z);
 }
 
 /** WGS84 polar / equatorial ratio (matches EllipsoidGeometry normalisation). */
@@ -3052,8 +3251,9 @@ const RETIRE_GRACE_FRAMES = 2;
  * Frames a terrain primitive survives outside the render set before retiring
  * (see {@link terrainPrimitiveAction}). 6 covers the measured 3-frame
  * mesh-LRU evict→refetch rotation plus scheduling jitter, while a genuinely
- * departed tile lingers for only ~0.1 s.
+ * departed tile lingers for only ~0.1 s. 拆段 / 整块模式切换时另一种模式的旧条目
+ * 也走这条宽限（见 _syncTerrainPrimitives 的 keep 集）。导出供 spec 钉宽限帧数。
  */
-const TERRAIN_STALE_GRACE_FRAMES = 6;
+export const TERRAIN_STALE_GRACE_FRAMES = 6;
 
 export default Globe;

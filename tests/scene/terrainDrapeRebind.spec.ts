@@ -515,6 +515,7 @@ describe('多纹理披覆：真实路径（真 TerrainLayer + 真 ImageryLayer +
     // 槽位口径：只有 NADIR 绑到了自己的纹理，其余地块的槽都是兜底（R1 没缓存粗层祖先）
     const stats = rig.globe.terrainDrapeStats();
     expect(stats.tiles).toBe(rig.g._terrainPrimitives.size);
+    expect(stats.byScheme).toEqual({ webmercator: stats.tiles, geographic: 0 });
     expect(stats.slots).toBe(stats.tiles);
     expect(stats.byLevelDelta).toEqual({ 0: stats.tiles });
     expect(stats.realSlots).toBe(1);
