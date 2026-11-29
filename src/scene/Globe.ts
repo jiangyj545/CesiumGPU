@@ -296,7 +296,8 @@ export class Globe {
         mipmapFilter: 'linear',
         addressModeU: 'repeat',
         addressModeV: 'clamp-to-edge',
-        maxAnisotropy: 4,
+        // 2026-11-28 对齐 CesiumJS（默认硬件上限）从 4 提到 16，依据 eval-vs-cesium + drape-resolution-design 第零步；仍 ≤ WebGPU 上限 16。
+        maxAnisotropy: 16,
       });
 
       this._imageryTexture?.destroy();
@@ -1546,7 +1547,8 @@ export class Globe {
         mipmapFilter:  'linear',
         addressModeU:  'clamp-to-edge',
         addressModeV:  'clamp-to-edge',
-        maxAnisotropy: 4,
+        // 2026-11-28 对齐 CesiumJS（默认硬件上限）从 4 提到 16，依据 eval-vs-cesium + drape-resolution-design 第零步；仍 ≤ WebGPU 上限 16。
+        maxAnisotropy: 16,
       });
     }
     return this._tileSampler;
