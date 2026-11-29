@@ -97,6 +97,15 @@ export class ImageryLayer {
 
   /** Bitmaps fetched but not yet uploaded to the GPU, upload-ordered. */
   private _uploadQueue: UploadItem[] = [];
+  /**
+   * `_uploadQueue` 里位图所属的 key（请求去重用）。位图落地后 key 已离开 `_inflight`
+   * 但还没进缓存（要等 `_flushUploads`），而 `update()` 里 `_launchRequests` 先于
+   * `_flushUploads` 跑——不按它去重，每块瓦片都会在排队期间被再请求一次，第二张位图
+   * 上传时 `put(key, 新纹理)` 替换第一张（旧纹理排队销毁）：流送期每块瓦片都白请求
+   * 一次、换一次纹理（2026-11-29 地形多纹理 "Destroyed texture used in a submit"
+   * 排查时定位；多纹理侧已另按纹理身份 rebind，这里把重复请求本身堵掉）。
+   */
+  private _uploadQueueKeys = new Set<string>();
 
   /** Keys whose fetch failed, → failure timestamp (ms); retried after FAILED_TILE_RETRY_MS. */
   private _failed = new Map<string, number>();
@@ -115,6 +124,12 @@ export class ImageryLayer {
 
   /** CPU-side tile bounding volumes, keyed by tile key. */
   private _volumes = new Map<string, TileVolume>();
+
+  /**
+   * 地形多纹理披覆想要的子瓦片（见 {@link ensureTiles}）：key → 子瓦片与优先级。
+   * 整批替换；`_launchRequests` 每帧从中发射，驻留 / 占位后剔除。
+   */
+  private _drapeRequests = new Map<string, { tile: TileKey; priority: number }>();
 
   /** Frustum planes (a, b, c, d) × 6, normalised, refreshed per update. */
   private readonly _frustumPlanes = new Float32Array(24);
@@ -198,6 +213,47 @@ export class ImageryLayer {
     return null;
   }
 
+  /**
+   * 按本层四叉树的**同一 SSE 公式**与阈值 `threshold`，`tile` 中心处「选层会停下的
+   * 叶子层级」：`tile` 自身的 SSE 记 sse₀，每往下一级纹素尺寸减半（SSE 减半），
+   * 停在首个 sse₀ / 2^k ≤ threshold 的层级 = tile.level + ceil(log2(sse₀ / threshold))；
+   * sse₀ ≤ threshold 时就是 tile.level。上限 = 本层 maximumLevel（与 `_selectTiles` 同）。
+   *
+   * 地形多纹理披覆用它判定每块地形的绑定层级（Globe.drapeLevel 再夹到
+   * [地形层级, 地形层级 + 2]）——与平面影像壳同一公式（`tileScreenSpaceError`），
+   * 不另抄一份。`threshold` = Globe.terrainDrapingScreenSpaceError（缺省 0.5 像素/纹素）。
+   * 不做视锥 / 地平线裁剪，也不看 `_noDataBeyond`（占位图哨兵由请求侧处理）。
+   */
+  screenSpaceErrorLevel(tile: TileKey, camera: Camera, viewportHeight: number, threshold: number): number {
+    const volume = this._getVolume(tile);
+    const distance = Math.max(Cartesian3.distance(camera.position, volume.center), 1e-9);
+    const sse = tileScreenSpaceError(
+      volume.worldSize, this.provider.tileSize, distance, viewportHeight,
+      Math.tan(camera.frustum.fov * 0.5));
+    const maxLevel = Math.min(this._maximumLevel, this.provider.maximumLevel);
+    // `!(sse > threshold)`：sse 非有限时也落回自身层级，不产生 NaN 层级
+    if (!(sse > threshold)) return Math.min(tile.level, maxLevel);
+    const k = Math.ceil(Math.log2(sse / threshold));
+    return Math.min(tile.level + k, maxLevel);
+  }
+
+  /**
+   * 地形多纹理披覆的子瓦片请求（Globe 每次重新解析 drape 槽位后调一次，整批替换）：
+   * 进入与平面壳同一套请求队列 `_launchRequests`——去重 / 在途上限 / 失败退避 /
+   * 占位哨兵全部沿用；排序优先级 = `priority`（地形瓦片的相机距离）+
+   * DRAPE_REQUEST_PENALTY，排在平面壳自身选择与祖先链之后，彼此按距离近→远。
+   * 未重新解析的帧沿用上一批（Globe 静止时整帧跳过解析，请求照常推进）；
+   * 已驻留 / 占位的键在下一次发射时剔除（终态），失败键留到退避窗口过后重试。
+   */
+  ensureTiles(requests: Iterable<{ tile: TileKey; priority: number }>): void {
+    this._drapeRequests.clear();
+    for (const item of requests) {
+      if (!this._drapeRequests.has(item.tile.key)) {
+        this._drapeRequests.set(item.tile.key, { tile: item.tile, priority: item.priority });
+      }
+    }
+  }
+
   /** Shared clamp-to-edge trilinear sampler for this layer's tile textures. */
   getSampler(device: GPUDevice): GPUSampler {
     if (this._sampler === null) {
@@ -223,12 +279,14 @@ export class ImageryLayer {
       if ('close' in item.bitmap) item.bitmap.close();
     }
     this._uploadQueue.length = 0;
+    this._uploadQueueKeys.clear();
     this._selected = [];
     this._inflight.clear();
     this._failed.clear();
     this._placeholderTiles.clear();
     this._noDataBeyond.clear();
     this._volumes.clear();
+    this._drapeRequests.clear();
   }
 
   // ── Private ────────────────────────────────────────────────────────────────
@@ -313,9 +371,8 @@ export class ImageryLayer {
       // 上界 ~5e9（1080 px 视口、L2 瓦片 worldSize≈1.31、距离 1e-9），恒为
       // 有限值。
       const distance = Math.max(Cartesian3.distance(camPos, volume.center), 1e-9);
-      const sse =
-        (volume.worldSize / this.provider.tileSize) *
-        (viewportHeight / (distance * 2.0 * tanHalfFov));
+      const sse = tileScreenSpaceError(
+        volume.worldSize, this.provider.tileSize, distance, viewportHeight, tanHalfFov);
 
       // 父瓦片在 _noDataBeyond 里 = 它至少一个子块被影像源判为占位图（这一层级
       // 往下没有数据）→ 不再细分，自己入选；画面用它的纹理（或更上一级的祖先
@@ -365,7 +422,8 @@ export class ImageryLayer {
     const seen = new Set<string>();
     for (const entry of this._selected) {
       const key = entry.tile.key;
-      if (this._cache.has(key) || this._inflight.has(key)) continue;
+      // 排队待上传的位图也算「在途」：见 _uploadQueueKeys
+      if (this._cache.has(key) || this._inflight.has(key) || this._uploadQueueKeys.has(key)) continue;
       if (this._isFailed(key) || this._placeholderTiles.has(key)) continue;
       if (!seen.has(key)) { seen.add(key); queue.push(entry); }
 
@@ -377,7 +435,7 @@ export class ImageryLayer {
       let ancestor = entry.tile.parent();
       while (ancestor !== null && ancestor.level >= ImageryLayer.ROOT_LEVEL) {
         const aKey = ancestor.key;
-        if (!this._cache.has(aKey) && !this._inflight.has(aKey)
+        if (!this._cache.has(aKey) && !this._inflight.has(aKey) && !this._uploadQueueKeys.has(aKey)
             && !this._isFailed(aKey) && !this._placeholderTiles.has(aKey)
             && !seen.has(aKey)) {
           seen.add(aKey);
@@ -385,6 +443,20 @@ export class ImageryLayer {
         }
         ancestor = ancestor.parent();
       }
+    }
+
+    // 地形多纹理披覆的子瓦片：排在平面壳自身选择与祖先链之后（+DRAPE_REQUEST_PENALTY），
+    // 彼此按地形瓦片距离近→远。已驻留 / 占位的键是终态 → 剔除；其余交给下面同一套
+    // 去重 / 在途上限 / 失败退避判定（与平面壳选中块同一处发射）。
+    for (const [drapeKey, item] of this._drapeRequests) {
+      if (this._cache.has(drapeKey) || this._placeholderTiles.has(drapeKey)) {
+        this._drapeRequests.delete(drapeKey);
+        continue;
+      }
+      if (this._uploadQueueKeys.has(drapeKey)) continue; // 位图排队待上传：先不重复请求，留着以防上传被丢弃
+      if (seen.has(drapeKey)) continue;
+      seen.add(drapeKey);
+      queue.push({ tile: item.tile, distance: item.priority + DRAPE_REQUEST_PENALTY });
     }
     queue.sort((a, b) => a.distance - b.distance);
 
@@ -413,10 +485,15 @@ export class ImageryLayer {
           while (this._uploadQueue.length >= MAX_UPLOAD_QUEUE) {
             {
         const dropped = this._uploadQueue.shift();
-        if (dropped && 'close' in dropped.bitmap) dropped.bitmap.close();
+        if (dropped) {
+          // 被丢弃的位图不会再上传：从去重集移走，让这块瓦片可以被重新请求
+          this._uploadQueueKeys.delete(dropped.key);
+          if ('close' in dropped.bitmap) dropped.bitmap.close();
+        }
       }
           }
           this._uploadQueue.push({ key, bitmap, distance: item.distance });
+          this._uploadQueueKeys.add(key);
         } else {
           // Record the failure with a timestamp — rate-limited / transient
           // errors must become retryable (a 429 is not "tile does not exist").
@@ -486,8 +563,8 @@ export class ImageryLayer {
       for (let x = 0; x < n; x++) {
         const tile = new TileKey(rootLevel, x, y);
         const key = tile.key;
-        if (this._cache.has(key) || this._inflight.has(key) || this._isFailed(key)
-            || this._placeholderTiles.has(key)) continue;
+        if (this._cache.has(key) || this._inflight.has(key) || this._uploadQueueKeys.has(key)
+            || this._isFailed(key) || this._placeholderTiles.has(key)) continue;
         if (this._inflight.size >= this._maxConcurrentRequests) return;
         this._inflight.add(key);
         void this.provider.requestTile(tile).then(bitmap => {
@@ -504,6 +581,7 @@ export class ImageryLayer {
           }
           if (bitmap !== null) {
             this._uploadQueue.push({ key, bitmap, distance: 0 });
+            this._uploadQueueKeys.add(key);
           } else {
             this._failed.set(key, performance.now());
           }
@@ -526,6 +604,8 @@ export class ImageryLayer {
     let uploaded = 0;
     while (uploaded < this._uploadsPerFrame && this._uploadQueue.length > 0) {
       const item   = this._uploadQueue.shift() as UploadItem;
+      // 出队即退出去重集：整张黑 → 不上传的路径仍可被重新请求（与去重前行为一致）
+      this._uploadQueueKeys.delete(item.key);
       // 顶行"深蓝黑填充数据"治理：整张黑 → null（不建纹理、不进缓存，
       // resolveTexture 的祖先回退链自动生效）；部分黑 → 裁剪重绘画布。
       const source = this._prepareTopRowTile(item.key, item.bitmap);
@@ -745,6 +825,27 @@ const MAX_FALLBACK_LEVELS = 6;
  * a hole; a missing leaf only means blur — see _launchRequests).
  */
 const ANCESTOR_REQUEST_PENALTY = 1.0;
+
+/**
+ * 地形多纹理披覆子瓦片的排序距离加项：相机到瓦片的距离以归一化地心距计（≤ 几个
+ * 地球半径），+10 把它们整体排到平面壳自身选择与祖先链之后，彼此仍按距离排序。
+ */
+const DRAPE_REQUEST_PENALTY = 10.0;
+
+/**
+ * 瓦片 SSE（「一个纹素在屏幕上占几个像素」）——影像四叉树选层（`_selectTiles`）与
+ * 地形多纹理披覆的层级判定（`screenSpaceErrorLevel`）共用的唯一公式：
+ * `sse = (worldSize / tileSize) · viewportHeight / (2·distance·tan(fov/2))`。
+ */
+function tileScreenSpaceError(
+  worldSize: number,
+  tileSize: number,
+  distance: number,
+  viewportHeight: number,
+  tanHalfFov: number
+): number {
+  return (worldSize / tileSize) * (viewportHeight / (distance * 2.0 * tanHalfFov));
+}
 
 /** Failed fetches become retryable after this window (rate limits are transient). */
 const FAILED_TILE_RETRY_MS = 30_000;

@@ -14,6 +14,10 @@ import { terrainRebuildPlan } from '../../src/scene/Globe';
  * node 环境无 WebGPU：与 noVoidWindow.spec / globeSingleLayer.spec 同一套
  * 「导出纯策略函数 + 单测钉行为」闸门模式，钉死重建决策的全部真值组合与
  * 无空洞帧契约（'rebuild' 的语义 = 先建后换，调用方单点遵循）。
+ *
+ * 2026-11-28 多纹理披覆：第四种结果 'rebind'（只传 `drapeSigMatches` 的多纹理路径
+ * 才会出现）——几何不变、只是纹理槽位变了：顶点 UV 与所绑纹理无关，只换槽位 /
+ * 参数 UBO / 组 2，不重建图元。三个参数的单纹理路径真值表与决策集合逐项不变。
  */
 describe('terrainRebuildPlan：地形重建决策与无空洞帧契约', () => {
   it('真值表：无条目=create；纹理或几何键任一变化=rebuild；全同=keep', () => {
@@ -46,5 +50,17 @@ describe('terrainRebuildPlan：地形重建决策与无空洞帧契约', () => {
     // 决策值集合闭合：keep/create/rebuild，不存在第四种动作，也不允许回归
     // 为「先删后建」的独立路径（那是空洞帧的旧形态）。
     expect(new Set(decisions)).toEqual(new Set(['keep', 'rebuild', 'create']));
+  });
+
+  it('多纹理路径（传 drapeSigMatches）：几何变 → rebuild；几何不变、槽位 / 槽 0 变 → rebind；全同 → keep', () => {
+    // rebind 不重建图元、不删条目：条目原地换槽位，任何帧该 key 恰有一个可画条目
+    expect(terrainRebuildPlan(true, true, true, false)).toBe('rebind');
+    expect(terrainRebuildPlan(true, false, true, false)).toBe('rebind');
+    expect(terrainRebuildPlan(true, false, true, true)).toBe('rebind');
+    // 几何键变了仍是先建后换画
+    expect(terrainRebuildPlan(true, true, false, true)).toBe('rebuild');
+    expect(terrainRebuildPlan(true, false, false, false)).toBe('rebuild');
+    expect(terrainRebuildPlan(true, true, true, true)).toBe('keep');
+    expect(terrainRebuildPlan(false, true, true, true)).toBe('create');
   });
 });
