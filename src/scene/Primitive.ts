@@ -2,7 +2,14 @@ import { Context } from '../renderer/Context';
 import { Matrix4 } from '../math/Matrix4';
 import { Cartesian3 } from '../math/Cartesian3';
 import { Color } from '../math/Color';
-import { GBUFFER_SHADER, GBUFFER_GLOBE_ENTRY_POINT, GBUFFER_UNLIT_ENTRY_POINT } from '../shaders/GBufferShader';
+import {
+  DRAPE_TEXTURE_COUNT,
+  GBUFFER_SHADER,
+  GBUFFER_GLOBE_ENTRY_POINT,
+  GBUFFER_TERRAIN_ENTRY_POINT,
+  GBUFFER_TERRAIN_UNLIT_ENTRY_POINT,
+  GBUFFER_UNLIT_ENTRY_POINT,
+} from '../shaders/GBufferShader';
 
 export interface PrimitiveOptions {
   /** Interleaved vertex buffer: [position(3), normal(3), uv(2)] per vertex */
@@ -788,6 +795,96 @@ export function buildGlobePipeline(
     primitive:    { topology: 'triangle-list', cullMode: 'back' },
     depthStencil: { format: depthFormat, depthWriteEnabled: true, depthCompare: 'less' },
   });
+}
+
+/**
+ * 地形多纹理披覆管线（CesiumJS `u_dayTexture0..15` 的 WebGPU 等价物）：地形瓦片
+ * 图元多绑一个绑定组 2——槽 1..15 的子瓦片纹理 + `DrapeParams` 参数 UBO（槽 0 =
+ * 组 1 的 baseColorTexture，组 1 原样复用）。两条变体：
+ * - `lit`   ：片段入口 fs_terrain——多纹理采样后的输出与 fs_globe 完全一致
+ *             （法线 RT w = 地表标记），光照 pass 的地表特例对地形照常生效；
+ * - `unlit` ：片段入口 fs_terrain_unlit——零法线标记，与 fs_unlit 同约定。
+ *
+ * 布局 `[opaque BGL0, opaque BGL1, drapeBGL]`：前两组按对象身份复用 opaque 管线
+ * 的 BGL（WebGPU 按身份比较 BGL），瓦片图元经 `Primitive.buildOpaqueBindGroup`
+ * 建的组 1 对两条地形管线依然有效——拾取（走组 1）/ 阴影（不含地球瓦片）零改动。
+ * drapeBGL 由两条变体共用（同一对象），Globe 用它建每块地形的组 2。
+ * 片元阶段采样纹理合计 16 = 默认上限 `maxSampledTexturesPerShaderStage`。
+ *
+ * @param context        - renderer context
+ * @param depthFormat    - depth format of the G-Buffer ('depth32float')
+ * @param opaquePipeline - the pipeline built by {@link buildOpaquePipeline}
+ */
+export function buildTerrainPipelines(
+  context: Context,
+  depthFormat: GPUTextureFormat,
+  opaquePipeline: GPURenderPipeline
+): TerrainPipelines {
+  const device = context.device;
+  const shader = device.createShaderModule({ code: GBUFFER_SHADER, label: 'GBufferShader' });
+
+  // Identity-preserving layout reuse (see buildUnlitPipeline).
+  const cameraBGL = opaquePipeline.getBindGroupLayout(0);
+  const modelBGL  = opaquePipeline.getBindGroupLayout(1);
+
+  // 组 2：@binding(0..14) 15 张 texture_2d<f32>（采样器沿用组 1 的），
+  // @binding(15) DrapeParams（288 B）。
+  const drapeBindGroupLayout = device.createBindGroupLayout({
+    label: 'GBuffer.DrapeBGL2',
+    entries: [
+      ...Array.from({ length: DRAPE_TEXTURE_COUNT }, (_, i) => ({
+        binding: i,
+        visibility: GPUShaderStage.FRAGMENT,
+        texture: {},
+      })),
+      { binding: DRAPE_TEXTURE_COUNT, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+    ],
+  });
+
+  const build = (label: string, entryPoint: string): GPURenderPipeline =>
+    device.createRenderPipeline({
+      label,
+      layout: device.createPipelineLayout({ bindGroupLayouts: [cameraBGL, modelBGL, drapeBindGroupLayout] }),
+      vertex: {
+        module:     shader,
+        entryPoint: 'vs_main',
+        buffers: [{
+          arrayStride: 32, // 8 floats × 4 bytes
+          attributes: [
+            { shaderLocation: 0, offset: 0,  format: 'float32x3' }, // position
+            { shaderLocation: 1, offset: 12, format: 'float32x3' }, // normal
+            { shaderLocation: 2, offset: 24, format: 'float32x2' }, // uv
+          ],
+        }],
+      },
+      fragment: {
+        module:     shader,
+        entryPoint,
+        targets: [
+          { format: 'rgba8unorm'  }, // albedo   — 多纹理采样的影像（显示色数据）
+          { format: 'rgba16float' }, // normal   — 法线 + w = 地表标记 / 零法线
+          { format: 'rgba32float' }, // worldPos
+        ],
+      },
+      primitive:    { topology: 'triangle-list', cullMode: 'back' },
+      depthStencil: { format: depthFormat, depthWriteEnabled: true, depthCompare: 'less' },
+    });
+
+  return {
+    lit:                 build('TerrainPipeline', GBUFFER_TERRAIN_ENTRY_POINT),
+    unlit:               build('TerrainUnlitPipeline', GBUFFER_TERRAIN_UNLIT_ENTRY_POINT),
+    drapeBindGroupLayout,
+  };
+}
+
+/** {@link buildTerrainPipelines} 的产物：两条地形管线 + 共用的组 2 布局。 */
+export interface TerrainPipelines {
+  /** 有光照变体（fs_terrain，`Globe.enableLighting = true` 时走它）。 */
+  lit: GPURenderPipeline;
+  /** 无光照变体（fs_terrain_unlit）。 */
+  unlit: GPURenderPipeline;
+  /** 组 2 布局（15 张纹理 + DrapeParams UBO），两条变体共用同一对象。 */
+  drapeBindGroupLayout: GPUBindGroupLayout;
 }
 
 export default Primitive;

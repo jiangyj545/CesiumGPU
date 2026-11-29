@@ -175,7 +175,10 @@ export class GBufferPass implements IPass {
       if (gp && !inputs.globe.surfaceIsQuadtree) {
         gp.drawOpaque(pass, inputs.cameraBindGroup);
       }
-      inputs.globe.drawTiles(pass, inputs.cameraBindGroup);
+      // 第三参 = 调用方当前管线：多纹理披覆的地形条目在 drawTiles 里切到地形管线
+      // （fs_terrain / fs_terrain_unlit，按 enableLighting 选变体，与本处选球面管线
+      // 的判据一致）画完恢复它，平面影像瓦片 / 极地填充继续走 globePipeline。
+      inputs.globe.drawTiles(pass, inputs.cameraBindGroup, globePipeline);
       // Restore the lit pipeline for the primitives loop below (it assumes
       // `currentPipeline` starts at the lit pipeline).
       pass.setPipeline(inputs.opaquePipeline);

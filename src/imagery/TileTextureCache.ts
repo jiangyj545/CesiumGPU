@@ -79,6 +79,12 @@ export class TileTextureCache {
   private _hits = 0;
   private _misses = 0;
   private _evictions = 0;
+  /**
+   * 驻留集代数：每次 put / evict / delete / clear +1。供逐瓦片解析方（Globe 地形
+   * 多纹理披覆）做「整帧跳过」判定——相机、渲染集版本、本代数都没变时，每块
+   * 地形每个槽位的解析结果必然与上一帧相同，不必再逐槽 resolveTexture。
+   */
+  private _generation = 0;
 
   constructor(options: TileTextureCacheOptions = {}) {
     this._capacity = Math.max(1, options.capacity ?? 200);
@@ -86,6 +92,8 @@ export class TileTextureCache {
 
   get capacity(): number { return this._capacity; }
   get size(): number { return this._entries.size; }
+  /** 驻留集代数（见 `_generation`）：变了 = 可能有槽位的解析结果要更新。 */
+  get generation(): number { return this._generation; }
 
   /** Aggregate counters (hits / misses / evictions / ...). */
   get stats(): TileTextureCacheStats {
@@ -134,6 +142,7 @@ export class TileTextureCache {
       this._entries.delete(key);
     }
     this._entries.set(key, texture);
+    this._generation++;
     this._evictOldest();
   }
 
@@ -143,6 +152,7 @@ export class TileTextureCache {
     if (texture === undefined) return false;
     this._entries.delete(key);
     this._deferDestroy(texture);
+    this._generation++;
     return true;
   }
 
@@ -156,6 +166,7 @@ export class TileTextureCache {
     this._renderProtected.clear();
     for (const item of this._pendingDestroy) item.texture.destroy();
     this._pendingDestroy.length = 0;
+    this._generation++;
   }
 
   /**
@@ -231,6 +242,7 @@ export class TileTextureCache {
       this._entries.delete(oldestKey);
       if (oldest !== undefined) this._deferDestroy(oldest);
       this._evictions++;
+      this._generation++;
     }
   }
 

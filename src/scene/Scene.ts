@@ -10,6 +10,7 @@ import {
   PrimitiveCollection,
   buildGlobePipeline,
   buildOpaquePipeline,
+  buildTerrainPipelines,
   buildUnlitPipeline,
 } from './Primitive';
 import { PickPass } from '../picking/PickPass';
@@ -273,12 +274,20 @@ export class Scene {
       //（经 setOpaquePipeline 的 opaque 管线构建）对 globe 管线依然有效。
       this._globePipeline = buildGlobePipeline(this._context, 'depth32float', this._opaquePipeline);
 
+      // 地形多纹理披覆管线（webmercator 地形专用，组 2 = 15 张子瓦片纹理 + DrapeParams）：
+      // lit 变体片段入口 fs_terrain（输出与 fs_globe 一致，含地表标记）、unlit 变体
+      // fs_terrain_unlit（零法线标记）。两条都复用 opaque 的 BGL0/BGL1 身份，瓦片图元
+      // 的组 1 对它们依然有效；Globe.drawTiles 按 enableLighting 选变体，与本处选
+      // 球面管线的判据一致。无地形页不走它们（没有 drape 条目就不切管线）。
+      const terrainPipelines = buildTerrainPipelines(this._context, 'depth32float', this._opaquePipeline);
+
       // Build per-primitive bind groups
       globePrimitive.buildOpaqueBindGroup(this._opaquePipeline);
 
       // Give the globe the shared pipeline so imagery-tile primitives can
       // build their per-tile bind groups (see Globe.update / Globe.drawTiles).
       this.globe.setOpaquePipeline(this._opaquePipeline);
+      this.globe.setTerrainPipelines(terrainPipelines);
 
       // Camera bind group for G-Buffer pass
       this._cameraBindGroup = this._context.device.createBindGroup({

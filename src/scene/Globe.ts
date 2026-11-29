@@ -1,5 +1,11 @@
 import { Context } from '../renderer/Context';
-import { Primitive } from './Primitive';
+import { Primitive, type TerrainPipelines } from './Primitive';
+import {
+  DRAPE_PARAMS_OFFSETS,
+  DRAPE_PARAMS_UBO_SIZE,
+  DRAPE_SLOT_COUNT,
+  DRAPE_TEXTURE_COUNT,
+} from '../shaders/GBufferShader';
 import { EllipsoidGeometry } from './EllipsoidGeometry';
 import { Camera } from './Camera';
 import { ImageryLayerCollection } from '../imagery/ImageryLayerCollection';
@@ -21,6 +27,39 @@ export interface GlobeOptions {
   slicePartitions?: number;
   /** Base ocean/land color (used when no imagery is loaded). */
   baseColor?: Color;
+  /**
+   * 地形多纹理披覆的选层阈值（像素/纹素，缺省 0.5）：每块 webmercator 地形瓦片的
+   * 绑定层级 = clamp(按影像层同一 SSE 公式、此阈值算出的层级, 地形层级, 地形层级 + 2)。
+   * 见 {@link Globe.terrainDrapingScreenSpaceError}。Default: 0.5
+   */
+  terrainDrapingScreenSpaceError?: number;
+}
+
+/** {@link Globe.terrainDrapeStats} 的返回值（只读统计，供检查 agent / HUD 用）。 */
+export interface TerrainDrapeStats {
+  /** 走多纹理披覆的地形条目数（webmercator 不拆段：一块地形一个条目）。 */
+  tiles: number;
+  /**
+   * 按「绑定层级 L − 地形层级 z」的**条目**直方图（键 = 差值 0/1/2）。口径：L 是网格
+   * 层级——这块地形想要多细（SSE 规则 + 滞回的结果），按条目计；它不反映槽位此刻
+   * 实际绑到的纹理层级，流送期槽位可能还落在祖先上。实际到位的清晰度看
+   * {@link bySlotLevelDelta} / {@link ownSlots}。
+   */
+  byLevelDelta: Record<number, number>;
+  /** 已绑定的槽位总数（含兜底 1×1 的槽）。 */
+  slots: number;
+  /** 绑到了真实影像纹理的槽数（自己的或祖先的）。 */
+  realSlots: number;
+  /** 绑到子瓦片自己纹理（ancestorLevels = 0，分辨率真正到位）的槽数。 */
+  ownSlots: number;
+  /** 绑 1×1 兜底色的槽数。 */
+  fallbackSlots: number;
+  /**
+   * 按「槽位实际绑定纹理层级 − 地形层级」的**槽**直方图（只数真实纹理槽，兜底槽见
+   * {@link fallbackSlots}）。验收「绑定层级 ≥ z+1 的占比」按条目用 byLevelDelta、
+   * 按实际纹理用本表，两种口径都算得出来。
+   */
+  bySlotLevelDelta: Record<number, number>;
 }
 
 /**
@@ -47,6 +86,23 @@ export class Globe {
    * `ambient × albedo`（≈5%），与太空背景分不清黑成洞——已由夜面下限解决。
    */
   enableLighting = true;
+
+  /**
+   * 地形多纹理披覆的选层阈值（像素/纹素，缺省 0.5，可运行时改）。
+   *
+   * **大白话**：挂了地形后，每块地形瓦片不再只贴一张「能完整盖住它的最低层」影像
+   * （z12 地形 ≈ 33 米/像素，L15–L18 的细节用不上），而是最多叠 16 张更细的影像
+   * 子瓦片，看着哪块地面就掏哪张。贴多细由这个阈值定：按影像层四叉树的**同一个**
+   * SSE 公式（一个纹素在屏幕上占几个像素）、在瓦片中心算出「选层会停下的层级」
+   * L_sse，再夹到 [地形层级 z, z + 2]——子瓦片数恰好 1 / 4 / 16，上限 = WebGPU
+   * 片元阶段采样纹理的默认限制 16（组 1 一张 + 组 2 十五张），不申请额外设备限制。
+   *
+   * **术语**：SSE（screen space error）= 纹素的屏幕投影像素数；阈值 1.0 = 纹素与
+   * 像素 1:1。0.5 = 推荐缺省（近场 +1/+2 级、远场自然落回 z 级一张，显存可控）；
+   * 0.25 ≈ CesiumJS 对齐档（显存约 ×2）。只作用于 webmercator 地形（ArcGIS LERC /
+   * Terrarium）；geographic 地形（7777 量化网格）仍走单纹理参考瓦片路径。
+   */
+  terrainDrapingScreenSpaceError: number;
 
   /** Base colour (ocean/land) shown when no imagery layer is loaded. */
   baseColor: Color;
@@ -119,6 +175,40 @@ export class Globe {
   /** 1×1 earthy texture bound to terrain tiles with no resolvable imagery. */
   private _terrainFallbackTexture: GPUTexture | null = null;
   /**
+   * 地形多纹理披覆管线（{@link Scene.initialize} 经 {@link setTerrainPipelines} 交来；
+   * null = 未接入——webmercator 地形退回单纹理路径，与接入前逐字节一致）。
+   */
+  private _terrainPipelines: TerrainPipelines | null = null;
+  /**
+   * 披覆子瓦片的请求清单（key → 子瓦片 + 优先级 = 地形瓦片相机距离）：每次整批
+   * 重新解析 drape 槽位时清空重填，再整批交给 `ImageryLayer.ensureTiles`；整帧跳过
+   * 解析的帧原样沿用，请求照常推进。无地形时清空。
+   */
+  private _drapeRequests = new Map<string, { tile: TileKey; priority: number }>();
+  /**
+   * 整帧跳过逐瓦片 drape 解析的依据（都没变 → 每槽解析结果必然与上帧相同）：
+   * 相机（位置 / fov / 视口高）、选层阈值、地形层身份与渲染集版本、影像纹理缓存
+   * 代数，外加「还有条目的层级滞回候选没落定」（候选要逐帧推进，不能跳）。
+   */
+  private _drapeCamX = NaN;
+  private _drapeCamY = NaN;
+  private _drapeCamZ = NaN;
+  private _drapeFov = NaN;
+  private _drapeViewportHeight = -1;
+  private _drapeImageryLayer: ImageryLayer | null = null;
+  private _drapeTerrainLayer: TerrainLayer | null = null;
+  private _drapeRenderVersion = -1;
+  private _drapeCacheGeneration = -1;
+  private _drapeThreshold = NaN;
+  private _drapePendingSwitches = 0;
+  /**
+   * 纹理 pin 的持有数表（key → 记录了该 pinKey 的条目数），每帧开头按当前条目重建
+   * 一次；条目在帧内创建 +1、销毁 −1，减到 0 才真正 `unpin`。替代了原先每次
+   * unpin 都对两个条目 Map 做 O(N) 扫描找共享持有者——多纹理后每块地形最多 16 个
+   * 槽位键，rebind 又频繁，O(16·N²) 不可接受；每帧重建则计数不会漂移。
+   */
+  private _pinHolders = new Map<string, number>();
+  /**
    * Imagery flat tiles to SUPPRESS in {@link drawTiles}: keys whose mercator
    * rectangle is FULLY covered by the terrain tile union (tile-exact — a
    * mesh-free gap keeps its imagery, no black holes). Rebuilt by
@@ -133,8 +223,9 @@ export class Globe {
    * GPU destruction (see `_destroyTilePrimitive`: `Primitive.destroy()`
    * frees vertex/index buffers IMMEDIATELY, which invalidates still-
    * executing submits → per-tile black frames during upgrade streams).
+   * 多纹理条目的参数 UBO 随图元一起延迟销毁（组 2 还被在途 submit 引用）。
    */
-  private _retiredPrimitives: Array<{ primitive: Primitive; frame: number }> = [];
+  private _retiredPrimitives: Array<{ primitive: Primitive; frame: number; drapeBuffer: GPUBuffer | null }> = [];
   private _frameIndex = 0;
 
   /** Scale factor: globe radius in normalised units = 1.0 */
@@ -146,8 +237,10 @@ export class Globe {
       stackPartitions: options.stackPartitions ?? 128,
       slicePartitions: options.slicePartitions ?? 64,
       baseColor:       options.baseColor ?? new Color(0.1, 0.35, 0.6, 1.0),
+      terrainDrapingScreenSpaceError: options.terrainDrapingScreenSpaceError ?? DEFAULT_TERRAIN_DRAPE_SSE,
     };
     this.baseColor = this._options.baseColor;
+    this.terrainDrapingScreenSpaceError = this._options.terrainDrapingScreenSpaceError;
   }
 
   /**
@@ -229,6 +322,8 @@ export class Globe {
 
     this._clearTerrainPrimitives();
     this._terrainGeometryCache.clear();
+    // 地形没了 / 换了：上一批披覆子瓦片请求作废（新地形层的首次同步会整批重填）。
+    this._clearDrapeRequests(this.layers.renderLayer);
     if (this._terrainLayer !== null) {
       this._terrainLayer.destroy();
       this._terrainLayer = null;
@@ -437,11 +532,62 @@ export class Globe {
   }
 
   /**
+   * 交给地形多纹理披覆管线（{@link Scene.initialize} 调一次，晚于
+   * {@link setOpaquePipeline}）：接入后 webmercator 地形走「逐地形瓦片多纹理绑定」
+   * 路径（见 {@link terrainDrapingScreenSpaceError}）；未接入时退回单纹理路径。
+   * 已按旧路径建好的地形条目会在下一次同步时按新路径重建（条目无 drape 记录 →
+   * terrainRebuildPlan 判 rebuild）。
+   */
+  setTerrainPipelines(pipelines: TerrainPipelines): void {
+    this._terrainPipelines = pipelines;
+  }
+
+  /**
+   * 地形多纹理披覆的只读统计（供检查 agent / HUD）：走多纹理路径的条目数、按
+   * 「绑定层级 − 地形层级」的条目直方图（想要多细）、槽位总数与其中绑到真实影像 /
+   * 子瓦片自己纹理 / 兜底的槽数，以及按「槽位实际绑定纹理层级 − 地形层级」的槽直方图
+   * （实际到位多少）。两种口径的含义见 {@link TerrainDrapeStats}。
+   */
+  terrainDrapeStats(): TerrainDrapeStats {
+    const byLevelDelta: Record<number, number> = {};
+    const bySlotLevelDelta: Record<number, number> = {};
+    let tiles = 0;
+    let slots = 0;
+    let realSlots = 0;
+    let ownSlots = 0;
+    let fallbackSlots = 0;
+    for (const entry of this._terrainPrimitives.values()) {
+      const drape = entry.drape;
+      if (drape === undefined) continue;
+      tiles++;
+      const delta = drape.level - drape.terrainLevel;
+      byLevelDelta[delta] = (byLevelDelta[delta] ?? 0) + 1;
+      slots += drape.slots.length;
+      for (const slot of drape.slots) {
+        if (slot.key === undefined) {
+          fallbackSlots++;
+          continue;
+        }
+        realSlots++;
+        if (slot.ancestorLevels === 0) ownSlots++;
+        // 缓存 key 形如 "z/x/y"：首段就是实际绑定的纹理层级
+        const textureLevel = Number(slot.key.slice(0, slot.key.indexOf('/')));
+        const slotDelta = textureLevel - drape.terrainLevel;
+        bySlotLevelDelta[slotDelta] = (bySlotLevelDelta[slotDelta] ?? 0) + 1;
+      }
+    }
+    return { tiles, byLevelDelta, slots, realSlots, ownSlots, fallbackSlots, bySlotLevelDelta };
+  }
+
+  /**
    * Per-frame tile update: run the active layer's quadtree selection, then
    * synchronise this globe's per-tile primitives with the selected set.
    * No-op while `layers` is empty (legacy single-texture path keeps drawing).
    */
   update(camera: Camera): void {
+    // pin 持有数表每帧开头按当前条目重建一次（见 _pinHolders）——本帧内的创建 / 销毁
+    // 在它上面加减，减到 0 才真正 unpin。
+    this._rebuildPinHolders();
     if (!this._opaquePipeline) {
       this._clearTilePrimitives();
       this._clearTerrainPrimitives();
@@ -485,9 +631,11 @@ export class Globe {
     // and displace the per-tile geometry once resident (see drawTiles).
     if (this._terrainLayer !== null) {
       this._terrainLayer.update(camera, this._context.drawingBufferHeight);
-      this._syncTerrainPrimitives(layer);
+      this._syncTerrainPrimitives(layer, camera);
     } else {
       this._clearTerrainPrimitives();
+      // 没有地形就没有披覆：上一批子瓦片请求作废（影像层不再为它发请求）。
+      this._clearDrapeRequests(layer);
     }
   }
 
@@ -512,11 +660,40 @@ export class Globe {
    * covers it. 抑制集合随地形图元清空而失效（见
    * {@link _resetImagerySuppression}）：卸载地形后没有东西再盖住这些瓦片，
    * 继续跳过就是一条黑带。
+   *
+   * 多纹理披覆的地形条目（有条目级 drape 记录）走地形管线：`surfacePipeline`
+   * 给出时（G-Buffer 主通道）地形段 `setPipeline(地形管线)`、每块
+   * `setBindGroup(2, drape 绑定组)` 后再 `drawOpaque`（它只设组 0/1），画完恢复
+   * `surfacePipeline` 再画平面影像瓦片与极地填充（它们继续走原管线）。按
+   * `enableLighting` 选 lit / unlit 变体，与 GBufferPass 选球面管线的判据一致。
+   * 没给 `surfacePipeline`（拾取等不经此处的调用方）或未接入地形管线的条目
+   * （geographic 地形 / 未接入）照旧走调用方当前管线。
    */
-  drawTiles(pass: GPURenderPassEncoder, cameraBindGroup: GPUBindGroup): void {
+  drawTiles(
+    pass: GPURenderPassEncoder,
+    cameraBindGroup: GPUBindGroup,
+    surfacePipeline?: GPURenderPipeline,
+  ): void {
+    const pipelines = this._terrainPipelines;
+    const terrainPipeline = surfacePipeline !== undefined && pipelines !== null
+      ? (this.enableLighting ? pipelines.lit : pipelines.unlit)
+      : null;
+    let onTerrainPipeline = false;
     for (const entry of this._terrainPrimitives.values()) {
+      const bindGroup = entry.drape !== undefined ? entry.drape.bindGroup : null;
+      if (terrainPipeline !== null && bindGroup !== null) {
+        if (!onTerrainPipeline) {
+          pass.setPipeline(terrainPipeline);
+          onTerrainPipeline = true;
+        }
+        pass.setBindGroup(2, bindGroup);
+      } else if (onTerrainPipeline) {
+        pass.setPipeline(surfacePipeline as GPURenderPipeline);
+        onTerrainPipeline = false;
+      }
       entry.primitive.drawOpaque(pass, cameraBindGroup);
     }
+    if (onTerrainPipeline) pass.setPipeline(surfacePipeline as GPURenderPipeline);
     const skip = this._imagerySkipKeys;
     for (const [imageryKey, entry] of this._tilePrimitives) {
       if (skip.has(imageryKey)) continue;
@@ -638,6 +815,9 @@ export class Globe {
         // when the tile later hangs on this entry without a live resolution.
         entry.pinKey = resolvedTextureKey(tile, resolved.ancestorLevels);
         entry.pinCache = layer.textureCache;
+        // 记入 pin 持有数表（影像条目只在 keep-stale 帧真正 pin，但共享键的地形
+        // 条目退役时要据它判断「还有人在用」——见 _unpinEntryTexture）。
+        this._addPinHolder(entry.pinKey);
         this._tilePrimitives.set(tile.key, entry);
       }
     }
@@ -960,8 +1140,14 @@ export class Globe {
   /**
    * Synchronise terrain primitives with the layer's render set (selected
    * tiles backed by an own or ancestor mesh). Mirrors the imagery sync.
+   *
+   * 多纹理披覆（2026-11-28；webmercator 地形且已接入地形管线——ArcGIS LERC /
+   * Terrarium）：每块地形的纹理解析与几何解耦，见 {@link _syncTerrainDrapeTile}。
+   * geographic 地形（7777 量化网格）与未接入地形管线的 webmercator 地形保持下面
+   * 的单纹理路径（现状）：条目只有一张纹理、UV 随所绑纹理的子矩形变、纹理换了
+   * 就重建几何。
    */
-  private _syncTerrainPrimitives(layer: ImageryLayer | null): void {
+  private _syncTerrainPrimitives(layer: ImageryLayer | null, camera: Camera): void {
     const terrainLayer = this._terrainLayer;
     if (terrainLayer === null) return;
 
@@ -988,7 +1174,9 @@ export class Globe {
       }
       if (action === 'keep-stale') {
         entry.staleFrames = (entry.staleFrames ?? 0) + 1;
-        if (!staleTextureLive(entry.pinKey, entry.texture, entry.pinCache ??
+        // 多纹理条目 = 全部槽位纹理仍存活才算活（任一槽位的缓存槽被逐出 / 替换
+        // 都不能再画）；单纹理条目语义不变。
+        if (!staleEntryTextureLive(entry, entry.pinCache ??
             (layer !== null ? layer.textureCache : null)))
         {
           // The cache slot for the pinned key no longer holds the bound
@@ -1004,7 +1192,7 @@ export class Globe {
         // (mesh LRU evict→refetch rotations). Its texture stays pin-protected
         // (re-asserted every grace frame — idempotent) and its region stays
         // in the imagery skip set, so no hole renders.
-        if (entry.pinKey !== undefined && layer !== null) layer.textureCache.pin(entry.pinKey);
+        if (layer !== null) this._reassertEntryPins(entry, layer.textureCache);
         continue;
       }
       // Retire: _destroyTilePrimitive unpins the entry's texture key (single
@@ -1013,9 +1201,51 @@ export class Globe {
       this._terrainPrimitives.delete(key);
     }
 
+    // ── 多纹理披覆：本帧是否整批重新解析 ──────────────────────────────────
+    // 相机 / 影像层 / 地形层 / 渲染集版本 / 纹理缓存代数都没变、且没有滞回候选
+    // 待落定 → 已有条目直接沿用上帧的槽位解析（静止机位 O(1)），只有需要
+    // （重）建的条目单独解析。
+    const drapeEnabled = this._terrainPipelines !== null && layer !== null &&
+      terrainLayer.provider.tilingScheme === 'webmercator';
+    let drapeResolve = false;
+    if (drapeEnabled && layer !== null) {
+      const camPos = camera.position;
+      const fov = camera.frustum.fov;
+      const viewportHeight = this._context.drawingBufferHeight;
+      const threshold = this.terrainDrapingScreenSpaceError;
+      drapeResolve =
+        camPos.x !== this._drapeCamX || camPos.y !== this._drapeCamY || camPos.z !== this._drapeCamZ ||
+        fov !== this._drapeFov || viewportHeight !== this._drapeViewportHeight ||
+        threshold !== this._drapeThreshold ||
+        layer !== this._drapeImageryLayer || terrainLayer !== this._drapeTerrainLayer ||
+        terrainLayer.renderSetVersion !== this._drapeRenderVersion ||
+        layer.textureCache.generation !== this._drapeCacheGeneration ||
+        this._drapePendingSwitches > 0;
+      if (drapeResolve) {
+        this._drapeCamX = camPos.x;
+        this._drapeCamY = camPos.y;
+        this._drapeCamZ = camPos.z;
+        this._drapeFov = fov;
+        this._drapeViewportHeight = viewportHeight;
+        this._drapeThreshold = threshold;
+        this._drapeImageryLayer = layer;
+        this._drapeTerrainLayer = terrainLayer;
+        this._drapeRenderVersion = terrainLayer.renderSetVersion;
+        this._drapeCacheGeneration = layer.textureCache.generation;
+        this._drapePendingSwitches = 0;
+        this._drapeRequests.clear();
+      }
+    }
+
     for (const tile of terrainLayer.renderTiles) {
       const mesh = terrainLayer.getMesh(tile.z, tile.x, tile.y);
       if (mesh === null) continue; // evicted between selection and sync
+
+      if (drapeEnabled && layer !== null) {
+        // webmercator 网格与影像 1:1 对齐、永不拆段（geoSplit 为假）。
+        this._syncTerrainDrapeTile(layer, tile, mesh, camera, drapeResolve);
+        continue;
+      }
 
       // Textures: the webmercator terrain grid aligns 1:1 with imagery
       // TileKeys, so tile textures are reused there. Geographic terrain
@@ -1111,11 +1341,17 @@ export class Globe {
           if (rebuilt.pinKey !== undefined && layer !== null) {
             layer.textureCache.pin(rebuilt.pinKey); // bind-time pin (flicker fix)
             rebuilt.pinCache = layer.textureCache;
+            this._addPinHolder(rebuilt.pinKey); // 持有数表 +1（旧条目随后对账 −1）
           }
           this._terrainPrimitives.set(key, rebuilt); // atomic swap: the new entry draws from this frame
           if (entry !== undefined) this._destroyTilePrimitive(entry); // old leaves the draw set; GPU buffers die on the retire queue
         }
       }
+    }
+
+    if (drapeEnabled && layer !== null && drapeResolve) {
+      // 整批重新解析过 → 把本帧想要的子瓦片整批交给影像层（未解析的帧沿用上一批）。
+      layer.ensureTiles(this._drapeRequests.values());
     }
 
     // Tile-exact imagery suppression (flicker fix v2, 2026-10-23): inside
@@ -1141,72 +1377,343 @@ export class Globe {
   }
 
   /**
-   * Release an entry's texture-eviction pin (see TileTextureCache._pins).
+   * Release an entry's texture-eviction pins (see TileTextureCache._pins).
    * Called from {@link _destroyTilePrimitive} — the SINGLE unpin site, so
    * every retirement path (render-set retire, keep-stale grace retire,
-   * keep-stale doomed retire, rebuild, teardown) balances its pins by
+   * keep-stale doomed retire, rebuild, rebind, teardown) balances its pins by
    * construction. No-op for entries that never pinned (fallback textures).
+   *
+   * 多纹理条目释放全部槽位键（单纹理条目仍是那一个 pinKey）。共享 pinKey 守卫
+   * （第十案）：拆段后同块两段、地形 / 影像条目之间都可能绑同一缓存槽；`_pins`
+   * 是无引用计数的 Set（keep-stale 每宽限帧重申 pin 依赖其幂等性），故仅在最后
+   * 一个持有者退役时才真正 unpin——提前 unpin 会让仍在绘制的另一段失去逐出保护
+   * （"Destroyed texture used in a submit"）。持有数按 `_pinHolders`（每帧重建、
+   * 帧内加减）对账，不再对两个条目 Map 做 O(N) 扫描。
    */
   private _unpinEntryTexture(entry: TilePrimitiveEntry): void {
-    if (entry.pinKey === undefined) return;
-    const key = entry.pinKey;
     const cache = entry.pinCache;
-    // 第十案共享 pinKey 守卫：拆段后同块两段（加载期共同落到同一祖先）以及
-    // 地形/影像条目之间都可能绑同一缓存槽；_pins 是无引用计数的 Set
-    // （keep-stale 每宽限帧重申 pin 依赖其幂等性），故仅在最后一个持有者
-    // 退役时才真正 unpin——提前 unpin 会让仍在绘制的另一段失去逐出保护
-    // （"Destroyed texture used in a submit"）。早退时同样清空记录字段，
-    // 保证每条目最多参与一次对账。
-    let shared = false;
-    for (const other of this._terrainPrimitives.values()) {
-      if (other !== entry && other.pinKey === key) { shared = true; break; }
-    }
-    if (!shared) {
-      for (const other of this._tilePrimitives.values()) {
-        if (other !== entry && other.pinKey === key) { shared = true; break; }
-      }
-    }
-    if (shared) {
-      entry.pinKey = undefined;
-      entry.pinCache = undefined;
-      return;
-    }
-    cache?.unpin(key);
+    for (const key of entryPinKeys(entry)) this._releasePinHolder(key, cache);
     entry.pinKey = undefined;
     entry.pinCache = undefined;
   }
 
-  /** Geometry cache key for a terrain render tile (includes the stitch signature). */
+  /** 每帧开头按当前条目重建 pin 持有数表（见 `_pinHolders`）。 */
+  private _rebuildPinHolders(): void {
+    this._pinHolders.clear();
+    for (const entry of this._terrainPrimitives.values()) {
+      for (const key of entryPinKeys(entry)) this._addPinHolder(key);
+    }
+    for (const entry of this._tilePrimitives.values()) {
+      for (const key of entryPinKeys(entry)) this._addPinHolder(key);
+    }
+  }
+
+  private _addPinHolder(key: string): void {
+    this._pinHolders.set(key, (this._pinHolders.get(key) ?? 0) + 1);
+  }
+
+  /** 持有数 −1；减到 0（或表里本就没有——帧外退役）才真正 unpin。 */
+  private _releasePinHolder(key: string, cache: TileTextureCache | undefined): void {
+    const remaining = (this._pinHolders.get(key) ?? 1) - 1;
+    if (remaining <= 0) {
+      this._pinHolders.delete(key);
+      cache?.unpin(key);
+    } else {
+      this._pinHolders.set(key, remaining);
+    }
+  }
+
+  /** 条目绑定时 pin 全部槽位键并记入持有数表（单纹理条目 = 那一个 pinKey）。 */
+  private _pinEntryKeys(entry: TilePrimitiveEntry, cache: TileTextureCache): void {
+    for (const key of entryPinKeys(entry)) {
+      cache.pin(key);
+      this._addPinHolder(key);
+    }
+  }
+
+  /** keep-stale 宽限帧重申全部槽位键的 pin（幂等；持有数表不动）。 */
+  private _reassertEntryPins(entry: TilePrimitiveEntry, cache: TileTextureCache): void {
+    for (const key of entryPinKeys(entry)) cache.pin(key);
+  }
+
+  /** 无地形 / 换地形：上一批披覆子瓦片请求作废。 */
+  private _clearDrapeRequests(layer: ImageryLayer | null): void {
+    if (this._drapeRequests.size === 0) return;
+    this._drapeRequests.clear();
+    layer?.ensureTiles(EMPTY_DRAPE_REQUESTS);
+  }
+
+  // ── 多纹理披覆：逐地形瓦片的解析 / 绑定（webmercator 地形）────────────────
+
+  /**
+   * 一块 webmercator 地形的同步（见 {@link _syncTerrainPrimitives} 头注）：
+   *  - 整帧跳过帧：条目已有 drape 且几何键没变 → 直接沿用；
+   *  - 否则解析（层级 / 子瓦片 / 逐槽纹理 / 签名），按 {@link terrainRebuildPlan}：
+   *    keep / rebind（只换槽位、参数 UBO、组 2）/ create·rebuild（先建后换画，
+   *    契约与单纹理路径相同：新条目完整构建 → set 即刻入画 → 旧条目延迟销毁）。
+   */
+  private _syncTerrainDrapeTile(
+    layer: ImageryLayer,
+    tile: TerrainRenderTile,
+    mesh: TerrainMeshData,
+    camera: Camera,
+    resolve: boolean,
+  ): void {
+    const key = `${tile.z}/${tile.x}/${tile.y}`;
+    const entry = this._terrainPrimitives.get(key);
+    const geometryKey = this._terrainGeometryKey(tile, null);
+    // 已有 drape 记录的条目才算多纹理条目（旧路径建的条目无 drape → 走 create/rebuild 换掉）
+    const prior = entry !== undefined && entry.drape !== undefined ? entry.drape : undefined;
+    if (!resolve && entry !== undefined && prior !== undefined && entry.geometryKey === geometryKey) return;
+
+    const resolution = this._resolveTerrainDrape(layer, tile, camera, prior);
+    // keep / rebind 的最终判定以**每个槽位的纹理对象身份**为准（sig 串只是快速路径）：
+    // TileTextureCache.put 对已存在的 key 是替换（旧纹理排队销毁、新纹理入缓存），此时
+    // key / 祖先层数 / sig 都不变、只有纹理对象变了——不比身份就会把已销毁的旧纹理留在
+    // 组 2 里提交（"Destroyed texture used in a submit"，2026-11-29 真机 sanity 实锤）。
+    const plan = terrainRebuildPlan(
+      entry !== undefined && prior !== undefined,
+      entry !== undefined && prior !== undefined && entry.texture === resolution.slots[0].texture,
+      entry !== undefined && prior !== undefined && entry.geometryKey === geometryKey,
+      entry !== undefined && prior !== undefined && prior.sig === resolution.sig &&
+        drapeSlotsMatch(prior.slots, resolution.slots),
+    );
+    if (plan === 'keep') return;
+    if (plan === 'rebind' && entry !== undefined && prior !== undefined) {
+      this._rebindTerrainDrape(entry, layer, resolution);
+      return;
+    }
+    const slot0 = resolution.slots[0];
+    const rebuilt = this._createTerrainPrimitive(
+      tile, mesh, slot0.texture, null, geometryKey, undefined, slot0.key, undefined, true);
+    this._applyDrape(rebuilt, this._createDrapeBinding(resolution), layer);
+    this._terrainPrimitives.set(key, rebuilt); // atomic swap: the new entry draws from this frame
+    if (entry !== undefined) this._destroyTilePrimitive(entry); // old leaves the draw set; GPU buffers die on the retire queue
+  }
+
+  /**
+   * 解析一块地形的披覆：层级（影像层同一 SSE 公式 + 2 帧滞回）→ 子瓦片（≤16）→
+   * 逐槽 resolveTexture（复用祖先链；null → 1×1 兜底）→ 槽位签名。想要而未驻留
+   * 的子瓦片按「父块未驻留不请求子块」折算成渐进请求目标，记入 `_drapeRequests`。
+   */
+  private _resolveTerrainDrape(
+    layer: ImageryLayer,
+    tile: TerrainRenderTile,
+    camera: Camera,
+    prior: TerrainDrapeBinding | undefined,
+  ): DrapeResolution {
+    // 滞回状态直接记在条目的 drape 记录上（它本身就是 DrapeLevelTracker 的形状）：
+    // keep 帧也要推进候选计数，否则层级永远切不过去。
+    const tracker: DrapeLevelTracker = prior ?? { level: tile.z, candidate: tile.z, candidateFrames: 0 };
+    const sseLevel = layer.screenSpaceErrorLevel(
+      new TileKey(tile.z, tile.x, tile.y), camera, this._context.drawingBufferHeight,
+      this.terrainDrapingScreenSpaceError);
+    const level = trackDrapeLevel(tracker, drapeLevel(sseLevel, tile.z));
+    if (tracker.candidateFrames > 0) this._drapePendingSwitches++;
+
+    const rect = webmercatorTileBounds(tile.z, tile.x, tile.y);
+    const grid = drapeSubTiles(rect, level);
+    const cache = layer.textureCache;
+    const fallback = this._getTerrainFallbackTexture();
+    const priority = this._tileCenterDistance(tile.z, tile.x, tile.y, camera);
+    const slots: DrapeSlot[] = [];
+    const sigParts: string[] = [String(level)];
+    for (const subTile of grid.tiles) {
+      const resolved = layer.resolveTexture(subTile);
+      if (resolved !== null && resolved.ancestorLevels === 0) {
+        // 自己的纹理已在
+        slots.push({
+          texture: resolved.texture, key: subTile.key, ancestorLevels: 0,
+          originU: subTile.x - grid.baseX, originV: subTile.y - grid.baseY,
+        });
+        sigParts.push(`0:${subTile.key}`);
+        continue;
+      }
+      // 兜底（null）或祖先回退：都还想要自己的纹理 → 渐进请求目标（父块未驻留不请求子块）
+      const target = drapeRequestTarget(subTile, cache);
+      if (target !== null && !this._drapeRequests.has(target.key)) {
+        this._drapeRequests.set(target.key, { tile: target, priority });
+      }
+      if (resolved === null) {
+        // 兜底：绑 1×1 土色，子矩形 = 自己那格（任意 uv 采到同一色）
+        slots.push({
+          texture: fallback, ancestorLevels: 0,
+          originU: subTile.x - grid.baseX, originV: subTile.y - grid.baseY,
+        });
+        sigParts.push('-');
+        continue;
+      }
+      const a = resolved.ancestorLevels;
+      const key = resolvedTextureKey(subTile, a);
+      slots.push({
+        texture: resolved.texture, key, ancestorLevels: a,
+        originU: ((subTile.x >> a) << a) - grid.baseX,
+        originV: ((subTile.y >> a) << a) - grid.baseY,
+      });
+      sigParts.push(`${a}:${key}`);
+    }
+    return {
+      level,
+      terrainLevel: tile.z,
+      candidate: tracker.candidate,
+      candidateFrames: tracker.candidateFrames,
+      grid,
+      slots,
+      sig: sigParts.join('|'),
+    };
+  }
+
+  /** 相机到瓦片中心（真 WGS84 归一化 ECEF）的距离——子瓦片请求的排序优先级。 */
+  private _tileCenterDistance(z: number, x: number, y: number, camera: Camera): number {
+    const c = tileRTCOrigin(new TileKey(z, x, y));
+    const p = camera.position;
+    return Math.hypot(c[0] - p.x, c[1] - p.y, c[2] - p.z);
+  }
+
+  /** 新建 drape 记录：参数 UBO + 组 2（槽位纹理视图 + UBO）。 */
+  private _createDrapeBinding(resolution: DrapeResolution): TerrainDrapeBinding {
+    const params = this._context.device.createBuffer({
+      label: 'Globe.TerrainDrapeParams',
+      size:  DRAPE_PARAMS_UBO_SIZE,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    const drape: TerrainDrapeBinding = {
+      level:          resolution.level,
+      terrainLevel:   resolution.terrainLevel,
+      candidate:      resolution.candidate,
+      candidateFrames: resolution.candidateFrames,
+      grid:           resolution.grid,
+      slots:          resolution.slots,
+      sig:            resolution.sig,
+      params,
+      bindGroup:      null as unknown as GPUBindGroup,
+    };
+    this._writeDrapeParams(params, drape);
+    drape.bindGroup = this._createDrapeBindGroup(drape.slots, params);
+    return drape;
+  }
+
+  /**
+   * rebind（几何不变、槽位变）：只换槽位——释放旧槽位 pin → 槽 0 变了换组 1 纹理
+   * → 更新 drape 记录 + 参数 UBO + 组 2 → pin 新槽位。图元与顶点缓冲原样不动。
+   */
+  private _rebindTerrainDrape(
+    entry: TilePrimitiveEntry,
+    layer: ImageryLayer,
+    resolution: DrapeResolution,
+  ): void {
+    const drape = entry.drape as TerrainDrapeBinding;
+    this._unpinEntryTexture(entry);
+    const slot0 = resolution.slots[0];
+    if (entry.texture !== slot0.texture) {
+      entry.primitive.setTexture(slot0.texture, this._getTileSampler());
+      entry.texture = slot0.texture;
+    }
+    drape.level = resolution.level;
+    drape.candidate = resolution.candidate;
+    drape.candidateFrames = resolution.candidateFrames;
+    drape.grid = resolution.grid;
+    drape.slots = resolution.slots;
+    drape.sig = resolution.sig;
+    this._writeDrapeParams(drape.params, drape);
+    drape.bindGroup = this._createDrapeBindGroup(drape.slots, drape.params);
+    entry.pinKey = slot0.key;
+    entry.pinCache = layer.textureCache;
+    this._pinEntryKeys(entry, layer.textureCache);
+  }
+
+  /** 把 drape 记录挂到（新建的）条目上并 pin 全部槽位键。 */
+  private _applyDrape(entry: TilePrimitiveEntry, drape: TerrainDrapeBinding, layer: ImageryLayer): void {
+    entry.drape = drape;
+    entry.pinKey = drape.slots[0].key;
+    entry.pinCache = layer.textureCache;
+    this._pinEntryKeys(entry, layer.textureCache);
+  }
+
+  /**
+   * 写 DrapeParams UBO（布局单一来源 DRAPE_PARAMS_OFFSETS，与着色器 struct
+   * DrapeParams 对齐）：rect (u0,v0,u1,v1) → grid (nx,ny,baseX,baseY) → 16 槽
+   * (originU, originV, size = 2^祖先层数, valid = 真纹理)。全 f32，72 个数 = 288 B。
+   */
+  private _writeDrapeParams(buffer: GPUBuffer, drape: TerrainDrapeBinding): void {
+    const data = new Float32Array(DRAPE_PARAMS_UBO_SIZE / 4);
+    const r = drape.grid.rect;
+    data.set([r.u0, r.v0, r.u1, r.v1], DRAPE_PARAMS_OFFSETS.rect / 4);
+    data.set([drape.grid.nx, drape.grid.ny, drape.grid.baseX, drape.grid.baseY], DRAPE_PARAMS_OFFSETS.grid / 4);
+    const slotBase = DRAPE_PARAMS_OFFSETS.slots / 4;
+    for (let i = 0; i < DRAPE_SLOT_COUNT; i++) {
+      const slot = drape.slots[i];
+      if (slot === undefined) continue; // 未用槽位保持 0（片元索引钳在网格内，不会采到）
+      data[slotBase + i * 4]     = slot.originU;
+      data[slotBase + i * 4 + 1] = slot.originV;
+      data[slotBase + i * 4 + 2] = 2 ** slot.ancestorLevels;
+      data[slotBase + i * 4 + 3] = slot.key !== undefined ? 1 : 0;
+    }
+    this._context.writeBuffer(buffer, 0, data);
+  }
+
+  /** 组 2：槽 1..15 的纹理视图（未用槽绑兜底 1×1）+ @binding(15) 参数 UBO。 */
+  private _createDrapeBindGroup(slots: readonly DrapeSlot[], params: GPUBuffer): GPUBindGroup {
+    const fallback = this._getTerrainFallbackTexture();
+    const entries: GPUBindGroupEntry[] = [];
+    for (let i = 1; i < DRAPE_SLOT_COUNT; i++) {
+      const slot = slots[i];
+      entries.push({ binding: i - 1, resource: (slot !== undefined ? slot.texture : fallback).createView() });
+    }
+    entries.push({ binding: DRAPE_TEXTURE_COUNT, resource: { buffer: params } });
+    return this._context.device.createBindGroup({
+      label:  'Globe.TerrainDrapeBG',
+      layout: (this._terrainPipelines as TerrainPipelines).drapeBindGroupLayout,
+      entries,
+    });
+  }
+
+  /**
+   * Geometry cache key for a terrain render tile (includes the stitch signature).
+   *
+   * 多纹理披覆（`textureLevels === null`）：顶点 UV 是瓦片矩形相对的 mercator
+   * 归一化坐标，与所绑纹理无关 → key 只含 tile / ancestorLevels / stitchSignature /
+   * 段号，纹理流送不再重建几何。单纹理路径（geographic / 未接入地形管线）UV 随
+   * 所绑纹理的子矩形变，仍把 textureLevels / refMerc 编进 key。
+   */
   private _terrainGeometryKey(
     tile: TerrainRenderTile,
-    textureLevels: number,
+    textureLevels: number | null,
     refMerc?: { z: number; x: number; y: number },
     segId?: string
   ): string {
     // 段后缀编入 key：同块两段的三角形集合与 refMerc UV 互不相同，绝不可
     // 共享缓存条目（即使两段解析到同一参考瓦片）。
-    return `terrain:${tile.z}/${tile.x}/${tile.y}#${tile.ancestorLevels}#${textureLevels}` +
-      `#${refMerc ? `m${refMerc.z}/${refMerc.x}/${refMerc.y}` : 'l'}#${tile.stitchSignature}` +
+    const texture = textureLevels === null
+      ? 'drape'
+      : `${textureLevels}#${refMerc ? `m${refMerc.z}/${refMerc.x}/${refMerc.y}` : 'l'}`;
+    return `terrain:${tile.z}/${tile.x}/${tile.y}#${tile.ancestorLevels}#${texture}` +
+      `#${tile.stitchSignature}` +
       (segId !== undefined ? `#seg${segId}` : '');
   }
 
-  /** Build one terrain primitive (displaced mesh geometry + tile texture). */
+  /**
+   * Build one terrain primitive (displaced mesh geometry + tile texture).
+   * `mercatorUv` = 多纹理披覆路径：顶点 UV 按瓦片矩形相对的 mercator 坐标生成
+   * （与所绑纹理无关），`texture` 只是槽 0（组 1）的纹理。
+   */
   private _createTerrainPrimitive(
     tile: TerrainRenderTile,
     mesh: TerrainMeshData,
     texture: GPUTexture,
-    textureLevels: number,
+    textureLevels: number | null,
     geometryKey: string,
     refMerc?: { z: number; x: number; y: number },
     pinKey?: string,
-    seg?: TerrainDrapingSegment
+    seg?: TerrainDrapingSegment,
+    mercatorUv: boolean = false,
   ): TilePrimitiveEntry {
-    // uvRect（线性子矩形）仅用于 webmercator 同网格路径；geographic 地形走
-    // refMerc 的逐顶点 mercator 投影 UV（见 _getTerrainGeometry）。
-    const uvRect = refMerc === undefined && textureLevels > 0
+    // uvRect（线性子矩形）仅用于 webmercator 同网格的单纹理路径；geographic 地形
+    // 走 refMerc 的逐顶点 mercator 投影 UV；多纹理披覆路径 UV 与纹理无关。
+    const uvRect = !mercatorUv && refMerc === undefined && textureLevels !== null && textureLevels > 0
       ? this._tileUvRect(tile.x, tile.y, textureLevels)
       : undefined;
-    const geometry = this._getTerrainGeometry(tile, mesh, uvRect, textureLevels, refMerc, seg);
+    const geometry = this._getTerrainGeometry(tile, mesh, uvRect, textureLevels, refMerc, seg, mercatorUv);
     const primitive = new Primitive(this._context, {
       vertices:    geometry.vertices,
       indices:     geometry.indices,
@@ -1233,14 +1740,20 @@ export class Globe {
    * — the same mapping `EllipsoidGeometry.createRegion` uses, so tile
    * textures line up. The cache key includes the stitch signature, so a
    * changed rendered neighbourhood rebuilds instead of reusing stale edges.
+   *
+   * `mercatorUv`（多纹理披覆路径）：UV 改为瓦片矩形相对的 mercator 归一化坐标
+   * `u = (lon − west)/(east − west)`、`v = (V(lat) − V(north))/(V(south) − V(north))`
+   * （V 与 mercatorDrapingRef 同式）——与所绑纹理层级无关；f32 精度：相对 [0,1]
+   * 的 6e-8 × 瓦片跨度，对 2^16 纹素/瓦片仍是亚纹素。
    */
   private _getTerrainGeometry(
     tile: TerrainRenderTile,
     mesh: TerrainMeshData,
     uvRect: { u0: number; v0: number; u1: number; v1: number } | undefined,
-    textureLevels: number,
+    textureLevels: number | null,
     refMerc?: { z: number; x: number; y: number },
-    seg?: TerrainDrapingSegment
+    seg?: TerrainDrapingSegment,
+    mercatorUv: boolean = false,
   ): CachedTileGeometry {
     // 第十案拆段路径：按段生成独立几何（不同 refMerc → 不同 UV，必须
     // 分开缓存/上传）；不拆段走原有整块路径，逐字节零变化。
@@ -1288,6 +1801,9 @@ export class Globe {
     const dv = uvRect ? uvRect.v1 - uvRect.v0 : 1;
     const lonSpan = rect.east - rect.west;
     const latSpan = rect.north - rect.south;
+    // 多纹理披覆的 v 归一化基准：瓦片南北边的 mercator v（与 mercatorDrapingRef 同式）
+    const vNorth = mercatorUv ? mercatorVOf(rect.north) : 0;
+    const vSouth = mercatorUv ? mercatorVOf(rect.south) : 1;
 
     for (let i = 0; i < vertexCount; i++) {
       // True-ellipsoid inverse (matches ecefFromLonLatHeight, 2026-10-22):
@@ -1316,6 +1832,13 @@ export class Globe {
         // root tile exists — see mercatorDrapingRef). Before that upgrade a
         // straddling block clamped up to ~0.28 mercator row here, smearing
         // the texture's edge texel row into solid vertical bars.
+        if (u < 0) u = 0; else if (u > 1) u = 1;
+        if (v < 0) v = 0; else if (v > 1) v = 1;
+      } else if (mercatorUv) {
+        // 多纹理披覆：瓦片矩形相对的 mercator 归一化坐标（行 0 = 北边），与所绑
+        // 纹理层级无关。顶点本就落在瓦片矩形内，钳制只修浮点残差（同 refMerc 分支）。
+        u = (lon - rect.west) / lonSpan;
+        v = (mercatorVOf(lat) - vNorth) / (vSouth - vNorth);
         if (u < 0) u = 0; else if (u > 1) u = 1;
         if (v < 0) v = 0; else if (v > 1) v = 1;
       } else {
@@ -1362,7 +1885,7 @@ export class Globe {
   private _getSplitTerrainGeometry(
     tile: TerrainRenderTile,
     mesh: TerrainMeshData,
-    textureLevels: number,
+    textureLevels: number | null,
     refMerc: { z: number; x: number; y: number } | undefined,
     seg: TerrainDrapingSegment
   ): CachedTileGeometry {
@@ -1582,7 +2105,12 @@ export class Globe {
     // that submit and the tile's screen region turns black for a frame (the
     // clear↔black flicker during tile upgrade streams). Retire instead;
     // _flushRetiredPrimitives destroys after the 2-frame grace window.
-    this._retiredPrimitives.push({ primitive: entry.primitive, frame: this._frameIndex });
+    // 多纹理条目的 DrapeParams UBO 同样被在途 submit 的组 2 引用 → 一起延迟销毁。
+    this._retiredPrimitives.push({
+      primitive:   entry.primitive,
+      frame:       this._frameIndex,
+      drapeBuffer: entry.drape !== undefined ? entry.drape.params : null,
+    });
   }
 
   /** Destroy retired primitives whose in-flight grace window has elapsed. */
@@ -1594,6 +2122,7 @@ export class Globe {
       const item = this._retiredPrimitives[read];
       if (item.frame <= deadline) {
         item.primitive.destroy();          // consumes the detach sentinel
+        item.drapeBuffer?.destroy();
         this._detachTexture = null;        // sentinel destroyed with it — recreated on next retire
       } else {
         this._retiredPrimitives[write++] = item;
@@ -1620,8 +2149,12 @@ export class Globe {
     this._clearTerrainPrimitives();
     // Teardown: no further frames will reference the retired resources —
     // destroy them all immediately (bypasses the grace window).
-    for (const item of this._retiredPrimitives) item.primitive.destroy();
+    for (const item of this._retiredPrimitives) {
+      item.primitive.destroy();
+      item.drapeBuffer?.destroy();
+    }
     this._retiredPrimitives.length = 0;
+    this._drapeRequests.clear();
     this._terrainGeometryCache.clear();
     if (this._terrainLayer !== null) {
       this._terrainLayer.destroy();
@@ -1670,6 +2203,56 @@ interface TilePrimitiveEntry {
    * while held by the keep-stale grace (see {@link terrainPrimitiveAction}).
    */
   staleFrames?: number;
+  /**
+   * Terrain only（多纹理披覆，webmercator 地形）：条目级 drape 记录——有它就走
+   * 地形管线（组 2 多纹理采样）；`texture` / `pinKey` 对应槽 0。
+   */
+  drape?: TerrainDrapeBinding;
+}
+
+/** @internal 多纹理披覆的一个槽位：所绑纹理 + 它在绑定层级网格里的位置。 */
+interface DrapeSlot {
+  /** 所绑纹理（真影像，或 Globe 自有的 1×1 兜底）。 */
+  texture: GPUTexture;
+  /** 所绑纹理的缓存 key（祖先回退 = 祖先 key）；兜底纹理 undefined → 不 pin。 */
+  key?: string;
+  /** 祖先层数（0 = 子瓦片自己的纹理）。 */
+  ancestorLevels: number;
+  /** 所绑纹理的原点（相对网格基点 base，绑定层级 L 的瓦片单位）。 */
+  originU: number;
+  originV: number;
+}
+
+/** @internal 条目级 drape 记录：解析结果 + GPU 资源（参数 UBO、组 2）。 */
+interface TerrainDrapeBinding {
+  /** 当前绑定层级（含滞回）。 */
+  level: number;
+  /** 地形瓦片层级（统计用：绑定层级 − 地形层级）。 */
+  terrainLevel: number;
+  /** 滞回候选层级与它已连续成立的帧数（见 trackDrapeLevel）。 */
+  candidate: number;
+  candidateFrames: number;
+  /** 绑定层级下的子瓦片网格（含 rect）。 */
+  grid: DrapeGrid;
+  /** 槽 0..15（槽 0 = 组 1 纹理）。 */
+  slots: DrapeSlot[];
+  /** 槽位身份签名：层级 + 每槽 (祖先层数:缓存 key | 兜底)；变了才 rebind。 */
+  sig: string;
+  /** DrapeParams UBO（288 B）。 */
+  params: GPUBuffer;
+  /** 组 2（槽 1..15 纹理视图 + UBO）；槽位变了须重建（绑定组不可变）。 */
+  bindGroup: GPUBindGroup;
+}
+
+/** @internal 一帧解析出的 drape 结果（未触 GPU）。 */
+interface DrapeResolution {
+  level: number;
+  terrainLevel: number;
+  candidate: number;
+  candidateFrames: number;
+  grid: DrapeGrid;
+  slots: DrapeSlot[];
+  sig: string;
 }
 
 /** @internal Cached interleaved geometry for a tile (+ UV variant). */
@@ -1980,6 +2563,168 @@ export function terrainDrapingSegments(
   ];
 }
 
+// ── 多纹理披覆：层级 / 子瓦片 / 请求目标（纯函数，可单测）─────────────────────
+
+/**
+ * 绑定层级相对地形层级的上限：+2 级 = 4×4 = 16 张子瓦片 = WebGPU 片元阶段采样
+ * 纹理默认上限（组 1 一张 + 组 2 十五张），不申请额外设备限制。
+ */
+export const MAX_DRAPE_LEVEL_DELTA = 2;
+
+/** 层级滞回：新层级须连续这么多帧成立才切换（防相机慢移时整块清晰度来回跳）。 */
+export const DRAPE_LEVEL_HYSTERESIS_FRAMES = 2;
+
+/** Globe.terrainDrapingScreenSpaceError 的缺省值（像素/纹素）。 */
+export const DEFAULT_TERRAIN_DRAPE_SSE = 0.5;
+
+/**
+ * 地形瓦片的影像绑定层级：`L = clamp(L_sse, z, z + MAX_DRAPE_LEVEL_DELTA)`。
+ *
+ * **大白话**：影像层按"一个纹素占几个像素"自己选层，在瓦片中心算出它想贴到多细
+ * （L_sse）；但每块地形最多只能叠 16 张（+2 级），也不能比地形自己还粗（< z 就没
+ * 有子瓦片能盖住整块），所以夹一下。远场 L_sse 自然落回 ≤ z（只贴 1 张），近场
+ * 自动 +1 / +2。
+ */
+export function drapeLevel(sseLevel: number, terrainLevel: number): number {
+  if (!Number.isFinite(sseLevel)) return terrainLevel;
+  return Math.min(Math.max(sseLevel, terrainLevel), terrainLevel + MAX_DRAPE_LEVEL_DELTA);
+}
+
+/** 层级滞回跟踪状态（每条目一份，随 drape 记录存活）。 */
+export interface DrapeLevelTracker {
+  /** 当前生效层级。 */
+  level: number;
+  /** 候选层级（与当前不同、正在数帧）。 */
+  candidate: number;
+  /** 候选已连续成立的帧数。 */
+  candidateFrames: number;
+}
+
+/**
+ * 推进一步层级滞回：目标层级与当前相同 → 清候选；不同 → 候选连续
+ * {@link DRAPE_LEVEL_HYSTERESIS_FRAMES} 帧成立才切换（中途变了重新数）。
+ * 原地更新 `tracker`，返回生效层级。
+ */
+export function trackDrapeLevel(tracker: DrapeLevelTracker, target: number): number {
+  if (target === tracker.level) {
+    tracker.candidate = target;
+    tracker.candidateFrames = 0;
+    return tracker.level;
+  }
+  if (target !== tracker.candidate) {
+    tracker.candidate = target;
+    tracker.candidateFrames = 1;
+    return tracker.level;
+  }
+  tracker.candidateFrames++;
+  if (tracker.candidateFrames >= DRAPE_LEVEL_HYSTERESIS_FRAMES) {
+    tracker.level = target;
+    tracker.candidateFrames = 0;
+  }
+  return tracker.level;
+}
+
+/** 绑定层级下的子瓦片网格（见 {@link drapeSubTiles}）。 */
+export interface DrapeGrid {
+  /** 实际枚举层级（> 16 张时降过级）。 */
+  level: number;
+  /** 子瓦片（行主序：y 从北到南、x 从西到东）。 */
+  tiles: TileKey[];
+  /** 列数 / 行数。 */
+  nx: number;
+  ny: number;
+  /** 整数基点（最西北子瓦片的 x / y）：rect 与槽位 origin 都相对它。 */
+  baseX: number;
+  baseY: number;
+  /** 地形矩形在 L 级「瓦片单位」下相对 base 的 (u0, v0, u1, v1)。 */
+  rect: { u0: number; v0: number; u1: number; v1: number };
+}
+
+/** mercator 瓦片的经纬度矩形（度）。 */
+export interface DrapeGeoRect { west: number; east: number; south: number; north: number }
+
+/**
+ * 枚举 `level` 级下与经纬度矩形相交的全部 mercator 瓦片（列 floor(u_w·n+ε)…
+ * floor(u_e·n−ε)，行同理——ε 只吃掉经度往返的浮点残差，真跨界差 ≥ 0.5 瓦片）；
+ * 张数 > DRAPE_SLOT_COUNT（16）则降一级重枚举。webmercator 地形 1:1 对齐时恰为
+ * 1 / 4 / 16 张（z+0 / z+1 / z+2）；geographic 地形（第二步）按矩形实交枚举。
+ */
+export function drapeSubTiles(rect: DrapeGeoRect, level: number): DrapeGrid {
+  const EPS = 1e-6;
+  const uMin = (rect.west + 180) / 360;
+  const uMax = (rect.east + 180) / 360;
+  const vTop = mercatorVOf(rect.north);
+  const vBot = mercatorVOf(rect.south);
+  let L = Math.max(0, Math.floor(level));
+  for (;;) {
+    const n = 2 ** L;
+    const baseX = Math.min(n - 1, Math.max(0, Math.floor(uMin * n + EPS)));
+    const baseY = Math.min(n - 1, Math.max(0, Math.floor(vTop * n + EPS)));
+    const nx = Math.min(n - baseX, Math.max(1, Math.floor(uMax * n - EPS) - baseX + 1));
+    const ny = Math.min(n - baseY, Math.max(1, Math.floor(vBot * n - EPS) - baseY + 1));
+    if (nx * ny <= DRAPE_SLOT_COUNT || L <= 0) {
+      const tiles: TileKey[] = [];
+      for (let y = baseY; y < baseY + ny; y++) {
+        for (let x = baseX; x < baseX + nx; x++) tiles.push(new TileKey(L, x, y));
+      }
+      return {
+        level: L,
+        tiles,
+        nx,
+        ny,
+        baseX,
+        baseY,
+        rect: {
+          u0: uMin * n - baseX,
+          v0: vTop * n - baseY,
+          u1: uMax * n - baseX,
+          v1: vBot * n - baseY,
+        },
+      };
+    }
+    L--;
+  }
+}
+
+/**
+ * 渐进请求目标（"父块未驻留不请求子块"）：从子瓦片沿父链上溯到**最高的非驻留
+ * 祖先**——它的父块已驻留（或已是影像树根）。请求它而非子瓦片本身：16 个子块
+ * 各自到达前槽位显示祖先，而先取一张父块就能让全部 16 个槽同时清晰一级。
+ * 子瓦片自己已驻留 → null（不用请求）。
+ */
+export function drapeRequestTarget(
+  subTile: TileKey,
+  cache: { has(key: string): boolean },
+): TileKey | null {
+  if (cache.has(subTile.key)) return null;
+  let target = subTile;
+  while (target.level > ImageryLayer.ROOT_LEVEL) {
+    const parent = target.parent();
+    if (parent === null || cache.has(parent.key)) break;
+    target = parent;
+  }
+  return target;
+}
+
+/** 无地形时交给 ImageryLayer.ensureTiles 的空清单（避免每次分配）。 */
+const EMPTY_DRAPE_REQUESTS: ReadonlyArray<{ tile: TileKey; priority: number }> = [];
+
+/**
+ * 两组槽位是否绑着**同一批纹理对象**（逐槽身份比较，不看 key）：缓存对同一 key
+ * 重传（put 替换）后 key / 祖先层数不变但纹理对象变了，必须判「不同」→ rebind。
+ * 兜底槽绑的是同一个 Globe 自有 1×1 对象，天然相等。
+ */
+export function drapeSlotsMatch(
+  prior: ReadonlyArray<{ texture: GPUTexture }> | undefined,
+  next: ReadonlyArray<{ texture: GPUTexture }>,
+): boolean {
+  if (prior === undefined || prior.length !== next.length) return false;
+  for (let i = 0; i < next.length; i++) {
+    if (prior[i].texture !== next[i].texture) return false;
+  }
+  return true;
+}
+
 /**
  * Per-tile reconciliation policy for the imagery primitive sync
  * (`Globe._syncTilePrimitives`) when `resolveTexture(tile)` returns null.
@@ -2036,6 +2781,42 @@ export function staleTextureLive(
 }
 
 /**
+ * 多纹理条目的 keep-stale 保活判据（2026-11-28）：**全部槽位**的纹理仍存活
+ * （各槽按 {@link staleTextureLive} 的同一裁决：兜底槽恒活、有 key 而缓存不可达
+ * → fail-closed、缓存槽被逐出 / 替换 → 假）。任一槽位死了都不能再画——组 2 还
+ * 引用着那张（排队销毁的）纹理。
+ */
+export function staleDrapeTextureLive(
+  slots: ReadonlyArray<{ key?: string; texture: GPUTexture }>,
+  cache: { get(key: string): GPUTexture | null } | null
+): boolean {
+  for (const slot of slots) {
+    if (!staleTextureLive(slot.key, slot.texture, cache)) return false;
+  }
+  return true;
+}
+
+/** 条目的 keep-stale 保活判据：多纹理条目看全部槽位，单纹理条目看那一张。 */
+function staleEntryTextureLive(
+  entry: TilePrimitiveEntry,
+  cache: { get(key: string): GPUTexture | null } | null
+): boolean {
+  return entry.drape !== undefined
+    ? staleDrapeTextureLive(entry.drape.slots, cache)
+    : staleTextureLive(entry.pinKey, entry.texture, cache);
+}
+
+/** 条目记录的全部 pin 键：多纹理条目 = 各槽位缓存 key（去兜底），单纹理 = pinKey。 */
+function entryPinKeys(entry: TilePrimitiveEntry): string[] {
+  if (entry.drape !== undefined) {
+    const keys: string[] = [];
+    for (const slot of entry.drape.slots) if (slot.key !== undefined) keys.push(slot.key);
+    return keys;
+  }
+  return entry.pinKey !== undefined ? [entry.pinKey] : [];
+}
+
+/**
  * Cache key of the texture a resolved tile binds: the tile's own key at
  * `ancestorLevels === 0`, otherwise the ancestor key the fallback chain
  * walked to. Recorded on the entry at bind time so a later keep-stale
@@ -2064,9 +2845,12 @@ export function resolvedTextureKey(tile: TileKey, ancestorLevels: number): strin
  * mesh arrived — the measured 4↔73 skip-set oscillation. Excluding only the
  * fallback block keeps its own region backstopped by the imagery shell
  * while every real mesh keeps suppressing as before.
+ *
+ * 多纹理披覆条目（有 drape 记录）："任一槽位为真纹理即 ready"——槽 0 可能还是
+ * 兜底而别的槽已到；语义只会比单纹理更宽（多抑制不会少抑制，不会开洞）。
  */
 export function readyTerrainSkipKeys(
-  terrainEntries: ReadonlyMap<string, { texture: GPUTexture | null }>,
+  terrainEntries: ReadonlyMap<string, TerrainReadyEntry>,
   fallbackTexture: GPUTexture | null
 ): Set<string> {
   const ready = new Set<string>();
@@ -2077,10 +2861,10 @@ export function readyTerrainSkipKeys(
   // 闸门 ② 回归点）。
   const baseReady = new Map<string, boolean>();
   for (const [key, entry] of terrainEntries) {
-    const texture = entry.texture;
-    const isReady = texture !== null &&
-      !(fallbackTexture !== null && texture === fallbackTexture) &&
-      texture.width > 1;
+    const drape = entry.drape;
+    const isReady = drape !== undefined
+      ? drape.slots.some((slot) => isRealDrapeTexture(slot.texture, fallbackTexture))
+      : isRealDrapeTexture(entry.texture, fallbackTexture);
     const hash = key.indexOf('#');
     const base = hash === -1 ? key : key.slice(0, hash);
     const prev = baseReady.get(base);
@@ -2090,6 +2874,19 @@ export function readyTerrainSkipKeys(
     if (ok) ready.add(base);
   }
   return ready;
+}
+
+/** 真实 draping 纹理：非空、不是 1×1 兜底（按引用 + 宽 ≤ 1 守卫一并排除其它 1 px 占位）。 */
+function isRealDrapeTexture(texture: GPUTexture | null, fallbackTexture: GPUTexture | null): boolean {
+  return texture !== null &&
+    !(fallbackTexture !== null && texture === fallbackTexture) &&
+    texture.width > 1;
+}
+
+/** readyTerrainSkipKeys 读的条目面：单纹理的 `texture`，或多纹理条目的槽位。 */
+export interface TerrainReadyEntry {
+  texture: GPUTexture | null;
+  drape?: { slots: ReadonlyArray<{ texture: GPUTexture | null }> };
 }
 
 /**
@@ -2138,14 +2935,24 @@ export function terrainPrimitiveAction(
  * - 'keep' — same texture AND same geometryKey: leave the entry untouched.
  * - 'create' — no entry yet: build and insert (nothing to retire).
  * - 'rebuild' — bound texture or geometryKey differs: build-then-swap above.
+ * - 'rebind' — 多纹理披覆条目（传了 `drapeSigMatches`）几何不变、只是纹理槽位
+ *   变了：顶点 UV 与所绑纹理无关，只换槽位 / 参数 UBO / 组 2，不重建图元。
+ *   单纹理路径（不传 `drapeSigMatches`）UV 随纹理变，纹理变了仍须 rebuild。
  */
 export function terrainRebuildPlan(
   hasEntry: boolean,
   textureMatches: boolean,
-  geometryMatches: boolean
-): 'keep' | 'create' | 'rebuild' {
+  geometryMatches: boolean,
+  /**
+   * 多纹理披覆路径专用：传入 = 该条目走 drape 路径，值为「槽位签名与当前解析
+   * 一致」。缺省 undefined = 单纹理路径（geographic / 未接入地形管线）。
+   */
+  drapeSigMatches?: boolean,
+): 'keep' | 'create' | 'rebuild' | 'rebind' {
   if (!hasEntry) return 'create';
-  return textureMatches && geometryMatches ? 'keep' : 'rebuild';
+  if (!geometryMatches) return 'rebuild';
+  if (textureMatches && drapeSigMatches !== false) return 'keep';
+  return drapeSigMatches === undefined ? 'rebuild' : 'rebind';
 }
 
 export function computeImagerySkipKeys(
