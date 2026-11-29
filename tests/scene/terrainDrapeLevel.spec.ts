@@ -7,7 +7,10 @@ import {
   drapeLevel,
   drapeRequestTarget,
   drapeSubTiles,
+  mercatorDrapingKey,
+  terrainDrapingSegments,
   trackDrapeLevel,
+  type DrapeGeoRect,
 } from '../../src/scene/Globe';
 import { ImageryLayer } from '../../src/imagery/ImageryLayer';
 import { Camera } from '../../src/scene/Camera';
@@ -20,7 +23,9 @@ import type { ImageryProvider } from '../../src/imagery/ImageryProvider';
  *   L = clamp(L_sse, z, z + 2)，L_sse = 影像层同一 SSE 公式在瓦片中心、阈值
  *   Globe.terrainDrapingScreenSpaceError（缺省 0.5 像素/纹素）下的叶子层级。
  * 子瓦片 = L 级下与地形矩形相交的 mercator 瓦片：webmercator 地形 1:1 对齐时恒为
- * 1 / 4 / 16 张。层级切换加 2 帧滞回。请求目标按「父块未驻留不请求子块」折算。
+ * 1 / 4 / 16 张；geographic 地形（第二步）按矩形实交枚举——整块用 geographicTileBounds，
+ * 跨行界的块按 terrainDrapingSegments 的 #n / #s 段矩形各自枚举。层级切换加 2 帧滞回。
+ * 请求目标按「父块未驻留不请求子块」折算。
  *
  * node 环境无 WebGPU：纯函数 + ImageryLayer 的选层公式对账（ImageryLayer 构造不触 GPU）。
  */
@@ -161,6 +166,85 @@ describe('drapeSubTiles：L 级下与地形矩形相交的 mercator 瓦片', () 
     expect(lastCol.tiles).toHaveLength(16);
     expect(lastCol.baseX).toBe(252);
     for (const tile of lastCol.tiles) expect(tile.x).toBeLessThan(256);
+  });
+});
+
+describe('geographic 拆段矩形（第二步）：31°N 跨 mercator 行界的 z12 地理块，整块与 #n / #s 段各自枚举', () => {
+  // 湖北一带的 geographic z12 块（cols = 2^13、rows = 2^12，south-up）；沿行找一个恰好
+  // 跨 1 条 mercator 行界的（第十案闸门：|lat|≤60° 的块最多跨 1 条）→ terrainDrapingSegments 给 2 段
+  const Z = 12;
+  const gx = Math.floor(((112 + 180) / 360) * 2 ** 13);
+  const gy0 = Math.floor(((31 + 90) / 180) * 2 ** 12);
+  const straddler = Array.from({ length: 17 }, (_, i) => gy0 - 8 + i)
+    .map((gy) => ({ gy, segs: terrainDrapingSegments(Z, gx, gy) }))
+    .find((c) => c.segs.length === 2);
+  if (straddler === undefined) throw new Error('31°N 一带应存在跨 1 条 mercator 行界的 z12 地理块');
+  const whole = geographicTileBounds(Z, gx, straddler.gy);
+  const [north, south] = straddler.segs;
+  const rectOf = (seg: typeof north): DrapeGeoRect => ({ west: whole.west, east: whole.east, south: seg.south, north: seg.north });
+
+  it('段的矩形 = 块的经度范围 × 段纬度范围，南北段以行界相接', () => {
+    expect(north.id).toBe('n');
+    expect(south.id).toBe('s');
+    expect(rectOf(north)).toEqual({ west: whole.west, east: whole.east, south: north.splitLat, north: whole.north });
+    expect(rectOf(south)).toEqual({ west: whole.west, east: whole.east, south: whole.south, north: north.splitLat });
+    expect(north.splitLat).toBeGreaterThan(whole.south);
+    expect(north.splitLat).toBeLessThan(whole.north);
+  });
+
+  it('整块子瓦片数 L12 / L13 / L14 = 1–2 / 2–3 / 6–8（跨行块 L12 恰 2 张）；L15 > 16 张 → 上限 16 时可到 L14', () => {
+    const l12 = drapeSubTiles(whole, 12);
+    const l13 = drapeSubTiles(whole, 13);
+    const l14 = drapeSubTiles(whole, 14);
+    expect(l12.tiles.length).toBe(2); // 跨 1 条行界：上下各 1 张
+    expect(l13.tiles.length).toBeGreaterThanOrEqual(2);
+    expect(l13.tiles.length).toBeLessThanOrEqual(3);
+    expect(l14.tiles.length).toBeGreaterThanOrEqual(6);
+    expect(l14.tiles.length).toBeLessThanOrEqual(8);
+    // 列界对齐：地理列 = 半个 L12 列 → L12/L13 各 1 列、L14 两列
+    expect([l12.nx, l13.nx, l14.nx]).toEqual([1, 1, 2]);
+    // L15：4 列 × 5–6 行 = 20–24 张 > 16 → 降一级
+    const l15 = drapeSubTiles(whole, 15);
+    expect(l15.level).toBe(14);
+    expect(l15.tiles).toEqual(l14.tiles);
+    expect(drapeLevel(15, Z)).toBe(14); // 层级规则同样封顶在 z+2 = 14
+    expect(drapeLevel(18, Z)).toBe(14);
+  });
+
+  it('拆段后每段各自枚举：两段的子瓦片互不重叠、并集 = 整块的子瓦片（L12 / L13 / L14）', () => {
+    for (const L of [12, 13, 14]) {
+      const w = drapeSubTiles(whole, L).tiles.map((t) => t.key).sort();
+      const n = drapeSubTiles(rectOf(north), L).tiles.map((t) => t.key);
+      const s = drapeSubTiles(rectOf(south), L).tiles.map((t) => t.key);
+      expect(n.length, `L${L} 北段`).toBeGreaterThan(0);
+      expect(s.length, `L${L} 南段`).toBeGreaterThan(0);
+      expect(n.filter((k) => s.includes(k)), `L${L} 两段不应重叠`).toEqual([]);
+      expect([...n, ...s].sort()).toEqual(w);
+      // 每段的子瓦片都真的与该段矩形相交（不越到另一段去：行界是 L 级瓦片边）
+      for (const [seg, keys] of [[north, n], [south, s]] as const) {
+        for (const key of keys) {
+          const r = webmercatorTileBounds(...(key.split('/').map(Number) as [number, number, number]));
+          if (seg.id === 'n') expect(r.south, `L${L} ${key} 应在行界以北或压线`).toBeGreaterThanOrEqual(north.splitLat - 1e-9);
+          else expect(r.north, `L${L} ${key} 应在行界以南或压线`).toBeLessThanOrEqual(north.splitLat + 1e-9);
+        }
+      }
+    }
+  });
+
+  it('L_sse 的「瓦片中心」：含矩形中心的 mercator 瓦片（mercatorDrapingKey），整块与各段各取自己的中心', () => {
+    const centerOf = (r: DrapeGeoRect) => [(r.west + r.east) / 2, (r.south + r.north) / 2] as const;
+    for (const r of [whole, rectOf(north), rectOf(south)]) {
+      const [lon, lat] = centerOf(r);
+      const key = mercatorDrapingKey(Z, lon, lat);
+      expect(key.level).toBe(Z);
+      const m = webmercatorTileBounds(key.level, key.x, key.y);
+      expect(m.west).toBeLessThanOrEqual(lon);
+      expect(m.east).toBeGreaterThan(lon);
+      expect(m.south).toBeLessThanOrEqual(lat);
+      expect(m.north).toBeGreaterThan(lat);
+    }
+    // 低于影像树根的地形（z0 / z1 远景）抬到树根层级算
+    expect(mercatorDrapingKey(1, 112, 31).level).toBe(2);
   });
 });
 
