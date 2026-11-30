@@ -1807,7 +1807,7 @@ export class Globe {
    * (edge vertices snapped onto the actually-rendered coarse neighbours —
    * see `TerrainLayer._stitchRenderSet`), otherwise verbatim from the mesh
    * (normalised ECEF, height folded in). Normals are accumulated from face
-   * crosses (robust across skirts); zero-length sums fall back to the radial
+   * non-skirt face crosses (skirt triangles are excluded, see accumulateSurfaceNormals); zero-length sums fall back to the radial
    * direction. UVs map each vertex's lon/lat linearly across the tile bounds
    * — the same mapping `EllipsoidGeometry.createRegion` uses, so tile
    * textures line up. The cache key includes the stitch signature, so a
@@ -1851,24 +1851,11 @@ export class Globe {
     const normals     = new Float32Array(vertexCount * 3);
     const rad         = 180.0 / Math.PI;
 
-    // Pass 1: positions + uvs; face-normal accumulation.
-    for (let i = 0; i < indices.length; i += 3) {
-      const a = indices[i] * 3;
-      const b = indices[i + 1] * 3;
-      const c = indices[i + 2] * 3;
-      const e0x = positions[b]     - positions[a];
-      const e0y = positions[b + 1] - positions[a + 1];
-      const e0z = positions[b + 2] - positions[a + 2];
-      const e1x = positions[c]     - positions[a];
-      const e1y = positions[c + 1] - positions[a + 1];
-      const e1z = positions[c + 2] - positions[a + 2];
-      const nx = e0y * e1z - e0z * e1y;
-      const ny = e0z * e1x - e0x * e1z;
-      const nz = e0x * e1y - e0y * e1x;
-      normals[a] += nx; normals[a + 1] += ny; normals[a + 2] += nz;
-      normals[b] += nx; normals[b + 1] += ny; normals[b + 2] += nz;
-      normals[c] += nx; normals[c + 1] += ny; normals[c + 2] += nz;
-    }
+    // Pass 1: 面法线累积——跳过裙边三角形：裙边是防露缝的竖直墙，面积是地表三角形
+    // 的十几倍且朝向水平，参与累积会把边缘一排顶点的法线拉成水平 → 地表光照下每条
+    // 瓦片边界一条暗带（14 页 7777 实证，见 accumulateSurfaceNormals 注释）。裙边副本
+    // 顶点累积为 0 → 下方逐顶点循环走「零长度 → 径向」回退。
+    accumulateSurfaceNormals(positions, indices, mesh.skirtVertexStart, normals);
 
     const u0 = uvRect ? uvRect.u0 : 0;
     const v0 = uvRect ? uvRect.v0 : 0;
@@ -1993,24 +1980,10 @@ export class Globe {
     // Pass 1: face-normal accumulation over the FULL mesh — boundary
     // vertices keep their unsplit smooth normals (lighting continuous
     // across the segment seam, identical to the whole-block path).
+    // 裙边三角形不参与法线（同整块路径，见 accumulateSurfaceNormals 注释）；
+    // 裙边副本顶点累积为 0 → 径向回退（见下方逐顶点循环）。
     const normals = new Float32Array(vertexCount * 3);
-    for (let i = 0; i < indices.length; i += 3) {
-      const a = indices[i] * 3;
-      const b = indices[i + 1] * 3;
-      const c = indices[i + 2] * 3;
-      const e0x = positions[b]     - positions[a];
-      const e0y = positions[b + 1] - positions[a + 1];
-      const e0z = positions[b + 2] - positions[a + 2];
-      const e1x = positions[c]     - positions[a];
-      const e1y = positions[c + 1] - positions[a + 1];
-      const e1z = positions[c + 2] - positions[a + 2];
-      const nx = e0y * e1z - e0z * e1y;
-      const ny = e0z * e1x - e0x * e1z;
-      const nz = e0x * e1y - e0y * e1x;
-      normals[a] += nx; normals[a + 1] += ny; normals[a + 2] += nz;
-      normals[b] += nx; normals[b + 1] += ny; normals[b + 2] += nz;
-      normals[c] += nx; normals[c + 1] += ny; normals[c + 2] += nz;
-    }
+    accumulateSurfaceNormals(positions, indices, mesh.skirtVertexStart, normals);
 
     // Pass 2: per-vertex lon/lat (same true-ellipsoid inverse as above).
     const lons = new Float32Array(vertexCount);
@@ -2710,6 +2683,51 @@ function dropInvalidTriangles(indices: Uint32Array, invalid: Uint8Array | null):
     kept.push(indices[i], indices[i + 1], indices[i + 2]);
   }
   return Uint32Array.from(kept);
+}
+/**
+ * 面积加权面法线累积（两处地形几何构建共用的 Pass 1）：遍历全部三角形，把面法线
+ * （跨积，模长 = 2×三角形面积）累加到三个顶点的法线槽；调用方最后归一化，零长度和
+ * （= 全部相邻三角形都被跳过的顶点，如裙边副本）由调用方（Globe.ts 两处几何构建）
+ * 的「零长度 → 径向」回退兜底。
+ *
+ * **跳过裙边三角形**：含裙边副本顶点（index ≥ skirtStart）的三角形整面跳过。裙边是
+ * 防露缝的竖直墙（深 max(400, hMax−hMin)，山地 z12 ≈ 1000 m，面积是地表三角形的十几倍），
+ * 参与累积会把边缘一排顶点的法线拉成水平（相对径向倾角中位 79–84°，只按地表算 18–24°），
+ * 地表光照（92b89e7）下每条 z12 瓦片边界一条亮度只有正常 29% 的暗带（14 页 7777 实证；
+ * LERC / Terrarium 规则网格无裙边不受影响）。裙边三角形照常绘制（索引不动），只是不
+ * 参与法线。skirtStart 为 undefined / 非有限（无裙边网格）→ 不跳过，与逐三角形累加逐位一致。
+ */
+export function accumulateSurfaceNormals(
+  positions: ArrayLike<number>,
+  indices: ArrayLike<number>,
+  skirtStart: number | undefined,
+  normals: Float32Array
+): void {
+  // undefined / NaN / ±∞ → 不跳过（`index >= Infinity` 恒假等效不跳过）。
+  const limit = skirtStart !== undefined && Number.isFinite(skirtStart)
+    ? skirtStart
+    : Number.POSITIVE_INFINITY;
+  for (let i = 0; i < indices.length; i += 3) {
+    const ia = indices[i];
+    const ib = indices[i + 1];
+    const ic = indices[i + 2];
+    if (ia >= limit || ib >= limit || ic >= limit) continue; // 含裙边顶点 → 整面跳过
+    const a = ia * 3;
+    const b = ib * 3;
+    const c = ic * 3;
+    const e0x = positions[b]     - positions[a];
+    const e0y = positions[b + 1] - positions[a + 1];
+    const e0z = positions[b + 2] - positions[a + 2];
+    const e1x = positions[c]     - positions[a];
+    const e1y = positions[c + 1] - positions[a + 1];
+    const e1z = positions[c + 2] - positions[a + 2];
+    const nx = e0y * e1z - e0z * e1y;
+    const ny = e0z * e1x - e0x * e1z;
+    const nz = e0x * e1y - e0y * e1x;
+    normals[a] += nx; normals[a + 1] += ny; normals[a + 2] += nz;
+    normals[b] += nx; normals[b + 1] += ny; normals[b + 2] += nz;
+    normals[c] += nx; normals[c + 1] += ny; normals[c + 2] += nz;
+  }
 }
 
 /**
