@@ -94,13 +94,33 @@
       if (!terrainOk) result.textContent = '（地形离线：0 高椭球模式）';
       const deg = { west: 110.35, east: 111.05, south: 31.05, north: 31.55 }; // 湖北神农架—兴山，DEM 覆盖内
 
+      // ── 1.5 预载分析区地形（2026-12-01）────────────────────────────────
+      // FloodWater 的顶点高程在**构造期一次性采样**：地形还没到就全采成 0 →
+      // 水面是一块平板、淹没统计恒 100%。先把分析区的 z10 瓦片（20 块，约 7 s）
+      // 拉下来并 pin 住（防 LRU 挤出），再建水面。失败不静默：记录后按已加载的
+      // 部分继续（地形服务离线时退化为 0 高平面，与此前行为一致）。
+      const ANALYSIS_LEVEL = 10;
+      if (terrainOk) {
+        result.textContent = '预载分析区地形（z10）…';
+        try {
+          await viewer.globe.terrainLayer.ensureRegion(deg, ANALYSIS_LEVEL);
+          viewer.globe.terrainLayer.pinRegion(deg, ANALYSIS_LEVEL);
+        } catch (err) {
+          console.warn('[79] 分析区地形预载失败，按已加载部分继续：', err.message);
+          result.textContent = `⚠ 分析区地形预载不完整（${err.message}），水面与统计可能偏差。
+`;
+        }
+      }
+
       // ── 2. 水面渲染：FloodWater 特效（与 92_floodSim 同款）──────────
       // 水位走 uniform（setWaterLevel 零重建，滑杆实时生效）；FS 内按
       // 水深走色带并剔除岸线以上片元。后台/前端两种模式共用同一水面。
+      // 网格 160×120（≈420 m 格距，与 z10 地形 250–500 m 格距匹配）：旧 48×32
+      // （1.4–1.7 km 格距）岸线锯齿明显、谷地漏填。
       const water = viewer.scene.effects.add(new engine.FloodWater(viewer.scene.context, {
         bounds: deg,
         heightSampler: (lon, lat) => sampleHeight(lon, lat),
-        gridNX: 48, gridNY: 32,
+        gridNX: 160, gridNY: 120,
         waterLevel: 800,
         camera: viewer.scene.camera,
       }));
@@ -239,10 +259,13 @@
       document.getElementById('btnFloodAll').addEventListener('click', () => apply(3000, true));
 
       // ── 5. 初始：抬升视角俯瞰分析区 ─────────────────────────────────
-      // ── 5. 初始：抬升视角俯瞰分析区 ─────────────────────────────────
+      // 2026-12-01：旧机位（区中心以南 0.15°、90 km、俯角 -40°）视线落点在区中心
+      // 以北 ~100 km，分析区整体在画面下缘之外（水面只在贴着屏幕底边露出一条），
+      // 用户「看不出效果」。改为贴着分析区南缘、俯角 -70°：南缘在画面下方 ~12°、
+      // 北缘在上方 ~22°，整块分析区（0.7°×0.5°）落在 60° 视场内。
       viewer.camera.flyTo({
-        destination: { lon: (deg.west + deg.east) / 2, lat: (deg.south + deg.north) / 2 - 0.15, height: 90_000 },
-        orientation: { heading: 0, pitch: -0.7 },
+        destination: { lon: (deg.west + deg.east) / 2, lat: deg.south - 0.09, height: 72_000 },
+        orientation: { heading: 0, pitch: -1.22, roll: 0 },
       });
       result.textContent =
         '默认分析区：神农架—兴山（110.35-111.05°E, 31.05-31.55°N，湖北 DEM 覆盖内）。\n' +

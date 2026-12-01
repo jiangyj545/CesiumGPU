@@ -41,7 +41,7 @@
       淹没面积读数，并与后台 <code>8892 /submerge</code>（ASTER GDEM
       逐像素阈值）结果并排对照。离线时用数学合成盆地 DEM 演示。</p>
     <label>水位高程 <span id="levelVal">500</span> m</label>
-    <input id="levelSlider" type="range" min="0" max="1000" step="10" value="500" />
+    <input id="levelSlider" type="range" min="0" max="2000" step="10" value="800" />
     <div id="controls">
       <button id="btnDraw">矩形框选分析区</button>
       <button id="btnReset">默认分析区</button>
@@ -53,7 +53,7 @@
       <code>http://127.0.0.1:8892</code> 失败时显示「—」。</p>
   </div>
   <div id="waterHud">
-    <div id="waterLevel">500 m</div>
+    <div id="waterLevel">800 m</div>
     <div id="waterSub">面积 -- km²</div>
   </div>
   <script src="./js/demo-utils.js"></script>
@@ -119,7 +119,9 @@
       // ── 分析区 pin 记账（真地形）：同一时刻只 pin 当前分析区 ────────────
       /** 预载 / pin 的瓦片层级。prepareRegion 与 unpinRegion 必须同级：unpinRegion 按层级
        *  反算瓦片键，层级不同就解不到当初钉上去的那批。 */
-      const PIN_LEVEL = 8;
+      // 2026-12-01：8→10。z8 一块 0.7°（2–4 km 格距）铺出的水面岸线粗糙；
+      // z10（0.176°，250–500 m 格距）分析区只需 20 块，分析层缓存 96 够用。
+      const PIN_LEVEL = 10;
       /** 当前已 pin 的分析区（度）；null = 无（合成 DEM 模式不 pin，恒为 null）。 */
       let pinnedBounds = null;
       /** 最近一次 pinRegion 返回的 pin 总数；null = 本会话还没成功 pin 过。 */
@@ -174,8 +176,8 @@
       const water = viewer.scene.effects.add(new engine.FloodWater(viewer.scene.context, {
         bounds: deg,
         heightSampler: sampler,
-        gridNX: 48, gridNY: 32,
-        waterLevel: 500,
+        gridNX: 160, gridNY: 120, // ≈420 m 格距，与 z10 地形匹配（旧 48×32 岸线锯齿明显）
+        waterLevel: 800, // 2026-12-01：500 m 只淹 5% 看不出效果，默认抬到 800 m
         camera: viewer.scene.camera,
       }));
 
@@ -360,7 +362,7 @@
           if (lastRect) { viewer.scene.entities.remove(lastRect); lastRect = null; } // 清掉框选矩形
           levelSlider.min = '0';
           setMode(`已回到默认分析区（${terrainOk ? '真地形' : '合成 DEM'}）`);
-          apply(500, true);
+          apply(800, true); // 与初始水位一致（500 m 只淹 5% 看不出效果）
         } catch (err) {
           setMode('默认分析区处理失败');
           result.textContent += `\n⚠ 默认分析区处理失败：${err.message}`;
@@ -370,13 +372,15 @@
 
       // ── 6. 初始视角 + 首次水位 ────────────────────────────────────────
       viewer.camera.flyTo({
-        destination: { lon: (deg.west + deg.east) / 2, lat: (deg.south + deg.north) / 2 - 0.15, height: 90_000 },
-        orientation: { heading: 0, pitch: -0.7 },
+        // 2026-12-01：旧机位（区中心以南 0.15°、90 km、俯角 -40°）视线落点在区中心
+        // 以北 ~100 km，分析区整体在画面下缘之外。改为贴着南缘、俯角 -70°。
+        destination: { lon: (deg.west + deg.east) / 2, lat: deg.south - 0.09, height: 72_000 },
+        orientation: { heading: 0, pitch: -1.22, roll: 0 },
       });
       levelSlider.min = '0';
       levelSlider.max = String(Math.ceil(terrainMax + 10));
       setMode(terrainOk ? '前端水深模拟（真地形）' : '前端水深模拟（合成 DEM）');
-      apply(500, true); // 首个水面网格构建 + 面积读数（__DEMO_OK 前置条件）
+      apply(800, true); // 首个水面网格构建 + 面积读数（__DEMO_OK 前置条件）；默认 800 m（500 m 只淹 5% 看不出效果）
     }
 
     // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return）────────
