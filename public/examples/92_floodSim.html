@@ -57,8 +57,10 @@
     <div id="waterSub">面积 -- km²</div>
   </div>
   <script src="./js/demo-utils.js"></script>
+  <script src="./js/spatial-client.js"></script>
   <script type="module">
     import * as engine from '/src/index.ts';
+    const SC = window.SpatialClient; // 共享空间分析后台客户端（8892）
 
     const POLAR_RATIO = 0.9966472; // WGS84 极/赤半轴比
     const E2 = 1 - POLAR_RATIO * POLAR_RATIO; // 第一偏心率平方
@@ -187,26 +189,8 @@
       const waterLevelEl = document.getElementById('waterLevel');
       const waterSub    = document.getElementById('waterSub');
 
-      const API_BASE = 'http://127.0.0.1:8892/api/v1/spatial';
-      async function postAnalysis(body, ctrl) {
-        const timer = setTimeout(() => ctrl.abort(), 30_000); // 30s 超时
-        try {
-          const resp = await fetch(`${API_BASE}/submerge`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(body),
-            signal: ctrl.signal,
-          });
-          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-          const json = await resp.json();
-          if (!json || !json.result) throw new Error('响应缺少 result 字段');
-          return json.result;
-        } finally {
-          clearTimeout(timer);
-        }
-      }
-
       let backendAreaKm2 = null;
+      let backendOffline = false; // 最近一次探测/请求判定后台离线 → 读数显示「—（后台离线）」
       let debounceTimer = 0;
       let pendingCtrl = null;
 
@@ -215,19 +199,22 @@
         pendingCtrl = new AbortController();
         const ctrl = pendingCtrl;
         backendAreaKm2 = null;
-        postAnalysis({
+        SC.post('submerge', {
           bounds: { west: deg.west, south: deg.south, east: deg.east, north: deg.north },
           level: levelM,
-        }, ctrl).then((res) => {
+        }, { signal: ctrl.signal }).then((res) => {
           if (ctrl !== pendingCtrl) return; // 已被新请求取代
+          backendOffline = false;
           backendAreaKm2 = typeof res.water_area_km2 === 'number' ? res.water_area_km2 : null;
           renderResult(levelM, null);
         }).catch((err) => {
           if (ctrl !== pendingCtrl) return;
           if (ctrl.signal.aborted && String(err && err.name) === 'AbortError') return;
-          console.warn('[92] 后台 /submerge 失败（对照显示 —）：', err.message);
+          const reason = SC.describeError(err);
+          backendOffline = Boolean(err) && err.reason === 'down';
           backendAreaKm2 = null;
-          renderResult(levelM, `后台对照不可用（${err.message}）`);
+          console.warn('[92] 后台 /submerge 失败（对照显示 —）：', reason);
+          renderResult(levelM, backendOffline ? null : `后台对照不可用（${reason}）`);
         });
       }
 
@@ -246,7 +233,9 @@
         // 全淹 / 全干时按设计没有等值线，读数恒为「0 环」，对读数没有意义。
         const pct = fullKm2 > 0 ? Math.round((100 * res.areaKm2) / fullKm2) : 0;
         const front = `前端 ${Math.round(res.areaKm2).toLocaleString()} km²（淹没 ${pct}%）`;
-        const back = backendAreaKm2 === null ? '—' : `${Math.round(backendAreaKm2).toLocaleString()} km²`;
+        const back = backendOffline
+          ? '—（后台离线）'
+          : (backendAreaKm2 === null ? '—' : `${backendAreaKm2.toFixed(1)} km²`);
         waterSub.textContent = `面积 ${Math.round(res.areaKm2).toLocaleString()} km²`;
         result.textContent =
           `分析区 ${deg.west.toFixed(2)}-${deg.east.toFixed(2)}°E / ${deg.south.toFixed(2)}-${deg.north.toFixed(2)}°N\n` +
@@ -379,6 +368,8 @@
       });
       levelSlider.min = '0';
       levelSlider.max = String(Math.ceil(terrainMax + 10));
+      // 后台对照：加载时探测一次（离线时 SC.post 秒失败、对照读数直接显示「—（后台离线）」）
+      backendOffline = !(await SC.probe());
       setMode(terrainOk ? '前端水深模拟（真地形）' : '前端水深模拟（合成 DEM）');
       apply(800, true); // 首个水面网格构建 + 面积读数（__DEMO_OK 前置条件）；默认 800 m（500 m 只淹 5% 看不出效果）
     }

@@ -35,8 +35,11 @@
     <div id="result">初始化中…</div>
   </div>
   <script src="./js/demo-utils.js"></script>
+  <script src="./js/spatial-client.js"></script>
   <script type="module">
     import * as engine from '/src/index.ts';
+
+    const SC = window.SpatialClient;
 
     async function demo(viewer, engine) {
 
@@ -69,37 +72,15 @@
       const CRUISE = 20_000;                      // 前端近似回退时的巡航高度 20 km
       const SAMPLES = 120;
 
-      // ── 后台 PostGIS 路网 Dijkstra API ───────────────────────────────
-      const API_ROUTE = 'http://localhost:8892/api/v1/spatial/route';
-      const FETCH_TIMEOUT_MS = 30_000;
+      // ── 后台 PostGIS 路网 Dijkstra（共享客户端 window.SpatialClient）──
+      // SC.post('route', body)：探测缓存判定离线时 0 ms 抛 'down'（0 网络开销）。
 
-      /** POST JSON 并校验 {success, result|error} 包络；非 2xx/失败/超时均抛错 */
-      async function postSpatial(url, body) {
-        const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
-        try {
-          const resp = await fetch(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(body),
-            signal: ctrl.signal,
-          });
-          const data = await resp.json().catch(() => null);
-          if (!resp.ok || !data || data.success !== true || !data.result) {
-            const msg = data && data.error && data.error.message
-              ? data.error.message : `HTTP ${resp.status}`;
-            throw new Error(msg);
-          }
-          return data.result;
-        } finally {
-          clearTimeout(timer);
-        }
-      }
-
-      function errReason(err) {
-        return err && err.name === 'AbortError'
-          ? '请求超时(30s)' : (err && err.message) || String(err);
-      }
+      // 后台在线探测（页面加载时一次）：结果写进 #result 首行提示。
+      // 分析结果渲染后会整体覆盖 #result，届时后台可用性已由绿/青线路径体现。
+      SC.probe().then((up) => {
+        result.insertAdjacentHTML('afterbegin',
+          up ? '后台 8892 在线。\n' : '后台 8892 离线。\n');
+      });
 
       // ── 预设途经点：武汉路网内（114.20–114.40°E / 30.49–30.69°N）─────
       const PRESET = [
@@ -224,7 +205,7 @@
 
         result.textContent =
           `途经点: ${wps.length} 个   ${wps.map((p) => p.name).join(' → ')}\n` +
-          `[前端近似(离线)]   后台不可用：${errReason(err)}\n` +
+          `[前端近似(离线)]   后台不可用：${SC.describeError(err)}\n` +
           `CatmullRom 样条（${SAMPLES} 采样）巡航高度 20 km\n` +
           `航线长: ${(totalM / 1000).toFixed(1)} km（直线平滑，非路网路径）\n` +
           `(后台路网仅覆盖武汉 114.20–114.40°E / 30.49–30.69°N，途经点须落在网内)`;
@@ -242,7 +223,7 @@
         const wps = waypoints.map((p) => ({ name: p.name, lon: p.lon, lat: p.lat }));
         result.textContent = '路径分析：请求后台 PostGIS 路网 Dijkstra …';
         try {
-          const r = await postSpatial(API_ROUTE, {
+          const r = await SC.post('route', {
             waypoints: wps.map((p) => ({ lon: p.lon, lat: p.lat })),
           });
           if (seq !== reqSeq) return; // 过期结果，丢弃
