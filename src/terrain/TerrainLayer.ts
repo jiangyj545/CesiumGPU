@@ -648,10 +648,16 @@ export class TerrainLayer {
     // isRateLimited 为接口可选方法：无冷却态的桩 provider 零改动。
     if (this.provider.isRateLimited?.()) return;
     // 收集本帧 selected 的祖先链（z/x/y 随 z 右移爬到 z0），只保留
-    // z≤PINNED_COARSE_LEVEL 的层，按 key 去重（多个 selected 共享祖先）。
+    // z≤PINNED_COARSE_LEVEL 的层，按 key 去重（多个 selected 共享祖先）；
+    // z≤ROOT_COARSE_LEVEL 进根兜底轮，其余进中间层轮（与细节轮交错）。
     // 祖先链集合每帧重算：O(selected×levels) ≈ 数千次整数移位，可忽略；
     // 链路收敛性保证「某层 key 已收集 ⇒ 更浅祖先也已收集」，可提前停走。
+    // 2026-11-30：祖先链分两档——z≤ROOT_COARSE_LEVEL 仍是先发的根兜底轮；
+    // ROOT<z≤PINNED_COARSE_LEVEL 的中间层祖先与细节轮 1:1 交错发出（下面 interleave），
+    // 既不让几十上百块中间层饿死细节瓦片，又让没 mesh 的选中瓦片尽快有近祖可回退
+    // （回退到 z6 插值面会把山谷盖住，见 PINNED_COARSE_LEVEL 注释）。
     const coarse: FetchCandidate[] = [];
+    const mid: FetchCandidate[] = [];
     const seen = new Set<string>();
     for (const entry of this._selected) {
       let z = entry.z;
@@ -665,11 +671,11 @@ export class TerrainLayer {
         const key = `${z}/${x}/${y}`;
         if (seen.has(key)) break;
         seen.add(key);
-        coarse.push({ z, x, y, key });
+        (z <= ROOT_COARSE_LEVEL ? coarse : mid).push({ z, x, y, key });
       }
     }
-    this._launchBatch(coarse);         // 兜底轮先发（优先占配额）
-    this._launchBatch(this._selected); // 细节轮：用剩余配额，近→远
+    this._launchBatch(coarse);                          // 根兜底轮先发（优先占配额）
+    this._launchBatch(interleave(mid, this._selected)); // 中间层祖先 ↔ 细节轮 1:1，近→远
   }
 
   /**
@@ -1604,6 +1610,20 @@ class SelectQueue {
   }
 }
 
+/**
+ * 交替合并两个候选表：a0, b0, a1, b1, …，短表耗尽后接长表余下部分（2026-11-30 中间层
+ * 祖先与细节轮 1:1 交错发请求用）。`_launchBatch` 按顺序消费到在途上限。
+ */
+function interleave<T>(a: readonly T[], b: readonly T[]): T[] {
+  const out: T[] = [];
+  const n = Math.max(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    if (i < a.length) out.push(a[i]);
+    if (i < b.length) out.push(b[i]);
+  }
+  return out;
+}
+
 /** @internal Fetch candidate (a selected tile or a coarse-shell ancestor). */
 interface FetchCandidate {
   z: number;
@@ -1819,17 +1839,19 @@ const TERRAIN_TILE_SIZE = 65;
 const DEFAULT_MAX_SELECTED_TILES = 512;
 
 /**
- * Default LRU mesh pool capacity: 2× the selection cap (floor 1024). The old
- * value (64) sat far below a full selection (measured: 413 selected tiles at
- * a far camera), so fine tiles were evicted while still selected and
- * re-downloaded — request starvation stretching the render-set climb into
- * tens of seconds of mosaic/void after a camera move. Meshes are CPU vertex
- * data (KB–tens of KB per tile): 1024 entries ≈ 10-50 MB. The working set is
- * guarded by the eviction exemptions in `_putMesh` (render members, in-flight
- * tiles, coarse shells, analysis pins), so raising capacity only widens the
- * evictable tail and cannot reintroduce the 2026-11-04 eviction oscillation.
+ * Default LRU mesh pool capacity: 2× the selection cap + 1024. The old value
+ * (64) sat far below a full selection (measured: 413 selected tiles at a far
+ * camera), so fine tiles were evicted while still selected and re-downloaded
+ * — request starvation stretching the render-set climb into tens of seconds of
+ * mosaic/void after a camera move. Meshes are CPU vertex data (KB–tens of KB
+ * per tile): 2048 entries ≈ 20-100 MB. 2026-11-30：`PINNED_COARSE_LEVEL` 6→10
+ * 后免驱逐的中间层祖先多出上百块，容量相应抬高，别让它们挤掉选中瓦片。The working
+ * set is guarded by the eviction exemptions in `_putMesh` (render members,
+ * in-flight tiles, coarse shells, analysis pins), so raising capacity only
+ * widens the evictable tail and cannot reintroduce the 2026-11-04 eviction
+ * oscillation.
  */
-const DEFAULT_CACHE_CAPACITY = Math.max(1024, 2 * DEFAULT_MAX_SELECTED_TILES);
+const DEFAULT_CACHE_CAPACITY = 2 * DEFAULT_MAX_SELECTED_TILES + 1024;
 
 /**
  * Default SSE refine threshold — same "screen pixels per texel" semantics as
@@ -1853,14 +1875,21 @@ const RENDER_CHANGE_LOG_CAPACITY = 256;
 const GLOBAL_TILE_BOUNDS: TerrainTileBounds = { west: -180, south: -90, east: 180, north: 90 };
 
 /**
- * 案十一（2026-11-01）粗层 mesh pin 层级：z≤6 的网格在 LRU 驱逐中容量豁免
- * （见 `_putMesh`）。与 {@link MAX_FALLBACK_LEVELS} = 6 协调——数据源
- * max_zoom=12，z12 细节层回退 6 级恰好到 z6，钉住 z≤6 即保证任意选中瓦片
- * 的 own-or-ancestor 兜底链常驻（参照 ImageryLayer TileTextureCache 的
- * PIN_LEVEL=4 语义）。粗层只占几格（视锥涉及的 z≤6 块为几十块内），豁免
- * 成本可忽略。
+ * 案十一（2026-11-01）粗层 mesh pin 层级：z≤PINNED_COARSE_LEVEL 的网格在 LRU 驱逐中
+ * 容量豁免（见 `_putMesh`）并被主动预取（见 `_launchRequests` 兜底轮）。
+ *
+ * 2026-11-30 由 6 抬到 10：此前只有 z≤6 常驻，没 mesh 的 z12 选中瓦片走「最近已缓存
+ * 祖先」回退时 z11…z7 祖先在 LRU 抖动下多半不在缓存，回退总落到 z6（280 km 宽、
+ * 17×17 点的插值面）——整块画在几百块 z12 子孙下面，山谷被它穿出盖住（14 页中键旋转
+ * 实测 24% 像素变化，几何侧已由 terrainCoverageClip 裁掉被盖住的部分）。抬到 z10 后
+ * 未被盖住的补丁也是 ~250-500 m 格距的近祖，看着像真地形；z≤10 祖先一个 24 km 机位
+ * 约 150-400 块（z6 为几十块），每块几 KB。{@link ROOT_COARSE_LEVEL} = 6 仍是最先发的
+ * 根兜底轮（保证任意选中瓦片的 own-or-ancestor 链常驻）。
  */
-const PINNED_COARSE_LEVEL = 6;
+const PINNED_COARSE_LEVEL = 10;
+
+/** 根兜底轮层级：z≤6 先于一切请求发出（与 MAX_FALLBACK_LEVELS = 6 协调）。 */
+const ROOT_COARSE_LEVEL = 6;
 
 /** Cap on the CPU bounding-volume cache. */
 const MAX_VOLUMES = 8192;
@@ -1987,9 +2016,10 @@ export function stitchHysteresisStep(
 
 /**
  * 分析 pin 允许的最高瓦片层级（pinRegion 前置校验）。粗层 pin 才不会把
- * 渲染视锥需要的精细瓦片挤出缓存池。
+ * 渲染视锥需要的精细瓦片挤出缓存池。2026-11-30：PINNED_COARSE_LEVEL 抬到 10 后
+ * 「可逐」的层只剩 z≥11，上限同步放到 12（pin 总数另有 MAX_PINNED_TILES 封顶）。
  */
-export const MAX_PIN_LEVEL = 10;
+export const MAX_PIN_LEVEL = 12;
 
 /** 分析 pin 的瓦片总数上限（pinRegion 前置校验）。 */
 const MAX_PINNED_TILES = 256;

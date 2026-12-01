@@ -144,6 +144,9 @@ describe('TerrainLayer._failed 退避重试（案十一）', () => {
     expect(provider.counts().get(key)).toBe(1);
 
     now += 4_300; // 共 6.3s > 抖动上界 6.25s：放行重试（第十二案 TTL 含 ±25% 抖动）
+    // 2026-11-30 起中间层祖先（z7-10）也与细节轮交错预取，首批请求跨多个泵轮：
+    // 上一段 +2s 泵轮里才首发失败的中间层 TTL 要到 ~8.25s 才过期，再推一个窗口。
+    now += 4_300;
     const settled = await pumpUntil(
       layer, camera, () => layer.stats.failedTiles === 0
     );
