@@ -135,11 +135,11 @@ describe('TerrainLayer.ensureRegion（webmercator XYZ）', () => {
 });
 
 describe('TerrainLayer.pinRegion / unpinAll', () => {
-  it('前置校验：level > 10 抛错；瓦片数 > 256 抛错', () => {
+  it('前置校验：level > 12（MAX_PIN_LEVEL，2026-11-30 由 10 抬到 12）抛错；瓦片数 > 256 抛错', () => {
     const provider = new RecordingProvider('geographic');
     const layer = new TerrainLayer({ provider, maximumLevel: 14 });
 
-    expect(() => layer.pinRegion({ west: 0, east: 1, south: 0, north: 1 }, 11))
+    expect(() => layer.pinRegion({ west: 0, east: 1, south: 0, north: 1 }, 13))
       .toThrow(/超过上限/);
     // z8 bounds (0..90°E, 0..45°N) → 129×65 = 8385 块 >> 256
     expect(() => layer.pinRegion({ west: 0, east: 90, south: 0, north: 45 }, 8))
@@ -161,39 +161,40 @@ describe('TerrainLayer.pinRegion / unpinAll', () => {
     const provider = new RecordingProvider('geographic');
     const layer = new TerrainLayer({ provider, maximumLevel: 14, cacheCapacity: 4 });
 
-    // 案十一后 z≤6 是粗层层级豁免（不参与驱逐），驱逐候选须用 z>6 的层——
-    // 选 z8（分析 pin 上限 10 内）。z8 瓦片宽/高 W=0.703125°（cols=512,
-    // rows=256）；lon 0° 落在 x=180/W=256，故第 i 块为 (256+i, 4)。
-    const W = 360 / 512;
-    const X0 = 256;
+    // 案十一后 z≤PINNED_COARSE_LEVEL（2026-11-30 起 =10）是粗层层级豁免（不参与
+    // 驱逐），驱逐候选须用 z>10 的层——选 z12。z12 瓦片宽/高 W=360/8192°（cols=8192,
+    // rows=4096）；lon 0° 落在 x=180/W=4096，故第 i 块为 (4096+i, 4)。
+    const LEVEL = 12;
+    const W = 360 / 8192;
+    const X0 = 4096;
     const tileIBounds = (i: number) => ({
       west: i * W + 0.01, east: (i + 1) * W - 0.01,
       south: -90 + 4 * W + 0.01, north: -90 + 5 * W - 0.01, // 恰瓦片 y=4
     });
     const load = async (i: number): Promise<void> => {
-      provider.meshes.set(`8/${X0 + i}/4`, stubMesh());
-      await layer.ensureRegion(tileIBounds(i), 8);
+      provider.meshes.set(`${LEVEL}/${X0 + i}/4`, stubMesh());
+      await layer.ensureRegion(tileIBounds(i), LEVEL);
     };
 
     // ① 灌 4 块（=容量）后 pin 其中 2 块（256、257），258、259 留作驱逐候选
     for (let i = 0; i <= 3; i++) await load(i);
-    layer.pinRegion(tileIBounds(0), 8); // (256,4)
-    layer.pinRegion(tileIBounds(1), 8); // (257,4)
+    layer.pinRegion(tileIBounds(0), LEVEL); // (256,4)
+    layer.pinRegion(tileIBounds(1), LEVEL); // (257,4)
 
     // ② 新块挤入：驱逐最老的未 pin 瓦片 (258,4)，pinned 的 256/257 存活
     await load(4);
-    expect(layer.getMesh(8, X0, 4)).not.toBeNull();      // pinned 存活
-    expect(layer.getMesh(8, X0 + 1, 4)).not.toBeNull();
-    expect(layer.getMesh(8, X0 + 2, 4)).toBeNull();      // 未 pin 被逐（驱逐在生效）
+    expect(layer.getMesh(LEVEL, X0, 4)).not.toBeNull();      // pinned 存活
+    expect(layer.getMesh(LEVEL, X0 + 1, 4)).not.toBeNull();
+    expect(layer.getMesh(LEVEL, X0 + 2, 4)).toBeNull();      // 未 pin 被逐（驱逐在生效）
 
     // ③ 全部 pinned 后再挤入：无未 pin 可逐 → 缓存超限放行（5 > 4）
-    layer.pinRegion(tileIBounds(2), 8);
-    layer.pinRegion(tileIBounds(3), 8);
-    layer.pinRegion(tileIBounds(4), 8);
+    layer.pinRegion(tileIBounds(2), LEVEL);
+    layer.pinRegion(tileIBounds(3), LEVEL);
+    layer.pinRegion(tileIBounds(4), LEVEL);
     await load(5);
     expect(layer.stats.cachedMeshes).toBe(5);
-    expect(layer.getMesh(8, X0 + 3, 4)).not.toBeNull();
-    expect(layer.getMesh(8, X0 + 4, 4)).not.toBeNull();
+    expect(layer.getMesh(LEVEL, X0 + 3, 4)).not.toBeNull();
+    expect(layer.getMesh(LEVEL, X0 + 4, 4)).not.toBeNull();
 
     layer.unpinAll();
   });

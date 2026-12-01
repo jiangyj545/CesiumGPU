@@ -203,15 +203,16 @@ describe('第 1 层：render-set 成员豁免 LRU 逐出', () => {
     expect(findTile(layer, FINE)).toBeDefined();
     expect(findTile(layer, FINE)!.stitchSignature).toBe(sigBefore); // 变化被滞回门拦住
 
-    // 对照组：非渲染成员照常被逐。z8 视锥外瓦片不经 selected（从不进
-    // _failed），用 ensureRegion 灌入；z8 > PINNED_COARSE_LEVEL 无粗层豁免。
+    // 对照组：非渲染成员照常被逐。z11 视锥外瓦片不经 selected（从不进
+    // _failed），用 ensureRegion 灌入；z11 > PINNED_COARSE_LEVEL（2026-11-30 起 10）
+    // 无粗层豁免（原 z8 自该日起被豁免，改用同一地理位置的 z11 子块）。
     // 注意 _tilesInBounds 对东/北边界取 floor 会把边界点归入下一行/列，
     // bounds 须内缩一个 epsilon 才恰好覆盖目标片（否则多灌无数据片被记
     // failed、有数据片互相逐出，终态只剩最后一片）。
     const EPS = 1e-9;
-    const z8a = { z: 8, x: 130, y: 51 };
-    const z8b = { z: 8, x: 131, y: 51 };
-    const z8c = { z: 8, x: 132, y: 51 };
+    const z8a = { z: 11, x: 1040, y: 408 };
+    const z8b = { z: 11, x: 1041, y: 408 };
+    const z8c = { z: 11, x: 1042, y: 408 };
     for (const t of [z8a, z8b, z8c]) {
       provider.meshes.set(key(t), gridMesh(t.z, t.x, t.y, hCoarse, 5));
     }
@@ -219,13 +220,13 @@ describe('第 1 层：render-set 成员豁免 LRU 逐出', () => {
     const rectB = geographicTileBounds(z8b.z, z8b.x, z8b.y);
     const rectC = geographicTileBounds(z8c.z, z8c.x, z8c.y);
     await layer.ensureRegion(
-      { west: rectA.west, south: rectA.south, east: rectB.east - EPS, north: rectB.north - EPS }, 8
+      { west: rectA.west, south: rectA.south, east: rectB.east - EPS, north: rectB.north - EPS }, 11
     );
     // 灌 a、b 两片：a 是最旧的非成员 → 被 b 的 put 逐出（豁免不打它）
     expect(layer.getMesh(z8a.z, z8a.x, z8a.y)).toBeNull();
     expect(layer.getMesh(z8b.z, z8b.x, z8b.y)).not.toBeNull();
     await layer.ensureRegion(
-      { west: rectC.west, south: rectC.south, east: rectC.east - EPS, north: rectC.north - EPS }, 8
+      { west: rectC.west, south: rectC.south, east: rectC.east - EPS, north: rectC.north - EPS }, 11
     );
     expect(layer.getMesh(z8b.z, z8b.x, z8b.y)).toBeNull();
     expect(layer.getMesh(z8c.z, z8c.x, z8c.y)).not.toBeNull();
