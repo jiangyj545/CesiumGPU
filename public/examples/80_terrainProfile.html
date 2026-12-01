@@ -32,7 +32,7 @@
   <div class="cg-panel">
     <h1>80 地形剖面（多点连续路径）</h1>
     <p class="desc">用 DrawHandler 画一条<b>多点连续路径</b>（区别于两点直线剖面）：
-      「分析」优先 POST /api/v1/spatial/profile（8891 后台 PostGIS + 湖北
+      「分析」优先 POST /api/v1/spatial/profile（8892 后台 PostGIS + 湖北
       ASTER GDEM 30m），按当前重采样点数请求真实 DEM 剖面；失败或超时（30s）
       回退为前端 <code>sampleTerrain</code> L10 预载采样（按剖面包络 ensureRegion）。
       「里程—海拔」剖面图，附最高/最低/平均高程、累计爬升/下降、最大坡度等统计；
@@ -53,11 +53,16 @@
   </div>
   <canvas id="profileChart" height="220"></canvas>
   <script src="./js/demo-utils.js"></script>
+  <script src="./js/spatial-client.js"></script>
   <script type="module">
     import * as engine from '/src/index.ts';
+    const SC = window.SpatialClient; // 共享空间分析后台客户端（8892）
 
     async function demo(viewer, engine) {
       const result = document.getElementById('result');
+      const modeEl = document.getElementById('mode');
+      // 后台在线状态：与地形初始化并行探测（1.5s 超时、永不抛错），启动前再据结果置标签
+      const backendProbe = SC.probe();
 
       // ── 服务可用性探测（离线地形服务未启动时给出明确提示）──────────
       DemoUtils.probeUrl('http://192.168.0.200:7777/api/v1/terrain-3d/tiles/terrain_hubei/layer.json')
@@ -152,48 +157,31 @@
         return { pts, total };
       }
 
-      // ── 3b. 后台 DEM 剖面 API（8891，失败/超时回退前端近似）──────────
-      const PROFILE_API = 'http://127.0.0.1:8892/api/v1/spatial/profile';
-      const modeEl = document.getElementById('mode');
+      // ── 3b. 后台 DEM 剖面 API（8892，失败/超时回退前端近似）──────────
       let profileMode = 'local'; // 'backend' | 'local'
       let lastNote = '';
       let profileSeq = 0;        // 丢弃过期响应
 
-      function setMode(mode) {
+      // 模式标签：经共享客户端统一着色（在线绿 / 离线琥珀）
+      function setMode(mode, reason) {
         if (!modeEl) return;
         if (mode === 'loading') {
-          modeEl.textContent = '模式: 后台 DEM 计算请求中…';
-          modeEl.style.color = '#ffd479';
+          SC.setMode(modeEl, '模式: 后台 DEM 计算请求中…', false);
         } else if (mode === 'backend') {
-          modeEl.textContent = '模式: 后台 DEM 计算 | 后台 PostGIS/DEM:湖北 ASTER GDEM 30m';
-          modeEl.style.color = '#4ade80';
+          SC.setMode(modeEl, '模式: 后台 DEM 计算 | 后台 PostGIS/DEM:湖北 ASTER GDEM 30m', true);
         } else {
-          modeEl.textContent = '模式: 回退模式（8892 后台不可用，前端 ensureRegion 预载采样）';
-          modeEl.style.color = '#ffd479';
+          SC.setMode(modeEl, `模式: 回退模式（8892 后台不可用：${reason || '未知原因'}）`, false);
         }
       }
 
       async function fetchBackendProfile(llDeg, samples) {
-        const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), 30_000); // 30s 超时
-        try {
-          const resp = await fetch(PROFILE_API, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              line: { type: 'LineString', coordinates: llDeg.map((v) => [v.lon, v.lat]) },
-              samples,
-            }),
-            signal: ctrl.signal,
-          });
-          if (!resp.ok) throw new Error('HTTP ' + resp.status);
-          const data = await resp.json();
-          const points = data && data.result && data.result.points;
-          if (!Array.isArray(points) || points.length < 2) throw new Error('响应缺少 result.points');
-          return points;
-        } finally {
-          clearTimeout(timer);
-        }
+        const data = await SC.post('profile', {
+          line: { type: 'LineString', coordinates: llDeg.map((v) => [v.lon, v.lat]) },
+          samples,
+        });
+        const points = data && data.points;
+        if (!Array.isArray(points) || points.length < 2) throw new Error('响应缺少 result.points');
+        return points;
       }
 
       // 服务端等距点 → 剖面数据：按原始顶点里程切回段号（供分段着色/拐点竖线）
@@ -339,10 +327,9 @@
         } catch (err) {
           if (seq !== profileSeq) return;
           profileMode = 'local';
-          lastNote = '⚠ 后台剖面 API 不可用（' +
-            (err && err.name === 'AbortError' ? '超时 30s' : (err && err.message) || String(err)) +
-            '）→ 已回退前端近似';
-          setMode('local');
+          const reason = SC.describeError(err);
+          lastNote = '⚠ 后台剖面 API 不可用（' + reason + '）→ 已回退前端近似';
+          setMode('local', reason);
           try { prof = await computeProfile(llDeg); } // 前端预载采样回退
           catch (e2) {
             console.warn('[80] 预载采样失败:', e2.message);
@@ -445,6 +432,11 @@
       });
 
       // 初始自动演示一条湖北境内默认路径（确保落在 DEM 覆盖区 108-116E/29-34N）
+      // 先据后台探测结果设置模式标签（离线时 SC.post 秒失败，不再吃满超时）
+      const backendUp = await backendProbe;
+      SC.setMode(modeEl,
+        backendUp ? '模式: 后台 DEM 计算可用（湖北 ASTER GDEM 30m）' : '模式: 后台 8892 离线，将回退前端近似',
+        backendUp);
       document.getElementById('btnDemo').click();
     }
 

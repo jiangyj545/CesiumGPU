@@ -32,7 +32,7 @@
       （http://localhost:8892，UTM 投影全球任意地点可用）；后台不可达时自动回退前端近似：
       点缓冲 = 96 段圆 polygon，线缓冲 = 左右偏移 r 的“胶囊”包络。
       <b>绿色面 = 后台计算</b>，蓝色面 = 前端近似(离线)。</p>
-    <span class="mode-tag">后台 PostGIS ST_Buffer</span>
+    <span class="mode-tag" id="modeTag">后台 PostGIS ST_Buffer</span>
     <label>缓冲半径 <span id="radiusVal">5.0</span> km</label>
     <input id="radiusSlider" type="range" min="0.5" max="20" step="0.5" value="5" />
     <div id="controls">
@@ -43,8 +43,11 @@
     <div id="result">选半径 → 点「点缓冲」后在球面点一点，或「线缓冲」画一条线（右键结束）。</div>
   </div>
   <script src="./js/demo-utils.js"></script>
+  <script src="./js/spatial-client.js"></script>
   <script type="module">
     import * as engine from '/src/index.ts';
+
+    const SC = window.SpatialClient;
 
     async function demo(viewer, engine) {
 
@@ -61,6 +64,7 @@
       } catch (err) { console.warn('[demo] terrain init failed:', err.message); }
 
       const result = document.getElementById('result');
+      const modeTag = document.getElementById('modeTag');
       const radiusSlider = document.getElementById('radiusSlider');
       const radiusVal = document.getElementById('radiusVal');
       const btnPoint = document.getElementById('btnPoint');
@@ -78,32 +82,14 @@
       }
       const toUnit = (lon, lat) => engine.Cartesian3.fromDegreesNormalized(lon, lat, 0); // 归一化 ECEF
 
-      // ── 0.5 后台 PostGIS 空间分析 API ────────────────────────────────
-      const API_BUFFER = 'http://localhost:8892/api/v1/spatial/buffer';
-      const FETCH_TIMEOUT_MS = 30_000;
+      // ── 0.2 后台在线探测：动态设置模式标签（在线绿 / 离线琥珀）────────
+      SC.probe().then((up) => {
+        SC.setMode(modeTag, up ? '后台在线（PostGIS ST_Buffer）' : '后台离线（前端近似）', up);
+      });
 
-      /** POST JSON 并校验 {success, result|error} 包络；非 2xx/失败/超时均抛错 */
-      async function postSpatial(url, body) {
-        const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
-        try {
-          const resp = await fetch(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(body),
-            signal: ctrl.signal,
-          });
-          const data = await resp.json().catch(() => null);
-          if (!resp.ok || !data || data.success !== true || !data.result) {
-            const msg = data && data.error && data.error.message
-              ? data.error.message : `HTTP ${resp.status}`;
-            throw new Error(msg);
-          }
-          return data.result;
-        } finally {
-          clearTimeout(timer);
-        }
-      }
+      // ── 0.5 后台 PostGIS 空间分析（共享客户端 window.SpatialClient）───
+      // SC.post('buffer', body)：探测缓存离线时 0 ms 抛 'down'，不再有 30s 等待；
+      // SC.probe() 在线状态缓存（在线 60s / 离线 15s），API 基址统一在客户端内。
 
       /** GeoJSON Polygon 外环 → 归一化 ECEF positions（去掉首尾闭合重复点） */
       function ringToPositions(ring) {
@@ -208,16 +194,11 @@
         return area;
       }
 
-      function errReason(err) {
-        return err && err.name === 'AbortError'
-          ? '请求超时(30s)' : (err && err.message) || String(err);
-      }
-
       async function analyzePoint(positions, rM) {
         const { lon, lat } = toLonLat(positions[0]);
         result.textContent = '点缓冲：请求后台 PostGIS ST_Buffer …';
         try {
-          const r = await postSpatial(API_BUFFER, {
+          const r = await SC.post('buffer', {
             geometry: { type: 'Point', coordinates: [lon, lat] },
             distance: rM,
             segments: 16,
@@ -234,7 +215,7 @@
           const ring = circleRing(lon, lat, rM);
           const area = addBufferPolygon(ring, 'local', '点缓冲', positions[0], rM);
           result.textContent =
-            `点缓冲 #${buffers} [前端近似(离线)]\n后台不可用：${errReason(err)}\n` +
+            `点缓冲 #${buffers} [前端近似(离线)]\n后台不可用：${SC.describeError(err)}\n` +
             `圆心 ${lon.toFixed(5)}°, ${lat.toFixed(5)}°\n` +
             `半径 ${(rM / 1000).toFixed(1)} km\n缓冲面积 ${engine.MeasureCollection.formatArea(area)}`;
         }
@@ -244,7 +225,7 @@
         const ll = positions.map(toLonLat);
         result.textContent = '线缓冲：请求后台 PostGIS ST_Buffer …';
         try {
-          const r = await postSpatial(API_BUFFER, {
+          const r = await SC.post('buffer', {
             geometry: { type: 'LineString', coordinates: ll.map((p) => [p.lon, p.lat]) },
             distance: rM,
             segments: 16,
@@ -263,7 +244,7 @@
           const area = addBufferPolygon(ring, 'local', '线缓冲', positions[0], rM);
           const length = engine.Measure.distance(positions);
           result.textContent =
-            `线缓冲 #${buffers} [前端近似(离线)]\n后台不可用：${errReason(err)}\n` +
+            `线缓冲 #${buffers} [前端近似(离线)]\n后台不可用：${SC.describeError(err)}\n` +
             `折线 ${positions.length} 点，长度 ${engine.MeasureCollection.formatDistance(length)}\n` +
             `半径 ${(rM / 1000).toFixed(1)} km\n包络面积 ${engine.MeasureCollection.formatArea(area)}`;
         }

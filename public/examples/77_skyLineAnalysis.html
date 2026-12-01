@@ -22,6 +22,7 @@
     .cg-panel #result{font:12px/1.7 Consolas,Monaco,monospace;color:#b5e3a8;
       white-space:pre-wrap;margin-top:8px;max-height:220px;overflow:auto;}
     .cg-panel .warn{font-size:11px;line-height:1.6;color:#ffd479;margin-top:6px;}
+    .cg-panel .status{font-size:11px;line-height:1.6;margin-top:6px;}
     /* 天际线叠加层：盖在 WebGPU canvas 上，不拦截鼠标（87/88 同款挂法） */
     #skylineOverlay{position:absolute;inset:0;width:100%;height:100%;z-index:500;pointer-events:none;}
     /* 后台增强模式：360° 方位-仰角剪影（底部整宽） */
@@ -45,12 +46,15 @@
       <button id="btnClear">清除后台结果</button>
     </div>
     <div id="result">正在预载地形并计算天际线…</div>
-    <p class="warn" id="backendStatus">正在探测后台空间分析服务（8892）…</p>
+    <p class="status" id="backendStatus">正在探测后台空间分析服务（8892）…</p>
   </div>
   <canvas id="backendSkyline" height="240"></canvas>
   <script src="./js/demo-utils.js"></script>
+  <script src="./js/spatial-client.js"></script>
   <script type="module">
     import * as engine from '/src/index.ts';
+
+    const SC = window.SpatialClient;
 
     async function demo(viewer, engine) {
       const scene = viewer.scene;
@@ -61,8 +65,6 @@
       const btnClear = document.getElementById('btnClear');
 
       const D2R = Math.PI / 180, R2D = 180 / Math.PI;
-      const EARTH = 6378137;
-      const RATIO = 6356752.3142 / 6378137;   // 引擎压扁系 y/z 极半径比
 
       // ── 1. 地形层（湖北 7777 内网，L0-14；离线时天际线退化为 0 高椭球不可用）──
       let terrainOk = false;
@@ -124,27 +126,45 @@
       let skylinePts = null;          // [{lon,lat,h,d,az}]
       let computing = false;
 
-      // 引擎压扁系 → 单位球方向系（y/z 同除 RATIO 去压扁）
-      const unsq = (v) => ({ x: v.x, y: v.y / RATIO, z: v.z / RATIO });
-      const norm3 = (v) => {
-        const m = Math.hypot(v.x, v.y, v.z) || 1;
-        return { x: v.x / m, y: v.y / m, z: v.z / m };
-      };
-      const dot3 = (a, b) => a.x * b.x + a.y * b.y + a.z * b.z;
+      // 引擎内部约定：位置 = 真大地 ECEF（米）÷ 6378137。反解一律 ×EARTH_SCALE
+      // 放大成米制 ECEF 后交引擎 Cartographic.fromCartesian（真椭球 Newton 逆解，
+      // 与地形网格键同名约定，引擎自身写法见 src/scene/Camera.ts）。旧手写
+      // 「y/z 压扁比 + 地心纬度」反算偏西 ~0.07°/偏南 ~0.15°、高度放大 ~10 倍，
+      // 导致后台 skyline 视点永远落在模拟城市之外，已废。
+      const EARTH_SCALE = viewer.camera.constructor.EARTH_SCALE;
 
-      // 引擎世界约定（resolveDestination / TerrainProvider 同款）：单位球方向
-      // y/z×ρ 压扁、|pos| = 1 + h/6378137。反解须先 y/z÷ρ 去压扁，再用
-      // 球面方向取 lon/lat、(|u|-1)×a 取高——不能走 Cartographic.fromCartesian
-      // （真 WGS84 逆解，对压扁系点会得出 +0.17° / +5.9 km 的假经纬高）。
+      // 相机位置（归一化 ECEF）→ 大地坐标 {lon, lat（度）, hM（米）}
+      // 写法照 13_videoOverlay.footprintCenterDeg / Camera._sampleTerrainHeight：米制换算
+      // 字面内联（守卫 pageCoordinateConventions R3 只认 `fromCartesian(new X(p.x*S, …))`）。
       function camGeodetic() {
         const p = viewer.camera.position;
-        const u = unsq(p);
-        const m = Math.hypot(u.x, u.y, u.z);
+        const S = EARTH_SCALE;
+        const carto = engine.Cartographic.fromCartesian(new engine.Cartesian3(p.x * S, p.y * S, p.z * S));
         return {
-          lon: Math.atan2(u.y, u.x) * R2D,
-          lat: Math.asin(Math.max(-1, Math.min(1, u.z / m))) * R2D,
-          hM: (m - 1) * EARTH,
+          lon: engine.CesiumMath.toDegrees(carto.longitude),
+          lat: engine.CesiumMath.toDegrees(carto.latitude),
+          hM: carto.height * EARTH_SCALE, // Cartographic.height 是归一化单位 → 还原米
         };
+      }
+
+      // 引擎世界方向 → 大地 ENU 单位向量 [E, N, U]：取 P 与 P+d·ε 两点各走一遍
+      // 引擎逆解，用大地坐标差分恢复方向（位置换算是线性映射，方向随之线性），
+      // 不手写任何压扁/反算公式。
+      function dirENU(v) {
+        const P = viewer.camera.position;
+        const Q = engine.Cartesian3.add(
+          P,
+          engine.Cartesian3.multiplyByScalar(v, 1e-6, new engine.Cartesian3()),
+          new engine.Cartesian3(),
+        );
+        const cartoOf = (p) => engine.Cartographic.fromCartesian(
+          engine.Cartesian3.multiplyByScalar(p, EARTH_SCALE, new engine.Cartesian3()));
+        const a = cartoOf(P), b = cartoOf(Q);
+        const dE = (b.longitude - a.longitude) * Math.cos((a.latitude + b.latitude) * 0.5) * EARTH_SCALE;
+        const dN = (b.latitude - a.latitude) * EARTH_SCALE;
+        const dU = (b.height - a.height) * EARTH_SCALE;
+        const m = Math.hypot(dE, dN, dU) || 1;
+        return [dE / m, dN / m, dU / m];
       }
 
       async function computeSkyline() {
@@ -156,13 +176,9 @@
           const geo = camGeodetic();
           // 退化相机（|pos|→0 等）直接跳过，避免 NaN 扩散到采样与面板
           if (!Number.isFinite(geo.lon) || !Number.isFinite(geo.lat) || !Number.isFinite(geo.hM)) return;
-          const dirE = norm3(unsq(cam.direction));
-          const rightE = norm3(unsq(cam.right));
-          const lonR = geo.lon * D2R, latR = geo.lat * D2R;
-          const upE = { x: Math.cos(latR) * Math.cos(lonR), y: Math.cos(latR) * Math.sin(lonR), z: Math.sin(latR) };
-          const eastE = { x: -Math.sin(lonR), y: Math.cos(lonR), z: 0 };
-          const northE = { x: -Math.sin(latR) * Math.cos(lonR), y: -Math.sin(latR) * Math.sin(lonR), z: Math.cos(latR) };
-
+          const latR = geo.lat * D2R;
+          const dirV = dirENU(cam.direction);
+          const rightV = dirENU(cam.right);
           const tanHalfFovX = Math.tan(cam.frustum.fov * 0.5) * cam.frustum.aspectRatio;
           const dLonPerM = 1 / (111_320 * Math.max(0.2, Math.cos(latR)));
           const dLatPerM = 1 / 111_320;
@@ -171,14 +187,13 @@
           const azs = new Float64Array(COLS), slopes = new Float64Array(COLS);
           for (let i = 0; i < COLS; i++) {
             const ndcX = -1 + (2 * i + 1) / COLS;           // 列中心横角
-            const ray = norm3({
-              x: dirE.x + ndcX * tanHalfFovX * rightE.x,
-              y: dirE.y + ndcX * tanHalfFovX * rightE.y,
-              z: dirE.z + ndcX * tanHalfFovX * rightE.z,
-            });
-            azs[i] = Math.atan2(dot3(ray, eastE), dot3(ray, northE));
-            const u = dot3(ray, upE);
-            slopes[i] = u / Math.sqrt(Math.max(1e-12, 1 - u * u));
+            const e = dirV[0] + ndcX * tanHalfFovX * rightV[0];
+            const n = dirV[1] + ndcX * tanHalfFovX * rightV[1];
+            const u = dirV[2] + ndcX * tanHalfFovX * rightV[2];
+            const m = Math.hypot(e, n, u) || 1;
+            azs[i] = Math.atan2(e / m, n / m);
+            const uu = u / m;
+            slopes[i] = uu / Math.sqrt(Math.max(1e-12, 1 - uu * uu));
           }
 
           // 一次性采样：COLS × SAMPLES 个点全部交给 sampleTerrain（预载 +
@@ -301,41 +316,19 @@
         if (showSkyline) computeSkyline();   // 关闭期间相机动过 → 开启即重算
       });
 
-      // ── 6. 后台增强（8891/8892 可选路径；在线才可用，离线不影响前端）──
-      const SPATIAL_API = 'http://127.0.0.1:8892/api/v1/spatial';
-      async function postSpatial(path, body) {
-        const ctrl = new AbortController();
-        const t = setTimeout(() => ctrl.abort(), 30_000);
-        try {
-          const r = await fetch(SPATIAL_API + path, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(body),
-            signal: ctrl.signal,
-          });
-          if (!r.ok) throw new Error('HTTP ' + r.status);
-          const json = await r.json();
-          if (!json || !json.result) throw new Error('响应缺少 result');
-          return json.result;
-        } finally {
-          clearTimeout(t);
-        }
-      }
+      // ── 6. 后台增强（8892 可选路径；在线才可用，离线不影响前端）──────
+      // SC.post('skyline', body)：探测缓存离线时 0 ms 抛 'down'（'后台离线'），
+      // API 基址与超时统一在共享客户端内。
 
       let backendOnline = false;
-      (async () => {
-        const ctrl = new AbortController();
-        const t = setTimeout(() => ctrl.abort(), 1500);
-        try {
-          await fetch('http://127.0.0.1:8892/', { method: 'HEAD', signal: ctrl.signal });
-          backendOnline = true;
-        } catch { backendOnline = false; }
-        finally { clearTimeout(t); }
+      SC.probe().then((up) => {
+        backendOnline = up;
         btnBackend.disabled = !backendOnline;
-        backendStatus.textContent = backendOnline
+        SC.setMode(backendStatus, backendOnline
           ? '★ 后台增强模式：8892 空间分析服务在线（PostGIS 建筑天际线可用）。'
-          : '后台 8892 未启动：前端地形天际线照常渲染（可选增强不可用，不影响本示例）。';
-      })();
+          : '后台 8892 未启动：前端地形天际线照常渲染（可选增强不可用，不影响本示例）。',
+          backendOnline);
+      });
 
       // 建筑 FeatureCollection → 半透明多边形面（按 height_m 着色）
       let buildingEntities = [];
@@ -411,6 +404,20 @@
         bCtx.fillText(`仰角 0~${ANG_SHOW}°`, 8 * dpr, 16 * dpr);
       }
 
+      // 建筑 bbox（[w,s,e,n]）：在线时点击后先取服务端 bbox；获取失败退回光谷常量。
+      // 注意契约：result.bbox 是「本次结果集」的外包，limit=1 只会得到单栋楼的小框
+      // （检查 agent round-2 实证：B001 的 0.0006° 框）→ 必须取全量（50000 上限）才是城区范围。
+      async function fetchBuildingBbox() {
+        try {
+          const r = await SC.get('buildings', { params: { limit: 50000 }, timeoutMs: 8000 });
+          if (Array.isArray(r && r.bbox) && r.bbox.length === 4) return r.bbox;
+        } catch (err) {
+          console.warn('[77] 建筑 bbox 获取失败，退回常量范围：', SC.describeError(err));
+        }
+        return [114.352, 30.464, 114.434, 30.534];
+      }
+      const inBBox = (lon, lat, b) => lon >= b[0] && lat >= b[1] && lon <= b[2] && lat <= b[3];
+
       btnBackend.addEventListener('click', async () => {
         if (!backendOnline) {
           DemoUtils.toast('后台 8892 未启动，建筑天际线不可用（前端地形天际线不受影响）');
@@ -418,9 +425,24 @@
         }
         btnBackend.disabled = true;
         try {
-          const geo = camGeodetic();
+          let geo = camGeodetic();
+          const bbox = await fetchBuildingBbox();
+          if (!inBBox(geo.lon, geo.lat, bbox)) {
+            // 视点不在建筑范围 → 相机先切到城区内（中心以南 ~1.7 km、400 m 高、
+            // 略俯视，观察者在城边朝北看城区才撞得到建筑天际线）
+            SC.setMode(backendStatus, '视点不在后台建筑范围，已切换到武汉光谷（模拟城市）…', undefined);
+            viewer.camera.setView({
+              destination: {
+                lon: (bbox[0] + bbox[2]) / 2,
+                lat: (bbox[1] + bbox[3]) / 2 - 0.015,
+                height: 400,
+              },
+              orientation: { heading: 0, pitch: -0.12, roll: 0 },
+            });
+            geo = camGeodetic(); // setView 后用新相机位置重算视点
+          }
           const groundH = terrain ? terrain.sampleHeight(geo.lon, geo.lat) : 0;
-          const api = await postSpatial('/skyline', {
+          const api = await SC.post('skyline', {
             viewpoint: { lon: geo.lon, lat: geo.lat, height: Math.max(30, geo.hM - groundH) },
             max_distance: 8000,
           });
@@ -436,12 +458,13 @@
           }
           drawBackendSilhouette(elev);
           renderBuildings(fc);
-          backendStatus.textContent =
+          SC.setMode(backendStatus,
             `★ 后台增强模式：建筑天际线已加载 ✓ 建筑 ${fc.features.length} 栋` +
-            `（观察点取当前相机 ${geo.lon.toFixed(4)}°E ${geo.lat.toFixed(4)}°N）。`;
+            `（观察点取当前相机 ${geo.lon.toFixed(4)}°E ${geo.lat.toFixed(4)}°N）。`, true);
         } catch (err) {
-          DemoUtils.toast(`后台天际线失败：${err && err.message ? err.message : err}`);
-          backendStatus.textContent = `⚠ 后台天际线失败：${err && err.message ? err.message : err}`;
+          const reason = SC.describeError(err);
+          DemoUtils.toast(`后台天际线失败：${reason}`);
+          SC.setMode(backendStatus, `⚠ 后台天际线失败：${reason}`, false);
         } finally {
           btnBackend.disabled = false;
         }
@@ -449,9 +472,10 @@
       btnClear.addEventListener('click', () => {
         bCanvas.style.display = 'none';
         clearBuildings();
-        backendStatus.textContent = backendOnline
+        SC.setMode(backendStatus, backendOnline
           ? '★ 后台增强模式：8892 空间分析服务在线（PostGIS 建筑天际线可用）。'
-          : '后台 8892 未启动：前端地形天际线照常渲染（可选增强不可用，不影响本示例）。';
+          : '后台 8892 未启动：前端地形天际线照常渲染（可选增强不可用，不影响本示例）。',
+          backendOnline);
       });
 
       // ── 7. 首次计算（地形预载 await 完成后叠加层开始绘制）────────────
