@@ -19,6 +19,7 @@
 """
 import argparse
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -55,13 +56,14 @@ SERVICES = [
         "name": "spatial-8892",
         "port": 8892,
         "url": "http://127.0.0.1:8892/health",
-        # 不用 `-m uvicorn`：venv 依赖的 uv cpython-3.12 标准库损坏
-        # （runpy → machinery → NamespaceLoader ImportError，-c import 不触发），
+        # 不用 `-m uvicorn`：backend 两个 venv 的基础解释器是 uv 管理的 cpython-3.12，
+        # 标准库损坏（SRE mismatch / NamespaceLoader ImportError 间歇触发），
         # 编程入口 uvicorn.run() 与 run_server.py 同模式，绕开 runpy。
+        # 解释器由 pick_backend_python() 在启动时替换（系统 Python 优先，venv 只作兜底）。
         "cmd": [
-            os.path.join(BACKEND, ".venv", "Scripts", "python.exe"),
+            sys.executable,
             "-c",
-            "import uvicorn; uvicorn.run('app.main:app', host='127.0.0.1', port=8892)",
+            "import os, sys; sys.path.insert(0, os.getcwd()); import uvicorn; uvicorn.run('app.main:app', host='127.0.0.1', port=8892)",
         ],
         "cwd": BACKEND,
     },
@@ -119,43 +121,95 @@ def docker_daemon_up() -> bool:
         return False
 
 
-def pick_backend_python() -> str | None:
-    """选一个能 import uvicorn 的解释器。
+def _system_python_candidates() -> list[str]:
+    """发现非 uv 管理的系统 Python（按版本降序）。
 
-    venv 依赖 uv 管理的基础解释器，偶发 SRE/导入竞态（杀毒扫描、缓存
-    竞争），因此每个候选重试并使用清理过 PYTHON* 的子环境。
+    2026-12-01 实证：backend 的 venv/.venv 基础解释器都是 uv 管理的 cpython-3.12，
+    标准库损坏（`import re` 间歇 SRE module mismatch），而系统 Python 3.14 的
+    uvicorn/fastapi/rasterio/shapely 依赖齐全——所以系统解释器必须排在 venv 前面。
+    来源：`py -0p`（排除路径含 \\uv\\ 的条目）+ %LOCALAPPDATA%\\Programs\\Python\\Python3xx。
     """
-    candidates = [
-        # 系统 python 优先：backend 两个 venv 的基础解释器都是 uv 管理的
-        # cpython-3.12，其标准库安装损坏（SRE/NamespaceLoader 间歇 ImportError），
-        # 而系统 Python 的依赖（uvicorn/fastapi/shapely 等）已验证齐全。
+    found: list[str] = []
+    try:
+        r = subprocess.run(["py", "-0p"], capture_output=True, text=True, timeout=10)
+        for line in r.stdout.splitlines():
+            # 行形如 "-V:3.14 *        C:\\...\\python.exe" 或 "-V:3.10   D:\\...\\python.exe"
+            m = re.search(r"-V:\S+\s+\*?\s*(.+?python\.exe)\s*$", line.strip())
+            if not m:
+                continue
+            path = m.group(1).strip()
+            if "\\uv\\" in path.lower():
+                continue  # uv 管理的解释器正是损坏的那批
+            found.append(path)
+    except Exception:
+        pass
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        base = os.path.join(local, "Programs", "Python")
+        if os.path.isdir(base):
+            for name in sorted(os.listdir(base), reverse=True):  # Python314 > Python313 > …
+                p = os.path.join(base, name, "python.exe")
+                if os.path.isfile(p):
+                    found.append(p)
+    seen: set[str] = set()
+    uniq: list[str] = []
+    for p in found:
+        key = p.lower()
+        if key not in seen:
+            seen.add(key)
+            uniq.append(p)
+    return uniq
+
+
+# 真实启动链：uvicorn.config → asyncio → concurrent.futures → logging → re，
+# 正是 SRE 损坏炸掉的那条路径；只 `import uvicorn` 不触发（.venv 曾因此漏检）。
+_PY_CHECK_CMD = "import re, concurrent.futures, logging, uvicorn; from uvicorn.config import Config; import fastapi"
+# 必须连续通过两次（各自独立进程）：SRE 损坏是间歇性的，单次通过不可信。
+_PY_CHECK_PASSES = 2
+
+
+def pick_backend_python() -> str | None:
+    """选一个能真正跑起 uvicorn 的解释器（系统 Python 优先，venv 只作兜底）。
+
+    顺序：系统 Python（py 启动器 / LOCALAPPDATA 发现）→ 当前解释器 → D:\\Program\\python
+    → backend\\venv → backend\\.venv。每个候选用 _PY_CHECK_CMD 在干净 PYTHON* 环境下
+    连续跑 _PY_CHECK_PASSES 次，全部通过才采用。
+    """
+    candidates = _system_python_candidates() + [
         sys.executable,
+        r"D:\Program\python\python.exe",
         os.path.join(BACKEND, "venv", "Scripts", "python.exe"),
         os.path.join(BACKEND, ".venv", "Scripts", "python.exe"),
-        r"D:\Program\python\python.exe",
     ]
+    seen: set[str] = set()
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("PYTHON")}
     for py in candidates:
+        if py.lower() in seen:
+            continue
+        seen.add(py.lower())
         if not os.path.isfile(py):
             print(f"  候选跳过（不存在）: {py}")
             continue
+        passed = 0
         last_err = ""
-        for attempt in range(3):
+        for attempt in range(_PY_CHECK_PASSES + 2):  # 允许 1 次瞬态失败后重试
             try:
-                r = subprocess.run(
-                    # import re 显式覆盖 SRE 损坏路径（.venv 曾漏检）
-                    [py, "-c", "import re, uvicorn, fastapi"],
-                    capture_output=True, timeout=60, env=env,
-                )
+                r = subprocess.run([py, "-c", _PY_CHECK_CMD], capture_output=True, timeout=60, env=env)
                 if r.returncode == 0:
-                    if attempt:
-                        print(f"  {py} 第 {attempt + 1} 次尝试通过（前次瞬态失败）")
-                    return py
+                    passed += 1
+                    if passed >= _PY_CHECK_PASSES:
+                        if attempt:
+                            print(f"  {py} 通过（第 {attempt + 1} 次尝试，前次瞬态失败）")
+                        return py
+                    continue
                 last_err = r.stderr.decode("utf-8", "replace").strip().splitlines()[-1] or "(无 stderr)"
+                passed = 0  # 失败即重新计数
             except subprocess.TimeoutExpired:
                 last_err = "超时(60s)"
+                passed = 0
             except Exception as e:
                 last_err = str(e)
+                passed = 0
         print(f"  候选失败: {py} — {last_err}")
     return None
 
