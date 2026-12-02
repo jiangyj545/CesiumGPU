@@ -121,6 +121,31 @@ export class Viewer {
   private _lastMiddleMouseY = 0;
   private _middlePivot: Cartesian3 | null = null;
 
+  // ── Cesium 式输入状态（2026-12-01，见 _setupInputHandlers 头注）────────────
+  /** 左键按下时抓住的地表点（手指跟地）；null = 按在天空 / 拖到天空，退回旧旋转。 */
+  private _dragGrab: Cartesian3 | null = null;
+  /** 最近一次光标位置（CSS px）——惯性推进用的合成光标。 */
+  private _cursorX = 0;
+  private _cursorY = 0;
+  /** 拖拽速度估计（px/s，指数平滑）——松手惯性的初速。 */
+  private _dragVelX = 0;
+  private _dragVelY = 0;
+  private _lastMoveTime = 0;
+  /** 松手后的惯性（合成位移速度 px/s）；null = 无。 */
+  private _inertia: { kind: 'left' | 'middle'; vx: number; vy: number } | null = null;
+  /** 滚轮缩放惯性（Cesium inertiaZoom = 0.8）：累积的对数缩放量按帧衰减施加。 */
+  private _zoomInertia: { anchor: Cartesian3 | null; delta: number } | null = null;
+  private _lastInertiaTime: number | null = null;
+
+  /** CesiumJS inertiaSpin / inertiaTranslate / inertiaZoom 缺省值（每帧衰减系数）。 */
+  static readonly INERTIA = 0.8;
+  /** 滚轮每单位 deltaY 的对数缩放量（±100 一档 ≈ ×0.8 / ×1.25）。 */
+  static readonly WHEEL_ZOOM = 0.0022;
+  /** 惯性速度低于此值（px/s）停止。 */
+  private static readonly INERTIA_STOP_PX_S = 5;
+  /** 松手前最后一段位移距今超过此时长（ms）→ 不给惯性（鼠标已停住）。 */
+  private static readonly INERTIA_MAX_AGE_MS = 80;
+
   private _destroyed = false;
   private _initPromise: Promise<void> | null = null;
   private _resizeObserver: ResizeObserver | null = null;
@@ -455,6 +480,8 @@ export class Viewer {
       //（渲染侧其他 dt 消费者仍用 0.1s 上限，此处不再重复计算）
       this._lastFrameTime = now;
       this._scene.camera.updateFlight(dtFlight);
+      // 松手惯性 / 滚轮平滑缩放（CesiumJS inertiaSpin·Zoom = 0.8，按帧衰减）
+      this._applyInertia(now);
 
       // trackedEntity follow: translate the camera by the entity's
       // frame-to-frame position delta (see EntityTracker).
@@ -527,6 +554,136 @@ export class Viewer {
     if (this._scene.effects.list.length > 0) this._scheduler.markDirty();
   }
 
+  // ── Cesium 式输入辅助（2026-12-01）─────────────────────────────────────────
+
+  /** 拖动速度估计：按事件 dt 归一到 px/s 后指数平滑（dt 异常的离群事件忽略）。 */
+  private _trackVelocity(dx: number, dy: number): void {
+    const now = performance.now();
+    const dt = (now - this._lastMoveTime) / 1000;
+    this._lastMoveTime = now;
+    if (!(dt > 0) || dt > 0.1) return;
+    this._dragVelX = this._dragVelX * 0.7 + (dx / dt) * 0.3;
+    this._dragVelY = this._dragVelY * 0.7 + (dy / dt) * 0.3;
+  }
+
+  private _resetVelocity(): void {
+    this._dragVelX = 0;
+    this._dragVelY = 0;
+    this._lastMoveTime = performance.now();
+  }
+
+  /**
+   * 左键拖动一步（CesiumJS rotate3D 的拾取式「手指跟地」）：抓住的点 G 固定在地表，
+   * 光标每移到一处就拾取脚下的点 T，把相机绕地心转 R(T→G)：地面看起来绕地心转了
+   * R⁻¹，G 从光标原位移到 T 原来的位置 = 光标处。转角 = G、T 的地心夹角 ≈ 光标
+   * 角位移 × (相机到 G 的距离 / R)，所以任意高度、任意倾角、任意离屏距离都贴指
+   * （旧近似按相机高度算，倾斜视角会漂）。光标在天空（无拾取）退回按高度缩放的旧
+   * 旋转；按下时没抓住 → 回到地表时重新抓。
+   */
+  private _applyLeftDrag(dx: number, dy: number, x: number, y: number): void {
+    const camera = this._scene.camera;
+    const [nx, ny] = [(x / this._canvas.clientWidth) * 2 - 1, 1 - (y / this._canvas.clientHeight) * 2];
+    const target = camera.pickGlobe(nx, ny);
+    if (this._dragGrab !== null) {
+      if (target !== null) {
+        camera.rotateAroundEarthPicks(this._dragGrab, target);
+      }
+      return;
+    }
+    if (target !== null) {
+      // 按在天空 / 拖出地表后重新抓住：本步只抓不转（地物从此贴指尖）
+      this._dragGrab = target;
+      return;
+    }
+    // 旧路径：按高度缩放灵敏度（天空上无锚点，仍可转球）
+    // Orbit sensitivity follows *altitude* (Cesium-like finger-tracking):
+    // 旧 r·0.0003 rad/px 恒 ≈1913 m/px 与高度无关——300m 低空拖 12 步白膜
+    // 出画（97 页「一拖动就看不到白膜」根因，2026-09-29）。
+    const sensitivity = Camera.orbitSensitivity(
+      camera.position,
+      camera.frustum.fov,
+      this._canvas.clientHeight,
+    );
+    // dy sign matches Cesium: drag DOWN → camera orbits northward (positive deltaLat)
+    camera.rotate(-dx * sensitivity, dy * sensitivity);
+  }
+
+  /**
+   * 中键拖动一步（CesiumJS tilt3DOnTerrain）：相机绕拾取点 orbit（水平 = 绕 pivot
+   * 法线的 heading，竖直 = 绕相机 right 的 pitch），再把视线重新对准——让 pivot 恰好
+   * 落在光标下（Camera.aimAtWithOffset，绝对定位无累积漂移）。灵敏度：整屏宽拖
+   * 180°、整屏高拖 90°。
+   */
+  private _applyMiddleDrag(x: number, y: number, dx: number, dy: number): void {
+    const camera = this._scene.camera;
+    const pivot = this._middlePivot;
+    if (!pivot || (dx === 0 && dy === 0)) return;
+    const W = Math.max(this._canvas.clientWidth, 1);
+    const H = Math.max(this._canvas.clientHeight, 1);
+    // dx > 0（右拖）→ 负 heading；dy > 0（下拖）→ pivot 抬向画面上方 = 相机向地平
+    // 线倾斜（与旧 orbitAroundPivot 的符号约定一致：-dy*0.005 → 这里 pitch 取 +dy）
+    camera.orbitAroundPivot(pivot, -dx * (Math.PI / W), dy * (Math.PI / 2 / H));
+    const [nx, ny] = [(x / W) * 2 - 1, 1 - (y / H) * 2];
+    camera.aimAtWithOffset(pivot, nx, ny);
+  }
+
+  /** 松手：最后一次位移足够新且速度够快 → 进入惯性。 */
+  private _startInertia(kind: 'left' | 'middle'): void {
+    const speed = Math.hypot(this._dragVelX, this._dragVelY);
+    const age = performance.now() - this._lastMoveTime;
+    if (this.drawMode || speed < Viewer.INERTIA_STOP_PX_S || age > Viewer.INERTIA_MAX_AGE_MS) {
+      this._inertia = null;
+      return;
+    }
+    this._inertia = { kind, vx: this._dragVelX, vy: this._dragVelY };
+    this._lastInertiaTime = null;
+  }
+
+  /** 新输入打断惯性；`keep` = 'zoom' 时保留滚轮缩放惯性（拖拽与缩放互不打断）。 */
+  private _cancelInertia(keep?: 'zoom'): void {
+    this._inertia = null;
+    if (keep !== 'zoom') this._zoomInertia = null;
+  }
+
+  /**
+   * 每帧推进惯性：拖拽按合成光标 (cursor + v·dt) 走一步后 v ← v·0.8^(dt·60)；
+   * 滚轮每帧施加剩余量的 (1−decay) 后剩余量 ×decay（几何级数 Σ = 入账量 = 一档）。
+   */
+  private _applyInertia(now: number): void {
+    const dt = this._lastInertiaTime === null ? 1 / 60 : Math.min((now - this._lastInertiaTime) / 1000, 0.1);
+    this._lastInertiaTime = now;
+    const decay = Math.pow(Viewer.INERTIA, dt * 60);
+    if (this._inertia) {
+      const inertia = this._inertia;
+      if (this.drawMode || Math.hypot(inertia.vx, inertia.vy) < Viewer.INERTIA_STOP_PX_S || !this._scene.camera) {
+        this._inertia = null;
+      } else {
+        const dx = inertia.vx * dt;
+        const dy = inertia.vy * dt;
+        this._cursorX += dx;
+        this._cursorY += dy;
+        if (inertia.kind === 'left') {
+          this._applyLeftDrag(dx, dy, this._cursorX, this._cursorY);
+        } else if (this._middlePivot) {
+          this._applyMiddleDrag(this._cursorX, this._cursorY, dx, dy);
+        }
+        inertia.vx *= decay;
+        inertia.vy *= decay;
+      }
+    }
+    if (this._zoomInertia) {
+      const zoom = this._zoomInertia;
+      if (Math.abs(zoom.delta) < 1e-5) {
+        this._zoomInertia = null;
+      } else {
+        // 每帧施加剩余量的 (1−decay)，剩余量 ×decay：Σ = 入账总量，与帧率无关
+        const apply = zoom.delta * (1 - decay);
+        this._scene.camera.zoomTo(zoom.anchor, apply);
+        zoom.delta -= apply;
+      }
+    }
+  }
+
   private _setupInputHandlers(): void {
     // Resize observer
     this._resizeObserver = new ResizeObserver(() => this._resizeCanvas());
@@ -537,37 +694,52 @@ export class Viewer {
     this._handler = handler;
     const camera = this._scene.camera;
 
-    // ── Left button / one-finger drag → orbit (Cesium-compatible) ──────────
+    // ── 鼠标控制（2026-12-01 对齐 CesiumJS ScreenSpaceCameraController 习惯）──
+    // 左键 = 「手指跟地」：按下时抓住光标下的地表点，拖动把它转到当前光标下
+    //        （绕地心轴角旋转，pickGlobe 增量推进）；拖到天空退回按高度缩放旋转。
+    // 中键 = 绕拾取点倾斜/旋转：把「相机→pivot」方向转到当前视线方向（pivot 始终
+    //        留在光标下，灵敏度由几何决定 = fov/H 弧度每像素）。
+    // 滚轮 = 锚在光标下缩放（zoom3D）；右键拖 = 缩放（不变）。
+    // 惯性：松手后按最后速度继续滑动、每帧 ×0.8 衰减（inertiaSpin = 0.8）；滚轮
+    //        缩放平滑铺开（inertiaZoom = 0.8，总量仍等于档位）。
+    const ndcOf = (x: number, y: number): [number, number] => [
+      (x / this._canvas.clientWidth) * 2 - 1,
+      1 - (y / this._canvas.clientHeight) * 2,
+    ];
+
     handler.setInputAction((pos) => {
       if (this.drawMode) return; // drawing tools own pointer input (T2.5)
       camera.cancelFlight(); // user input interrupts flyTo (T2.6)
+      this._cancelInertia();
       this._isDragging = true;
       this._lastMouseX = pos.x;
       this._lastMouseY = pos.y;
+      this._cursorX = pos.x;
+      this._cursorY = pos.y;
+      this._resetVelocity();
+      const [nx, ny] = ndcOf(pos.x, pos.y);
+      // 抓住光标下的地表点（贴地形）；null = 按在天空 → 本次拖动退回旧旋转
+      this._dragGrab = camera.pickGlobe(nx, ny);
     }, 'LEFT_DOWN');
 
     handler.setInputAction(() => {
       this._isDragging = false;
+      this._dragGrab = null;
+      this._startInertia('left');
     }, 'LEFT_UP');
 
     // ── Mouse move: orbit / middle pivot tilt / right-drag zoom ────────────
     handler.setInputAction((pos) => {
+      this._cursorX = pos.x;
+      this._cursorY = pos.y;
+
       if (this._isDragging) {
         const dx = pos.x - this._lastMouseX;
         const dy = pos.y - this._lastMouseY;
         this._lastMouseX = pos.x;
         this._lastMouseY = pos.y;
-
-        // Orbit sensitivity follows *altitude* (Cesium-like finger-tracking):
-        // 旧 r·0.0003 rad/px 恒 ≈1913 m/px 与高度无关——300m 低空拖 12 步白膜
-        // 出画（97 页「一拖动就看不到白膜」根因，2026-09-29）。
-        const sensitivity = Camera.orbitSensitivity(
-          camera.position,
-          camera.frustum.fov,
-          this._canvas.clientHeight,
-        );
-        // dy sign matches Cesium: drag DOWN → camera orbits northward (positive deltaLat)
-        camera.rotate(-dx * sensitivity, dy * sensitivity);
+        this._trackVelocity(dx, dy);
+        this._applyLeftDrag(dx, dy, pos.x, pos.y);
       }
 
       if (this._isMiddleDragging && this._middlePivot) {
@@ -575,9 +747,8 @@ export class Viewer {
         const dy = pos.y - this._lastMiddleMouseY;
         this._lastMiddleMouseX = pos.x;
         this._lastMiddleMouseY = pos.y;
-        // dx > 0 (right) → negative heading  (Cesium-compatible)
-        // dy > 0 (down)  → positive pitch delta (tilt away from horizon)
-        camera.orbitAroundPivot(this._middlePivot, -dx * 0.005, -dy * 0.005);
+        this._trackVelocity(dx, dy);
+        this._applyMiddleDrag(pos.x, pos.y, dx, dy);
       }
 
       if (this._isRightDragging) {
@@ -592,8 +763,7 @@ export class Viewer {
     // ── Middle button: pitch/heading orbit around the hit point on the globe
     handler.setInputAction((pos) => {
       if (this.drawMode) return; // drawing tools own pointer input (T2.5)
-      const ndcX = (pos.x / this._canvas.clientWidth) * 2 - 1;
-      const ndcY = 1 - (pos.y / this._canvas.clientHeight) * 2;
+      const [nx, ny] = ndcOf(pos.x, pos.y);
       // Pick the globe at the click position; fall back to screen centre
       //（水下/朝天视角拾取不到地表——2026-09-30 用户「中键不能拖动视角」
       // 水下实锤：再兜底视线前方 10 m 的 look-at 点，任何机位中键都能转）
@@ -602,22 +772,26 @@ export class Viewer {
         camera.position.y + camera.direction.y * (10 / Camera.EARTH_SCALE),
         camera.position.z + camera.direction.z * (10 / Camera.EARTH_SCALE),
       );
-      this._middlePivot = camera.pickGlobe(ndcX, ndcY) ?? camera.pickGlobe(0, 0) ?? lookAhead;
+      this._middlePivot = camera.pickGlobe(nx, ny) ?? camera.pickGlobe(0, 0) ?? lookAhead;
       camera.cancelFlight(); // user input interrupts flyTo (T2.6)
+      this._cancelInertia();
       this._isMiddleDragging = true;
       this._lastMiddleMouseX = pos.x;
       this._lastMiddleMouseY = pos.y;
+      this._resetVelocity();
     }, 'MIDDLE_DOWN');
 
     handler.setInputAction(() => {
       this._isMiddleDragging = false;
       this._middlePivot = null;
+      this._startInertia('middle');
     }, 'MIDDLE_UP');
 
     // ── Right button drag → zoom ───────────────────────────────────────────
     handler.setInputAction((pos) => {
       if (this.drawMode) return; // drawing tools own pointer input (T2.5)
       camera.cancelFlight(); // user input interrupts flyTo (T2.6)
+      this._cancelInertia();
       this._isRightDragging = true;
       this._lastRightMouseY = pos.y;
     }, 'RIGHT_DOWN');
@@ -626,12 +800,23 @@ export class Viewer {
       this._isRightDragging = false;
     }, 'RIGHT_UP');
 
-    // ── Scroll wheel → proportional zoom (Cesium-compatible) ──────────────
+    // ── Scroll wheel → zoom toward the cursor (Cesium zoom3D) ──────────────
     handler.setInputAction((pos: WheelPosition) => {
       camera.cancelFlight(); // user input interrupts flyTo (T2.6)
-      // Scroll up (deltaY < 0) → zoom in; scroll down → zoom out.
-      // zoom 吃 ln 缩放因子：一格(±100) ≈ ×0.8 / ×1.25，锚定构图不滑出画面
-      camera.zoom(pos.deltaY * 0.0022);
+      this._inertia = null; // 滚轮打断拖拽惯性，缩放惯性继续累积
+      // Scroll up (deltaY < 0) → zoom in; scroll down → zoom out. 锚在光标下的
+      // 地表点（天空 → 视场中心锚定，见 Camera.zoom）；按帧平滑铺开（每帧施加剩余量
+      // 的 (1−0.8)、剩余量 ×0.8，几何级数收敛到入账总量 = 旧的一档 ×0.8 / ×1.25，
+      // 与帧率无关）。
+      const [nx, ny] = ndcOf(pos.x, pos.y);
+      const anchor = camera.pickGlobe(nx, ny);
+      const delta = pos.deltaY * Viewer.WHEEL_ZOOM;
+      if (this._zoomInertia) {
+        this._zoomInertia.delta += delta;
+        if (anchor) this._zoomInertia.anchor = anchor;
+      } else {
+        this._zoomInertia = { anchor, delta };
+      }
     }, 'WHEEL');
 
     // ── Two-finger pinch → proportional zoom ───────────────────────────────

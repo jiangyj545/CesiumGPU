@@ -312,37 +312,8 @@ export class Camera {
         next = Cartesian3.multiplyByScalar(pos, s, new Cartesian3());
       }
     }
-    // 贴地/上限钳制：沿径向抬回安全高度（触底时锚已近在脚下，跳变可忽略）。
-    // 2026-09-30 世界判别取代双面取大：双约定并存（Globe 压扁系 / 未压扁 WGS84 系），
-    // 判别依据是「正海拔更小」——错系球面必然给出穿地负海拔或虚高正海拔，真世界
-    // 的高度总在米级~公里级。旧 max() 把压扁系相机（Globe 世界页 + 97 页白模贴地
-    // 后）下限抬到未压扁面 +13km：5km 高度一拉近即跳 13km，压扁世界低空缩放全废。
-    // 未压扁系行为不变（其 wgs84 海拔恒小于压扁系虚高 → 仍钳 wgs84Radius）。
-    const r2 = Cartesian3.magnitude(next);
-    const altFlat = r2 - Camera.surfaceRadius(next);
-    const altWgs = r2 - Camera.wgs84Radius(next);
-    const minSurface = altFlat >= 0.0 && (altWgs < 0.0 || altFlat <= altWgs)
-      ? Camera.surfaceRadius(next)
-      : Camera.wgs84Radius(next);
-    // 防穿地下限：仅当相机当前在所选地表「之上」时生效。椭球面是海平面
-    // 而非地面——水层是合法机位空间，旧下限对水下相机照常生效，把 -3 m
-    // 潜水机位沿径向一把抬到错系球面上方 +11.5 km（96 页水下滚轮一格
-    // 实锤 2026-09-30）。余量 2 m（SURFACE_CLEARANCE）：旧 0.00002 =
-    // 127.6 m，贴地相机每被钳一次即跳百米高空。防穿地意图不变：水上
-    // 相机仍被钳回地表 +2 m。
-    const minR = Cartesian3.magnitude(pos) < minSurface
-      ? 0.0
-      : minSurface + Camera.SURFACE_CLEARANCE;
-    const clamped = CesiumMath.clamp(r2, minR, 50.0);
-    if (clamped !== r2) {
-      const k = clamped / r2;
-      next.x *= k;
-      next.y *= k;
-      next.z *= k;
-    }
-    this.position.x = next.x;
-    this.position.y = next.y;
-    this.position.z = next.z;
+    // 贴地/上限钳制（规则与历史说明见 _setZoomedPosition；2026-12-01 抽出共用）
+    this._setZoomedPosition(next);
     this._viewDirty = true;
   }
 
@@ -564,16 +535,8 @@ export class Camera {
    * @returns World-space intersection point, or null if the ray misses the globe.
    */
   pickGlobe(ndcX: number, ndcY: number): Cartesian3 | null {
-    const tanHalfFovY = Math.tan(this.frustum.fov * 0.5);
-    const tanHalfFovX = tanHalfFovY * this.frustum.aspectRatio;
-
     // World-space ray direction through the clicked pixel
-    const rayDir = new Cartesian3(
-      this.direction.x + ndcX * tanHalfFovX * this.right.x + ndcY * tanHalfFovY * this.up.x,
-      this.direction.y + ndcX * tanHalfFovX * this.right.y + ndcY * tanHalfFovY * this.up.y,
-      this.direction.z + ndcX * tanHalfFovX * this.right.z + ndcY * tanHalfFovY * this.up.z,
-    );
-    Cartesian3.normalize(rayDir, rayDir);
+    const rayDir = this.pickRayDirection(ndcX, ndcY, new Cartesian3());
 
     // 双约定球面取最近命中（与 _pickSurfaceCentre 同思路，2026-09-30）：
     // position 可能是压扁系（Globe/{lon,lat} 落点）或未压扁 WGS84 系
@@ -743,6 +706,159 @@ export class Camera {
     }
 
     this._viewDirty = true;
+  }
+
+  // ── Cesium 式输入原语（2026-12-01）────────────────────────────────────────
+  // 以下三个方法供 Viewer 的鼠标控制按 CesiumJS ScreenSpaceCameraController 的
+  // 习惯组合：左键「手指跟地」= rotateAroundEarth；中键倾斜 = orbitAroundPivotAxis；
+  // 滚轮缩放锚在光标下 = zoomTo。
+
+  /**
+   * 过某 NDC 点的世界空间视线方向（单位向量）。pickGlobe / 中键倾斜 / 滚轮锚点共用。
+   */
+  pickRayDirection(ndcX: number, ndcY: number, result: Cartesian3): Cartesian3 {
+    const tanHalfFovY = Math.tan(this.frustum.fov * 0.5);
+    const tanHalfFovX = tanHalfFovY * this.frustum.aspectRatio;
+    result.x = this.direction.x + ndcX * tanHalfFovX * this.right.x + ndcY * tanHalfFovY * this.up.x;
+    result.y = this.direction.y + ndcX * tanHalfFovX * this.right.y + ndcY * tanHalfFovY * this.up.y;
+    result.z = this.direction.z + ndcX * tanHalfFovX * this.right.z + ndcY * tanHalfFovY * this.up.z;
+    return Cartesian3.normalize(result, result);
+  }
+
+  /**
+   * 绕地心的轴角旋转（位置与三轴一起转）——CesiumJS 左键拖动的「手指跟地」：
+   * 把光标按下时抓住的地表点转到当前光标下，即绕 cross(n0, n1) 转 acos(n0·n1)
+   * （n0 / n1 = 抓住点与目标点的地心单位向量）。任意视高、任意倾角下地物都贴着
+   * 指尖走；按高度缩放灵敏度的旧近似在倾斜视角（视场中心地表比相机高度远）
+   * 会漂。
+   * @param axis - 单位轴
+   */
+  rotateAroundEarth(axis: Cartesian3, angle: number): void {
+    if (!(angle > 1e-12) || !Number.isFinite(angle)) return;
+    Camera._rotateByAxis(this.position, axis, angle, this.position);
+    Camera._rotateByAxis(this.direction, axis, angle, this.direction);
+    Camera._rotateByAxis(this.up,        axis, angle, this.up);
+    Camera._rotateByAxis(this.right,     axis, angle, this.right);
+    this._viewDirty = true;
+  }
+
+  /**
+   * 手指跟地的一步（CesiumJS rotate3D 拾取式）：抓住的地表点 `grab` 固定，光标现在
+   * 脚下的点为 `target`；绕地心转 R(target → grab)。地面看起来转了 R⁻¹，grab 从光标
+   * 原位移到 target 原来的位置——即光标处。转角 = 两点地心夹角 ≈ 光标角位移 ×
+   * (相机到 grab 的距离 / R)，任意高度、倾角、离屏距离都贴指。
+   */
+  rotateAroundEarthPicks(grab: Cartesian3, target: Cartesian3): void {
+    const nG = Cartesian3.normalize(grab, new Cartesian3());
+    const nT = Cartesian3.normalize(target, new Cartesian3());
+    const axis = Cartesian3.cross(nT, nG, new Cartesian3());
+    const len = Cartesian3.magnitude(axis);
+    if (len <= 1e-14) return;
+    Cartesian3.normalize(axis, axis);
+    const cosA = CesiumMath.clamp(Cartesian3.dot(nT, nG), -1, 1);
+    this.rotateAroundEarth(axis, Math.acos(cosA));
+  }
+
+  /**
+   * 重新对准：让世界点 `pivot` 恰好投影到 NDC (nx, ny)（中键倾斜后 pivot 留在光标下
+   * 的绝对定位，无累积漂移）。up 取相机处的径向（地平线保持水平；过天底退化时退回
+   * 世界北极）。做法：先构造「看向 pivot」的参考系 F0，再把视线转到 F0 里 (−nx, −ny)
+   * 的射线上——pivot 便落在 (+nx, +ny)。视线离天底超过 85°（{@link _MAX_TILT_NADIR_DOT}）
+   * 时整体拒绝。
+   * @returns 是否实际改变
+   */
+  aimAtWithOffset(pivot: Cartesian3, nx: number, ny: number): boolean {
+    const pos = this.position;
+    const toPivot = Cartesian3.normalize(Cartesian3.subtract(pivot, pos, new Cartesian3()), new Cartesian3());
+    const upRef = Cartesian3.normalize(pos, new Cartesian3());
+    let up0 = new Cartesian3(
+      upRef.x - toPivot.x * Cartesian3.dot(upRef, toPivot),
+      upRef.y - toPivot.y * Cartesian3.dot(upRef, toPivot),
+      upRef.z - toPivot.z * Cartesian3.dot(upRef, toPivot),
+    );
+    if (Cartesian3.magnitude(up0) < 1e-6) {
+      up0 = new Cartesian3(0, 0, 1); // 过天底：退化，取世界北极
+    }
+    Cartesian3.normalize(up0, up0);
+    const right0 = Cartesian3.cross(toPivot, up0, new Cartesian3());
+    const tanHalfFovY = Math.tan(this.frustum.fov * 0.5);
+    const tanHalfFovX = tanHalfFovY * this.frustum.aspectRatio;
+    const dir = new Cartesian3(
+      toPivot.x - nx * tanHalfFovX * right0.x - ny * tanHalfFovY * up0.x,
+      toPivot.y - nx * tanHalfFovX * right0.y - ny * tanHalfFovY * up0.y,
+      toPivot.z - nx * tanHalfFovX * right0.z - ny * tanHalfFovY * up0.z,
+    );
+    Cartesian3.normalize(dir, dir);
+    const nadir = Cartesian3.normalize(Cartesian3.negate(pos, new Cartesian3()), new Cartesian3());
+    if (Cartesian3.dot(dir, nadir) < Camera._MAX_TILT_NADIR_DOT) return false;
+    const dUp = Cartesian3.dot(up0, dir);
+    const up = new Cartesian3(up0.x - dir.x * dUp, up0.y - dir.y * dUp, up0.z - dir.z * dUp);
+    Cartesian3.normalize(up, up);
+    const right = Cartesian3.cross(dir, up, new Cartesian3());
+    this.direction.x = dir.x; this.direction.y = dir.y; this.direction.z = dir.z;
+    this.up.x = up.x; this.up.y = up.y; this.up.z = up.z;
+    this.right.x = right.x; this.right.y = right.y; this.right.z = right.z;
+    this._viewDirty = true;
+    return true;
+  }
+
+  /**
+   * 以给定世界点为锚缩放（CesiumJS zoom3D：滚轮缩向光标下的地表点，锚点在屏幕
+   * 上不动）。`anchor` 为 null 时退回 {@link zoom} 的视场中心锚定。
+   * @param delta - 自然对数缩放因子（同 zoom）
+   */
+  zoomTo(anchor: Cartesian3 | null, delta: number): void {
+    if (anchor === null) {
+      this.zoom(delta);
+      return;
+    }
+    const pos = this.position;
+    const s = Math.exp(delta);
+    const next = new Cartesian3(
+      anchor.x + (pos.x - anchor.x) * s,
+      anchor.y + (pos.y - anchor.y) * s,
+      anchor.z + (pos.z - anchor.z) * s,
+    );
+    this._setZoomedPosition(next);
+    this._viewDirty = true;
+  }
+
+  /**
+   * 缩放后的位置落地：贴地下限 / 高空上限钳制——与 zoom() 同一规则（单一来源：
+   * 2026-12-01 zoom() 的钳制段抽到这里，zoomTo 复用）。
+   *
+   * 钳制沿径向抬回安全高度（触底时锚已近在脚下，跳变可忽略）。2026-09-30 世界
+   * 判别取代双面取大：双约定并存（Globe 压扁系 / 未压扁 WGS84 系），判别依据是
+   * 「正海拔更小」——错系球面必然给出穿地负海拔或虚高正海拔，真世界的高度总在
+   * 米级~公里级。旧 max() 把压扁系相机下限抬到未压扁面 +13km：5km 高度一拉近即
+   * 跳 13km，压扁世界低空缩放全废。未压扁系行为不变。
+   *
+   * 防穿地下限：仅当相机当前在所选地表「之上」时生效。椭球面是海平面而非地面——
+   * 水层是合法机位空间，旧下限对水下相机照常生效，把 -3 m 潜水机位沿径向一把抬
+   * 到错系球面上方 +11.5 km（96 页水下滚轮一格实锤 2026-09-30）。余量 2 m
+   * （SURFACE_CLEARANCE）：旧 0.00002 = 127.6 m，贴地相机每被钳一次即跳百米高空。
+   * 防穿地意图不变：水上相机仍被钳回地表 +2 m。
+   */
+  private _setZoomedPosition(next: Cartesian3): void {
+    const r2 = Cartesian3.magnitude(next);
+    const altFlat = r2 - Camera.surfaceRadius(next);
+    const altWgs = r2 - Camera.wgs84Radius(next);
+    const minSurface = altFlat >= 0.0 && (altWgs < 0.0 || altFlat <= altWgs)
+      ? Camera.surfaceRadius(next)
+      : Camera.wgs84Radius(next);
+    const minR = Cartesian3.magnitude(this.position) < minSurface
+      ? 0.0
+      : minSurface + Camera.SURFACE_CLEARANCE;
+    const clamped = CesiumMath.clamp(r2, minR, 50.0);
+    if (clamped !== r2) {
+      const k = clamped / r2;
+      next.x *= k;
+      next.y *= k;
+      next.z *= k;
+    }
+    this.position.x = next.x;
+    this.position.y = next.y;
+    this.position.z = next.z;
   }
 
   // ── Private helpers ────────────────────────────────────────────────────────
