@@ -68,6 +68,56 @@ export interface FlyToOptions extends SetViewOptions {
 }
 
 /**
+ * 一次 tilt 拖拽（中键 / Ctrl+左键 / Ctrl+右键）的状态——对应 CesiumJS
+ * ScreenSpaceCameraController 的 _tiltCenterMousePosition / _tiltCenter / _tiltOnEllipsoid /
+ * _looking。Viewer 在按下时新建一个（= 两个粘性标志复位），整段拖拽与惯性期复用同一对象。
+ */
+export interface TiltState {
+  /** 按下位置（CSS px）：pivot 的拾取位置；look 回退时也是角度计算的起点。 */
+  pressX: number;
+  pressY: number;
+  /**
+   * pivot（归一化 ECEF）；null = 尚未确定。地形路径按下位置被记录后（{@link pivotRecorded}）
+   * 整段复用缓存（含惯性期）；椭球路径每次调用按屏幕中心射线重算并写回此处，只作诊断值。
+   */
+  center: Cartesian3 | null;
+  /**
+   * 粘性：一旦走上 tilt3DOnEllipsoid（进入时置 true）就保持走椭球路径——但每次调用入口在
+   * {@link pivotRecorded} 为 false 时被复位（Cesium _tiltCenterMousePosition 机制，见 tilt3D）。
+   */
+  onEllipsoid: boolean;
+  /**
+   * 粘性：pivot 射线打不到地面且高度 ≤ 7500 km 时置位，本帧起整段拖拽改走 look3D
+   * （朝天空拖 = 原地环视），松手后新按下才复位。
+   */
+  looking: boolean;
+  /**
+   * Cesium _tiltCenterMousePosition 已记为按下位置：地形路径拾到 pivot 或 look 回退后置 true。
+   * 此前每次入口都复位 onEllipsoid/looking（椭球路径从不写该字段 → 从 >15 km 起步的拖拽
+   * 每帧复位，降到 15 km 以下会切回地形路径；Cesium 真值 P8 up80 第 3 步降幅 1966→1671 m 可证），
+   * 此后粘性才真正生效。
+   */
+  pivotRecorded: boolean;
+}
+
+/**
+ * pivot 局部 ENU 参考系（x 东 / y 北 / z = 法线，原点在 pivot）——等价于 CesiumJS
+ * `camera._setTransform(eastNorthUpToFixedFrame(pivot))`。位置在局部系里按米制。
+ */
+interface TiltFrame {
+  origin: Cartesian3;
+  east: Cartesian3;
+  north: Cartesian3;
+  up: Cartesian3;
+}
+
+/** 射线 ∩ 椭球/球的参数区间（沿单位方向的距离，归一化单位）。 */
+interface RayInterval {
+  start: number;
+  stop: number;
+}
+
+/**
  * Camera - Perspective camera with orbit controls, matching Cesium's Camera API.
  *
  * Uses a right-handed coordinate system.  The Earth's centre is at the origin.
@@ -141,6 +191,41 @@ export class Camera {
    * 不设上限，一格滚轮按出射距离比例走几百公里。见 zoom() 球内分支。
    */
   static readonly ZOOM_DOLLY_MAX = 100.0 / 6378137.0;
+
+  /**
+   * 中键倾斜（tilt3D）常量，与 CesiumJS ScreenSpaceCameraController 同名同值
+   * （@cesium/engine 22.1.0）。角度公式 rotateRate·ratio·2π 中的 rotateRate 在相机到
+   * pivot 距离 > 2.77 m 时恒为 _maximumRotateRate → 角度只与位移占窗口比例有关。
+   */
+  /** _maximumRotateRate。 */
+  static readonly TILT_MAX_ROTATE_RATE = 1.77;
+  /** _minimumRotateRate。 */
+  private static readonly TILT_MIN_ROTATE_RATE = 1.0 / 5000.0;
+  /** maximumMovementRatio：单步位移比例上限（Cesium Math.min 口径：只钳左拖/上拖的 > 0.1，右拖/下拖不钳）。 */
+  static readonly TILT_MAX_MOVEMENT_RATIO = 0.1;
+  /** minimumCollisionTerrainHeight（m）：离地高于此值走 tilt3DOnEllipsoid，否则走地形拾取 + 碰撞检测。 */
+  static readonly TILT_MIN_COLLISION_TERRAIN_HEIGHT = 15000;
+  /** minimumTrackBallHeight（m）：高于此值屏幕中心射线脱靶时取擦地点作 pivot。 */
+  private static readonly TILT_MIN_TRACKBALL_HEIGHT = 7.5e6;
+  /**
+   * minimumZoomDistance（m）：碰撞检测把相机抬到 地形高 + 此值；贴地早退判据
+   * height − 0.25·此值 − 1 < 1e-3。取 Cesium 值 1.0 而非 zoom 的 SURFACE_CLEARANCE
+   * (2 m)：判据只有在 ≤ 1.33 m 时才会在被钳住的高度上锁定（0.75·d < 1），否则贴地后
+   * 每步都会「转下去 → 抬回」无限滑向 pivot。
+   */
+  static readonly TILT_MIN_ZOOM_DISTANCE = 1.0;
+  /** inertiaSpin = 0.9 → maintainInertia 的衰减 tau = (1 − 0.9)·25。 */
+  static readonly TILT_INERTIA_TAU = 2.5;
+  /** inertiaMaxClickTimeThreshold（ms）：按住 ≥ 此时长松手不给惯性。 */
+  static readonly TILT_INERTIA_MAX_CLICK_MS = 400;
+  /** 惯性每帧增量（px）低于此值停止。 */
+  static readonly TILT_INERTIA_STOP_PX = 0.5;
+  /** CesiumMath.EPSILON2：rotateVertical 判相机方向与约束轴平行（天顶/天底）的分量容差。 */
+  private static readonly TILT_PARALLEL_EPSILON = 0.01;
+  /** CesiumMath.EPSILON4：天顶/天底前预留角（rad）。 */
+  private static readonly TILT_AXIS_MARGIN = 1e-4;
+  /** 局部系 +Z（Cesium Cartesian3.UNIT_Z），作为 constrainedAxis。 */
+  private static readonly _LOCAL_Z = new Cartesian3(0, 0, 1);
 
   constructor() {
     // Start above the equator at ~3× Earth radius
@@ -709,9 +794,9 @@ export class Camera {
   }
 
   // ── Cesium 式输入原语（2026-12-01）────────────────────────────────────────
-  // 以下三个方法供 Viewer 的鼠标控制按 CesiumJS ScreenSpaceCameraController 的
-  // 习惯组合：左键「手指跟地」= rotateAroundEarth；中键倾斜 = orbitAroundPivotAxis；
-  // 滚轮缩放锚在光标下 = zoomTo。
+  // 以下方法供 Viewer 的鼠标控制按 CesiumJS ScreenSpaceCameraController 的习惯组合：
+  // 左键「手指跟地」= rotateAroundEarthPicks；中键 / Ctrl+左键 / Ctrl+右键倾斜 = tilt3D；
+  // 滚轮缩放锚在光标下 = zoomTo。orbitAroundPivot 仍供 41 页与 Measure 测试直接调用。
 
   /**
    * 过某 NDC 点的世界空间视线方向（单位向量）。pickGlobe / 中键倾斜 / 滚轮锚点共用。
@@ -759,47 +844,579 @@ export class Camera {
     this.rotateAroundEarth(axis, Math.acos(cosA));
   }
 
+  // ── 中键倾斜：CesiumJS ScreenSpaceCameraController.tilt3D 逐句移植（2026-12-02）────
+  // 对照 @cesium/engine 22.1.0 Source/Scene/ScreenSpaceCameraController.js：tilt3D 2409 /
+  // tilt3DOnEllipsoid 2454 / tilt3DOnTerrain 2536 / rotate3D 2025 / adjustHeightForTerrain
+  // 2897，以及 Scene/Camera.js rotateVertical 2080。Cesium 用 camera._setTransform(ENU)
+  // 把 position/direction/up 变到 pivot 局部系（米制）再 rotate；这里用 TiltFrame 做
+  // 同样的基变换，旋转轴 / 角度 / 钳制逐条对应。
+
   /**
-   * 重新对准：让世界点 `pivot` 恰好投影到 NDC (nx, ny)（中键倾斜后 pivot 留在光标下
-   * 的绝对定位，无累积漂移）。up 取相机处的径向（地平线保持水平；过天底退化时退回
-   * 世界北极）。做法：先构造「看向 pivot」的参考系 F0，再把视线转到 F0 里 (−nx, −ny)
-   * 的射线上——pivot 便落在 (+nx, +ny)。视线离天底超过 85°（{@link _MAX_TILT_NADIR_DOT}）
-   * 时整体拒绝。
-   * @returns 是否实际改变
+   * 中键倾斜一步（MIDDLE_DRAG / Ctrl+LEFT_DRAG / Ctrl+RIGHT_DRAG 共用一个动作）。
+   * 相机离地 > 15000 m → 走 tilt3DOnEllipsoid：pivot = 屏幕中心射线 ∩ 椭球（每帧重算）；
+   * 否则 tilt3DOnTerrain：pivot = 按下位置拾取（整段拖拽含惯性期复用缓存），拾不到 → 按下位置
+   * 射线 ∩ 椭球，再拾不到且高度 ≤ 7500 km → 粘性切到 look3D（朝天空拖 = 原地环视）。
+   * 粘性按 Cesium SSC 2421-2449 原机制：入口在 pivotRecorded 为 false 时复位 onEllipsoid/looking
+   * （_tiltCenterMousePosition ≠ 按下位置），而只有地形路径/look 回退会记录按下位置——所以
+   * 从 >15 km 起步的拖拽每帧复位（降到 15 km 以下切回地形路径），走过地形路径的拖拽才粘。
+   * 角度 Δφ = 1.77·2π·(−dx/W)、Δθ = 1.77·π·(−dy/H)（比例只钳左拖/上拖的 >0.1，与 Cesium
+   * Math.min 一致）：向右拖 heading 增大（顺时针公转）；向下拖相机绕 pivot 升向天顶（钳在天顶前
+   * 1e-4 rad）；向上拖降到地平线（贴地由碰撞检测抬回）。pivot 局部 ENU 取大地法线。
+   * @param state    本次拖拽的粘性状态（Viewer 按下时新建）
+   * @param dx       本事件增量（CSS px，end − start），不是从按下点累计
+   * @param dy       同上，向下为正
+   * @param W        canvas.clientWidth
+   * @param H        canvas.clientHeight
+   * @param startX   本事件起点窗口 x（look3D 要用绝对位置算射线夹角；缺省 = 按下位置）
+   * @param startY   本事件起点窗口 y
    */
-  aimAtWithOffset(pivot: Cartesian3, nx: number, ny: number): boolean {
-    const pos = this.position;
-    const toPivot = Cartesian3.normalize(Cartesian3.subtract(pivot, pos, new Cartesian3()), new Cartesian3());
-    const upRef = Cartesian3.normalize(pos, new Cartesian3());
-    let up0 = new Cartesian3(
-      upRef.x - toPivot.x * Cartesian3.dot(upRef, toPivot),
-      upRef.y - toPivot.y * Cartesian3.dot(upRef, toPivot),
-      upRef.z - toPivot.z * Cartesian3.dot(upRef, toPivot),
-    );
-    if (Cartesian3.magnitude(up0) < 1e-6) {
-      up0 = new Cartesian3(0, 0, 1); // 过天底：退化，取世界北极
+  tilt3D(state: TiltState, dx: number, dy: number, W: number, H: number, startX?: number, startY?: number): void {
+    if (!(W > 0) || !(H > 0)) return;
+    if (!state.pivotRecorded) {
+      state.onEllipsoid = false;
+      state.looking = false;
     }
-    Cartesian3.normalize(up0, up0);
-    const right0 = Cartesian3.cross(toPivot, up0, new Cartesian3());
-    const tanHalfFovY = Math.tan(this.frustum.fov * 0.5);
-    const tanHalfFovX = tanHalfFovY * this.frustum.aspectRatio;
-    const dir = new Cartesian3(
-      toPivot.x - nx * tanHalfFovX * right0.x - ny * tanHalfFovY * up0.x,
-      toPivot.y - nx * tanHalfFovX * right0.y - ny * tanHalfFovY * up0.y,
-      toPivot.z - nx * tanHalfFovX * right0.z - ny * tanHalfFovY * up0.z,
+    if (state.looking) {
+      this._look3D(state, dx, dy, W, H, startX, startY);
+      return;
+    }
+    const heightM = this._geodeticHeightMetres();
+    if (state.onEllipsoid || heightM > Camera.TILT_MIN_COLLISION_TERRAIN_HEIGHT) {
+      state.onEllipsoid = true;
+      this._tilt3DOnEllipsoid(state, dx, dy, W, H, heightM, startX, startY);
+      // update() 级碰撞检测（椭球路径只抬高度，不做视线同步）
+      this._adjustHeightForTerrain();
+    } else {
+      this._tilt3DOnTerrain(state, dx, dy, W, H, startX, startY);
+    }
+  }
+
+  /** 惯性启用门：按住时长 < inertiaMaxClickTimeThreshold（400 ms）才给惯性。 */
+  static tiltInertiaEnabled(pressTime: number, releaseTime: number): boolean {
+    return releaseTime - pressTime < Camera.TILT_INERTIA_MAX_CLICK_MS;
+  }
+
+  /**
+   * tilt3DOnEllipsoid 的贴地早退判据（SSC 2463-2468）：height − 0.25·minimumZoomDistance − 1
+   * < 1e-3 且向上拖 → 禁止再向地平线倾。只在粘性走上椭球路径的拖拽降到贴地时触发。
+   */
+  static tiltGroundedEarlyReturn(heightM: number, dy: number): boolean {
+    return heightM - Camera.TILT_MIN_ZOOM_DISTANCE * 0.25 - 1.0 < 1e-3 && dy < 0;
+  }
+
+  /**
+   * 松手惯性的一帧增量（CesiumJS maintainInertia）：d = exp(−tau·t)，增量 = 最后一次
+   * 位移 × 0.5 × d，模长 < 0.5 px 返回 null（停）。位移为 0（鼠标已停住）也不启用。
+   * elapsedSec ≤ 0（首帧时钟早于松手时刻）按 0 算 → d = 1、首帧增量 = 位移 × 0.5 全额
+   * （Cesium 两处都用 new Date() 不会出负值；这里 rAF 帧时间戳可能早于同一帧内的 mouseup）。
+   * @param lastMove  松手前最后一个 move 事件（start = 上一事件位置，end = 当前）
+   * @param elapsedSec 松手至今秒数
+   */
+  static tiltInertiaStep(
+    lastMove: { sx: number; sy: number; ex: number; ey: number },
+    elapsedSec: number,
+  ): { dx: number; dy: number } | null {
+    const mx = (lastMove.ex - lastMove.sx) * 0.5;
+    const my = (lastMove.ey - lastMove.sy) * 0.5;
+    if (mx === 0 && my === 0) return null;
+    const d = !(elapsedSec > 0) ? 1 : Math.exp(-Camera.TILT_INERTIA_TAU * elapsedSec);
+    const dx = mx * d;
+    const dy = my * d;
+    if (!Number.isFinite(dx) || !Number.isFinite(dy) || Math.hypot(dx, dy) < Camera.TILT_INERTIA_STOP_PX) {
+      return null;
+    }
+    return { dx, dy };
+  }
+
+  /** tilt3DOnEllipsoid（SSC 2454-2534）：pivot = 屏幕中心射线 ∩ 椭球，绕 pivot 的 ENU 竖轴（yaw）+ 过 pivot 的水平轴（pitch）刚体旋转。 */
+  private _tilt3DOnEllipsoid(
+    state: TiltState, dx: number, dy: number, W: number, H: number, heightM: number, startX?: number, startY?: number,
+  ): void {
+    // 贴地且向上拖：禁止再向地平线倾
+    if (Camera.tiltGroundedEarlyReturn(heightM, dy)) return;
+
+    // pivot = 屏幕中心射线 ∩ 椭球（每帧重算，不看鼠标）
+    const dir = Cartesian3.normalize(this.direction, new Cartesian3());
+    const interval: RayInterval = { start: 0, stop: 0 };
+    let center: Cartesian3 | null;
+    if (Camera._rayEllipsoid(this.position, dir, interval)) {
+      center = Camera._rayPoint(this.position, dir, interval.start, new Cartesian3());
+    } else if (heightM > Camera.TILT_MIN_TRACKBALL_HEIGHT) {
+      center = Camera._grazingAltitudeLocation(this.position, dir);
+      if (center === null) return;
+    } else {
+      // 屏幕中心朝天且 ≤ 7500 km：粘性切 look3D，本帧即环视（SSC 2498-2507）
+      state.looking = true;
+      state.pivotRecorded = true;
+      this._look3D(state, dx, dy, W, H, startX, startY);
+      return;
+    }
+    state.center = center;
+
+    const frame = Camera._geodeticFrame(center);
+    this._tiltRotate3D(frame, dx, dy, W, H, Camera._LOCAL_Z, false, false);
+  }
+
+  /**
+   * tilt3DOnTerrain（SSC 2536-2728）：按下位置拾取 pivot；两段式——第一段在 verticalCenter
+   * 的 ENU 里做 pitch（rotate3D rotateOnlyVertical=true → 只 rotateUp），第二段在 pivot 的
+   * ENU 里做 yaw（rotateOnlyHorizontal=true → 只 rotateRight），再做碰撞检测。
+   * 注意 Cesium 的参数名与直觉相反：rotateOnlyVertical 守卫的是 rotateUp（绕水平轴俯仰），
+   * rotateOnlyHorizontal 守卫 rotateRight（绕竖轴偏航）。按下位置在屏幕竖中线上时
+   * verticalCenter 与 pivot 重合（同一射线、球与椭球在 pivot 相切）。
+   */
+  private _tilt3DOnTerrain(
+    state: TiltState, dx: number, dy: number, W: number, H: number, startX?: number, startY?: number,
+  ): void {
+    // pivot 缓存按 Cesium 口径以「按下位置已被地形路径记录」为准（_tiltCenterMousePosition ==
+    // startPosition → 复用 _tiltCenter）；椭球路径写的 state.center 只是诊断值，不作缓存依据。
+    let center: Cartesian3 | null;
+    if (state.pivotRecorded && state.center !== null) {
+      center = state.center;
+    } else {
+      center = this._pickTiltPivot((state.pressX / W) * 2 - 1, 1 - (state.pressY / H) * 2);
+      if (center === null) {
+        if (this._geodeticHeightMetres() > Camera.TILT_MIN_TRACKBALL_HEIGHT) return;
+        // 按下位置朝天且 ≤ 7500 km：粘性切 look3D，本帧即环视（SSC 2555-2567）
+        state.looking = true;
+        state.pivotRecorded = true;
+        this._look3D(state, dx, dy, W, H, startX, startY);
+        return;
+      }
+      state.center = center;
+      state.pivotRecorded = true; // SSC 2580：_tiltCenterMousePosition = startPosition
+    }
+
+    // verticalCenter：屏幕竖中线上、与 pivot 同一屏幕行、半径 |center| 的球面点
+    const mag = Cartesian3.magnitude(center);
+    const vDir = this.pickRayDirection(0, 1 - (state.pressY / H) * 2, new Cartesian3());
+    const interval: RayInterval = { start: 0, stop: 0 };
+    if (!Camera._raySphere(this.position, vDir, mag, interval)) return;
+    const t = Cartesian3.magnitude(this.position) > mag ? interval.start : interval.stop;
+    const verticalCenter = Camera._rayPoint(this.position, vDir, t, new Cartesian3());
+
+    const frame = Camera._geodeticFrame(center);
+    const verticalFrame = Camera._sphereFrame(verticalCenter);
+
+    // 第一段（verticalCenter 系，只 rotateUp = pitch）：相机 right 与轨道切向反向（dot < 0）
+    // 且向上拖 → 去掉约束轴（绕相机 right、不钳天顶），防止越过 up 轴翻转（SSC 2636-2644；
+    // cameraUnderground 恒 false）
+    let constrainedAxis: Cartesian3 | null = Camera._LOCAL_Z;
+    const tangent = Cartesian3.cross(verticalCenter, this.position, new Cartesian3());
+    if (Cartesian3.dot(this.right, tangent) < 0.0 && dy < 0.0) constrainedAxis = null;
+    this._tiltRotate3D(verticalFrame, dx, dy, W, H, constrainedAxis, true, false);
+    // 第二段（pivot 系，只 rotateRight = yaw；无约束轴时绕相机 up 自旋）
+    this._tiltRotate3D(frame, dx, dy, W, H, constrainedAxis, false, true);
+    // SSC 2659-2678 的 roll 摆正只在 camera.constrainedAxis 被外部设定时执行，3D 下恒 undefined → 略
+
+    // 碰撞检测：相机低于 地形高 + minimumZoomDistance → 抬回；抬升量化为绕 verticalCenter
+    // 的旋转同步给 direction/up，视线不跳（SSC 2688-2727）
+    const original = this.position.clone();
+    this._adjustHeightForTerrain();
+    if (!Cartesian3.equals(this.position, original)) {
+      this._syncLiftToRotation(verticalFrame, original);
+    }
+  }
+
+  /**
+   * look3D（SSC 2737-2859，3D 下 rotationAxis = 相机处大地法线、_horizontalRotationAxis 未定义）：
+   * 位置不动，只转视线。角度 = 本事件起止窗口位置（另一坐标置 0 → 窗口边缘）的拾取射线夹角；
+   * 「拖天空」语义：右拖视线左转、下拖视线上抬（camera.look(axis, −angle) 的符号与
+   * lookLeft/lookUp 相反）。竖直段带同 rotateVertical 的天顶/天底钳制（不越过 ±up）。
+   */
+  private _look3D(state: TiltState, dx: number, dy: number, W: number, H: number, startX?: number, startY?: number): void {
+    const sx = startX ?? state.pressX;
+    const sy = startY ?? state.pressY;
+    const ex = sx + dx, ey = sy + dy;
+    const ndcX = (x: number): number => (x / W) * 2 - 1;
+    const ndcY = (y: number): number => 1 - (y / H) * 2;
+    const rayA = new Cartesian3();
+    const rayB = new Cartesian3();
+    const up = Camera._geodeticUp(this.position);
+
+    // 水平：窗口 y = 0，按 x 的射线夹角；左拖取负
+    let angle = Camera._rayAngle(
+      this.pickRayDirection(ndcX(sx), ndcY(0), rayA), this.pickRayDirection(ndcX(ex), ndcY(0), rayB),
     );
-    Cartesian3.normalize(dir, dir);
-    const nadir = Cartesian3.normalize(Cartesian3.negate(pos, new Cartesian3()), new Cartesian3());
-    if (Cartesian3.dot(dir, nadir) < Camera._MAX_TILT_NADIR_DOT) return false;
-    const dUp = Cartesian3.dot(up0, dir);
-    const up = new Cartesian3(up0.x - dir.x * dUp, up0.y - dir.y * dUp, up0.z - dir.z * dUp);
-    Cartesian3.normalize(up, up);
-    const right = Cartesian3.cross(dir, up, new Cartesian3());
-    this.direction.x = dir.x; this.direction.y = dir.y; this.direction.z = dir.z;
-    this.up.x = up.x; this.up.y = up.y; this.up.z = up.z;
-    this.right.x = right.x; this.right.y = right.y; this.right.z = right.z;
+    angle = sx > ex ? -angle : angle;
+    this._look(up, -angle);
+
+    // 竖直：窗口 x = 0，按 y 的射线夹角；上拖取负
+    angle = Camera._rayAngle(
+      this.pickRayDirection(ndcX(0), ndcY(sy), rayA), this.pickRayDirection(ndcX(0), ndcY(ey), rayB),
+    );
+    angle = sy > ey ? -angle : angle;
+    const d = this.direction;
+    const eps = Camera.TILT_PARALLEL_EPSILON;
+    const northParallel = Camera._equalsEpsilonVec(d, up, eps);
+    const southParallel = Camera._equalsEpsilonVec(d, Cartesian3.negate(up, new Cartesian3()), eps);
+    if (!northParallel && !southParallel) {
+      let angleToAxis = Math.acos(CesiumMath.clamp(Cartesian3.dot(d, up), -1, 1));
+      if (angle > 0 && angle > angleToAxis) angle = angleToAxis - Camera.TILT_AXIS_MARGIN; // 不越过天顶
+      angleToAxis = Math.acos(CesiumMath.clamp(-Cartesian3.dot(d, up), -1, 1));
+      if (angle < 0 && -angle > angleToAxis) angle = -angleToAxis + Camera.TILT_AXIS_MARGIN; // 不越过天底
+      this._look(Cartesian3.cross(up, d, new Cartesian3()), angle);
+    } else if ((northParallel && angle < 0) || (southParallel && angle > 0)) {
+      this._look(this.right, -angle);
+    }
+  }
+
+  /** Cesium camera.look(axis, angle)：direction/up 绕 axis 右手转 −angle（位置不动），right/up 重算。 */
+  private _look(axis: Cartesian3, turnAngle: number): void {
+    if (turnAngle === 0) return;
+    const a = Cartesian3.normalize(axis, new Cartesian3());
+    Camera._rotateByAxis(this.direction, a, -turnAngle, this.direction);
+    Camera._rotateByAxis(this.up, a, -turnAngle, this.up);
+    Cartesian3.cross(this.direction, this.up, this.right);
+    Cartesian3.normalize(this.right, this.right);
+    Cartesian3.cross(this.right, this.direction, this.up);
+    Cartesian3.normalize(this.up, this.up);
     this._viewDirty = true;
+  }
+
+  /** 两条单位射线的夹角（Cesium look3D：dot < 1 才取 acos，否则 0）。 */
+  private static _rayAngle(a: Cartesian3, b: Cartesian3): number {
+    const dot = Cartesian3.dot(a, b);
+    return dot < 1.0 ? Math.acos(dot) : 0.0;
+  }
+
+  /** 点处的大地法线（Cesium ellipsoid.geodeticSurfaceNormal）。 */
+  private static _geodeticUp(point: Cartesian3): Cartesian3 {
+    const carto = Cartographic.fromCartesian(
+      Cartesian3.multiplyByScalar(point, Camera.EARTH_SCALE, new Cartesian3()),
+      new Cartographic(),
+    );
+    return new Cartesian3(
+      Math.cos(carto.latitude) * Math.cos(carto.longitude),
+      Math.cos(carto.latitude) * Math.sin(carto.longitude),
+      Math.sin(carto.latitude),
+    );
+  }
+
+  /**
+   * rotate3D（SSC 2025-2088）在 pivot 局部系里的实现。rho = 相机到 pivot 距离（m），
+   * rotateRate = clamp(rho − 1, 1/5000, 1.77)；phiRatio = (start.x − end.x)/W、
+   * thetaRatio = (start.y − end.y)/H（各 Math.min 钳 ≤ 0.1：只钳左拖/上拖的大跳变）；
+   * Δφ = rate·phiRatio·2π、Δθ = rate·thetaRatio·π。
+   * - rotateRight(Δφ)（!rotateOnlyVertical）：绕 constrainedAxis（无则相机 up）右手 +Δφ
+   * - rotateUp(Δθ)（!rotateOnlyHorizontal）= rotateVertical(angle = −Δθ)：有约束轴时绕
+   *   cross(axis, p)（p = pivot→相机单位向量）转，不越过天顶/天底（各留 1e-4 rad）；p 与
+   *   ±axis 平行（分量容差 0.01）时只允许离开极点的那一侧（绕相机 right）；无约束轴绕相机 right。
+   * Cesium camera.rotate(axis, angle) 实为绕 axis 右手转 −angle（fromAxisAngle(axis, −angle)）。
+   */
+  private _tiltRotate3D(
+    frame: TiltFrame,
+    dx: number,
+    dy: number,
+    W: number,
+    H: number,
+    constrainedAxis: Cartesian3 | null,
+    rotateOnlyVertical: boolean,
+    rotateOnlyHorizontal: boolean,
+  ): void {
+    const pos = Camera._toLocal(frame, this.position, true, new Cartesian3());
+    const dir = Camera._toLocal(frame, this.direction, false, new Cartesian3());
+    const up = Camera._toLocal(frame, this.up, false, new Cartesian3());
+    const right = new Cartesian3();
+    // Cesium rotate 末尾：right = direction × up；up = right × direction
+    const ortho = (): void => {
+      Cartesian3.cross(dir, up, right);
+      Cartesian3.normalize(right, right);
+      Cartesian3.cross(right, dir, up);
+      Cartesian3.normalize(up, up);
+    };
+    ortho();
+
+    const rho = Cartesian3.magnitude(pos);
+    const rotateRate = CesiumMath.clamp(rho - 1.0, Camera.TILT_MIN_ROTATE_RATE, Camera.TILT_MAX_ROTATE_RATE);
+    // 与 Cesium 同款 Math.min：只钳 (start − end) 为正且 > 0.1 的方向（左拖/上拖），右拖/下拖不钳
+    const phiRatio = Math.min(-dx / W, Camera.TILT_MAX_MOVEMENT_RATIO);
+    const thetaRatio = Math.min(-dy / H, Camera.TILT_MAX_MOVEMENT_RATIO);
+    const deltaPhi = rotateRate * phiRatio * CesiumMath.TWO_PI;
+    const deltaTheta = rotateRate * thetaRatio * Math.PI;
+
+    if (!rotateOnlyVertical) {
+      // rotateRight(deltaPhi) → rotateHorizontal(cam, −deltaPhi) → 绕 axis 右手 +deltaPhi
+      Camera._rotateLocal(pos, dir, up, constrainedAxis ?? up, deltaPhi);
+      ortho();
+    }
+    if (!rotateOnlyHorizontal) {
+      let angle = -deltaTheta; // camera.rotate(axis, angle) 的 angle（钳制会改写）
+      const eps = Camera.TILT_PARALLEL_EPSILON;
+      const atPivot = Math.abs(pos.x) < eps && Math.abs(pos.y) < eps && Math.abs(pos.z) < eps;
+      if (constrainedAxis && !atPivot) {
+        const p = Cartesian3.normalize(pos, new Cartesian3());
+        const northParallel = Camera._equalsEpsilonVec(p, constrainedAxis, eps);
+        const southParallel = Camera._equalsEpsilonVec(p, Cartesian3.negate(constrainedAxis, new Cartesian3()), eps);
+        if (!northParallel && !southParallel) {
+          const a = Cartesian3.normalize(constrainedAxis, new Cartesian3());
+          let angleToAxis = Math.acos(CesiumMath.clamp(Cartesian3.dot(p, a), -1, 1));
+          if (angle > 0 && angle > angleToAxis) angle = angleToAxis - Camera.TILT_AXIS_MARGIN; // 不越过天顶
+          angleToAxis = Math.acos(CesiumMath.clamp(-Cartesian3.dot(p, a), -1, 1));
+          if (angle < 0 && -angle > angleToAxis) angle = -angleToAxis + Camera.TILT_AXIS_MARGIN; // 不越过天底
+          Camera._rotateLocal(pos, dir, up, Cartesian3.cross(a, p, new Cartesian3()), -angle);
+          ortho();
+        } else if ((northParallel && angle < 0) || (southParallel && angle > 0)) {
+          Camera._rotateLocal(pos, dir, up, right, -angle);
+          ortho();
+        }
+      } else {
+        Camera._rotateLocal(pos, dir, up, right, -angle);
+        ortho();
+      }
+    }
+
+    const p = Camera._toWorld(frame, pos, true, new Cartesian3());
+    this.position.x = p.x; this.position.y = p.y; this.position.z = p.z;
+    const d = Camera._toWorld(frame, dir, false, new Cartesian3());
+    const u = Camera._toWorld(frame, up, false, new Cartesian3());
+    this.direction.x = d.x; this.direction.y = d.y; this.direction.z = d.z;
+    this.up.x = u.x; this.up.y = u.y; this.up.z = u.z;
+    Cartesian3.cross(this.direction, this.up, this.right);
+    Cartesian3.normalize(this.right, this.right);
+    Cartesian3.cross(this.right, this.direction, this.up);
+    Cartesian3.normalize(this.up, this.up);
+    this._viewDirty = true;
+  }
+
+  /** Cesium camera.rotate 的有效旋转：pos/dir/up（局部系）绕单位轴右手转 effAngle（轴先拷贝归一）。 */
+  private static _rotateLocal(pos: Cartesian3, dir: Cartesian3, up: Cartesian3, axis: Cartesian3, effAngle: number): void {
+    if (effAngle === 0) return;
+    const a = Cartesian3.normalize(axis, new Cartesian3());
+    Camera._rotateByAxis(pos, a, effAngle, pos);
+    Camera._rotateByAxis(dir, a, effAngle, dir);
+    Camera._rotateByAxis(up, a, effAngle, up);
+  }
+
+  /**
+   * 碰撞抬升后的视线同步（SSC 2697-2727）：在 verticalCenter 局部系里，抬升后的位置若比
+   * 抬升前更远则钉回原半径；再按「原位置 → 新位置」的旋转把 direction/up 同步转过去。
+   */
+  private _syncLiftToRotation(verticalFrame: TiltFrame, original: Cartesian3): void {
+    const o = Camera._toLocal(verticalFrame, original, true, new Cartesian3());
+    const c = Camera._toLocal(verticalFrame, this.position, true, new Cartesian3());
+    const magSq = Cartesian3.magnitudeSquared(o);
+    if (Cartesian3.magnitudeSquared(c) > magSq) {
+      Cartesian3.normalize(c, c);
+      Cartesian3.multiplyByScalar(c, Math.sqrt(magSq), c);
+      const p = Camera._toWorld(verticalFrame, c, true, new Cartesian3());
+      this.position.x = p.x; this.position.y = p.y; this.position.z = p.z;
+    }
+    const axis = Cartesian3.cross(o, c, new Cartesian3());
+    const axisLen = Cartesian3.magnitude(axis);
+    if (axisLen <= 1e-15 * Cartesian3.magnitude(o) * Cartesian3.magnitude(c)) return;
+    const angle = Math.atan2(axisLen, Cartesian3.dot(o, c));
+    const axisW = Camera._toWorld(verticalFrame, axis, false, new Cartesian3());
+    Cartesian3.normalize(axisW, axisW);
+    Camera._rotateByAxis(this.direction, axisW, angle, this.direction);
+    Camera._rotateByAxis(this.up, axisW, angle, this.up);
+    Cartesian3.cross(this.direction, this.up, this.right);
+    Cartesian3.normalize(this.right, this.right);
+    Cartesian3.cross(this.right, this.direction, this.up);
+    Cartesian3.normalize(this.up, this.up);
+    this._viewDirty = true;
+  }
+
+  /**
+   * 碰撞检测（Cesium adjustHeightForTerrain 2897-2972，输入帧口径 cameraChanged=true）：
+   * 离地 < 15000 m 且地形高有值 → 相机低于 地形高 + minimumZoomDistance 时沿大地法线抬到
+   * 该高度。无地形层时地形高取 0（椭球）。
+   */
+  private _adjustHeightForTerrain(): void {
+    const heightM = this._geodeticHeightMetres();
+    if (heightM >= Camera.TILT_MIN_COLLISION_TERRAIN_HEIGHT) return;
+    const terrainLayer = this.globe?.terrainLayer;
+    const globeHeight = terrainLayer ? Camera._sampleTerrainHeight(this.position, terrainLayer) : 0.0;
+    const target = globeHeight + Camera.TILT_MIN_ZOOM_DISTANCE;
+    if (!(heightM < target)) return;
+    const carto = Cartographic.fromCartesian(
+      Cartesian3.multiplyByScalar(this.position, Camera.EARTH_SCALE, new Cartesian3()),
+      new Cartographic(),
+    );
+    carto.height = target / Camera.EARTH_SCALE;
+    const p = carto.toCartesian(new Cartesian3());
+    this.position.x = p.x / Camera.EARTH_SCALE;
+    this.position.y = p.y / Camera.EARTH_SCALE;
+    this.position.z = p.z / Camera.EARTH_SCALE;
+    this._viewDirty = true;
+  }
+
+  /** 相机大地高（米）：Cartographic 逆解；压扁系（旧世界）相机退回径向差（同 orbitSensitivity 的判别）。 */
+  private _geodeticHeightMetres(): number {
+    const carto = Cartographic.fromCartesian(
+      Cartesian3.multiplyByScalar(this.position, Camera.EARTH_SCALE, new Cartesian3()),
+      new Cartographic(),
+    );
+    let h = carto.height;
+    const altFlat = Cartesian3.magnitude(this.position) - Camera.surfaceRadius(this.position);
+    if (altFlat >= 0.0 && (h < 0.0 || altFlat < h)) h = altFlat;
+    return h * Camera.EARTH_SCALE;
+  }
+
+  /**
+   * tilt 地形路径的 pivot（Cesium pickPosition：深度/地形拾取与 globe 射线求交取更近者）：
+   * 按下位置射线 ∩ WGS84 椭球（精确求交，不用 pickGlobe 的双球近似）再贴地形
+   * （_clampHitToTerrain）。椭球内（水下）相机取 ≤ 64 km 的近出射点（同 pickGlobe 水下口径）。
+   */
+  private _pickTiltPivot(ndcX: number, ndcY: number): Cartesian3 | null {
+    const dir = this.pickRayDirection(ndcX, ndcY, new Cartesian3());
+    const interval: RayInterval = { start: 0, stop: 0 };
+    if (!Camera._rayEllipsoid(this.position, dir, interval)) return null;
+    let t = interval.start;
+    if (t === 0 && interval.stop > 0) {
+      if (interval.stop > 0.01) return null;
+      t = interval.stop;
+    }
+    const hit = Camera._rayPoint(this.position, dir, t, new Cartesian3());
+    return Camera._clampHitToTerrain(hit, this.globe?.terrainLayer);
+  }
+
+  /** 世界 → 局部系：位置减原点后点乘基向量并 ×EARTH_SCALE（米）；方向只点乘基向量。 */
+  private static _toLocal(frame: TiltFrame, world: Cartesian3, isPoint: boolean, result: Cartesian3): Cartesian3 {
+    const x = world.x - (isPoint ? frame.origin.x : 0);
+    const y = world.y - (isPoint ? frame.origin.y : 0);
+    const z = world.z - (isPoint ? frame.origin.z : 0);
+    const k = isPoint ? Camera.EARTH_SCALE : 1;
+    result.x = (x * frame.east.x + y * frame.east.y + z * frame.east.z) * k;
+    result.y = (x * frame.north.x + y * frame.north.y + z * frame.north.z) * k;
+    result.z = (x * frame.up.x + y * frame.up.y + z * frame.up.z) * k;
+    return result;
+  }
+
+  /** 局部系 → 世界（{@link _toLocal} 的逆）。 */
+  private static _toWorld(frame: TiltFrame, local: Cartesian3, isPoint: boolean, result: Cartesian3): Cartesian3 {
+    const k = isPoint ? 1 / Camera.EARTH_SCALE : 1;
+    const x = local.x * k, y = local.y * k, z = local.z * k;
+    result.x = (isPoint ? frame.origin.x : 0) + x * frame.east.x + y * frame.north.x + z * frame.up.x;
+    result.y = (isPoint ? frame.origin.y : 0) + x * frame.east.y + y * frame.north.y + z * frame.up.y;
+    result.z = (isPoint ? frame.origin.z : 0) + x * frame.east.z + y * frame.north.z + z * frame.up.z;
+    return result;
+  }
+
+  /** 点的大地 ENU（x 东 / y 北 / z = 大地法线）——Cesium Transforms.eastNorthUpToFixedFrame。 */
+  private static _geodeticFrame(origin: Cartesian3): TiltFrame {
+    const carto = Cartographic.fromCartesian(
+      Cartesian3.multiplyByScalar(origin, Camera.EARTH_SCALE, new Cartesian3()),
+      new Cartographic(),
+    );
+    const sinLat = Math.sin(carto.latitude), cosLat = Math.cos(carto.latitude);
+    const sinLon = Math.sin(carto.longitude), cosLon = Math.cos(carto.longitude);
+    return {
+      origin: origin.clone(),
+      east: new Cartesian3(-sinLon, cosLon, 0),
+      north: new Cartesian3(-sinLat * cosLon, -sinLat * sinLon, cosLat),
+      up: new Cartesian3(cosLat * cosLon, cosLat * sinLon, sinLat),
+    };
+  }
+
+  /** 球面 ENU（法线 = 径向）：verticalCenter 所在的 |center| 球。 */
+  private static _sphereFrame(origin: Cartesian3): TiltFrame {
+    const up = Cartesian3.normalize(origin, new Cartesian3());
+    const east = new Cartesian3();
+    const north = new Cartesian3();
+    Camera._eastNorthUp(up, east, north);
+    return { origin: origin.clone(), east, north, up };
+  }
+
+  /**
+   * 射线 ∩ WGS84 椭球（归一化单位，半轴 1/1/ρ）：Cesium IntersectionTests.rayEllipsoid
+   * 的区间语义——外部相机 start/stop；相机在椭球内 [0, 出射]；在面上向内 [0, −qw/w2]；
+   * 否则 false。t 以单位方向的距离计。
+   */
+  private static _rayEllipsoid(origin: Cartesian3, direction: Cartesian3, result: RayInterval): boolean {
+    const inv = 1.0 / Camera.WGS84_POLAR_RATIO;
+    const qx = origin.x, qy = origin.y, qz = origin.z * inv;
+    const wx = direction.x, wy = direction.y, wz = direction.z * inv;
+    const q2 = qx * qx + qy * qy + qz * qz;
+    const qw = qx * wx + qy * wy + qz * wz;
+    if (q2 > 1.0) {
+      if (qw >= 0.0) return false; // 背向或相切
+      const difference = q2 - 1.0;
+      const w2 = wx * wx + wy * wy + wz * wz;
+      const product = w2 * difference;
+      const qw2 = qw * qw;
+      if (qw2 < product) return false;
+      if (qw2 > product) {
+        const temp = -qw + Math.sqrt(qw2 - product);
+        const root0 = temp / w2;
+        const root1 = difference / temp;
+        if (root0 < root1) { result.start = root0; result.stop = root1; }
+        else { result.start = root1; result.stop = root0; }
+        return true;
+      }
+      const root = Math.sqrt(difference / w2);
+      result.start = root; result.stop = root;
+      return true;
+    }
+    if (q2 < 1.0) {
+      const w2 = wx * wx + wy * wy + wz * wz;
+      const temp = -qw + Math.sqrt(qw * qw - w2 * (q2 - 1.0));
+      result.start = 0.0; result.stop = temp / w2;
+      return true;
+    }
+    if (qw < 0.0) {
+      result.start = 0.0; result.stop = -qw / (wx * wx + wy * wy + wz * wz);
+      return true;
+    }
+    return false;
+  }
+
+  /** 射线 ∩ 以地心为心、半径 radius 的球（归一化单位；direction 单位长）。 */
+  private static _raySphere(origin: Cartesian3, direction: Cartesian3, radius: number, result: RayInterval): boolean {
+    const od = Cartesian3.dot(origin, direction);
+    const disc = od * od - (Cartesian3.magnitudeSquared(origin) - radius * radius);
+    if (disc < 0.0) return false;
+    const s = Math.sqrt(disc);
+    result.start = -od - s;
+    result.stop = -od + s;
     return true;
+  }
+
+  private static _rayPoint(origin: Cartesian3, direction: Cartesian3, t: number, result: Cartesian3): Cartesian3 {
+    result.x = origin.x + direction.x * t;
+    result.y = origin.y + direction.y * t;
+    result.z = origin.z + direction.z * t;
+    return result;
+  }
+
+  /**
+   * 擦地点（Cesium IntersectionTests.grazingAltitudeLocation 的近似）：射线背向椭球
+   * （与相机处大地法线夹角 ≤ 90°）→ 相机正下方地表点；否则取射线在缩放空间（椭球→球）
+   * 里离地心最近的一点拍回椭球面。Cesium 原解法（四次方程 + quadraticVectorExpression，
+   * 未缩放度量下的椭圆最近点）与此差一个扁率量级（≤ ~20 km），只影响 > 7500 km 且屏幕
+   * 中心射线脱靶时的 pivot 选择。
+   */
+  private static _grazingAltitudeLocation(position: Cartesian3, direction: Cartesian3): Cartesian3 | null {
+    const carto = Cartographic.fromCartesian(
+      Cartesian3.multiplyByScalar(position, Camera.EARTH_SCALE, new Cartesian3()),
+      new Cartographic(),
+    );
+    const sinLat = Math.sin(carto.latitude), cosLat = Math.cos(carto.latitude);
+    const sinLon = Math.sin(carto.longitude), cosLon = Math.cos(carto.longitude);
+    if (direction.x * cosLat * cosLon + direction.y * cosLat * sinLon + direction.z * sinLat >= 0.0) {
+      return Camera._surfacePoint(carto.longitude, carto.latitude);
+    }
+    const inv = 1.0 / Camera.WGS84_POLAR_RATIO;
+    const qx = position.x, qy = position.y, qz = position.z * inv;
+    const wx = direction.x, wy = direction.y, wz = direction.z * inv;
+    const w2 = wx * wx + wy * wy + wz * wz;
+    if (!(w2 > 0)) return null;
+    const t = -(qx * wx + qy * wy + qz * wz) / w2;
+    const sx = qx + wx * t, sy = qy + wy * t, sz = qz + wz * t;
+    const sLen = Math.hypot(sx, sy, sz);
+    if (!(sLen > 0)) return null;
+    return new Cartesian3(sx / sLen, sy / sLen, (sz / sLen) * Camera.WGS84_POLAR_RATIO);
+  }
+
+  /** 大地经纬处的椭球面点（高 0，归一化）。 */
+  private static _surfacePoint(lon: number, lat: number): Cartesian3 {
+    const p = Cartographic.fromRadians(lon, lat, 0).toCartesian(new Cartesian3());
+    return new Cartesian3(p.x / Camera.EARTH_SCALE, p.y / Camera.EARTH_SCALE, p.z / Camera.EARTH_SCALE);
+  }
+
+  /** Cesium Cartesian3.equalsEpsilon 的分量绝对容差口径。 */
+  private static _equalsEpsilonVec(a: Cartesian3, b: Cartesian3, epsilon: number): boolean {
+    return Math.abs(a.x - b.x) <= epsilon && Math.abs(a.y - b.y) <= epsilon && Math.abs(a.z - b.z) <= epsilon;
   }
 
   /**
