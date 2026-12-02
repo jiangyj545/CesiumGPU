@@ -2,6 +2,7 @@ import { Context } from '../renderer/Context';
 import { Scene } from '../scene/Scene';
 import { Cartesian3 } from '../math/Cartesian3';
 import { Camera } from '../scene/Camera';
+import type { TiltState } from '../scene/Camera';
 import { Globe } from '../scene/Globe';
 import { Color } from '../math/Color';
 import { ScreenSpaceEventHandler } from './ScreenSpaceEventHandler';
@@ -114,12 +115,26 @@ export class Viewer {
   private _isRightDragging = false;
   private _lastRightMouseY = 0;
 
-  // Mouse pitch/rotation state (middle button) — orbits around the globe point
-  // that was under the cursor when the button was pressed.
-  private _isMiddleDragging = false;
+  // Mouse pitch/rotation state (middle button, Ctrl+left, Ctrl+right) — CesiumJS tilt3D.
+  // 拖拽期间 _tiltDrag 非空；松手后置空，惯性期由 _tiltInertia 持有同一份粘性状态
+  // （pivot 缓存整段复用，含惯性期——旧实现先置空 pivot 再起惯性，中键惯性永不推进）。
   private _lastMiddleMouseX = 0;
   private _lastMiddleMouseY = 0;
-  private _middlePivot: Cartesian3 | null = null;
+  private _tiltDrag: {
+    state: TiltState;
+    button: 'left' | 'middle' | 'right';
+    pressTime: number;
+    /** 松手前最后一个 move 事件（start = 上一事件位置，end = 当前）。 */
+    lastMove: { sx: number; sy: number; ex: number; ey: number } | null;
+  } | null = null;
+  /** 中键惯性（CesiumJS maintainInertia）：按住 < 400 ms 松手才启用，每帧增量 = lastMove·0.5·exp(−2.5t)。 */
+  private _tiltInertia: { state: TiltState; lastMove: { sx: number; sy: number; ex: number; ey: number }; releaseTime: number } | null = null;
+  /**
+   * 最近一次 mousedown 的 Ctrl 修饰键。ScreenSpaceEventHandler 不透传修饰键，这里在
+   * 捕获阶段自己采样 mousedown.ctrlKey（同一事件先于 handler 的冒泡监听到达）。
+   */
+  private _ctrlDown = false;
+  private _ctrlListener: ((e: MouseEvent) => void) | null = null;
 
   // ── Cesium 式输入状态（2026-12-01，见 _setupInputHandlers 头注）────────────
   /** 左键按下时抓住的地表点（手指跟地）；null = 按在天空 / 拖到天空，退回旧旋转。 */
@@ -131,8 +146,8 @@ export class Viewer {
   private _dragVelX = 0;
   private _dragVelY = 0;
   private _lastMoveTime = 0;
-  /** 松手后的惯性（合成位移速度 px/s）；null = 无。 */
-  private _inertia: { kind: 'left' | 'middle'; vx: number; vy: number } | null = null;
+  /** 松手后的左键惯性（合成位移速度 px/s）；null = 无。 */
+  private _inertia: { kind: 'left'; vx: number; vy: number } | null = null;
   /** 滚轮缩放惯性（Cesium inertiaZoom = 0.8）：累积的对数缩放量按帧衰减施加。 */
   private _zoomInertia: { anchor: Cartesian3 | null; delta: number } | null = null;
   private _lastInertiaTime: number | null = null;
@@ -253,6 +268,8 @@ export class Viewer {
     if (this._animFrameId !== null) cancelAnimationFrame(this._animFrameId);
     this._resizeObserver?.disconnect();
     this._resizeObserver = null;
+    if (this._ctrlListener) this._canvas.removeEventListener('mousedown', this._ctrlListener, { capture: true });
+    this._ctrlListener = null;
     this._handler?.destroy();
     this._handler = null;
     this._scene.destroy();
@@ -608,27 +625,60 @@ export class Viewer {
     camera.rotate(-dx * sensitivity, dy * sensitivity);
   }
 
-  /**
-   * 中键拖动一步（CesiumJS tilt3DOnTerrain）：相机绕拾取点 orbit（水平 = 绕 pivot
-   * 法线的 heading，竖直 = 绕相机 right 的 pitch），再把视线重新对准——让 pivot 恰好
-   * 落在光标下（Camera.aimAtWithOffset，绝对定位无累积漂移）。灵敏度：整屏宽拖
-   * 180°、整屏高拖 90°。
-   */
-  private _applyMiddleDrag(x: number, y: number, dx: number, dy: number): void {
-    const camera = this._scene.camera;
-    const pivot = this._middlePivot;
-    if (!pivot || (dx === 0 && dy === 0)) return;
-    const W = Math.max(this._canvas.clientWidth, 1);
-    const H = Math.max(this._canvas.clientHeight, 1);
-    // dx > 0（右拖）→ 负 heading；dy > 0（下拖）→ pivot 抬向画面上方 = 相机向地平
-    // 线倾斜（与旧 orbitAroundPivot 的符号约定一致：-dy*0.005 → 这里 pitch 取 +dy）
-    camera.orbitAroundPivot(pivot, -dx * (Math.PI / W), dy * (Math.PI / 2 / H));
-    const [nx, ny] = [(x / W) * 2 - 1, 1 - (y / H) * 2];
-    camera.aimAtWithOffset(pivot, nx, ny);
+  // ── 中键倾斜（CesiumJS tilt3D：MIDDLE_DRAG / Ctrl+LEFT_DRAG / Ctrl+RIGHT_DRAG）──
+  // 分发与惯性在 Viewer，几何在 Camera.tilt3D（pivot 选择 / 角度 / 钳制 / 碰撞检测）。
+
+  /** 按下：新建粘性状态（新拖拽 = 粘性标志复位），打断飞行与惯性。 */
+  private _beginTilt(button: 'left' | 'middle' | 'right', pos: ScreenSpacePosition): void {
+    this._scene.camera.cancelFlight(); // user input interrupts flyTo (T2.6)
+    this._cancelInertia();
+    this._lastMiddleMouseX = pos.x;
+    this._lastMiddleMouseY = pos.y;
+    this._tiltDrag = {
+      button,
+      state: { pressX: pos.x, pressY: pos.y, center: null, onEllipsoid: false, looking: false, pivotRecorded: false },
+      pressTime: performance.now(),
+      lastMove: null,
+    };
   }
 
-  /** 松手：最后一次位移足够新且速度够快 → 进入惯性。 */
-  private _startInertia(kind: 'left' | 'middle'): void {
+  /** 松手：按住 < 400 ms 且最后一段位移非零 → 进入惯性（CesiumJS maintainInertia），pivot 缓存随状态保留。 */
+  private _endTilt(): void {
+    const drag = this._tiltDrag;
+    this._tiltDrag = null;
+    if (!drag || !drag.lastMove || this.drawMode) return;
+    const releaseTime = performance.now();
+    if (!Camera.tiltInertiaEnabled(drag.pressTime, releaseTime)) return;
+    this._tiltInertia = { state: drag.state, lastMove: drag.lastMove, releaseTime };
+  }
+
+  /**
+   * 惯性一帧：增量 = 最后位移 × 0.5 × exp(−2.5·t)，< 0.5 px 停。时钟统一用 performance.now()
+   * （与 _endTilt 的 releaseTime 同源）：rAF 帧时间戳是「帧开始时刻」，可能早于同一帧内处理的
+   * mouseup → elapsed < 0 → d = 0 → 增量 0 被当成停机，快速甩动偶发零惯性（地形页 3/14）。
+   */
+  private _applyTiltInertia(): void {
+    const inertia = this._tiltInertia;
+    if (!inertia) return;
+    if (this.drawMode || !this._scene.camera) {
+      this._tiltInertia = null;
+      return;
+    }
+    const elapsedSec = Math.max(0, (performance.now() - inertia.releaseTime) / 1000);
+    const step = Camera.tiltInertiaStep(inertia.lastMove, elapsedSec);
+    if (step === null) {
+      this._tiltInertia = null;
+      return;
+    }
+    // Cesium 惯性 movement = { start: lastStart, end: lastStart + motion·d }
+    this._scene.camera.tilt3D(
+      inertia.state, step.dx, step.dy, this._canvas.clientWidth, this._canvas.clientHeight,
+      inertia.lastMove.sx, inertia.lastMove.sy,
+    );
+  }
+
+  /** 松手：最后一次位移足够新且速度够快 → 左键惯性。 */
+  private _startInertia(kind: 'left'): void {
     const speed = Math.hypot(this._dragVelX, this._dragVelY);
     const age = performance.now() - this._lastMoveTime;
     if (this.drawMode || speed < Viewer.INERTIA_STOP_PX_S || age > Viewer.INERTIA_MAX_AGE_MS) {
@@ -642,12 +692,14 @@ export class Viewer {
   /** 新输入打断惯性；`keep` = 'zoom' 时保留滚轮缩放惯性（拖拽与缩放互不打断）。 */
   private _cancelInertia(keep?: 'zoom'): void {
     this._inertia = null;
+    this._tiltInertia = null;
     if (keep !== 'zoom') this._zoomInertia = null;
   }
 
   /**
    * 每帧推进惯性：拖拽按合成光标 (cursor + v·dt) 走一步后 v ← v·0.8^(dt·60)；
-   * 滚轮每帧施加剩余量的 (1−decay) 后剩余量 ×decay（几何级数 Σ = 入账量 = 一档）。
+   * 滚轮每帧施加剩余量的 (1−decay) 后剩余量 ×decay（几何级数 Σ = 入账量 = 一档）；
+   * 中键倾斜按 CesiumJS maintainInertia（时间常数 exp(−2.5t)）。
    */
   private _applyInertia(now: number): void {
     const dt = this._lastInertiaTime === null ? 1 / 60 : Math.min((now - this._lastInertiaTime) / 1000, 0.1);
@@ -664,13 +716,12 @@ export class Viewer {
         this._cursorY += dy;
         if (inertia.kind === 'left') {
           this._applyLeftDrag(dx, dy, this._cursorX, this._cursorY);
-        } else if (this._middlePivot) {
-          this._applyMiddleDrag(this._cursorX, this._cursorY, dx, dy);
         }
         inertia.vx *= decay;
         inertia.vy *= decay;
       }
     }
+    this._applyTiltInertia();
     if (this._zoomInertia) {
       const zoom = this._zoomInertia;
       if (Math.abs(zoom.delta) < 1e-5) {
@@ -697,18 +748,30 @@ export class Viewer {
     // ── 鼠标控制（2026-12-01 对齐 CesiumJS ScreenSpaceCameraController 习惯）──
     // 左键 = 「手指跟地」：按下时抓住光标下的地表点，拖动把它转到当前光标下
     //        （绕地心轴角旋转，pickGlobe 增量推进）；拖到天空退回按高度缩放旋转。
-    // 中键 = 绕拾取点倾斜/旋转：把「相机→pivot」方向转到当前视线方向（pivot 始终
-    //        留在光标下，灵敏度由几何决定 = fov/H 弧度每像素）。
+    // 中键 / Ctrl+左键 / Ctrl+右键 = tilt3D（2026-12-02 与 CesiumJS 语义一致）：
+    //        >15 km 走椭球路径（屏幕中心 pivot，粘性）；否则绕按下位置拾取的 pivot（pitch 绕
+    //        verticalCenter、yaw 绕 pivot）；pivot 射线打不到地面 → 粘性切 look3D 原地环视；
+    //        天顶/天底钳制 + 碰撞检测；角度 = 1.77·2π·dx/W、1.77·π·dy/H。几何见 Camera.tilt3D。
     // 滚轮 = 锚在光标下缩放（zoom3D）；右键拖 = 缩放（不变）。
-    // 惯性：松手后按最后速度继续滑动、每帧 ×0.8 衰减（inertiaSpin = 0.8）；滚轮
-    //        缩放平滑铺开（inertiaZoom = 0.8，总量仍等于档位）。
+    // 惯性：左键松手后按最后速度继续滑动、每帧 ×0.8 衰减（inertiaSpin = 0.8）；中键按
+    //        CesiumJS maintainInertia（按住 <0.4 s 才启用，每帧 = 末段位移·0.5·exp(−2.5t)）；
+    //        滚轮缩放平滑铺开（inertiaZoom = 0.8，总量仍等于档位）。
     const ndcOf = (x: number, y: number): [number, number] => [
       (x / this._canvas.clientWidth) * 2 - 1,
       1 - (y / this._canvas.clientHeight) * 2,
     ];
 
+    // Ctrl 修饰键：事件抽象层不透传，捕获阶段采样（先于 handler 的冒泡监听）。
+    // CDP 合成事件只带 modifiers 不发 keydown，所以必须从 mousedown 本身取。
+    this._ctrlListener = (e: MouseEvent) => { this._ctrlDown = e.ctrlKey; };
+    this._canvas.addEventListener('mousedown', this._ctrlListener, { capture: true });
+
     handler.setInputAction((pos) => {
       if (this.drawMode) return; // drawing tools own pointer input (T2.5)
+      if (this._ctrlDown) { // Ctrl+左键 = tilt（Cesium {LEFT_DRAG, CTRL}）
+        this._beginTilt('left', pos);
+        return;
+      }
       camera.cancelFlight(); // user input interrupts flyTo (T2.6)
       this._cancelInertia();
       this._isDragging = true;
@@ -723,12 +786,16 @@ export class Viewer {
     }, 'LEFT_DOWN');
 
     handler.setInputAction(() => {
+      if (this._tiltDrag && this._tiltDrag.button === 'left') { // Ctrl+左键 tilt 松手
+        this._endTilt();
+        return;
+      }
       this._isDragging = false;
       this._dragGrab = null;
       this._startInertia('left');
     }, 'LEFT_UP');
 
-    // ── Mouse move: orbit / middle pivot tilt / right-drag zoom ────────────
+    // ── Mouse move: orbit / tilt / right-drag zoom ─────────────────────────
     handler.setInputAction((pos) => {
       this._cursorX = pos.x;
       this._cursorY = pos.y;
@@ -742,13 +809,16 @@ export class Viewer {
         this._applyLeftDrag(dx, dy, pos.x, pos.y);
       }
 
-      if (this._isMiddleDragging && this._middlePivot) {
+      const tilt = this._tiltDrag;
+      if (tilt) {
         const dx = pos.x - this._lastMiddleMouseX;
         const dy = pos.y - this._lastMiddleMouseY;
         this._lastMiddleMouseX = pos.x;
         this._lastMiddleMouseY = pos.y;
-        this._trackVelocity(dx, dy);
-        this._applyMiddleDrag(pos.x, pos.y, dx, dy);
+        tilt.lastMove = { sx: pos.x - dx, sy: pos.y - dy, ex: pos.x, ey: pos.y };
+        // 增量 = 本事件（上一事件位置 → 当前），W/H = canvas CSS 尺寸（与 Cesium 一致）；
+        // 起点绝对位置给 look3D 算射线夹角
+        camera.tilt3D(tilt.state, dx, dy, this._canvas.clientWidth, this._canvas.clientHeight, pos.x - dx, pos.y - dy);
       }
 
       if (this._isRightDragging) {
@@ -760,36 +830,23 @@ export class Viewer {
       }
     }, 'MOUSE_MOVE');
 
-    // ── Middle button: pitch/heading orbit around the hit point on the globe
+    // ── Middle button: CesiumJS tilt3D ─────────────────────────────────────
     handler.setInputAction((pos) => {
       if (this.drawMode) return; // drawing tools own pointer input (T2.5)
-      const [nx, ny] = ndcOf(pos.x, pos.y);
-      // Pick the globe at the click position; fall back to screen centre
-      //（水下/朝天视角拾取不到地表——2026-09-30 用户「中键不能拖动视角」
-      // 水下实锤：再兜底视线前方 10 m 的 look-at 点，任何机位中键都能转）
-      const lookAhead = new Cartesian3(
-        camera.position.x + camera.direction.x * (10 / Camera.EARTH_SCALE),
-        camera.position.y + camera.direction.y * (10 / Camera.EARTH_SCALE),
-        camera.position.z + camera.direction.z * (10 / Camera.EARTH_SCALE),
-      );
-      this._middlePivot = camera.pickGlobe(nx, ny) ?? camera.pickGlobe(0, 0) ?? lookAhead;
-      camera.cancelFlight(); // user input interrupts flyTo (T2.6)
-      this._cancelInertia();
-      this._isMiddleDragging = true;
-      this._lastMiddleMouseX = pos.x;
-      this._lastMiddleMouseY = pos.y;
-      this._resetVelocity();
+      this._beginTilt('middle', pos);
     }, 'MIDDLE_DOWN');
 
     handler.setInputAction(() => {
-      this._isMiddleDragging = false;
-      this._middlePivot = null;
-      this._startInertia('middle');
+      if (this._tiltDrag && this._tiltDrag.button === 'middle') this._endTilt();
     }, 'MIDDLE_UP');
 
-    // ── Right button drag → zoom ───────────────────────────────────────────
+    // ── Right button drag → zoom；Ctrl+右键 → tilt ──────────────────────────
     handler.setInputAction((pos) => {
       if (this.drawMode) return; // drawing tools own pointer input (T2.5)
+      if (this._ctrlDown) { // Ctrl+右键 = tilt（Cesium {RIGHT_DRAG, CTRL}）
+        this._beginTilt('right', pos);
+        return;
+      }
       camera.cancelFlight(); // user input interrupts flyTo (T2.6)
       this._cancelInertia();
       this._isRightDragging = true;
@@ -797,6 +854,10 @@ export class Viewer {
     }, 'RIGHT_DOWN');
 
     handler.setInputAction(() => {
+      if (this._tiltDrag && this._tiltDrag.button === 'right') { // Ctrl+右键 tilt 松手
+        this._endTilt();
+        return;
+      }
       this._isRightDragging = false;
     }, 'RIGHT_UP');
 
@@ -804,6 +865,7 @@ export class Viewer {
     handler.setInputAction((pos: WheelPosition) => {
       camera.cancelFlight(); // user input interrupts flyTo (T2.6)
       this._inertia = null; // 滚轮打断拖拽惯性，缩放惯性继续累积
+      this._tiltInertia = null; // Cesium：zoom 输入禁用 tilt 惯性
       // Scroll up (deltaY < 0) → zoom in; scroll down → zoom out. 锚在光标下的
       // 地表点（天空 → 视场中心锚定，见 Camera.zoom）；按帧平滑铺开（每帧施加剩余量
       // 的 (1−0.8)、剩余量 ×0.8，几何级数收敛到入账总量 = 旧的一档 ×0.8 / ×1.25，
