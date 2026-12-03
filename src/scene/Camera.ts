@@ -300,8 +300,12 @@ export class Camera {
   static readonly PAN_MIN_PICKING_TERRAIN_HEIGHT = 150000;
   /** spin3D 掠射判据 |dot(ray.dir, n(P₀))| < 此值 → strafe（相机动不了的地平线边缘）。 */
   static readonly PAN_TANGENT_PICK_DOT = 0.05;
-  /** _maximumUndergroundPickDistance（m）：地下相机 strafe 起点距离上限，超出改用离地距离。 */
+  /** _maximumUndergroundPickDistance（m）：地下相机 strafe 起点距离上限，超出改用离地距离；也是 tilt 地下 pivot 拾取距离上限的上界。 */
   static readonly PAN_MAX_UNDERGROUND_PICK_DISTANCE = 10000;
+  /** _minimumUndergroundPickDistance（m）：tilt 地下 pivot 拾取距离上限 clamp(dSurf·5, 2000, 10000) 的下界。 */
+  static readonly TILT_MIN_UNDERGROUND_PICK_DISTANCE = 2000;
+  /** tilt 地下 pivot 的最小距离（m）：getTiltCenterUnderground 的 Math.max(…, 100)，不随深度缩小。 */
+  static readonly TILT_MIN_UNDERGROUND_PIVOT = 100;
   /** spin3D 的 ray / 求交草稿。 */
   private static readonly _scratchSpinDir = new Cartesian3();
   private static readonly _scratchSpinA = new Cartesian3();
@@ -984,6 +988,7 @@ export class Camera {
    * 射线 ∩ WGS84 椭球得 h=0 交点；该处地形高 >0 时真交点在它之前——在 [相机, 椭球交点] 上对
    * 「射线处大地高 − 地形高」二分 14 次（米级）。无地形层 / 地形不高于椭球 / 相机在地下 → 椭球交点；
    * 水下相机只认 ≤64 km 的近出射点（同 pickGlobe 口径）。椭球脱靶 → null。
+   * 地下相机的拖拽拾取不走这里（Cesium 地下剔除背面 = 取射线穿出地表点），见 {@link pickPositionOnTerrain}。
    */
   pickTerrainOnRay(ndcX: number, ndcY: number): Cartesian3 | null {
     const dir = this.pickRayDirection(ndcX, ndcY, Camera._scratchSpinDir);
@@ -1016,6 +1021,67 @@ export class Camera {
     return Camera._rayPoint(this.position, dir, 0.5 * (lo + hi), new Cartesian3());
   }
 
+  /** scene.cameraUnderground（Scene.js 4144-4166）：相机大地高严格低于脚下地表高（无地形层取 0）。 */
+  get isCameraUnderground(): boolean {
+    return this._cameraUnderground();
+  }
+
+  /**
+   * P₀ / pivot 的解析拾取——CesiumJS SSC pickPosition（1145-1183）里 globe 射线求交那一半，剔除背面
+   * 开关 = !cameraUnderground：地上 = {@link pickTerrainOnRay}（射线 ∩ 地形）；地下 = {@link _pickUndergroundExit}
+   * （射线从地下穿出地表的点：远侧出射 / 头顶地表）。深度拾取（GBuffer）由 Viewer 在地上优先使用；
+   * 地下不用（引擎 GBuffer 没有 Cesium 的背面渲染语义，实测回读落在离射线的 h=0 点 / 零向量）。
+   */
+  pickPositionOnTerrain(ndcX: number, ndcY: number): Cartesian3 | null {
+    if (!this._cameraUnderground()) return this.pickTerrainOnRay(ndcX, ndcY);
+    return this._pickUndergroundExit(this.pickRayDirection(ndcX, ndcY, Camera._scratchSpinDir));
+  }
+
+  /**
+   * 地下相机的拾取（CesiumJS globe.pickWorldCoordinates 在 cullBackFaces=false 下的语义）：相机在地表之下，
+   * 射线穿出地表的那个点——平视 / 朝下 = 远侧出射点（≫ 10 km：SSC 只拿它判「太远」→ strafe / tilt 改用离地
+   * 距离），朝上 = 头顶地表。沿射线取几何步长（1 m × 1.35^k）找首个「大地高 ≥ 地形高」的采样，再二分 24 次
+   * 到分米级。上界 2R：远侧出射点在 ~0.75R 处，而那一带的几何步长已到 ~10³ km，上界必须留出比步长更大的余量
+   * 才能保证有采样落在穿出点之外（二分把 ~10³ km 的区间收敛到米级）。搜不到穿出点 → null。
+   * @param dir 按下位置的视线方向（单位向量，{@link pickRayDirection}）
+   */
+  private _pickUndergroundExit(dir: Cartesian3): Cartesian3 | null {
+    const layer = this.globe?.terrainLayer;
+    // 大地高 − 地形高（m）：先读 carto.height，_sampleTerrainHeight 会复用同一草稿
+    const above = (t: number): number => {
+      const p = Camera._rayPoint(this.position, dir, t, Camera._scratchSpinA);
+      const carto = Cartographic.fromCartesian(
+        Cartesian3.multiplyByScalar(p, Camera.EARTH_SCALE, Camera._scratchEcefM),
+        Camera._scratchSpinCarto,
+      );
+      const height = carto.height * Camera.EARTH_SCALE;
+      return height - (layer ? Camera._sampleTerrainHeight(p, layer) : 0.0);
+    };
+    const tMax = 2.0;
+    let lo = 0.0;
+    let hi = 1.0 / Camera.EARTH_SCALE;
+    for (; hi < tMax; lo = hi, hi *= 1.35) {
+      if (above(hi) < 0.0) continue;
+      for (let i = 0; i < 24; i++) {
+        const mid = 0.5 * (lo + hi);
+        if (above(mid) < 0.0) lo = mid; else hi = mid;
+      }
+      return Camera._rayPoint(this.position, dir, 0.5 * (lo + hi), new Cartesian3());
+    }
+    return null;
+  }
+
+  /**
+   * 滚轮缩放锚点（CesiumJS SSC handleZoom 的 _zoomWorldPosition = pickPosition(startPosition)，627-664：
+   * 光标位置变化才重新拾取）。有地形层 → 真·「射线 ∩ 地形」（{@link pickTerrainOnRay}：倾斜地形处比
+   * 「h=0 求交再贴地形高」的 pickGlobe 水平差可达数百米，锚点不在光标视线上）；无地形层 / 脱靶 →
+   * {@link pickGlobe}（椭球求交）；天空 → null（调用方退回视场中心缩放）。
+   */
+  wheelAnchor(ndcX: number, ndcY: number): Cartesian3 | null {
+    const onTerrain = this.globe?.terrainLayer ? this.pickTerrainOnRay(ndcX, ndcY) : null;
+    return onTerrain ?? this.pickGlobe(ndcX, ndcY);
+  }
+
   /**
    * 射线 ∩ 以地心为心、半径 radius 的球（归一化单位）：Cesium Camera.pickEllipsoid3D 的取根规则——
    * start > 0 取近交点，否则（相机在球内）取出射点；射线背向 / 相切脱靶 → null。
@@ -1034,8 +1100,10 @@ export class Camera {
    * 像素位置调）。start = 上一事件光标（movement.startPosition），end = 当前光标；W/H = canvas CSS 尺寸。
    *
    * 首个 move（{@link PanState.undecided}）按 Cesium 分派表定模式并粘住：
-   * - 离地 < 150 km：P₀ = 按下位置拾取（{@link PanState.p0}）——没拾到 → **look**（原地环视）；
-   *   地下相机 / 掠射（|dot(ray, n(P₀))| < 0.05）/ |cam| < |P₀| → **strafe**（沿 P₀ 切面平移）；
+   * - 离地 < 150 km：P₀ = 按下位置拾取（{@link PanState.p0}；地下相机 = {@link pickPositionOnTerrain} 的
+   *   射线穿出地表点）——没拾到 → **look**（原地环视）；
+   *   地下相机 → **strafe**（起点 = 按下射线上 |cam − P₀| 处，P₀ 是远侧出射点时改用离地距离 |地形高 − 相机高|，
+   *   SSC 1244-1263：纯平移、不旋转）；掠射（|dot(ray, n(P₀))| < 0.05）/ |cam| < |P₀| → **strafe**（沿 P₀ 切面平移）；
    *   否则 **pan**：球 R = |P₀|；
    * - 否则按下位置射线 ∩ 椭球有解 → **pan**（球 R = |椭球交点|）；
    * - 否则离地 > 7500 km → **rotate**（固定速率）；否则 → **look**。
@@ -1175,11 +1243,18 @@ export class Camera {
     this._viewDirty = true;
   }
 
-  /** scene.cameraUnderground && defined(globe)：相机大地高低于脚下地形高（无地形层取 0）。 */
+  /** scene.cameraUnderground && defined(globe)：相机大地高严格低于脚下地形高（无地形层取 0 = Scene globeHeight ?? 0）。 */
   private _cameraUnderground(): boolean {
     const layer = this.globe?.terrainLayer;
     const globeHeight = layer ? Camera._sampleTerrainHeight(this.position, layer) : 0.0;
     return this._geodeticHeightMetres() < globeHeight;
+  }
+
+  /** getDistanceFromSurface（SSC 1187-1208）：|globeHeight − 相机大地高|（m），地下 strafe 起点 / tilt pivot / 碰撞抬升共用。 */
+  private _distanceFromSurface(): number {
+    const layer = this.globe?.terrainLayer;
+    const globeHeight = layer ? Camera._sampleTerrainHeight(this.position, layer) : 0.0;
+    return Math.abs(globeHeight - this._geodeticHeightMetres());
   }
 
   /**
@@ -1199,15 +1274,14 @@ export class Camera {
 
   /**
    * getStrafeStartPositionUnderground（SSC 1244-1263）：地下相机的 strafe 起点 = 按下射线上距相机
-   * |cam − P₀| 的点；该距离 > 10000 m 时改用离地距离 |地形高 − 相机高|。
+   * |cam − P₀| 的点（P₀ = 头顶地表的近拾取）；该距离 > 10000 m（P₀ 是远侧出射点）时改用离地距离
+   * |地形高 − 相机高|。UG/U5 平视实测：Cesium +31 m / 0 m（80 px）都走后一支。
    */
   private _strafeStartUnderground(startX: number, startY: number, W: number, H: number, p0: Cartesian3): Cartesian3 {
     const dir = this.pickRayDirection((startX / W) * 2 - 1, 1 - (startY / H) * 2, Camera._scratchSpinDir);
     let distance = Cartesian3.magnitude(Cartesian3.subtract(p0, this.position, Camera._scratchSpinA));
     if (distance * Camera.EARTH_SCALE > Camera.PAN_MAX_UNDERGROUND_PICK_DISTANCE) {
-      const layer = this.globe?.terrainLayer;
-      const globeHeight = layer ? Camera._sampleTerrainHeight(this.position, layer) : 0.0;
-      distance = Math.abs(globeHeight - this._geodeticHeightMetres()) / Camera.EARTH_SCALE;
+      distance = this._distanceFromSurface() / Camera.EARTH_SCALE;
     }
     return Camera._rayPoint(this.position, dir, distance, new Cartesian3());
   }
@@ -1364,6 +1438,7 @@ export class Camera {
   private _tilt3DOnTerrain(
     state: TiltState, dx: number, dy: number, W: number, H: number, startX?: number, startY?: number,
   ): void {
+    const underground = this._cameraUnderground();
     // pivot 缓存按 Cesium 口径以「按下位置已被地形路径记录」为准（_tiltCenterMousePosition ==
     // startPosition → 复用 _tiltCenter）；椭球路径写的 state.center 只是诊断值，不作缓存依据。
     let center: Cartesian3 | null;
@@ -1395,11 +1470,11 @@ export class Camera {
     const verticalFrame = Camera._sphereFrame(verticalCenter);
 
     // 第一段（verticalCenter 系，只 rotateUp = pitch）：相机 right 与轨道切向反向（dot < 0）
-    // 且向上拖 → 去掉约束轴（绕相机 right、不钳天顶），防止越过 up 轴翻转（SSC 2636-2644；
-    // cameraUnderground 恒 false）
+    // 且——地上向上拖 / 地下向下拖（SSC 2636-2644：movementDelta = start.y − end.y < 0 为地下分支）
+    // → 去掉约束轴（绕相机 right、不钳天顶），防止越过 up 轴翻转
     let constrainedAxis: Cartesian3 | null = Camera._LOCAL_Z;
     const tangent = Cartesian3.cross(verticalCenter, this.position, new Cartesian3());
-    if (Cartesian3.dot(this.right, tangent) < 0.0 && dy < 0.0) constrainedAxis = null;
+    if (Cartesian3.dot(this.right, tangent) < 0.0 && (underground ? dy > 0.0 : dy < 0.0)) constrainedAxis = null;
     this._tiltRotate3D(verticalFrame, dx, dy, W, H, constrainedAxis, true, false);
     // 第二段（pivot 系，只 rotateRight = yaw；无约束轴时绕相机 up 自旋）
     this._tiltRotate3D(frame, dx, dy, W, H, constrainedAxis, false, true);
@@ -1659,12 +1734,22 @@ export class Camera {
   /**
    * tilt 地形路径的 pivot（Cesium pickPosition：深度/地形拾取与 globe 射线求交取更近者）：
    * 按下位置射线 ∩ WGS84 椭球（精确求交，不用 pickGlobe 的双球近似）再贴地形
-   * （_clampHitToTerrain）。椭球内（水下）相机取 ≤ 64 km 的近出射点（同 pickGlobe 水下口径）。
+   * （_clampHitToTerrain）。地下相机（SSC 2549-2578）→ pickPosition 在 cullBackFaces=false 下的
+   * 射线穿出地表点（{@link _pickUndergroundExit}；∅ → rayEllipsoid.start，相机在椭球内 = 0 → 相机本身）
+   * → {@link _tiltCenterUnderground} 钳距离。非地下的椭球内相机（测深地形之上）保留 ≤ 64 km 近出射点口径。
    */
   private _pickTiltPivot(ndcX: number, ndcY: number): Cartesian3 | null {
     const dir = this.pickRayDirection(ndcX, ndcY, new Cartesian3());
     const interval: RayInterval = { start: 0, stop: 0 };
-    if (!Camera._rayEllipsoid(this.position, dir, interval)) return null;
+    const hitsEllipsoid = Camera._rayEllipsoid(this.position, dir, interval);
+    if (this._cameraUnderground()) {
+      // 拾取 ∅（实际走不到：地下射线必穿出地球）→ Cesium 回退 rayEllipsoid.start；相机在椭球内时 start = 0 → pivot
+      // 与相机重合 → 下文 verticalCenter 落到球面对侧、相机绕它公转甩飞（2026-12-03 实录 462 km），视作无 pivot → look
+      const picked = this._pickUndergroundExit(dir)
+        ?? (hitsEllipsoid && interval.start > 0.0 ? Camera._rayPoint(this.position, dir, interval.start, new Cartesian3()) : null);
+      return picked === null ? null : this._tiltCenterUnderground(dir, picked);
+    }
+    if (!hitsEllipsoid) return null;
     let t = interval.start;
     if (t === 0 && interval.stop > 0) {
       if (interval.stop > 0.01) return null;
@@ -1672,6 +1757,26 @@ export class Camera {
     }
     const hit = Camera._rayPoint(this.position, dir, t, new Cartesian3());
     return Camera._clampHitToTerrain(hit, this.globe?.terrainLayer);
+  }
+
+  /**
+   * getTiltCenterUnderground（SSC 1225-1242）：拾取点距离 > clamp(dSurf·5, 2000, 10000)（远侧出射）
+   * → pivot 取按下射线上 max(min(|cam − picked|, dSurf/5), 100)——先 min 后 max：下限 100 m 不随深度缩小
+   * （U5 dSurf = 5、UG dSurf ≈ 110 → pivot 都在 100 m，pitch −20° 下拖 80 px 升高 ≈ 39 m）；否则 pivot =
+   * 拾取点本身（头顶地表）。
+   */
+  private _tiltCenterUnderground(dir: Cartesian3, picked: Cartesian3): Cartesian3 {
+    let distance = Cartesian3.magnitude(Cartesian3.subtract(picked, this.position, Camera._scratchSpinA));
+    const distanceFromSurface = this._distanceFromSurface() / Camera.EARTH_SCALE;
+    const maximumDistance = CesiumMath.clamp(
+      distanceFromSurface * 5.0,
+      Camera.TILT_MIN_UNDERGROUND_PICK_DISTANCE / Camera.EARTH_SCALE,
+      Camera.PAN_MAX_UNDERGROUND_PICK_DISTANCE / Camera.EARTH_SCALE,
+    );
+    if (distance > maximumDistance) {
+      distance = Math.max(Math.min(distance, distanceFromSurface / 5.0), Camera.TILT_MIN_UNDERGROUND_PIVOT / Camera.EARTH_SCALE);
+    }
+    return Camera._rayPoint(this.position, dir, distance, new Cartesian3());
   }
 
   /** 世界 → 局部系：位置减原点后点乘基向量并 ×EARTH_SCALE（米）；方向只点乘基向量。 */

@@ -599,8 +599,14 @@ export class Viewer {
     };
     this._panDrag = drag;
     // P₀（Cesium pickPosition = 深度拾取 ∪ 地形射线求交取近者）：GBuffer 回读（渲染面：地形 / 模型 /
-    // 影像壳）优先；回读在首个 move 前没到账或脱靶 → 解析「射线 ∩ 地形」（Camera.pickTerrainOnRay）。
+    // 影像壳）优先；回读在首个 move 前没到账或脱靶 → 解析「射线 ∩ 地形」（Camera.pickPositionOnTerrain）。
     // 回读是异步的（下一帧编码 + mapAsync），不等它——真实拖拽的首个 move 多半晚于一帧，到账即用。
+    // 地下 / 水下相机：Cesium 的深度拾取靠关背面剔除拿到远侧出射点，引擎 GBuffer 没有这层语义（实测 UG 回读
+    // 落在离射线 270 m 的 h=0 点、U5 回零向量），一律解析（射线穿出地表点 → strafe 力臂 = 离地距离）。
+    if (this._scene.camera.isCameraUnderground) {
+      this._resolvePanPick(drag, null);
+      return;
+    }
     this._scene.pick(pos.x, pos.y).then(
       (result) => this._resolvePanPick(drag, result?.worldPosition ?? null),
       (err: unknown) => {
@@ -623,10 +629,10 @@ export class Viewer {
     drag.pickResolved = true;
   }
 
-  /** P₀ 的解析回退：按下位置射线 ∩ 地形（无地形 = 椭球）；天空 → null。 */
+  /** P₀ 的解析回退：按下位置射线 ∩ 地形（无地形 = 椭球）；地下相机 = 射线穿出地表的点；天空 → null。 */
   private _analyticPanPick(drag: PanDrag): Cartesian3 | null {
     const [nx, ny] = this._ndcOf(drag.state.pressX, drag.state.pressY);
-    return this._scene.camera.pickTerrainOnRay(nx, ny);
+    return this._scene.camera.pickPositionOnTerrain(nx, ny);
   }
 
   /** 一个 move 事件 = Cesium 一帧的 movement（start = 上一事件位置，end = 当前）。 */
@@ -773,14 +779,16 @@ export class Viewer {
 
     // ── 鼠标控制（2026-12-01 对齐 CesiumJS ScreenSpaceCameraController 习惯）──
     // 左键 = spin3D（2026-12-03 与 CesiumJS 逐句一致）：<150 km 按下位置拾取 P₀（GBuffer 回读优先、
-    //        解析射线∩地形回退），在地心球 R=|P₀| 上求「上一光标 / 当前光标」两射线交点、刚体转
-    //        R(p₁→p₀)（抓住点跟指，pitch/heading 不变）；没拾到地面 → look3D 原地环视；地下 / 掠射 /
-    //        |cam|<|P₀| → strafe；≥150 km 按椭球求交 pan；朝天且 >7500 km → rotate3D。几何见 Camera.spin3D。
+    //        解析射线∩地形回退；地下相机一律解析 = 射线穿出地表点），在地心球 R=|P₀| 上求「上一光标 / 当前光标」
+    //        两射线交点、刚体转 R(p₁→p₀)（抓住点跟指，pitch/heading 不变）；没拾到地面 → look3D 原地环视；
+    //        地下（起点 = 离地距离）/ 掠射 / |cam|<|P₀| → strafe 纯平移；≥150 km 按椭球求交 pan；
+    //        朝天且 >7500 km → rotate3D。几何见 Camera.spin3D。
     // 中键 / Ctrl+左键 / Ctrl+右键 = tilt3D（2026-12-02 与 CesiumJS 语义一致）：
     //        >15 km 走椭球路径（屏幕中心 pivot，粘性）；否则绕按下位置拾取的 pivot（pitch 绕
-    //        verticalCenter、yaw 绕 pivot）；pivot 射线打不到地面 → 粘性切 look3D 原地环视；
+    //        verticalCenter、yaw 绕 pivot；地下 pivot = 按下射线上 max(dSurf/5, 100 m)）；
+    //        pivot 射线打不到地面 → 粘性切 look3D 原地环视；
     //        天顶/天底钳制 + 碰撞检测；角度 = 1.77·2π·dx/W、1.77·π·dy/H。几何见 Camera.tilt3D。
-    // 滚轮 = 锚在光标下缩放（zoom3D）；右键拖 = 缩放（不变）。
+    // 滚轮 = 锚在光标下缩放（zoom3D；锚点 = 真·射线∩地形，见 Camera.wheelAnchor）；右键拖 = 缩放（不变）。
     // 惯性：左键 / 中键都按 CesiumJS maintainInertia（inertiaSpin 0.9：按住 <0.4 s 才启用，每帧 =
     //        末段位移·0.5·exp(−2.5t)，惯性帧仍走 spin3D / tilt3D 的合成像素位置）；
     //        滚轮缩放平滑铺开（inertiaZoom = 0.8，总量仍等于档位）。
@@ -871,11 +879,12 @@ export class Viewer {
       this._panInertia = null; // 滚轮打断拖拽惯性（Cesium：zoom 输入禁用 spin 惯性），缩放惯性继续累积
       this._tiltInertia = null; // Cesium：zoom 输入禁用 tilt 惯性
       // Scroll up (deltaY < 0) → zoom in; scroll down → zoom out. 锚在光标下的
-      // 地表点（天空 → 视场中心锚定，见 Camera.zoom）；按帧平滑铺开（每帧施加剩余量
-      // 的 (1−0.8)、剩余量 ×0.8，几何级数收敛到入账总量 = 旧的一档 ×0.8 / ×1.25，
+      // 地表点（Cesium handleZoom 的 _zoomWorldPosition = pickPosition：有地形层取真·射线 ∩ 地形，
+      // 倾斜地形处比「h=0 求交再贴地形高」水平差可达数百米；天空 → 视场中心锚定，见 Camera.zoom）；
+      // 按帧平滑铺开（每帧施加剩余量的 (1−0.8)、剩余量 ×0.8，几何级数收敛到入账总量 = 旧的一档 ×0.8 / ×1.25，
       // 与帧率无关）。
       const [nx, ny] = this._ndcOf(pos.x, pos.y);
-      const anchor = camera.pickGlobe(nx, ny);
+      const anchor = camera.wheelAnchor(nx, ny);
       const delta = pos.deltaY * Viewer.WHEEL_ZOOM;
       if (this._zoomInertia) {
         this._zoomInertia.delta += delta;

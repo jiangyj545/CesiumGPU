@@ -1,0 +1,7 @@
+[
+  {"name": "uw_left_down80",   "dx": 0,   "dy": 80,  "steps": 10, "button": "left"},
+  {"name": "uw_left_right80",  "dx": 80,  "dy": 0,   "steps": 10, "button": "left"},
+  {"name": "uw_mid_down80",    "dx": 0,   "dy": 80,  "steps": 10, "button": "middle"},
+  {"name": "uw_mid_right80",   "dx": 80,  "dy": 0,   "steps": 10, "button": "middle"},
+  {"name": "uw_left_down300",  "dx": 0,   "dy": 300, "steps": 20, "button": "left"}
+]

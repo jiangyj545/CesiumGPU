@@ -67,6 +67,11 @@ export const POSES = {
   P8c: { lon: 110.95, lat: 30.45, height: 20000, heading: 22, pitch: -28 },
   P6c: { lon: 110.95, lat: 30.45, height: 3000, heading: 0, pitch: -35 },
   P7c: { lon: 114.393, lat: 30.499, height: 600, heading: 0, pitch: -20 },
+  // 地下 / 水下机位（Cesium isCameraUnderground = 相机低于 globe.getHeight）：
+  // UG：宜昌山区地形下 ~400 m（两侧都用 ArcGIS 地形：参照页 ?terrain=1，引擎 14_terrain.html?terrain=arcgis）；
+  // U5：海面下 5 m（无地形，地表 = 椭球 h=0）。参照页须加 &collision=0（Cesium 默认碰撞检测会把地下相机抬到地表 +1 m）。
+  UG: { lon: 110.95, lat: 30.45, height: 100, heading: 0, pitch: -20 },
+  U5: { lon: 110.95, lat: 30.45, height: -5, heading: 0, pitch: -20 },
 };
 
 class Side {
