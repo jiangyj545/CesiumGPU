@@ -39,17 +39,17 @@ export const ENGINE_POSE_JS = `(() => {
   const R = 180 / Math.PI;
   return { lon: lon * R, lat: lat * R, height: h, heading: ((heading * R) + 360) % 360, pitch: pitch * R };
 })()`;
-const ENGINE_SET_POSE_JS = `((p) => { const c = window.viewer.scene.camera; if (c.cancelFlight) c.cancelFlight();
+export const ENGINE_SET_POSE_JS = `((p) => { const c = window.viewer.scene.camera; if (c.cancelFlight) c.cancelFlight();
   c.setView({ destination: { lon: p.lon, lat: p.lat, height: p.height },
               orientation: { heading: p.heading * Math.PI / 180, pitch: p.pitch * Math.PI / 180, roll: 0 } });
   return true; })(__P__)`;
-const CESIUM_SET_POSE_JS = '((p) => window.__setPose(p))(__P__)';
-const CESIUM_POSE_JS = 'window.__pose()';
-const CESIUM_PICK_JS = '((xy) => window.__pick(xy.x, xy.y))(__P__)';
-const CESIUM_PROJECT_JS = '((llh) => window.__project(llh.lon, llh.lat, llh.height))(__P__)';
+export const CESIUM_SET_POSE_JS = '((p) => window.__setPose(p))(__P__)';
+export const CESIUM_POSE_JS = 'window.__pose()';
+export const CESIUM_PICK_JS = '((xy) => window.__pick(xy.x, xy.y))(__P__)';
+export const CESIUM_PROJECT_JS = '((llh) => window.__project(llh.lon, llh.lat, llh.height))(__P__)';
 // 引擎侧拾取/投影：按需用环境变量注入（ENGINE_PICK_JS / ENGINE_PROJECT_JS，含 __P__ 占位）；缺省返回 null。
-const ENGINE_PICK_JS = process.env.ENGINE_PICK_JS || '(() => null)(__P__)';
-const ENGINE_PROJECT_JS = process.env.ENGINE_PROJECT_JS || '(() => null)(__P__)';
+export const ENGINE_PICK_JS = process.env.ENGINE_PICK_JS || '(() => null)(__P__)';
+export const ENGINE_PROJECT_JS = process.env.ENGINE_PROJECT_JS || '(() => null)(__P__)';
 
 const fill = (tpl, obj) => tpl.replace('__P__', JSON.stringify(obj));
 
@@ -122,11 +122,15 @@ async function drag(side, x0, y0, dx, dy, steps, button = 'middle', stepDelay = 
     x = x0 + sx * i; y = y0 + sy * i;
     await tab.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', buttons, modifiers: mods });
     if (stepDelay > 0) await tab.pump(stepDelay);
-    out.steps.push({ i, x, y, pose: fast ? null : await side.pose() });
+    // 快速甩动：末步位姿必须在 mouseReleased **之前**读——松手后 Cesium 的 maintainInertia 按帧应用，
+    // 若松手与读数之间插入一帧，「松手前」样本会多含一帧惯性（= 末次位移×0.5 ≈ 整段 10%），
+    // 每步比值判据随机出现 0.909（2026-12-03 检查 agent 实证）。读前先让一帧处理完本次移动。
+    const last = i === steps;
+    const pose = fast ? (last ? (await tab.pump(0.02), await side.pose()) : null) : await side.pose();
+    out.steps.push({ i, x, y, pose });
   }
   await tab.call('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, buttons: 0, clickCount: 1, modifiers: mods });
   out.press_to_release_ms = Date.now() - tPress;
-  if (fast && out.steps.length) out.steps[out.steps.length - 1].pose = await side.pose();
   out.end = { x, y };
   return out;
 }

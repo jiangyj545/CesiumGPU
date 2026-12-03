@@ -113,6 +113,35 @@ export interface TiltState {
 }
 
 /**
+ * 一次左键拖拽（CesiumJS spin3D → pan3D / rotate3D / look3D / strafe）的粘性状态——对应
+ * ScreenSpaceCameraController 的 _rotateMousePosition / _rotateStartPosition / _looking /
+ * _rotating / _strafing / _strafeStartPosition / _strafeEndMousePosition。Viewer 在按下时
+ * 新建一个（= 粘性标志复位），整段拖拽与惯性期复用同一对象（Cesium 以「按下位置未变」判定同一次拖拽）。
+ */
+export interface PanState {
+  /** 按下位置（CSS px）：look 分支角度计算的起点；首个 move 的 start。 */
+  pressX: number;
+  pressY: number;
+  /**
+   * 按下位置的地表点 P₀（归一化 ECEF）——Cesium pickPosition：Viewer 按下时拾取（GBuffer 回读
+   * 优先，失败退回解析「射线 ∩ 地形」 {@link Camera.pickTerrainOnRay}）。pan 球半径 = |P₀|
+   * （_rotateStartPosition）。null = 没拾到地面：<150 km 走 look；≥150 km 分支由 spin3D 自己按
+   * 椭球求交并写回此处。
+   */
+  p0: Cartesian3 | null;
+  /** pan 球半径 = |P₀|（pan3D 两射线求交用；分派时写入）。 */
+  radius: number;
+  /** 尚未分派（按下后第一个 move 到达前为 true）；分派后整段拖拽粘在 {@link mode}。 */
+  undecided: boolean;
+  mode: 'pan' | 'rotate' | 'look' | 'strafe';
+  /** strafe：起始平面点（_strafeStartPosition；平面过该点、法线 = 相机 direction）。 */
+  strafeStart: Cartesian3 | null;
+  /** strafe：累计的 end 光标（_strafeEndMousePosition：按下位置 + 逐事件增量）。 */
+  strafeEndX: number;
+  strafeEndY: number;
+}
+
+/**
  * pivot 局部 ENU 参考系（x 东 / y 北 / z = 法线，原点在 pivot）——等价于 CesiumJS
  * `camera._setTransform(eastNorthUpToFixedFrame(pivot))`。位置在局部系里按米制。
  */
@@ -189,6 +218,19 @@ export class Camera {
    */
   globe: CameraGlobeSurface | null = null;
 
+  /**
+   * 碰撞检测总开关（CesiumJS ScreenSpaceCameraController.enableCollisionDetection 同名同义，默认 true）：
+   * 输入（左键 pan / 中键 tilt 及其惯性）把相机压到 地形高 + minimumZoomDistance 之下时沿大地法线抬回。
+   * 潜水 / 地下机位页面置 false（Cesium 同）。
+   */
+  enableCollisionDetection = true;
+  /**
+   * 当前手势开始时相机在地面（地形 / 椭球）之上——手势期间（含惯性期）碰撞检测只对这种手势生效。
+   * Viewer 在每个输入手势开始时经 {@link armCollisionDetection} 记录；不经 Viewer 的调用方（测试、直接调
+   * tilt3D）保持默认 true = 「在地形之上被压入 → 抬回」的基线行为。
+   */
+  private _collisionArmed = true;
+
   /** Minimum dot product of camera direction with nadir before pitch is rejected (~85° max tilt). */
   private static readonly _MAX_TILT_NADIR_DOT = Math.cos(CesiumMath.toRadians(85));
 
@@ -228,8 +270,8 @@ export class Camera {
   static readonly TILT_MAX_MOVEMENT_RATIO = 0.1;
   /** minimumCollisionTerrainHeight（m）：离地高于此值走 tilt3DOnEllipsoid，否则走地形拾取 + 碰撞检测。 */
   static readonly TILT_MIN_COLLISION_TERRAIN_HEIGHT = 15000;
-  /** minimumTrackBallHeight（m）：高于此值屏幕中心射线脱靶时取擦地点作 pivot。 */
-  private static readonly TILT_MIN_TRACKBALL_HEIGHT = 7.5e6;
+  /** minimumTrackBallHeight（m）：高于此值屏幕中心射线脱靶时取擦地点作 pivot；左键按下位置脱靶且高于此值 → rotate3D。 */
+  static readonly TILT_MIN_TRACKBALL_HEIGHT = 7.5e6;
   /**
    * minimumZoomDistance（m）：碰撞检测把相机抬到 地形高 + 此值；贴地早退判据
    * height − 0.25·此值 − 1 < 1e-3。取 Cesium 值 1.0 而非 zoom 的 SURFACE_CLEARANCE
@@ -249,6 +291,21 @@ export class Camera {
   private static readonly TILT_AXIS_MARGIN = 1e-4;
   /** 局部系 +Z（Cesium Cartesian3.UNIT_Z），作为 constrainedAxis。 */
   private static readonly _LOCAL_Z = new Cartesian3(0, 0, 1);
+
+  /**
+   * 左键 spin3D（2026-12-03）常量，与 CesiumJS ScreenSpaceCameraController 同名同值：
+   * rotateRate / 比例钳 / 惯性复用上面的 TILT_* 常量（同一组 Cesium 常量）。
+   */
+  /** minimumPickingTerrainHeight（m）：相机离地低于此值才按按下位置拾取 P₀ 走 pan 球，否则按椭球求交。 */
+  static readonly PAN_MIN_PICKING_TERRAIN_HEIGHT = 150000;
+  /** spin3D 掠射判据 |dot(ray.dir, n(P₀))| < 此值 → strafe（相机动不了的地平线边缘）。 */
+  static readonly PAN_TANGENT_PICK_DOT = 0.05;
+  /** _maximumUndergroundPickDistance（m）：地下相机 strafe 起点距离上限，超出改用离地距离。 */
+  static readonly PAN_MAX_UNDERGROUND_PICK_DISTANCE = 10000;
+  /** spin3D 的 ray / 求交草稿。 */
+  private static readonly _scratchSpinDir = new Cartesian3();
+  private static readonly _scratchSpinA = new Cartesian3();
+  private static readonly _scratchSpinCarto = new Cartographic();
 
   constructor() {
     // Start above the equator at ~3× Earth radius
@@ -864,8 +921,8 @@ export class Camera {
 
   // ── Cesium 式输入原语（2026-12-01）────────────────────────────────────────
   // 以下方法供 Viewer 的鼠标控制按 CesiumJS ScreenSpaceCameraController 的习惯组合：
-  // 左键「手指跟地」= rotateAroundEarthPicks；中键 / Ctrl+左键 / Ctrl+右键倾斜 = tilt3D；
-  // 滚轮缩放锚在光标下 = zoomTo。orbitAroundPivot 仍供 41 页与 Measure 测试直接调用。
+  // 左键 = spin3D（pan3D 抓住点跟指 / rotate3D / look3D / strafe，2026-12-03）；中键 / Ctrl+左键 /
+  // Ctrl+右键倾斜 = tilt3D；滚轮缩放锚在光标下 = zoomTo。orbitAroundPivot 仍供 41 页与 Measure 测试直接调用。
 
   /**
    * 过某 NDC 点的世界空间视线方向（单位向量）。pickGlobe / 中键倾斜 / 滚轮锚点共用。
@@ -912,6 +969,275 @@ export class Camera {
     Cartesian3.normalize(axis, axis);
     const cosA = CesiumMath.clamp(Cartesian3.dot(nT, nG), -1, 1);
     this.rotateAroundEarth(axis, Math.acos(cosA));
+  }
+
+  // ── 左键拖拽：CesiumJS ScreenSpaceCameraController.spin3D 逐句移植（2026-12-03）────
+  // 对照 @cesium/engine 22.1.0 Source/Scene/ScreenSpaceCameraController.js：spin3D 1906 / pan3D 2102 /
+  // rotate3D 2025 / look3D 2737 / strafe 1865 / continueStrafing 1267 / getStrafeStartPositionUnderground
+  // 1244，以及 Scene/Camera.js pickEllipsoid3D 2838 / rotate 2027 / rotateRight 2144 / rotateUp 2071。
+  // 旧实现每步在 h=0 球面（pickGlobe）抓两点转 R(target→grab)：地形页每步比 Cesium 大 17.5%——Cesium
+  // 在**地心球 R = |P₀|**（P₀ = 按下位置的深度拾取点，含地形高）上求两射线交点，|P₀| 越大射线打得越近、
+  // 每像素球面间距越小；松手惯性也是 Cesium maintainInertia（按住 <0.4 s 才启用）而非旧 0.8^(dt·60)。
+
+  /**
+   * 地形感知的按下点（Cesium pickPosition 的解析回退）：按下位置射线与地形的交点。
+   * 射线 ∩ WGS84 椭球得 h=0 交点；该处地形高 >0 时真交点在它之前——在 [相机, 椭球交点] 上对
+   * 「射线处大地高 − 地形高」二分 14 次（米级）。无地形层 / 地形不高于椭球 / 相机在地下 → 椭球交点；
+   * 水下相机只认 ≤64 km 的近出射点（同 pickGlobe 口径）。椭球脱靶 → null。
+   */
+  pickTerrainOnRay(ndcX: number, ndcY: number): Cartesian3 | null {
+    const dir = this.pickRayDirection(ndcX, ndcY, Camera._scratchSpinDir);
+    const interval: RayInterval = { start: 0, stop: 0 };
+    if (!Camera._rayEllipsoid(this.position, dir, interval)) return null;
+    let t = interval.start;
+    if (t === 0 && interval.stop > 0) {
+      if (interval.stop > 0.01) return null;
+      t = interval.stop;
+    }
+    const hit = Camera._rayPoint(this.position, dir, t, new Cartesian3());
+    const layer = this.globe?.terrainLayer;
+    if (!layer) return hit;
+    const hitHeight = Camera._sampleTerrainHeight(hit, layer);
+    // 地形不高于椭球，或相机不比该处地形高（地下 / 贴地）：椭球交点即可
+    if (!(hitHeight > 0.0) || this._geodeticHeightMetres() <= hitHeight) return hit;
+    let lo = 0.0;
+    let hi = t;
+    for (let i = 0; i < 14; i++) {
+      const mid = 0.5 * (lo + hi);
+      const p = Camera._rayPoint(this.position, dir, mid, Camera._scratchSpinA);
+      const carto = Cartographic.fromCartesian(
+        Cartesian3.multiplyByScalar(p, Camera.EARTH_SCALE, Camera._scratchEcefM),
+        Camera._scratchSpinCarto,
+      );
+      const rayHeight = carto.height * Camera.EARTH_SCALE; // 先读：_sampleTerrainHeight 会复用同一草稿
+      const above = rayHeight - Camera._sampleTerrainHeight(p, layer);
+      if (above > 0.0) lo = mid; else hi = mid;
+    }
+    return Camera._rayPoint(this.position, dir, 0.5 * (lo + hi), new Cartesian3());
+  }
+
+  /**
+   * 射线 ∩ 以地心为心、半径 radius 的球（归一化单位）：Cesium Camera.pickEllipsoid3D 的取根规则——
+   * start > 0 取近交点，否则（相机在球内）取出射点；射线背向 / 相切脱靶 → null。
+   */
+  pickOnSphere(ndcX: number, ndcY: number, radius: number): Cartesian3 | null {
+    const dir = this.pickRayDirection(ndcX, ndcY, Camera._scratchSpinDir);
+    const interval: RayInterval = { start: 0, stop: 0 };
+    if (!Camera._raySphere(this.position, dir, radius, interval)) return null;
+    if (!(interval.start > 0.0) && !(interval.stop > 0.0)) return null;
+    const t = interval.start > 0.0 ? interval.start : interval.stop;
+    return Camera._rayPoint(this.position, dir, t, new Cartesian3());
+  }
+
+  /**
+   * 左键拖拽一步（CesiumJS spin3D，LEFT_DRAG 的 3D 动作；Viewer 每个 move 事件调一次，惯性帧以合成
+   * 像素位置调）。start = 上一事件光标（movement.startPosition），end = 当前光标；W/H = canvas CSS 尺寸。
+   *
+   * 首个 move（{@link PanState.undecided}）按 Cesium 分派表定模式并粘住：
+   * - 离地 < 150 km：P₀ = 按下位置拾取（{@link PanState.p0}）——没拾到 → **look**（原地环视）；
+   *   地下相机 / 掠射（|dot(ray, n(P₀))| < 0.05）/ |cam| < |P₀| → **strafe**（沿 P₀ 切面平移）；
+   *   否则 **pan**：球 R = |P₀|；
+   * - 否则按下位置射线 ∩ 椭球有解 → **pan**（球 R = |椭球交点|）；
+   * - 否则离地 > 7500 km → **rotate**（固定速率）；否则 → **look**。
+   *
+   * 之后每帧：pan = p₀ = ray(start) ∩ 球、p₁ = ray(end) ∩ 球，刚体转 R(p₁ → p₀)（抓住点跟指，pitch/heading
+   * 数学上不变，|cam| 不变）；任一脱靶 → 粘性切 rotate。rotate3D：rate = clamp((ρ−R)/R, 1/5000, 1.77)
+   * （ρ = |cam|，R = 赤道半径；近地恒 1/5000），Δφ = rate·min(−dx/W, 0.1)·2π 绕相机 up、
+   * Δθ = rate·min(−dy/H, 0.1)·π 绕（已更新的）相机 right（各为右手 +角）。look 复用 tilt 的 look3D。
+   * 相机已低于 pan 球（|cam| < R）→ 本帧不动（Cesium 1930-1936）。末尾 adjustHeightForTerrain
+   * （Cesium update() 对任何输入后的碰撞检测）。
+   */
+  spin3D(state: PanState, startX: number, startY: number, endX: number, endY: number, W: number, H: number): void {
+    if (!(W > 0) || !(H > 0)) return;
+    const dx = endX - startX;
+    const dy = endY - startY;
+    if (state.undecided) {
+      state.undecided = false;
+      this._dispatchSpin3D(state, startX, startY, endX, endY, W, H);
+    } else if (state.mode === 'look') {
+      this._look3D(state, dx, dy, W, H, startX, startY);
+    } else if (state.mode === 'rotate') {
+      this._rotate3DSpin(dx, dy, W, H);
+    } else if (state.mode === 'strafe') {
+      this._continueStrafing(state, dx, dy, W, H);
+    } else {
+      // Pan action is no longer valid if camera moves below the pan ellipsoid
+      if (Cartesian3.magnitude(this.position) < state.radius) return;
+      this._pan3D(state, startX, startY, endX, endY, W, H);
+    }
+    this._adjustHeightForTerrain();
+  }
+
+  /** spin3D 首帧分派（SSC 1945-2020）。 */
+  private _dispatchSpin3D(
+    state: PanState, startX: number, startY: number, endX: number, endY: number, W: number, H: number,
+  ): void {
+    const dx = endX - startX;
+    const dy = endY - startY;
+    const heightM = this._geodeticHeightMetres();
+    if (heightM < Camera.PAN_MIN_PICKING_TERRAIN_HEIGHT) {
+      const p0 = state.p0;
+      if (p0 === null) {
+        state.mode = 'look';
+        this._look3D(state, dx, dy, W, H, startX, startY);
+        return;
+      }
+      let strafing: boolean;
+      if (this._cameraUnderground()) {
+        strafing = true;
+        state.strafeStart = this._strafeStartUnderground(startX, startY, W, H, p0);
+      } else {
+        const ray = this.pickRayDirection((startX / W) * 2 - 1, 1 - (startY / H) * 2, Camera._scratchSpinDir);
+        const normal = Camera._geodeticUp(p0);
+        strafing = Math.abs(Cartesian3.dot(ray, normal)) < Camera.PAN_TANGENT_PICK_DOT
+          || Cartesian3.magnitude(this.position) < Cartesian3.magnitude(p0);
+        if (strafing) state.strafeStart = p0.clone();
+      }
+      if (strafing) {
+        state.mode = 'strafe';
+        state.strafeEndX = startX;
+        state.strafeEndY = startY;
+        this._strafe(state, endX, endY, W, H);
+        return;
+      }
+      state.mode = 'pan';
+      state.radius = Cartesian3.magnitude(p0);
+    } else {
+      // camera.pickEllipsoid(startPosition, WGS84)：椭球交点（这里同样以 |交点| 的球近似求 p₁）
+      const interval: RayInterval = { start: 0, stop: 0 };
+      const dir = this.pickRayDirection((startX / W) * 2 - 1, 1 - (startY / H) * 2, Camera._scratchSpinDir);
+      if (!Camera._rayEllipsoid(this.position, dir, interval)) {
+        if (heightM > Camera.TILT_MIN_TRACKBALL_HEIGHT) {
+          state.mode = 'rotate';
+          this._rotate3DSpin(dx, dy, W, H);
+        } else {
+          state.mode = 'look';
+          this._look3D(state, dx, dy, W, H, startX, startY);
+        }
+        return;
+      }
+      const pick = Camera._rayPoint(this.position, dir, interval.start > 0 ? interval.start : interval.stop, new Cartesian3());
+      state.p0 = pick;
+      state.mode = 'pan';
+      state.radius = Cartesian3.magnitude(pick);
+    }
+    this._pan3D(state, startX, startY, endX, endY, W, H);
+  }
+
+  /**
+   * pan3D（SSC 215-2241 的 globe 分支：globe 存在时不走 _panLastWorldPosition 平移，两交点都由
+   * pickEllipsoid 求得）：p₀ = ray(start) ∩ 球、p₁ = ray(end) ∩ 球；任一脱靶 → _rotating 粘性切
+   * rotate3D；否则 normalize 后 dot < 1 且 cross ≠ 0 → camera.rotate(cross(p₀,p₁), acos(dot))——
+   * Cesium rotate 为右手 −angle，等价于 {@link rotateAroundEarthPicks}(p₀, p₁) 的 R(p₁ → p₀)。
+   */
+  private _pan3D(
+    state: PanState, startX: number, startY: number, endX: number, endY: number, W: number, H: number,
+  ): void {
+    const p0 = this.pickOnSphere((startX / W) * 2 - 1, 1 - (startY / H) * 2, state.radius);
+    const p1 = this.pickOnSphere((endX / W) * 2 - 1, 1 - (endY / H) * 2, state.radius);
+    if (p0 === null || p1 === null) {
+      state.mode = 'rotate';
+      this._rotate3DSpin(endX - startX, endY - startY, W, H);
+      return;
+    }
+    this.rotateAroundEarthPicks(p0, p1);
+  }
+
+  /**
+   * rotate3D（SSC 2025-2088，3D 场景无 constrainedAxis）：rho = |cam|（m），
+   * rate = clamp(_rotateFactor·(rho − _rotateRateRangeAdjustment), 1/5000, 1.77)，3D 下
+   * _rotateFactor = 1/R、_rotateRateRangeAdjustment = R（R = 赤道半径）→ 近地为负钳到 1/5000；
+   * phi = (start.x − end.x)/W、theta = (start.y − end.y)/H 各 Math.min 钳 0.1；
+   * rotateRight(Δφ) = camera.rotate(up, −Δφ) = 右手 +Δφ 绕相机 up；rotateUp(Δθ) = camera.rotate(right, −Δθ)
+   * = 右手 +Δθ 绕（已更新的）相机 right；末尾 right = direction × up、up = right × direction（Cesium rotate）。
+   */
+  private _rotate3DSpin(dx: number, dy: number, W: number, H: number): void {
+    const rho = Cartesian3.magnitude(this.position) * Camera.EARTH_SCALE;
+    const rotateRate = CesiumMath.clamp(
+      (rho - Camera.EARTH_SCALE) / Camera.EARTH_SCALE, Camera.TILT_MIN_ROTATE_RATE, Camera.TILT_MAX_ROTATE_RATE,
+    );
+    const phiRatio = Math.min(-dx / W, Camera.TILT_MAX_MOVEMENT_RATIO);
+    const thetaRatio = Math.min(-dy / H, Camera.TILT_MAX_MOVEMENT_RATIO);
+    const deltaPhi = rotateRate * phiRatio * CesiumMath.TWO_PI;
+    const deltaTheta = rotateRate * thetaRatio * Math.PI;
+    const up = this.up.clone();
+    Camera._rotateByAxis(this.position, up, deltaPhi, this.position);
+    Camera._rotateByAxis(this.direction, up, deltaPhi, this.direction);
+    Camera._rotateByAxis(this.up, up, deltaPhi, this.up);
+    const right = Cartesian3.cross(this.direction, this.up, new Cartesian3());
+    Cartesian3.normalize(right, right);
+    Camera._rotateByAxis(this.position, right, deltaTheta, this.position);
+    Camera._rotateByAxis(this.direction, right, deltaTheta, this.direction);
+    Cartesian3.cross(this.direction, this.up, this.right);
+    Cartesian3.normalize(this.right, this.right);
+    Cartesian3.cross(this.right, this.direction, this.up);
+    Cartesian3.normalize(this.up, this.up);
+    this._viewDirty = true;
+  }
+
+  /** scene.cameraUnderground && defined(globe)：相机大地高低于脚下地形高（无地形层取 0）。 */
+  private _cameraUnderground(): boolean {
+    const layer = this.globe?.terrainLayer;
+    const globeHeight = layer ? Camera._sampleTerrainHeight(this.position, layer) : 0.0;
+    return this._geodeticHeightMetres() < globeHeight;
+  }
+
+  /**
+   * 手势开始时由 Viewer 调用：记录相机此刻是否在地面之上（大地高 ≥ 脚下地形高，无地形层取 0，即
+   * {@link _cameraUnderground} 取反）。已在水面 / 地形之下开始的手势（96 页潜水视角等）整段不抬——水层是
+   * 合法机位空间，旧 +127.6 m 余量曾把水下相机一把抬出水面（orbitAroundPivot 的 wasAbove 同款守卫）。
+   * Cesium 没有这层自动保护，潜水页面需自行 enableCollisionDetection = false（已记录的偏离）。
+   */
+  armCollisionDetection(): void {
+    this._collisionArmed = !this._cameraUnderground();
+  }
+
+  /** 当前手势的碰撞检测是否启用（手势开始时相机在地面之上；诊断 / 测试用）。 */
+  get collisionArmed(): boolean {
+    return this._collisionArmed;
+  }
+
+  /**
+   * getStrafeStartPositionUnderground（SSC 1244-1263）：地下相机的 strafe 起点 = 按下射线上距相机
+   * |cam − P₀| 的点；该距离 > 10000 m 时改用离地距离 |地形高 − 相机高|。
+   */
+  private _strafeStartUnderground(startX: number, startY: number, W: number, H: number, p0: Cartesian3): Cartesian3 {
+    const dir = this.pickRayDirection((startX / W) * 2 - 1, 1 - (startY / H) * 2, Camera._scratchSpinDir);
+    let distance = Cartesian3.magnitude(Cartesian3.subtract(p0, this.position, Camera._scratchSpinA));
+    if (distance * Camera.EARTH_SCALE > Camera.PAN_MAX_UNDERGROUND_PICK_DISTANCE) {
+      const layer = this.globe?.terrainLayer;
+      const globeHeight = layer ? Camera._sampleTerrainHeight(this.position, layer) : 0.0;
+      distance = Math.abs(globeHeight - this._geodeticHeightMetres()) / Camera.EARTH_SCALE;
+    }
+    return Camera._rayPoint(this.position, dir, distance, new Cartesian3());
+  }
+
+  /**
+   * strafe（SSC 1865-1896）：end 光标射线 ∩ 平面（过 strafeStart、法线 = 相机 direction），相机平移
+   * strafeStart − 交点（朝向不变）。
+   */
+  private _strafe(state: PanState, endX: number, endY: number, W: number, H: number): void {
+    const start = state.strafeStart;
+    if (start === null) return;
+    const dir = this.pickRayDirection((endX / W) * 2 - 1, 1 - (endY / H) * 2, Camera._scratchSpinDir);
+    // IntersectionTests.rayPlane：分母 |dot(normal, direction)| ≤ EPSILON15 且原点不在平面上 → 无交
+    const denominator = Cartesian3.dot(this.direction, dir);
+    if (Math.abs(denominator) <= CesiumMath.EPSILON15) return;
+    const t = Cartesian3.dot(
+      Cartesian3.subtract(start, this.position, Camera._scratchSpinA), this.direction,
+    ) / denominator;
+    if (t < 0.0) return;
+    this.position.x += start.x - (this.position.x + dir.x * t);
+    this.position.y += start.y - (this.position.y + dir.y * t);
+    this.position.z += start.z - (this.position.z + dir.z * t);
+    this._viewDirty = true;
+  }
+
+  /** continueStrafing（SSC 1267-1280）：end 光标按增量累加（惯性帧只给增量）后 strafe。 */
+  private _continueStrafing(state: PanState, dx: number, dy: number, W: number, H: number): void {
+    state.strafeEndX += dx;
+    state.strafeEndY += dy;
+    this._strafe(state, state.strafeEndX, state.strafeEndY, W, H);
   }
 
   // ── 中键倾斜：CesiumJS ScreenSpaceCameraController.tilt3D 逐句移植（2026-12-02）────
@@ -1094,7 +1420,9 @@ export class Camera {
    * 「拖天空」语义：右拖视线左转、下拖视线上抬（camera.look(axis, −angle) 的符号与
    * lookLeft/lookUp 相反）。竖直段带同 rotateVertical 的天顶/天底钳制（不越过 ±up）。
    */
-  private _look3D(state: TiltState, dx: number, dy: number, W: number, H: number, startX?: number, startY?: number): void {
+  private _look3D(
+    state: Pick<TiltState, 'pressX' | 'pressY'>, dx: number, dy: number, W: number, H: number, startX?: number, startY?: number,
+  ): void {
     const sx = startX ?? state.pressX;
     const sy = startY ?? state.pressY;
     const ex = sx + dx, ey = sy + dy;
@@ -1291,8 +1619,13 @@ export class Camera {
    * 碰撞检测（Cesium adjustHeightForTerrain 2897-2972，输入帧口径 cameraChanged=true）：
    * 离地 < 15000 m 且地形高有值 → 相机低于 地形高 + minimumZoomDistance 时沿大地法线抬到
    * 该高度。无地形层时地形高取 0（椭球）。
+   *
+   * 两道守卫（2026-12-03，96 页潜水视角一拖就被弹出水面）：{@link enableCollisionDetection} 总开关
+   * （Cesium 同名）；以及手势开始时相机已在地面 / 水面之下的手势整段不抬（{@link armCollisionDetection}，
+   * orbitAroundPivot 的 wasAbove 同款意图：水层是合法机位空间）。
    */
   private _adjustHeightForTerrain(): void {
+    if (!this.enableCollisionDetection || !this._collisionArmed) return;
     const heightM = this._geodeticHeightMetres();
     if (heightM >= Camera.TILT_MIN_COLLISION_TERRAIN_HEIGHT) return;
     const terrainLayer = this.globe?.terrainLayer;
