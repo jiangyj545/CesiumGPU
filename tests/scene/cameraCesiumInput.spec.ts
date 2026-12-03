@@ -1,21 +1,25 @@
 import { describe, expect, it } from 'vitest';
 import { Camera } from '../../src/scene/Camera';
-import type { TiltState } from '../../src/scene/Camera';
+import type { PanState, TiltState } from '../../src/scene/Camera';
 import { Cartesian3 } from '../../src/math/Cartesian3';
 import { Cartographic } from '../../src/math/Cartographic';
 import { CesiumMath } from '../../src/math/CesiumMath';
 
 /**
- * Cesium 式鼠标控制原语（2026-12-01 / 2026-12-02，Viewer 鼠标控制）：
- *  - rotateAroundEarthPicks：手指跟地——抓住点固定，绕地心转 R(target→grab)，grab
- *    恰好落到 target 原来的屏幕位置；
+ * Cesium 式鼠标控制原语（2026-12-01 / 2026-12-02 / 2026-12-03，Viewer 鼠标控制）：
+ *  - spin3D：左键拖拽（CesiumJS ScreenSpaceCameraController.spin3D 逐句移植）——<150 km 在地心球
+ *    R=|P₀| 上求「上一光标 / 当前光标」两射线交点、刚体转 R(p₁→p₀)（抓住点跟指，pitch/heading 不变）；
+ *    分派表：没拾到地面 → look3D（原地环视）、地下 / 掠射 / |cam|<|P₀| → strafe（沿 P₀ 切面平移）、
+ *    ≥150 km 按椭球求交 pan、朝天 >7500 km → rotate3D（固定速率 clamp((ρ−R)/R, 1/5000, 1.77)）；
+ *    球面脱靶粘性切 rotate3D；|cam|<|P₀| 守卫；
+ *  - pickTerrainOnRay / pickOnSphere：P₀ 的解析回退（射线 ∩ 地形二分）与球面求交（近交点 / 球内出射点）；
  *  - tilt3D：中键 / Ctrl+左键 / Ctrl+右键倾斜（CesiumJS ScreenSpaceCameraController.tilt3D
  *    逐句移植）：>15 km 走椭球路径（屏幕中心 pivot，粘性）；否则绕按下位置拾取的 pivot
  *    （pitch 绕 verticalCenter、yaw 绕 pivot）；pivot 射线打不到地面 → 粘性切 look3D 原地环视；
  *    角度 1.77·2π·dx/W、1.77·π·dy/H（比例只钳左拖/上拖 >0.1，Cesium Math.min 口径）；
  *    天顶/天底钳制；碰撞检测；
  *  - tiltInertiaStep / tiltInertiaEnabled：CesiumJS maintainInertia（按住 <0.4 s 才启用，
- *    每帧增量 = 末段位移·0.5·exp(−2.5t)，<0.5 px 停）；
+ *    每帧增量 = 末段位移·0.5·exp(−2.5t)，<0.5 px 停）——左键 / 中键共用；
  *  - zoomTo：滚轮缩放锚在光标下的地表点（锚点屏幕位置不动，距离按 exp(delta)）；
  *  - pickRayDirection：NDC → 世界视线方向（pickGlobe / 中键 / 滚轮共用）。
  */
@@ -91,48 +95,343 @@ const degToRad = (d: number) => (d * Math.PI) / 180;
 const RAD_80PX_H = 1.77 * (80 / H) * Math.PI;   // 0.4918 rad = 28.17°
 const RAD_80PX_W = 1.77 * (80 / W) * 2 * Math.PI; // 0.5605 rad = 32.12°
 
-describe('Camera.rotateAroundEarthPicks（手指跟地）', () => {
-  it('抓住点固定：旋转后 grab 恰好出现在 target 原来的屏幕位置（球面拾取精确）', () => {
-    const camera = nadirCamera(10_000);
-    const grab = camera.pickGlobe(0, 0);          // 视场中心脚下的点
-    const target = camera.pickGlobe(0.3, 0.1);    // 光标拖到这里之前脚下的点
-    expect(grab).not.toBeNull();
-    expect(target).not.toBeNull();
-    const targetNdc = ndcOf(camera, target!);
-    const posBefore = new Cartesian3(camera.position.x, camera.position.y, camera.position.z);
-    camera.rotateAroundEarthPicks(grab!, target!);
-    // grab 现在落在 target 原来的 NDC 上（刚体绕地心旋转保持相机系坐标）
-    const grabNdc = ndcOf(camera, grab!);
-    // 残差来源：地球是压扁椭球而旋转绕地心、拾取走椭球面 → ~1e-5 NDC（屏幕的 0.001%）
-    expect(Math.abs(grabNdc[0] - targetNdc[0])).toBeLessThan(2e-3);
-    expect(Math.abs(grabNdc[1] - targetNdc[1])).toBeLessThan(2e-3);
-    // 相机确实绕地心动了（不是原地自转）
-    expect(len(sub(camera.position, posBefore))).toBeGreaterThan(1e-6);
-    // 高度不变：仍在同一半径的球面上
-    expect(Math.abs(len(camera.position) - len(posBefore))).toBeLessThan(1e-9);
+// ── 左键 spin3D 测试辅助 ─────────────────────────────────────────────────────
+/** 窗口像素 → 射线方向（独立于被测代码只做 NDC 换算，射线方向仍由被测相机给出）。 */
+const rayAt = (camera: Camera, x: number, y: number) => camera.pickRayDirection((x / W) * 2 - 1, 1 - (y / H) * 2, new Cartesian3());
+/** 独立的射线 ∩ 地心球（近交点；相机在球内取出射点；脱靶 null）——不复用被测 pickOnSphere。 */
+const raySphere = (origin: Cartesian3, dir: Cartesian3, R: number): Cartesian3 | null => {
+  const b = dot(origin, dir);
+  const c = dot(origin, origin) - R * R;
+  const disc = b * b - c;
+  if (disc < 0) return null;
+  const s = Math.sqrt(disc);
+  const t = -b - s > 0 ? -b - s : -b + s;
+  return t > 0 ? new Cartesian3(origin.x + dir.x * t, origin.y + dir.y * t, origin.z + dir.z * t) : null;
+};
+/** 点到射线（origin + t·dir）的垂距。 */
+const rayDistance = (origin: Cartesian3, dir: Cartesian3, p: Cartesian3) => len(cross(sub(p, origin), dir));
+const latDeg = (p: Cartesian3) => (Cartographic.fromCartesian(Cartesian3.multiplyByScalar(p, A, new Cartesian3()), new Cartographic()).latitude * 180) / Math.PI;
+const mkPanState = (x: number, y: number, p0: Cartesian3 | null = null): PanState => ({
+  pressX: x, pressY: y, p0, radius: 0, undecided: true, mode: 'pan', strafeStart: null, strafeEndX: x, strafeEndY: y,
+});
+/** P6 机位：3000 m、pitch −35°、heading 0，按下位置 = (W/2, 0.55H)（dragtest.py 同款）。 */
+const PX = W / 2, PY = 0.55 * H;
+const panCamera = (pitchDeg: number, hMeters = 3000) => tiltCamera(hMeters, degToRad(pitchDeg));
+/** 按下位置射线上大地高 = h 的点（独立二分），作为 P₀。 */
+const pointAtHeight = (camera: Camera, x: number, y: number, h: number): Cartesian3 => {
+  const dir = rayAt(camera, x, y);
+  const ell = camera.pickGlobe((x / W) * 2 - 1, 1 - (y / H) * 2)!; // 无地形层 → h=0 椭球交点
+  const tFar = len(sub(ell, camera.position));
+  let lo = 0, hi = tFar;
+  for (let i = 0; i < 60; i++) {
+    const mid = 0.5 * (lo + hi);
+    const p = new Cartesian3(camera.position.x + dir.x * mid, camera.position.y + dir.y * mid, camera.position.z + dir.z * mid);
+    if (heightM(p) > h) lo = mid; else hi = mid;
+  }
+  const t = 0.5 * (lo + hi);
+  return new Cartesian3(camera.position.x + dir.x * t, camera.position.y + dir.y * t, camera.position.z + dir.z * t);
+};
+
+describe('Camera.spin3D（左键：CesiumJS spin3D → pan3D 语义）', () => {
+  it('① pan 每步角度 = 地心球 R=|P₀| 上两射线交点的夹角（相机 3000 m、P₀ 高 450 m、pitch −35°、下拖 8 px），且 ≠ h=0 球面的值', () => {
+    const camera = panCamera(-35);
+    const p0 = pointAtHeight(camera, PX, PY, 450);
+    expect(heightM(p0)).toBeCloseTo(450, 6);
+    const R1 = len(p0);
+    const dir1 = rayAt(camera, PX, PY + 8);
+    // 手算：p₁ = 射线(end) ∩ 球 R₁；angle = p₀、p₁ 的地心夹角（atan2 形式，小角精度好）
+    const p1 = raySphere(camera.position, dir1, R1)!;
+    const expected = Math.atan2(len(cross(p0, p1)), dot(p0, p1));
+    // 对照：h=0 球面（P₀ 在椭球面上）
+    const e0 = camera.pickGlobe((PX / W) * 2 - 1, 1 - (PY / H) * 2)!;
+    const R0 = len(e0);
+    const p1z = raySphere(camera.position, dir1, R0)!;
+    const expectedZero = Math.atan2(len(cross(e0, p1z)), dot(e0, p1z));
+    // 相机更高 → 打得更远 → 每像素球面间距更大：h=0 球面的角度比 R₁ 球面大 ~17%
+    expect(expectedZero / expected).toBeGreaterThan(1.15);
+    expect(expectedZero / expected).toBeLessThan(1.2);
+    const pos0 = camera.position.clone();
+    const state = mkPanState(PX, PY, p0);
+    camera.spin3D(state, PX, PY, PX, PY + 8, W, H);
+    expect(state.mode).toBe('pan');
+    expect(state.radius).toBeCloseTo(R1, 12);
+    // acos 对 ~6e-7 rad 的夹角只有 ~1e-5 相对精度（Cesium 同款公式），比值容差 1e-4
+    const got = Math.atan2(len(cross(pos0, camera.position)), dot(pos0, camera.position));
+    expect(got / expected).toBeCloseTo(1, 4);
+    expect(Math.abs(got - expectedZero) / expectedZero).toBeGreaterThan(0.1);
+    // 下拖 → 相机向北（星下点纬度升高），与 Cesium 真值方向一致
+    expect(latDeg(camera.position)).toBeGreaterThan(latDeg(pos0));
   });
 
-  it('逐步拖动 10 次与一次性拖到终点等效：grab 始终贴着光标（漂移 < 1e-6 NDC）', () => {
-    const camera = nadirCamera(300); // 低空 300 m——旧按高度近似的失效场景
-    const grab = camera.pickGlobe(0, 0)!;
-    let lastNdc: [number, number] = [0, 0];
+  it('② 刚体不变量：10 步下拖 pitch/heading 不变、|cam| 不变、P₀ 始终落在光标射线上', () => {
+    const camera = panCamera(-35);
+    const p0 = pointAtHeight(camera, PX, PY, 450);
+    const state = mkPanState(PX, PY, p0);
+    const pos0 = camera.position.clone();
+    const hpr0 = camera._deriveHeadingPitch();
     for (let i = 1; i <= 10; i++) {
-      const cursor: [number, number] = [0.03 * i, 0.02 * i];
-      const target = camera.pickGlobe(cursor[0], cursor[1])!;
-      camera.rotateAroundEarthPicks(grab, target);
-      lastNdc = ndcOf(camera, grab);
-      // 低空 300 m 的视差残差 ~1e-3 NDC（屏幕 0.05%，肉眼不可见）
-      expect(Math.abs(lastNdc[0] - cursor[0]), `step ${i} x`).toBeLessThan(2e-3);
-      expect(Math.abs(lastNdc[1] - cursor[1]), `step ${i} y`).toBeLessThan(2e-3);
+      const y = PY + 8 * i;
+      camera.spin3D(state, PX, PY + 8 * (i - 1), PX, y, W, H);
+      const hpr = camera._deriveHeadingPitch();
+      // 刚体旋转下 geocentric 意义的姿态不变；大地 ENU 基准本身随位置非刚体转动，漂移 ~1e-8 rad/步
+      expect(Math.abs(hpr.pitch - hpr0.pitch)).toBeLessThan(1e-6);
+      expect(Math.abs(hpr.heading - hpr0.heading)).toBeLessThan(1e-6);
+      expect(Math.abs(len(camera.position) - len(pos0))).toBeLessThan(1e-12);
+      // 抓住点跟指：P₀ 的 NDC = 光标 NDC（f32 viewProjection 在 |NDC|≈0.1 处的噪声 ~1e-4）
+      const n = ndcOf(camera, p0);
+      expect(Math.abs(n[0] - ((PX / W) * 2 - 1))).toBeLessThan(5 * NDC_TOL);
+      expect(Math.abs(n[1] - (1 - (y / H) * 2))).toBeLessThan(5 * NDC_TOL);
     }
+    expect(state.undecided).toBe(false);
+    expect(state.mode).toBe('pan');
   });
 
-  it('grab 与 target 重合时不动', () => {
-    const camera = nadirCamera(5000);
-    const p = camera.pickGlobe(0.1, 0.1)!;
-    const before = new Cartesian3(camera.position.x, camera.position.y, camera.position.z);
-    camera.rotateAroundEarthPicks(p, p);
-    expect(len(sub(camera.position, before))).toBe(0);
+  it('③ 球面脱靶 → 粘性切 rotate3D 固定速率 1/5000（Δθ = rate·min(dy/H, 0.1)·π、Δφ = rate·(dx/W)·2π）', () => {
+    const camera = panCamera(-5); // 中心命中（非掠射：dot ≈ 0.08 > 0.05），顶边在天空
+    const p0 = camera.pickTerrainOnRay((PX / W) * 2 - 1, 1 - (PY / H) * 2)!;
+    expect(p0).not.toBeNull();
+    const state = mkPanState(PX, PY, p0);
+    const pos0 = camera.position.clone();
+    const dir0 = camera.direction.clone();
+    camera.spin3D(state, PX, PY, PX, 0, W, H); // 顶边：射线 ∩ 球脱靶
+    expect(state.mode).toBe('rotate');
+    const rate = 1 / 5000;
+    const dTheta = rate * Math.min(PY / H, 0.1) * Math.PI;
+    const turned = (a: Cartesian3, b: Cartesian3) => Math.atan2(len(cross(a, b)), dot(a, b));
+    expect(turned(dir0, camera.direction) / dTheta).toBeCloseTo(1, 6);
+    expect(len(camera.position)).toBeCloseTo(len(pos0), 12);
+    // 轴 = 相机 right（rotateUp = 右手 +Δθ 绕 right）
+    const axis = cross(dir0, camera.direction);
+    const cosAxis = dot(axis, camera.right) / (len(axis) * len(camera.right));
+    expect(Math.abs(cosAxis)).toBeCloseTo(1, 9);
+    // 粘性：之后仍走 rotate；右拖 8 px → Δφ 绕 up
+    const dir1 = camera.direction.clone();
+    const up1 = camera.up.clone();
+    camera.spin3D(state, PX, 0, PX + 8, 0, W, H);
+    expect(state.mode).toBe('rotate');
+    const dPhi = rate * (8 / W) * 2 * Math.PI;
+    expect(turned(dir1, camera.direction) / dPhi).toBeCloseTo(1, 6);
+    const axis2 = cross(dir1, camera.direction);
+    expect(Math.abs(dot(axis2, up1) / len(axis2))).toBeCloseTo(1, 9);
+  });
+
+  it('④ 按在天空 → 粘性 look3D：位置不动、视线转动，后续帧仍走 look', () => {
+    const camera = panCamera(28.6, 14_000); // 仰视 28.6°，按下位置在天空
+    const p0 = camera.pickTerrainOnRay((PX / W) * 2 - 1, 1 - (PY / H) * 2);
+    expect(p0).toBeNull();
+    const state = mkPanState(PX, PY, p0);
+    const pos = camera.position.clone();
+    const dir0 = camera.direction.clone();
+    camera.spin3D(state, PX, PY, PX + 80, PY, W, H);
+    expect(state.mode).toBe('look');
+    expect(len(sub(camera.position, pos))).toBe(0);
+    expect(len(sub(camera.direction, dir0))).toBeGreaterThan(1e-3);
+    camera.spin3D(state, PX + 80, PY, PX + 80, PY + 40, W, H);
+    expect(state.mode).toBe('look');
+    expect(len(sub(camera.position, pos))).toBe(0);
+  });
+
+  it('⑤ 惯性（maintainInertia）：按住 ≥400 ms 不启用；<400 ms 首帧增量 = 末次位移×0.5、之后 ×exp(−2.5t)，惯性帧仍走 pan', () => {
+    expect(Camera.tiltInertiaEnabled(0, 400)).toBe(false); // 慢拖（≈810 ms）→ 无惯性
+    expect(Camera.tiltInertiaEnabled(0, 399)).toBe(true);
+    const sx = 700, sy = 400; // 整数像素：0.5·位移 精确
+    const lastMove = { sx, sy: sy + 8, ex: sx, ey: sy + 16 }; // 末次位移 8 px
+    expect(Camera.tiltInertiaStep(lastMove, 0)).toEqual({ dx: 0, dy: 4 });
+    // Cesium 惯性 movement = { start: lastStart, end: lastStart + motion·d }
+    const run = (t: number) => {
+      const camera = panCamera(-35);
+      const state = mkPanState(sx, sy, pointAtHeight(camera, sx, sy, 450));
+      camera.spin3D(state, sx, sy, sx, sy + 8, W, H); // 倒数第二步
+      camera.spin3D(state, lastMove.sx, lastMove.sy, lastMove.ex, lastMove.ey, W, H); // 末次真实位移
+      const lat0 = latDeg(camera.position);
+      const step = Camera.tiltInertiaStep(lastMove, t);
+      if (step === null) return 0; // < 0.5 px → 停
+      camera.spin3D(state, lastMove.sx, lastMove.sy, lastMove.sx + step.dx, lastMove.sy + step.dy, W, H);
+      return latDeg(camera.position) - lat0;
+    };
+    const d0 = run(0), d03 = run(0.3), d09 = run(0.9);
+    expect(d0).toBeGreaterThan(0); // 与拖拽同向（向北）
+    expect(d03 / d0).toBeCloseTo(Math.exp(-2.5 * 0.3), 2);
+    expect(d09).toBe(0); // 4·exp(−2.25) = 0.42 px < 0.5 → 停
+    expect(Camera.tiltInertiaStep({ sx: 10, sy: 10, ex: 10, ey: 10 }, 0)).toBeNull(); // 鼠标已停住
+  });
+
+  it('⑥ |cam| < |P₀| 守卫：相机低于 pan 球后每帧不动（位姿精确不变）', () => {
+    const camera = panCamera(-35);
+    const p0 = pointAtHeight(camera, PX, PY, 450);
+    const state = mkPanState(PX, PY, p0);
+    camera.spin3D(state, PX, PY, PX, PY + 8, W, H);
+    expect(len(camera.position)).toBeGreaterThan(state.radius);
+    Cartesian3.multiplyByScalar(camera.position, state.radius / len(camera.position) * 0.9999, camera.position);
+    expect(len(camera.position)).toBeLessThan(state.radius);
+    const pos = camera.position.clone(), dir = camera.direction.clone(), up = camera.up.clone();
+    camera.spin3D(state, PX, PY + 8, PX, PY + 24, W, H);
+    expect(len(sub(camera.position, pos))).toBe(0);
+    expect(len(sub(camera.direction, dir))).toBe(0);
+    expect(len(sub(camera.up, up))).toBe(0);
+  });
+
+  it('⑦ 分派表：≥150 km 按椭球求交 pan（忽略拾取）；朝天 >7500 km → rotate；朝天 ≤7500 km → look', () => {
+    // 300 km 俯视：p0 = null 也走 pan（球 R = |椭球交点|）
+    const high = panCamera(-60, 300_000);
+    const s1 = mkPanState(PX, PY, null);
+    const lat1 = latDeg(high.position);
+    high.spin3D(s1, PX, PY, PX, PY + 8, W, H);
+    expect(s1.mode).toBe('pan');
+    expect(s1.p0).not.toBeNull();
+    expect(s1.radius).toBeCloseTo(len(s1.p0!), 12);
+    expect(Math.abs(latDeg(high.position) - lat1)).toBeGreaterThan(1e-5); // 300 km 一步 ≈ 0.03°
+    // 8000 km 朝天：rotate3D（rate = (ρ−R)/R ≈ 0.25）
+    const space = panCamera(10, 8_000_000);
+    expect(space.pickTerrainOnRay((PX / W) * 2 - 1, 1 - (PY / H) * 2)).toBeNull();
+    const s2 = mkPanState(PX, PY, null);
+    const pos2 = space.position.clone();
+    const dir2 = space.direction.clone();
+    space.spin3D(s2, PX, PY, PX + 8, PY, W, H);
+    expect(s2.mode).toBe('rotate');
+    expect(len(space.position)).toBeCloseTo(len(pos2), 12);
+    const rate2 = (len(pos2) * A - A) / A;
+    expect((angleDeg(dir2, space.direction) * Math.PI / 180) / (rate2 * (8 / W) * 2 * Math.PI)).toBeCloseTo(1, 6);
+    // 2000 km 朝天：look3D
+    const mid = panCamera(10, 2_000_000);
+    const s3 = mkPanState(PX, PY, null);
+    const pos3 = mid.position.clone();
+    mid.spin3D(s3, PX, PY, PX + 8, PY, W, H);
+    expect(s3.mode).toBe('look');
+    expect(len(sub(mid.position, pos3))).toBe(0);
+  });
+
+  it('⑧ strafe：掠射（|dot(ray, n(P₀))| < 0.05）/ 地下相机 → 沿 P₀ 切面平移，朝向不变、P₀ 跟指', () => {
+    // 1000 m、pitch −0.5°：按下射线几乎擦地
+    const camera = panCamera(-0.5, 1000);
+    const p0 = camera.pickTerrainOnRay((PX / W) * 2 - 1, 1 - (PY / H) * 2)!;
+    const ray = rayAt(camera, PX, PY);
+    expect(Math.abs(dot(ray, geodeticUp(p0)))).toBeLessThan(Camera.PAN_TANGENT_PICK_DOT);
+    const state = mkPanState(PX, PY, p0);
+    const pos = camera.position.clone();
+    const dir = camera.direction.clone();
+    camera.spin3D(state, PX, PY, PX + 8, PY, W, H);
+    expect(state.mode).toBe('strafe');
+    expect(len(sub(camera.direction, dir))).toBeLessThan(1e-12);
+    const moved = sub(camera.position, pos);
+    expect(len(moved)).toBeGreaterThan(1e-9);
+    // 平移量 = P₀ − (end 射线 ∩ 过 P₀ 的视线垂面)：P₀ 现在落在右移 8 px 的光标下
+    const n = ndcOf(camera, p0);
+    expect(Math.abs(n[0] - (((PX + 8) / W) * 2 - 1))).toBeLessThan(NDC_TOL);
+    expect(Math.abs(n[1] - (1 - (PY / H) * 2))).toBeLessThan(NDC_TOL);
+    // 粘性 + 增量累加（continueStrafing：end = 按下位置 + Σ后续增量——首帧位移不计入，P₀ 比光标滞后
+    // 一帧，Cesium 原样）：第 2 帧 end = 按下 + 8（P₀ 已在此 → 不动），第 3 帧 end = 按下 + 16
+    const pos2 = camera.position.clone();
+    camera.spin3D(state, PX + 8, PY, PX + 16, PY, W, H);
+    expect(state.mode).toBe('strafe');
+    expect(state.strafeEndX).toBe(PX + 8);
+    expect(len(sub(camera.position, pos2))).toBe(0);
+    camera.spin3D(state, PX + 16, PY, PX + 24, PY, W, H);
+    expect(state.strafeEndX).toBe(PX + 16);
+    const n2 = ndcOf(camera, p0);
+    expect(Math.abs(n2[0] - (((PX + 16) / W) * 2 - 1))).toBeLessThan(NDC_TOL);
+    // 地下相机（椭球下 5 m，无地形层 → 地形高 0）：拾到点即 strafe，起点 = 按下射线上 |cam − P₀| 处
+    const under = panCamera(10, -5);
+    const pu = under.pickTerrainOnRay((PX / W) * 2 - 1, 1 - (PY / H) * 2)!;
+    expect(len(sub(pu, under.position))).toBeLessThan(1e-4); // 头顶椭球面的近出射点（< 640 m）
+    const su = mkPanState(PX, PY, pu);
+    const posU = under.position.clone();
+    under.spin3D(su, PX, PY, PX + 8, PY, W, H);
+    expect(su.mode).toBe('strafe');
+    expect(su.strafeStart).not.toBeNull();
+    expect(len(sub(su.strafeStart!, posU))).toBeCloseTo(len(sub(pu, posU)), 12);
+    expect(len(sub(under.position, posU))).toBeGreaterThan(1e-12);
+  });
+
+  it('⑨ pickTerrainOnRay：有地形（常高 450 m）→ 射线与地形的交点（高 450 m、在射线上）；无地形 / 高 0 → 椭球交点', () => {
+    const camera = panCamera(-35);
+    const ndc: [number, number] = [(PX / W) * 2 - 1, 1 - (PY / H) * 2];
+    const dir = rayAt(camera, PX, PY);
+    const flat = camera.pickTerrainOnRay(...ndc)!;
+    expect(Math.abs(heightM(flat))).toBeLessThan(1e-6);
+    camera.globe = { terrainLayer: { sampleHeight: () => 0 } };
+    expect(len(sub(camera.pickTerrainOnRay(...ndc)!, flat))).toBeLessThan(1e-12);
+    camera.globe = { terrainLayer: { sampleHeight: () => 450 } };
+    const hit = camera.pickTerrainOnRay(...ndc)!;
+    expect(Math.abs(heightM(hit) - 450)).toBeLessThan(0.5); // 二分 14 次：沿射线 0.3 m 分辨率
+    expect(rayDistance(camera.position, dir, hit)).toBeLessThan(1e-9);
+    expect(len(sub(hit, camera.position))).toBeLessThan(len(sub(flat, camera.position))); // 比椭球交点近
+    // 相机不比地形高（地下）→ 不二分，直接椭球交点
+    camera.globe = { terrainLayer: { sampleHeight: () => 4000 } };
+    expect(len(sub(camera.pickTerrainOnRay(...ndc)!, flat))).toBeLessThan(1e-12);
+  });
+
+  it('⑩ pickOnSphere：近交点；相机在球内取出射点；背向脱靶 null', () => {
+    const camera = panCamera(-35);
+    const ndc: [number, number] = [(PX / W) * 2 - 1, 1 - (PY / H) * 2];
+    const R = len(camera.pickGlobe(...ndc)!);
+    const dir = rayAt(camera, PX, PY);
+    const hit = camera.pickOnSphere(...ndc, R)!;
+    expect(len(hit)).toBeCloseTo(R, 12);
+    expect(rayDistance(camera.position, dir, hit)).toBeLessThan(1e-9);
+    const dirNext = rayAt(camera, PX, PY + 8);
+    expect(rayDistance(camera.position, dirNext, camera.pickOnSphere((PX / W) * 2 - 1, 1 - ((PY + 8) / H) * 2, R)!)).toBeLessThan(1e-9);
+    // 球内（半径 2）：取出射点，仍在射线上
+    const exit = camera.pickOnSphere(...ndc, 2)!;
+    expect(len(exit)).toBeCloseTo(2, 12);
+    expect(rayDistance(camera.position, dir, exit)).toBeLessThan(1e-9);
+    // 朝天（射线背向球面）：脱靶
+    const sky = panCamera(30, 14_000);
+    expect(sky.pickOnSphere(0, 0.9, 1)).toBeNull();
+  });
+});
+
+describe('Camera 碰撞检测守卫（enableCollisionDetection / 手势开始时 collisionArmed）', () => {
+  const pressNdc = (): [number, number] => [(PX / W) * 2 - 1, 1 - (PY / H) * 2];
+  it('① 水下机位（椭球下 5 m）开始左键拖：collisionArmed=false，整段手势不抬，高度仍为负', () => {
+    const camera = panCamera(-35, -5);
+    expect(heightM(camera.position)).toBeLessThan(0);
+    camera.armCollisionDetection();
+    expect(camera.collisionArmed).toBe(false);
+    expect(camera.enableCollisionDetection).toBe(true); // 默认 true（Cesium 同）
+    const state = mkPanState(PX, PY, camera.pickTerrainOnRay(...pressNdc())); // 水下朝下 → null → look
+    expect(state.p0).toBeNull();
+    camera.spin3D(state, PX, PY, PX, PY + 40, W, H);
+    expect(state.mode).toBe('look');
+    expect(heightM(camera.position)).toBeLessThan(0); // 未被抬到地形高(0) + 1 m
+    expect(Math.abs(heightM(camera.position) + 5)).toBeLessThan(0.5);
+  });
+
+  it('② 相机高 500 m、脚下地形 600 m（在地形之下）开始拖：collisionArmed=false，不抬到 601 m', () => {
+    const camera = panCamera(-35, 500);
+    camera.globe = { terrainLayer: { sampleHeight: () => 600 } };
+    camera.armCollisionDetection();
+    expect(camera.collisionArmed).toBe(false);
+    const state = mkPanState(PX, PY, camera.pickTerrainOnRay(...pressNdc())!);
+    camera.spin3D(state, PX, PY, PX, PY + 40, W, H);
+    expect(state.mode).toBe('strafe'); // 地下相机 → strafe
+    expect(heightM(camera.position)).toBeLessThan(600); // 基线会抬到 601
+    expect(heightM(camera.position)).toBeGreaterThan(450); // strafe 沿切面平移只改几十米
+  });
+
+  it('③ enableCollisionDetection=false：collisionArmed=true 也不抬（贴地上拖压入椭球后高度 < 1 m）；开关默认开着时抬回 ≥ 1 m', () => {
+    const camera = tiltCamera(1.2, -0.1);
+    camera.armCollisionDetection();
+    expect(camera.collisionArmed).toBe(true);
+    camera.enableCollisionDetection = false;
+    const state = mkState(W / 2, H / 2);
+    for (let i = 0; i < 3; i++) camera.tilt3D(state, 0, -80, W, H);
+    expect(heightM(camera.position)).toBeLessThan(Camera.TILT_MIN_ZOOM_DISTANCE - 1e-3);
+    // 对照：开关开着（既有「贴地碰撞抬升」行为，非 Viewer 调用方默认 armed）→ 抬回 ≥ 1 m
+    const on = tiltCamera(1.2, -0.1);
+    expect(on.collisionArmed).toBe(true);
+    const s2 = mkState(W / 2, H / 2);
+    for (let i = 0; i < 3; i++) on.tilt3D(s2, 0, -80, W, H);
+    expect(heightM(on.position)).toBeGreaterThanOrEqual(Camera.TILT_MIN_ZOOM_DISTANCE - 1e-3);
+  });
+
+  it('④ 在地面之上开始的手势 collisionArmed=true：pan 之后仍做碰撞检测（椭球上 0.4 m → 抬回 ≥ 1 m）', () => {
+    const camera = panCamera(-35, 0.4); // 椭球上 0.4 m（< 1 m）
+    camera.armCollisionDetection();
+    expect(camera.collisionArmed).toBe(true);
+    const state = mkPanState(PX, PY, camera.pickTerrainOnRay(...pressNdc()));
+    camera.spin3D(state, PX, PY, PX, PY + 8, W, H);
+    expect(heightM(camera.position)).toBeGreaterThanOrEqual(Camera.TILT_MIN_ZOOM_DISTANCE - 1e-3);
   });
 });
 

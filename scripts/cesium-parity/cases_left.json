@@ -1,0 +1,9 @@
+[
+  {"name": "left_down80",    "dx": 0,   "dy": 80,   "steps": 10, "button": "left"},
+  {"name": "left_up80",      "dx": 0,   "dy": -80,  "steps": 10, "button": "left"},
+  {"name": "left_right80",   "dx": 80,  "dy": 0,    "steps": 10, "button": "left"},
+  {"name": "left_left80",    "dx": -80, "dy": 0,    "steps": 10, "button": "left"},
+  {"name": "left_down300",   "dx": 0,   "dy": 300,  "steps": 20, "button": "left"},
+  {"name": "left_diag80",    "dx": 80,  "dy": 80,   "steps": 10, "button": "left"},
+  {"name": "left_flick_down40", "dx": 0, "dy": 40, "steps": 5, "stepDelay": 0.016, "button": "left"}
+]

@@ -2,7 +2,7 @@ import { Context } from '../renderer/Context';
 import { Scene } from '../scene/Scene';
 import { Cartesian3 } from '../math/Cartesian3';
 import { Camera } from '../scene/Camera';
-import type { TiltState } from '../scene/Camera';
+import type { PanState, TiltState } from '../scene/Camera';
 import { Globe } from '../scene/Globe';
 import { Color } from '../math/Color';
 import { ScreenSpaceEventHandler } from './ScreenSpaceEventHandler';
@@ -35,6 +35,19 @@ export interface ViewerOptions {
    * 简化语义）。默认 Infinity（永不，对齐 hexapod mapController）。
    */
   maximumRenderTimeChange?: number;
+}
+
+/** 一次左键拖拽在 Viewer 侧的记录（几何状态在 {@link PanState}，CesiumJS spin3D 的 movement 逐事件喂给 Camera.spin3D）。 */
+interface PanDrag {
+  state: PanState;
+  pressTime: number;
+  /** 上一事件光标（Cesium movement.startPosition）；按下时 = 按下位置。 */
+  lastX: number;
+  lastY: number;
+  /** 松手前最后一个 move 事件（start = 上一事件位置，end = 当前）。 */
+  lastMove: { sx: number; sy: number; ex: number; ey: number } | null;
+  /** P₀ 是否已定（GBuffer 回读到账，或首步已改用解析拾取 → 迟到的回读不再覆盖）。 */
+  pickResolved: boolean;
 }
 
 /**
@@ -106,10 +119,9 @@ export class Viewer {
   private _fpsEl: HTMLElement | null = null;
   private _lastFrameTime: number | null = null;
 
-  // Mouse orbit state (left button)
-  private _isDragging = false;
-  private _lastMouseX = 0;
-  private _lastMouseY = 0;
+  // Mouse pan state (left button) — CesiumJS spin3D → pan3D.
+  // 拖拽期间 _panDrag 非空；松手置空，惯性期由 _panInertia 持有同一份粘性状态（含 pan 球半径 / 模式）。
+  private _panDrag: PanDrag | null = null;
 
   // Mouse zoom state (right button)
   private _isRightDragging = false;
@@ -137,29 +149,16 @@ export class Viewer {
   private _ctrlListener: ((e: MouseEvent) => void) | null = null;
 
   // ── Cesium 式输入状态（2026-12-01，见 _setupInputHandlers 头注）────────────
-  /** 左键按下时抓住的地表点（手指跟地）；null = 按在天空 / 拖到天空，退回旧旋转。 */
-  private _dragGrab: Cartesian3 | null = null;
-  /** 最近一次光标位置（CSS px）——惯性推进用的合成光标。 */
-  private _cursorX = 0;
-  private _cursorY = 0;
-  /** 拖拽速度估计（px/s，指数平滑）——松手惯性的初速。 */
-  private _dragVelX = 0;
-  private _dragVelY = 0;
-  private _lastMoveTime = 0;
-  /** 松手后的左键惯性（合成位移速度 px/s）；null = 无。 */
-  private _inertia: { kind: 'left'; vx: number; vy: number } | null = null;
+  /** 左键惯性（CesiumJS maintainInertia，inertiaSpin 0.9）：按住 < 400 ms 松手才启用，每帧增量 = lastMove·0.5·exp(−2.5t)。 */
+  private _panInertia: { state: PanState; lastMove: { sx: number; sy: number; ex: number; ey: number }; releaseTime: number } | null = null;
   /** 滚轮缩放惯性（Cesium inertiaZoom = 0.8）：累积的对数缩放量按帧衰减施加。 */
   private _zoomInertia: { anchor: Cartesian3 | null; delta: number } | null = null;
   private _lastInertiaTime: number | null = null;
 
-  /** CesiumJS inertiaSpin / inertiaTranslate / inertiaZoom 缺省值（每帧衰减系数）。 */
+  /** CesiumJS inertiaZoom 缺省值（每帧衰减系数；左/中键惯性走 Camera.tiltInertiaStep 的 maintainInertia 公式）。 */
   static readonly INERTIA = 0.8;
   /** 滚轮每单位 deltaY 的对数缩放量（±100 一档 ≈ ×0.8 / ×1.25）。 */
   static readonly WHEEL_ZOOM = 0.0022;
-  /** 惯性速度低于此值（px/s）停止。 */
-  private static readonly INERTIA_STOP_PX_S = 5;
-  /** 松手前最后一段位移距今超过此时长（ms）→ 不给惯性（鼠标已停住）。 */
-  private static readonly INERTIA_MAX_AGE_MS = 80;
 
   private _destroyed = false;
   private _initPromise: Promise<void> | null = null;
@@ -571,58 +570,112 @@ export class Viewer {
     if (this._scene.effects.list.length > 0) this._scheduler.markDirty();
   }
 
-  // ── Cesium 式输入辅助（2026-12-01）─────────────────────────────────────────
+  // ── Cesium 式输入辅助（2026-12-01；左键 2026-12-03 对齐 spin3D）────────────────
 
-  /** 拖动速度估计：按事件 dt 归一到 px/s 后指数平滑（dt 异常的离群事件忽略）。 */
-  private _trackVelocity(dx: number, dy: number): void {
-    const now = performance.now();
-    const dt = (now - this._lastMoveTime) / 1000;
-    this._lastMoveTime = now;
-    if (!(dt > 0) || dt > 0.1) return;
-    this._dragVelX = this._dragVelX * 0.7 + (dx / dt) * 0.3;
-    this._dragVelY = this._dragVelY * 0.7 + (dy / dt) * 0.3;
+  /** CSS px → NDC（拾取射线用）。 */
+  private _ndcOf(x: number, y: number): [number, number] {
+    return [(x / this._canvas.clientWidth) * 2 - 1, 1 - (y / this._canvas.clientHeight) * 2];
   }
 
-  private _resetVelocity(): void {
-    this._dragVelX = 0;
-    this._dragVelY = 0;
-    this._lastMoveTime = performance.now();
+  // ── 左键（CesiumJS spin3D：LEFT_DRAG 的 3D 动作）────────────────────────────
+  // 分派（pan / rotate / look / strafe）与几何在 Camera.spin3D；Viewer 只负责按下拾取 P₀、
+  // 逐事件增量和 maintainInertia。
+
+  /** 按下：新建粘性状态（新拖拽 = 粘性标志复位），打断飞行与惯性；P₀ 拾取见 _resolvePanPick。 */
+  private _beginPan(pos: ScreenSpacePosition): void {
+    this._scene.camera.cancelFlight(); // user input interrupts flyTo (T2.6)
+    this._cancelInertia();
+    this._scene.camera.armCollisionDetection(); // 水下 / 地下开始的手势整段不做碰撞抬升（含惯性期）
+    const drag: PanDrag = {
+      state: {
+        pressX: pos.x, pressY: pos.y, p0: null, radius: 0, undecided: true, mode: 'pan',
+        strafeStart: null, strafeEndX: pos.x, strafeEndY: pos.y,
+      },
+      pressTime: performance.now(),
+      lastX: pos.x,
+      lastY: pos.y,
+      lastMove: null,
+      pickResolved: false,
+    };
+    this._panDrag = drag;
+    // P₀（Cesium pickPosition = 深度拾取 ∪ 地形射线求交取近者）：GBuffer 回读（渲染面：地形 / 模型 /
+    // 影像壳）优先；回读在首个 move 前没到账或脱靶 → 解析「射线 ∩ 地形」（Camera.pickTerrainOnRay）。
+    // 回读是异步的（下一帧编码 + mapAsync），不等它——真实拖拽的首个 move 多半晚于一帧，到账即用。
+    this._scene.pick(pos.x, pos.y).then(
+      (result) => this._resolvePanPick(drag, result?.worldPosition ?? null),
+      (err: unknown) => {
+        console.error('[Viewer] pan pick failed:', err);
+        this._resolvePanPick(drag, null);
+      },
+    );
   }
 
   /**
-   * 左键拖动一步（CesiumJS rotate3D 的拾取式「手指跟地」）：抓住的点 G 固定在地表，
-   * 光标每移到一处就拾取脚下的点 T，把相机绕地心转 R(T→G)：地面看起来绕地心转了
-   * R⁻¹，G 从光标原位移到 T 原来的位置 = 光标处。转角 = G、T 的地心夹角 ≈ 光标
-   * 角位移 × (相机到 G 的距离 / R)，所以任意高度、任意倾角、任意离屏距离都贴指
-   * （旧近似按相机高度算，倾斜视角会漂）。光标在天空（无拾取）退回按高度缩放的旧
-   * 旋转；按下时没抓住 → 回到地表时重新抓。
+   * GBuffer 回读到账：拖拽仍在进行且 P₀ 尚未定 → 世界坐标有效即用（渲染面），否则解析回退。
+   * 拖拽已结束 / 首步已按解析拾取处理 → 迟到结果丢弃。
    */
-  private _applyLeftDrag(dx: number, dy: number, x: number, y: number): void {
-    const camera = this._scene.camera;
-    const [nx, ny] = [(x / this._canvas.clientWidth) * 2 - 1, 1 - (y / this._canvas.clientHeight) * 2];
-    const target = camera.pickGlobe(nx, ny);
-    if (this._dragGrab !== null) {
-      if (target !== null) {
-        camera.rotateAroundEarthPicks(this._dragGrab, target);
-      }
-      return;
+  private _resolvePanPick(drag: PanDrag, worldPosition: Cartesian3 | null): void {
+    if (this._panDrag !== drag || drag.pickResolved) return;
+    const ok = worldPosition !== null
+      && Number.isFinite(worldPosition.x) && Number.isFinite(worldPosition.y) && Number.isFinite(worldPosition.z)
+      && Cartesian3.magnitude(worldPosition) > 0.5;
+    drag.state.p0 = ok ? worldPosition.clone() : this._analyticPanPick(drag);
+    drag.pickResolved = true;
+  }
+
+  /** P₀ 的解析回退：按下位置射线 ∩ 地形（无地形 = 椭球）；天空 → null。 */
+  private _analyticPanPick(drag: PanDrag): Cartesian3 | null {
+    const [nx, ny] = this._ndcOf(drag.state.pressX, drag.state.pressY);
+    return this._scene.camera.pickTerrainOnRay(nx, ny);
+  }
+
+  /** 一个 move 事件 = Cesium 一帧的 movement（start = 上一事件位置，end = 当前）。 */
+  private _panMove(x: number, y: number): void {
+    const drag = this._panDrag;
+    if (!drag) return;
+    if (!drag.pickResolved) {
+      drag.pickResolved = true;
+      drag.state.p0 = this._analyticPanPick(drag);
     }
-    if (target !== null) {
-      // 按在天空 / 拖出地表后重新抓住：本步只抓不转（地物从此贴指尖）
-      this._dragGrab = target;
-      return;
-    }
-    // 旧路径：按高度缩放灵敏度（天空上无锚点，仍可转球）
-    // Orbit sensitivity follows *altitude* (Cesium-like finger-tracking):
-    // 旧 r·0.0003 rad/px 恒 ≈1913 m/px 与高度无关——300m 低空拖 12 步白膜
-    // 出画（97 页「一拖动就看不到白膜」根因，2026-09-29）。
-    const sensitivity = Camera.orbitSensitivity(
-      camera.position,
-      camera.frustum.fovy, // 纵向视场角（Cesium 规则：frustum.fov 在宽屏下是横向角）
-      this._canvas.clientHeight,
+    drag.lastMove = { sx: drag.lastX, sy: drag.lastY, ex: x, ey: y };
+    this._scene.camera.spin3D(
+      drag.state, drag.lastX, drag.lastY, x, y, this._canvas.clientWidth, this._canvas.clientHeight,
     );
-    // dy sign matches Cesium: drag DOWN → camera orbits northward (positive deltaLat)
-    camera.rotate(-dx * sensitivity, dy * sensitivity);
+    drag.lastX = x;
+    drag.lastY = y;
+  }
+
+  /** 松手：按住 < 400 ms 且最后一段位移非零 → 进入惯性（CesiumJS maintainInertia），粘性状态随惯性保留。 */
+  private _endPan(): void {
+    const drag = this._panDrag;
+    this._panDrag = null;
+    if (!drag || !drag.lastMove || this.drawMode) return;
+    const releaseTime = performance.now();
+    if (!Camera.tiltInertiaEnabled(drag.pressTime, releaseTime)) return;
+    this._panInertia = { state: drag.state, lastMove: drag.lastMove, releaseTime };
+  }
+
+  /**
+   * 左键惯性一帧（Cesium maintainInertia → spin3D(pressPos, {start: lastStart, end: lastStart + motion·d})）：
+   * 增量 = 最后位移 × 0.5 × exp(−2.5·t)，< 0.5 px 停；时钟用 performance.now()（同 _applyTiltInertia 的理由）。
+   */
+  private _applyPanInertia(): void {
+    const inertia = this._panInertia;
+    if (!inertia) return;
+    if (this.drawMode) {
+      this._panInertia = null;
+      return;
+    }
+    const elapsedSec = Math.max(0, (performance.now() - inertia.releaseTime) / 1000);
+    const step = Camera.tiltInertiaStep(inertia.lastMove, elapsedSec);
+    if (step === null) {
+      this._panInertia = null;
+      return;
+    }
+    const { sx, sy } = inertia.lastMove;
+    this._scene.camera.spin3D(
+      inertia.state, sx, sy, sx + step.dx, sy + step.dy, this._canvas.clientWidth, this._canvas.clientHeight,
+    );
   }
 
   // ── 中键倾斜（CesiumJS tilt3D：MIDDLE_DRAG / Ctrl+LEFT_DRAG / Ctrl+RIGHT_DRAG）──
@@ -632,6 +685,7 @@ export class Viewer {
   private _beginTilt(button: 'left' | 'middle' | 'right', pos: ScreenSpacePosition): void {
     this._scene.camera.cancelFlight(); // user input interrupts flyTo (T2.6)
     this._cancelInertia();
+    this._scene.camera.armCollisionDetection(); // 水下 / 地下开始的手势整段不做碰撞抬升（含惯性期）
     this._lastMiddleMouseX = pos.x;
     this._lastMiddleMouseY = pos.y;
     this._tiltDrag = {
@@ -677,50 +731,22 @@ export class Viewer {
     );
   }
 
-  /** 松手：最后一次位移足够新且速度够快 → 左键惯性。 */
-  private _startInertia(kind: 'left'): void {
-    const speed = Math.hypot(this._dragVelX, this._dragVelY);
-    const age = performance.now() - this._lastMoveTime;
-    if (this.drawMode || speed < Viewer.INERTIA_STOP_PX_S || age > Viewer.INERTIA_MAX_AGE_MS) {
-      this._inertia = null;
-      return;
-    }
-    this._inertia = { kind, vx: this._dragVelX, vy: this._dragVelY };
-    this._lastInertiaTime = null;
-  }
-
   /** 新输入打断惯性；`keep` = 'zoom' 时保留滚轮缩放惯性（拖拽与缩放互不打断）。 */
   private _cancelInertia(keep?: 'zoom'): void {
-    this._inertia = null;
+    this._panInertia = null;
     this._tiltInertia = null;
     if (keep !== 'zoom') this._zoomInertia = null;
   }
 
   /**
-   * 每帧推进惯性：拖拽按合成光标 (cursor + v·dt) 走一步后 v ← v·0.8^(dt·60)；
-   * 滚轮每帧施加剩余量的 (1−decay) 后剩余量 ×decay（几何级数 Σ = 入账量 = 一档）；
-   * 中键倾斜按 CesiumJS maintainInertia（时间常数 exp(−2.5t)）。
+   * 每帧推进惯性：左键 pan / 中键倾斜按 CesiumJS maintainInertia（时间常数 exp(−2.5t)）；
+   * 滚轮每帧施加剩余量的 (1−decay) 后剩余量 ×decay（几何级数 Σ = 入账量 = 一档）。
    */
   private _applyInertia(now: number): void {
     const dt = this._lastInertiaTime === null ? 1 / 60 : Math.min((now - this._lastInertiaTime) / 1000, 0.1);
     this._lastInertiaTime = now;
     const decay = Math.pow(Viewer.INERTIA, dt * 60);
-    if (this._inertia) {
-      const inertia = this._inertia;
-      if (this.drawMode || Math.hypot(inertia.vx, inertia.vy) < Viewer.INERTIA_STOP_PX_S || !this._scene.camera) {
-        this._inertia = null;
-      } else {
-        const dx = inertia.vx * dt;
-        const dy = inertia.vy * dt;
-        this._cursorX += dx;
-        this._cursorY += dy;
-        if (inertia.kind === 'left') {
-          this._applyLeftDrag(dx, dy, this._cursorX, this._cursorY);
-        }
-        inertia.vx *= decay;
-        inertia.vy *= decay;
-      }
-    }
+    this._applyPanInertia();
     this._applyTiltInertia();
     if (this._zoomInertia) {
       const zoom = this._zoomInertia;
@@ -746,20 +772,18 @@ export class Viewer {
     const camera = this._scene.camera;
 
     // ── 鼠标控制（2026-12-01 对齐 CesiumJS ScreenSpaceCameraController 习惯）──
-    // 左键 = 「手指跟地」：按下时抓住光标下的地表点，拖动把它转到当前光标下
-    //        （绕地心轴角旋转，pickGlobe 增量推进）；拖到天空退回按高度缩放旋转。
+    // 左键 = spin3D（2026-12-03 与 CesiumJS 逐句一致）：<150 km 按下位置拾取 P₀（GBuffer 回读优先、
+    //        解析射线∩地形回退），在地心球 R=|P₀| 上求「上一光标 / 当前光标」两射线交点、刚体转
+    //        R(p₁→p₀)（抓住点跟指，pitch/heading 不变）；没拾到地面 → look3D 原地环视；地下 / 掠射 /
+    //        |cam|<|P₀| → strafe；≥150 km 按椭球求交 pan；朝天且 >7500 km → rotate3D。几何见 Camera.spin3D。
     // 中键 / Ctrl+左键 / Ctrl+右键 = tilt3D（2026-12-02 与 CesiumJS 语义一致）：
     //        >15 km 走椭球路径（屏幕中心 pivot，粘性）；否则绕按下位置拾取的 pivot（pitch 绕
     //        verticalCenter、yaw 绕 pivot）；pivot 射线打不到地面 → 粘性切 look3D 原地环视；
     //        天顶/天底钳制 + 碰撞检测；角度 = 1.77·2π·dx/W、1.77·π·dy/H。几何见 Camera.tilt3D。
     // 滚轮 = 锚在光标下缩放（zoom3D）；右键拖 = 缩放（不变）。
-    // 惯性：左键松手后按最后速度继续滑动、每帧 ×0.8 衰减（inertiaSpin = 0.8）；中键按
-    //        CesiumJS maintainInertia（按住 <0.4 s 才启用，每帧 = 末段位移·0.5·exp(−2.5t)）；
+    // 惯性：左键 / 中键都按 CesiumJS maintainInertia（inertiaSpin 0.9：按住 <0.4 s 才启用，每帧 =
+    //        末段位移·0.5·exp(−2.5t)，惯性帧仍走 spin3D / tilt3D 的合成像素位置）；
     //        滚轮缩放平滑铺开（inertiaZoom = 0.8，总量仍等于档位）。
-    const ndcOf = (x: number, y: number): [number, number] => [
-      (x / this._canvas.clientWidth) * 2 - 1,
-      1 - (y / this._canvas.clientHeight) * 2,
-    ];
 
     // Ctrl 修饰键：事件抽象层不透传，捕获阶段采样（先于 handler 的冒泡监听）。
     // CDP 合成事件只带 modifiers 不发 keydown，所以必须从 mousedown 本身取。
@@ -772,17 +796,7 @@ export class Viewer {
         this._beginTilt('left', pos);
         return;
       }
-      camera.cancelFlight(); // user input interrupts flyTo (T2.6)
-      this._cancelInertia();
-      this._isDragging = true;
-      this._lastMouseX = pos.x;
-      this._lastMouseY = pos.y;
-      this._cursorX = pos.x;
-      this._cursorY = pos.y;
-      this._resetVelocity();
-      const [nx, ny] = ndcOf(pos.x, pos.y);
-      // 抓住光标下的地表点（贴地形）；null = 按在天空 → 本次拖动退回旧旋转
-      this._dragGrab = camera.pickGlobe(nx, ny);
+      this._beginPan(pos);
     }, 'LEFT_DOWN');
 
     handler.setInputAction(() => {
@@ -790,24 +804,12 @@ export class Viewer {
         this._endTilt();
         return;
       }
-      this._isDragging = false;
-      this._dragGrab = null;
-      this._startInertia('left');
+      this._endPan();
     }, 'LEFT_UP');
 
-    // ── Mouse move: orbit / tilt / right-drag zoom ─────────────────────────
+    // ── Mouse move: pan / tilt / right-drag zoom ────────────────────────────
     handler.setInputAction((pos) => {
-      this._cursorX = pos.x;
-      this._cursorY = pos.y;
-
-      if (this._isDragging) {
-        const dx = pos.x - this._lastMouseX;
-        const dy = pos.y - this._lastMouseY;
-        this._lastMouseX = pos.x;
-        this._lastMouseY = pos.y;
-        this._trackVelocity(dx, dy);
-        this._applyLeftDrag(dx, dy, pos.x, pos.y);
-      }
+      if (this._panDrag) this._panMove(pos.x, pos.y); // 增量 = 上一事件位置 → 当前（Cesium 一帧的 movement）
 
       const tilt = this._tiltDrag;
       if (tilt) {
@@ -849,6 +851,7 @@ export class Viewer {
       }
       camera.cancelFlight(); // user input interrupts flyTo (T2.6)
       this._cancelInertia();
+      camera.armCollisionDetection();
       this._isRightDragging = true;
       this._lastRightMouseY = pos.y;
     }, 'RIGHT_DOWN');
@@ -864,13 +867,14 @@ export class Viewer {
     // ── Scroll wheel → zoom toward the cursor (Cesium zoom3D) ──────────────
     handler.setInputAction((pos: WheelPosition) => {
       camera.cancelFlight(); // user input interrupts flyTo (T2.6)
-      this._inertia = null; // 滚轮打断拖拽惯性，缩放惯性继续累积
+      camera.armCollisionDetection();
+      this._panInertia = null; // 滚轮打断拖拽惯性（Cesium：zoom 输入禁用 spin 惯性），缩放惯性继续累积
       this._tiltInertia = null; // Cesium：zoom 输入禁用 tilt 惯性
       // Scroll up (deltaY < 0) → zoom in; scroll down → zoom out. 锚在光标下的
       // 地表点（天空 → 视场中心锚定，见 Camera.zoom）；按帧平滑铺开（每帧施加剩余量
       // 的 (1−0.8)、剩余量 ×0.8，几何级数收敛到入账总量 = 旧的一档 ×0.8 / ×1.25，
       // 与帧率无关）。
-      const [nx, ny] = ndcOf(pos.x, pos.y);
+      const [nx, ny] = this._ndcOf(pos.x, pos.y);
       const anchor = camera.pickGlobe(nx, ny);
       const delta = pos.deltaY * Viewer.WHEEL_ZOOM;
       if (this._zoomInertia) {
