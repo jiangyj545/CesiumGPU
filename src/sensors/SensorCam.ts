@@ -38,6 +38,7 @@
 import { Cartesian3 } from '../math/Cartesian3';
 import { CesiumMath } from '../math/CesiumMath';
 import { EARTH_SCALE } from '../media/GimbalMath';
+import { Camera } from '../scene/Camera';
 import type { Scene } from '../scene/Scene';
 
 /** 调色板版本（对齐 dataset-tools schema `palette-v0.1`，引用式版本化）。 */
@@ -160,6 +161,15 @@ export interface SensorFrame {
    */
   instanceSegIds?: Uint32Array;
   /**
+   * F74 表面法向通道（可选，SensorCamOptions.exportNormal 开启才有）。
+   * G-Buffer normal 附件（rgba16float，世界系=ECEF）读回解码为 xyz f32：
+   * 行主序、左上原点、length = w*h*3；几何像素 |n|≈1（f16 精度 ~1e-3），
+   * 天空/无几何 = 零向量 (0,0,0)（G-Buffer 清屏值 + unlit 图元标记，可识别）。
+   * 语义对齐 dataset-tools schema vision.normal（uri 编码在 90 页 onFrame
+   * 组装，与 seg.width/height 同模式）。
+   */
+  normal?: Float32Array;
+  /**
    * 双目立体通道（可选，SensorCamOptions.stereo 开启才有；Wave1-B1）。
    * 右目 = 左目 pose 沿 body-left 反向平移 baselineM 的同姿态平行光轴渲染，
    * 语义对齐 dataset-tools schema vision.stereo（uri 编码在 SensorRecorder
@@ -200,6 +210,11 @@ export interface StereoOptions {
 }
 
 export interface SensorCamOptions extends SensorCamParams {
+  /** F74 表面法向导出开关（缺省 false——缺省路径逐位兼容：不建读回缓冲、
+   * 不推帧钩子、SensorFrame.normal 不出现，录制/性能零影响）。开启后
+   * capture 在 depth 同一帧钩子里多拷一份 G-Buffer normal 附件（rgba16float
+   * → xyz f32），SensorFrame.normal = w*h*3 行主序 xyz，天空 = 零向量。 */
+  exportNormal?: boolean;
   /** pickId→语义映射，缺省全 0（全画面视作背景）。 */
   pickIdToSemantic?: PickIdToSemantic;
   /** 调色板（缺省 {@link DEFAULT_PALETTE}）。 */
@@ -223,6 +238,44 @@ export function linearizeDepthMeters(
   // z_v = f·n / (f - d·(f - n))（见模块头注释推导）
   const denom = f - d * (f - n);
   return ((f * n) / denom) * earthScaleM;
+}
+
+/**
+ * IEEE 754 binary16 位型 → JS number（F74 法向读回解码用）。
+ * sign×2^(exp-15)×(1+m/1024)；exp=0 子正规 ±2^-14·m/1024（含 ±0）；
+ * exp=31 → ±Inf（m=0）/NaN（m≠0）。纯函数（单测锚点）。
+ */
+export function f16ToF32(bits: number): number {
+  const s = (bits >> 15) & 1;
+  const exp = (bits >> 10) & 0x1f;
+  const man = bits & 0x3ff;
+  if (exp === 0) return (s ? -1 : 1) * man * 2 ** -24;
+  if (exp === 0x1f) return man === 0 ? (s ? -1 : 1) * Infinity : NaN;
+  return (s ? -1 : 1) * (1024 + man) * 2 ** (exp - 25);
+}
+
+/**
+ * G-Buffer normal 附件读回字节（rgba16float，256B 行 stride）→ xyz f32 平面。
+ * 每像素 4×f16：xyz 进输出（行主序、左上原点，length = w*h*3），a 通道
+ * （globe 标记 2.0 / unlit 零法向标记，见 GBufferShader）丢弃。纯函数（单测锚点）。
+ */
+export function decodeNormalReadback(
+  raw: Uint8Array, w: number, h: number, bytesPerRow: number,
+): Float32Array {
+  const out = new Float32Array(w * h * 3);
+  const raw16 = new Uint16Array(raw.buffer, raw.byteOffset, raw.byteLength >> 1);
+  const stride16 = bytesPerRow >> 1;
+  for (let y = 0; y < h; y++) {
+    const rowBase = y * stride16;
+    for (let x = 0; x < w; x++) {
+      const p = rowBase + x * 4;
+      const di = (y * w + x) * 3;
+      out[di] = f16ToF32(raw16[p]);
+      out[di + 1] = f16ToF32(raw16[p + 1]);
+      out[di + 2] = f16ToF32(raw16[p + 2]);
+    }
+  }
+  return out;
 }
 
 /**
@@ -331,6 +384,8 @@ export class SensorCam {
   private readonly _pickIdToSemantic: PickIdToSemantic;
   private readonly _palette: Readonly<Record<number, readonly [number, number, number]>>;
   private readonly _stereo: { baselineM: number; mode: 'rgb' | 'full' } | null;
+  /** F74：法向导出开关（缺省 false → 缺省路径逐位兼容）。 */
+  private readonly _exportNormal: boolean;
 
   constructor(scene: Scene, options: SensorCamOptions) {
     this._scene = scene;
@@ -346,6 +401,7 @@ export class SensorCam {
     this._stereo = options.stereo && options.stereo.baselineM > 0
       ? { baselineM: options.stereo.baselineM, mode: options.stereo.mode ?? 'rgb' }
       : null;
+    this._exportNormal = options.exportNormal === true;
   }
 
   get params(): Readonly<SensorCamParams> { return this._params; }
@@ -387,6 +443,8 @@ export class SensorCam {
         tCaptureSim: tSim,
         wantDepth: true,
         wantSeg: true,
+        // F74：法向仅左目（主视）导出——右目契约无 normal 通道
+        wantNormal: this._exportNormal,
       });
 
       // ── 右目（stereo 开启时）：平行光轴矩形对 ──
@@ -429,6 +487,7 @@ export class SensorCam {
         seg: left.seg!,
         segIds: left.segIds!,
         instanceSegIds: left.instanceSegIds!,
+        ...(left.normal ? { normal: left.normal } : {}),
         ...(stereo ? { stereo } : {}),
         meta: left.meta,
       };
@@ -460,10 +519,12 @@ export class SensorCam {
    * （capture 层）一次成对，本方法只负责：设位姿 → render → render 时刻
    * 快照（W10）→ 读回 rgb/depth/seg → meta。
    *
-   * @param opts.wantDepth 建 G-Buffer 深度读回缓冲 + 一次性帧钩子并线性化
+   * @param opts.wantDepth 建 G-Buffer 深度读回缓冲 + 一次性帧钩子与线性化
    *   （右目 mode='rgb' 关——省带宽）。
    * @param opts.wantSeg 建 pick pass 全幅编码并解码 seg（契约 stereo.right
    *   无 seg 通道，右目恒关）。
+   * @param opts.wantNormal 建 G-Buffer normal 附件读回缓冲 + 帧钩子（F74，
+   *   SensorCamOptions.exportNormal 开启才有；仅左目导出）。
    * @param opts.lockNearNorm/lockFarNorm 渲染前锁定动态 near/far（stereo
    *   右目传左目 render 时刻快照值）。背景：引擎 near/far 由海拔动态收紧
    *   （Camera._updateProjMatrix：near=min(0.005, max(alt·0.1, 3e-7))、far 同
@@ -480,6 +541,7 @@ export class SensorCam {
     tCaptureSim: number;
     wantDepth: boolean;
     wantSeg: boolean;
+    wantNormal?: boolean;
     lockNearNorm?: number;
     lockFarNorm?: number;
   }): Promise<{
@@ -490,6 +552,7 @@ export class SensorCam {
     seg?: Uint8Array;
     segIds?: Uint32Array;
     instanceSegIds?: Uint32Array;
+    normal?: Float32Array;
     meta: SensorFrameMeta;
     nearNorm: number;
     farNorm: number;
@@ -525,6 +588,33 @@ export class SensorCam {
         }
       : null;
     if (depthHook) scene.frameHooks.push(depthHook);
+
+    // F74 法向读回缓冲（rgba16float 每像素 8B，bytesPerRow 256 对齐；wantNormal 才建）
+    const normalTex = (opts.wantNormal && scene.gbufferPass
+      ? scene.gbufferPass.textures.normal
+      : null) as GPUTexture | null;
+    const normalBytesPerRow = Math.ceil((w * 8) / 256) * 256;
+    const normalBuf = normalTex
+      ? device.createBuffer({
+          label: 'SensorCam.NormalReadback',
+          size: normalBytesPerRow * h,
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        })
+      : null;
+
+    // 一次性帧钩子（与 depthHook 同生命周期：render submit 前入队，提交后
+    // 立即摘除——留在 hooks 里会与 mapAsync 的 mapped 生命周期交错，复刻
+    // depth 路径注释里的 "used in submit while mapped" 翻车记录）
+    const normalHook = normalBuf && normalTex
+      ? (encoder: GPUCommandEncoder): void => {
+          encoder.copyTextureToBuffer(
+            { texture: normalTex },
+            { buffer: normalBuf, bytesPerRow: normalBytesPerRow },
+            { width: w, height: h },
+          );
+        }
+      : null;
+    if (normalHook) scene.frameHooks.push(normalHook);
 
     // 全幅 id 纹理模式：本次 render 编码的 pick view 不做 1×1 scissor
     const savedDebugFull = pickPass ? pickPass.debugFullViewport : null;
@@ -600,6 +690,10 @@ export class SensorCam {
         const hookIdx = scene.frameHooks.indexOf(depthHook);
         if (hookIdx !== -1) scene.frameHooks.splice(hookIdx, 1);
       }
+      if (normalHook) {
+        const hookIdx = scene.frameHooks.indexOf(normalHook);
+        if (hookIdx !== -1) scene.frameHooks.splice(hookIdx, 1);
+      }
 
       // ── RGB：主 canvas 原生导出（同帧已呈现）──
       const rgb = context.canvas.toDataURL('image/png');
@@ -620,6 +714,15 @@ export class SensorCam {
         for (let i = 0; i < f32.length; i++) {
           depthM[i] = linearizeDepthMeters(f32[i], camSnap.near, camSnap.far);
         }
+      }
+
+      // ── normal：map + 剥 stride + f16→f32 解码（wantNormal 才有，F74）──
+      let normalOut: Float32Array | undefined;
+      if (normalBuf) {
+        await normalBuf.mapAsync(GPUMapMode.READ);
+        const raw = new Uint8Array(normalBuf.getMappedRange());
+        normalOut = decodeNormalReadback(raw, w, h, normalBytesPerRow);
+        normalBuf.unmap();
       }
 
       // ── seg 解码：pickId → 语义 → 调色板（F12：同轮填充实例段平面）──
@@ -671,6 +774,7 @@ export class SensorCam {
         ...(seg && segIds && instanceSegIds
           ? { seg, segIds, instanceSegIds }
           : {}),
+        ...(normalOut ? { normal: normalOut } : {}),
         meta: {
           intrinsics: { fx, fy: fx, cx: w / 2, cy: h / 2 },
           hfovDeg: CesiumMath.toDegrees(hfovRad),
@@ -694,8 +798,13 @@ export class SensorCam {
         const hookIdx = scene.frameHooks.indexOf(depthHook);
         if (hookIdx !== -1) scene.frameHooks.splice(hookIdx, 1);
       }
+      if (normalHook) {
+        const hookIdx = scene.frameHooks.indexOf(normalHook);
+        if (hookIdx !== -1) scene.frameHooks.splice(hookIdx, 1);
+      }
       if (pickPass && savedDebugFull !== null) pickPass.debugFullViewport = savedDebugFull;
       depthBuf?.destroy();
+      normalBuf?.destroy();
     }
   }
 }
@@ -745,6 +854,24 @@ export interface FrameRecord {
         rgb: FrameRecord['vision']['rgb'];
         depth?: FrameRecord['vision']['depth'];
       };
+    };
+    /**
+     * F74 表面法向（可选通道，exportNormal 开启时由 SensorRecorder._tick
+     * 组装，字段名严格对齐 dataset-tools/schema frame-record.ts vision.normal）。
+     * 数据源 = SensorFrame.normal（G-Buffer normal 附件读回，xyz f32 w*h*3，
+     * 世界系=ECEF，天空/无几何 = 零向量）。uri 固定 inline 内嵌（单帧 b64
+     * ~23MB < CDP 单消息 64MB，episode 走 take() 分块——lidar raw-bin 附件
+     * 模式反而要求 CDP↔磁盘二进制通道，无既成协议，弃）。
+     */
+    normal?: {
+      uri: string;                 // 'inline:f32xyz-base64;<b64>'（Recorder 组装，缺省路径不出现）
+      encoding: 'f32-xyz';         // 每像素 3×f32 interleaved xyz
+      layout: 'interleaved-xyz';   // 行主序、左上原点
+      width: number;               // = rgb.w（全分辨率，逐像素对齐 depth）
+      height: number;              // = rgb.h
+      frame: 'ecef';               // 世界系 = ECEF（引擎 G-Buffer 法向原生 ECEF）
+      unit: 'unit-vector';         // 几何像素 |n|≈1（f16 精度 ~1e-3）
+      invalid_marker: 'zero-vector'; // |n|=0 = 天空/无几何/unlit（G-Buffer 清屏值）
     };
   };
   command: {
@@ -802,6 +929,9 @@ export interface FrameRecordInput {
   rgbUri: string;
   depthUri: string;
   segUri: string;
+  /** F74：法向附件 uri（可选；exportNormal 时由 SensorRecorder._tick 组装
+   * `inline:f32xyz-base64;<b64>`，缺省路径不传 → vision.normal 不出现）。 */
+  normalUri?: string;
   /** 当前指令（mock：航线插值器产出）。 */
   commandTargetEnu: [number, number, number];
   commandSetpoint: { vx: number; vy: number; vz: number; yawRate: number };
@@ -869,6 +999,21 @@ export function buildFrameRecord(input: FrameRecordInput): FrameRecord {
       },
       seg: { uri: input.segUri, palette_map_ref: input.paletteMapRef ?? PALETTE_MAP_VERSION },
       bbox2d: [],
+      // F74 法向（可选通道）：normalUri + frame.normal 齐备才出 vision.normal
+      // （缺省两者都缺 → 键不出现，旧帧/旧录制逐位兼容）。字段值与
+      // dataset-tools schema vision.normal 逐字对齐。
+      ...(input.normalUri && input.frame.normal ? {
+        normal: {
+          uri: input.normalUri,
+          encoding: 'f32-xyz' as const,
+          layout: 'interleaved-xyz' as const,
+          width: frame.width,
+          height: frame.height,
+          frame: 'ecef' as const,
+          unit: 'unit-vector' as const,
+          invalid_marker: 'zero-vector' as const,
+        },
+      } : {}),
       // 双目（可选通道）：右目 rgb 内参/近远取右目 render 时刻 meta（平行
       // 光轴下与左目同值，但"渲染用什么记什么"）；mode='rgb' 无 right.depth
       ...(input.stereo && input.frame.stereo ? {
@@ -1086,6 +1231,12 @@ export class SensorRecorder {
         rgbUri: uris.rgbUri,
         depthUri: uris.depthUri,
         segUri: uris.segUri,
+        // F74：exportNormal 相机的帧带 normal 时组装 inline b64 uri（与
+        // stereo 右目 depth 同构的 default 编码路径；自定义 encodeUris 仅
+        // 作用左目 rgb/depth/seg，法向固定 inline——分块 take() 自包含）
+        normalUri: frame.normal
+          ? `inline:f32xyz-base64;${f32ToBase64(frame.normal)}`
+          : undefined,
         // 双目右目附件编码固定走 default 路径（dataURL / inline f32-base64，
         // 与 defaultEncodeUris 同构——见 FrameRecordInput.stereo 注释）
         stereo: frame.stereo

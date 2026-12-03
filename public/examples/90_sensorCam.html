@@ -98,6 +98,9 @@
     // 平行光轴渲染——右目沿 body-left 反向平移 baselineM，mode 固定 'rgb'，
     // URL 不暴露 mode 保持简单）
     const STEREO_M = Number(urlQ.get('stereo') || '');
+    // F74：?normal=1 开启表面法向导出（G-Buffer normal 附件读回 → xyz f32，
+    // ECEF 单位向量、天空=零向量；vision.normal inline b64 随 take() 分块）。
+    const NORMAL_ON = urlQ.get('normal') === '1';
     // URL hz → 录制采样初始值(此前仅注释声称支持、从未实现——手工点"开始录制"
     // 恒为下拉默认 5,桌面端 capture 全帧开销大导致卡顿;farm 走 start({hz}) 不受影响)
     {
@@ -609,6 +612,9 @@
         ...(Number.isFinite(STEREO_M) && STEREO_M > 0
           ? { stereo: { baselineM: STEREO_M } }
           : {}),
+        // F74：?normal=1 开启表面法向导出（缺省关——不建读回缓冲/不推帧钩子，
+        // 录制路径与性能与历史版本逐位一致）
+        ...(NORMAL_ON ? { exportNormal: true } : {}),
         pickIdToSemantic: (id) => {
           if (id & INSTANCE_FLAG) {
             return (id & 0x400000) !== 0 ? 5 : 1;

@@ -234,7 +234,10 @@ export class GBufferPass implements IPass {
     };
 
     const albedo   = makeRT('rgba8unorm',    'GBuffer.Albedo');
-    const normal   = makeRT('rgba16float',   'GBuffer.Normal');
+    // normal carries COPY_SRC for the synthetic-sensor normal channel (F74
+    // SensorCam.exportNormal): full-subresource copyTextureToBuffer readback,
+    // same pattern as worldPos/depth below.
+    const normal   = makeRT('rgba16float',   'GBuffer.Normal', GPUTextureUsage.COPY_SRC);
     // worldPos carries COPY_SRC so GPU picking can read back 1×1 texels
     // (depth32float cannot: WebGPU only allows full-subresource copies of
     // depth/stencil formats, so a 1×1 depth readback is not possible)
