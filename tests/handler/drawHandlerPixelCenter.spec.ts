@@ -123,7 +123,10 @@ function ndcLegacy(x: number, y: number): [number, number] {
 
 /** 视线方向 = 中心方向 + ndcX·tan(半水平 fov)·right + ndcY·tan(半竖直 fov)·up（未归一化）。 */
 function directionOf(camera: Camera, ndc: [number, number]): Cartesian3 {
-  const tanHalfFovY = Math.tan(camera.frustum.fov * 0.5);
+  // Cesium fov 规则（2026-12-03）：frustum.fov 作用于宽高较大边——aspect ≥ 1 时是横向角，
+  // 纵向 = tan(fov/2)/aspect；本 spec W = H → 两者相等，数值与旧口径相同
+  const tanHalf = Math.tan(camera.frustum.fov * 0.5);
+  const tanHalfFovY = camera.frustum.aspectRatio >= 1 ? tanHalf / camera.frustum.aspectRatio : tanHalf;
   const tanHalfFovX = tanHalfFovY * camera.frustum.aspectRatio;
   return new Cartesian3(
     camera.direction.x + ndc[0] * tanHalfFovX * camera.right.x + ndc[1] * tanHalfFovY * camera.up.x,

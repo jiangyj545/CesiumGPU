@@ -94,7 +94,8 @@
           return {
             camECEF: [p.x, p.y, p.z],
             viewportH: viewer.canvas.height || 800,
-            tanHalfFov: Math.tan(viewer.camera.frustum.fov / 2),
+            // 纵向半角取 frustum.fovy（Cesium 规则下 fov 在宽屏是横向角，2026-12-03 起）
+            tanHalfFov: Math.tan(viewer.camera.frustum.fovy / 2),
           };
         });
         const pprims = windParts.build(viewer.context);

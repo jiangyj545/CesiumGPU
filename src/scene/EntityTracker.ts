@@ -2,7 +2,7 @@ import { Cartesian3 } from '../math/Cartesian3';
 import { CesiumMath } from '../math/CesiumMath';
 import type { Entity } from '../dataSource/Entity';
 import { resolveProperty } from '../dataSource/CallbackProperty';
-import type { Camera } from './Camera';
+import { Camera } from './Camera';
 import { HeadingPitchRange } from './HeadingPitchRange';
 
 /**
@@ -81,7 +81,10 @@ export class EntityTracker {
 /**
  * Derive the `HeadingPitchRange` of a camera relative to a target position
  * (normalised ECEF): range = distance in metres, heading / pitch of the
- * target→camera direction in the target's local ENU frame.
+ * target→camera direction in the target's **geodetic** ENU frame
+ * (`Camera.geodeticEastNorthUp`, the same frame `Camera.lookAtPlacement`
+ * places the camera in — so lookAt(target, hpr) → this function returns hpr;
+ * Cesium lookAt / eastNorthUpToFixedFrame semantics).
  */
 export function headingPitchRangeFromCamera(
   camera: Camera,
@@ -94,16 +97,7 @@ export function headingPitchRangeFromCamera(
   );
   const range = Cartesian3.magnitude(offset) * 6378137.0;
 
-  const up = Cartesian3.normalize(target, new Cartesian3());
-  // east = normalize(cross(UNIT_Z, up)); degenerate at the poles.
-  const ex = -up.y, ey = up.x;
-  const eMag = Math.hypot(ex, ey);
-  const east =
-    eMag < 1e-6
-      ? new Cartesian3(1, 0, 0)
-      : new Cartesian3(ex / eMag, ey / eMag, 0);
-  const north = Cartesian3.cross(up, east, new Cartesian3());
-  Cartesian3.normalize(north, north);
+  const { east, north, up } = Camera.geodeticEastNorthUp(target);
 
   const dir = Cartesian3.normalize(offset, new Cartesian3());
   // Negated: HeadingPitchRange pitch is the *look-down* convention (−π/2 =

@@ -100,8 +100,9 @@ export interface Tileset3DStats {
 
 /**
  * 屏幕空间误差（像素）。geometricError 是 3DTiles 原始米制值，先 /R
- * 归一化再进公式（与 ImageryLayer 的 sse = worldSize × vh / (d·2tan(fov/2))
- * 同构，这里 worldSize 即 geometricError/R）。
+ * 归一化再进公式（与 ImageryLayer 的 sse = worldSize × vh / (d·2tan(fovy/2))
+ * 同构，这里 worldSize 即 geometricError/R）。`fovRadians` 是**纵向**视场角
+ * （`camera.frustum.fovy`；Cesium 规则下 `frustum.fov` 在宽屏下是横向角）。
  */
 export function computeTileSse(
   geometricErrorMeters: number,
@@ -241,7 +242,8 @@ export class Tileset3D {
   private _selectTiles(camera: Camera, viewportHeight: number): void {
     const planes = this._extractFrustumPlanes(camera.viewProjectionMatrix.values);
     const camPos = camera.position;
-    const fov = camera.frustum.fov;
+    // 纵向视场角（Cesium 规则：frustum.fov 作用于宽高较大边，宽屏下是横向角）
+    const fovY = camera.frustum.fovy;
     // TODO(地平线剔除)：3DTiles 内容可离地，Terrain/Imagery 的锥测
     // （dot(P, camDir) 对地心锥）会误剔高空瓦片；待引入每 tile 离地
     // 高度估计后再启用。当前仅视锥 + MAX_SELECTED 上限兜底。
@@ -267,7 +269,7 @@ export class Tileset3D {
 
       // ── SSE 细分 ─────────────────────────────────────────────────────
       const distance = Math.max(Cartesian3.distance(camPos, sphere.center), 1e-9);
-      const sse = computeTileSse(node.geometricError, distance, viewportHeight, fov);
+      const sse = computeTileSse(node.geometricError, distance, viewportHeight, fovY);
 
       if (
         shouldRefine(

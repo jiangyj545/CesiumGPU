@@ -125,7 +125,7 @@ function buildLiftedTranslucentPolygon(ring: Cartesian3[] = squareRing(113.5, 28
   return { opaque, transparent };
 }
 
-/** 真实 Camera：{ lon, lat, height(米) } + heading/pitch，默认 60° 竖直 FOV。 */
+/** 真实 Camera：{ lon, lat, height(米) } + heading/pitch，默认 frustum.fov 60°（Cesium 规则：作用于宽高较大边）。 */
 function cameraAt(lon: number, lat: number, heightM: number, pitchDeg: number, aspect = VIEW_W / VIEW_H): Camera {
   const camera = new Camera();
   camera.setAspectRatio(aspect);
@@ -312,11 +312,14 @@ describe('54 页足迹在默认机位的投影边长（根因记录：亚像素�
     return Math.sqrt(Math.hypot(b[0] - a[0], b[1] - a[1]) * Math.hypot(c[0] - a[0], c[1] - a[1]));
   };
 
-  it('页面原参数 d=(0.15+0.5w)/111.32（0.3~1.3 km 足迹）→ 边长 < 0.15 px（光栅化不出片元）', () => {
+  it('页面原参数 d=(0.15+0.5w)/111.32（0.3~1.3 km 足迹）→ 边长 < 0.25 px（光栅化不出片元）', () => {
+    // 像素尺度 = 2·h·tan(fovy/2)/H：16:10 视口下 frustum.fov 60° 按 Cesium 规则是横向角，
+    // 纵向 ≈ 39.6° → 7500 km 处 ≈ 6.8 km/px（旧纵向 60° 口径 10.8 km/px）；最大 1.3 km 足迹
+    // ≈ 0.18 px，仍是亚像素（页面足迹单位算错的根因记录不变）。
     const camera = cameraAt(113.5, 28, 7_500_000, -90);
     for (const w of [0.2, 0.5, 1.0]) {
       const d = (0.15 + 0.5 * w) / 111.32;
-      expect(projectedSidePx(squareRing(113.5, 28, d), camera)).toBeLessThan(0.15);
+      expect(projectedSidePx(squareRing(113.5, 28, d), camera)).toBeLessThan(0.25);
     }
   });
 

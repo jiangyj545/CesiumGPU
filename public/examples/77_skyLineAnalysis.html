@@ -179,7 +179,8 @@
           const latR = geo.lat * D2R;
           const dirV = dirENU(cam.direction);
           const rightV = dirENU(cam.right);
-          const tanHalfFovX = Math.tan(cam.frustum.fov * 0.5) * cam.frustum.aspectRatio;
+          // 纵向半角取 frustum.fovy（Cesium 规则下 fov 在宽屏是横向角，2026-12-03 起），横向半角 = 纵向 × aspect
+          const tanHalfFovX = Math.tan(cam.frustum.fovy * 0.5) * cam.frustum.aspectRatio;
           const dLonPerM = 1 / (111_320 * Math.max(0.2, Math.cos(latR)));
           const dLatPerM = 1 / 111_320;
 

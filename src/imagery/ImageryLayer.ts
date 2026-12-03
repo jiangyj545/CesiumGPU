@@ -229,7 +229,7 @@ export class ImageryLayer {
     const distance = Math.max(Cartesian3.distance(camera.position, volume.center), 1e-9);
     const sse = tileScreenSpaceError(
       volume.worldSize, this.provider.tileSize, distance, viewportHeight,
-      Math.tan(camera.frustum.fov * 0.5));
+      Camera.tanHalfFovXY(camera.frustum.fov, camera.frustum.aspectRatio).y);
     const maxLevel = Math.min(this._maximumLevel, this.provider.maximumLevel);
     // `!(sse > threshold)`：sse 非有限时也落回自身层级，不产生 NaN 层级
     if (!(sse > threshold)) return Math.min(tile.level, maxLevel);
@@ -324,7 +324,8 @@ export class ImageryLayer {
 
     const maxLevel   = Math.min(this._maximumLevel, this.provider.maximumLevel);
     const rootLevel  = Math.min(ImageryLayer.ROOT_LEVEL, maxLevel);
-    const tanHalfFov = Math.tan(camera.frustum.fov * 0.5);
+    // 纵向半视场角（Cesium 规则：frustum.fov 作用于宽高较大边，宽屏下是横向角）
+    const tanHalfFov = Camera.tanHalfFovXY(camera.frustum.fov, camera.frustum.aspectRatio).y;
 
     const selected: SelectedTile[] = [];
     const stack: TileKey[] = [];
@@ -835,7 +836,8 @@ const DRAPE_REQUEST_PENALTY = 10.0;
 /**
  * 瓦片 SSE（「一个纹素在屏幕上占几个像素」）——影像四叉树选层（`_selectTiles`）与
  * 地形多纹理披覆的层级判定（`screenSpaceErrorLevel`）共用的唯一公式：
- * `sse = (worldSize / tileSize) · viewportHeight / (2·distance·tan(fov/2))`。
+ * `sse = (worldSize / tileSize) · viewportHeight / (2·distance·tan(fovy/2))`；
+ * `tanHalfFov` 是**纵向**半视场角正切（`Camera.tanHalfFovXY(...).y`）。
  */
 function tileScreenSpaceError(
   worldSize: number,

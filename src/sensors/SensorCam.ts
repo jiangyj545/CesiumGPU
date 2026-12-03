@@ -542,8 +542,12 @@ export class SensorCam {
           roll: opts.pose.rollRad,
         },
       });
-      cam.frustum.fov = CesiumMath.toRadians(this._params.fovYDeg);
+      // 传感器内参契约是垂直 FOV（fovYDeg）。Cesium 规则下 frustum.fov 作用于宽高较大边
+      //（宽屏 = 横向角），所以先定 aspectRatio 再按 Camera.fovFromVerticalFov 反算 fov，
+      // 投影矩阵的纵向视场角才等于 fovYDeg（fx = (h/2)/tan(fovy/2) 才与画面自洽）。
       cam.setAspectRatio(w / h);
+      cam.frustum.fov = Camera.fovFromVerticalFov(
+        CesiumMath.toRadians(this._params.fovYDeg), w / h);
       if (opts.lockNearNorm != null && opts.lockFarNorm != null) {
         cam.frustum.near = opts.lockNearNorm;
         cam.frustum.far = opts.lockFarNorm;
@@ -579,7 +583,7 @@ export class SensorCam {
       // fx/near/far）与深度线性化必须用本快照，否则"帧 A 画面配帧 B 投影/
       // 姿态"（W9/F20-2 记录的 0.2-1m 时戳竞态残差源，根因即此）。
       const camSnap = {
-        fov: cam.frustum.fov,
+        fov: cam.frustum.fovy, // 纵向视场角（Cesium 规则下 frustum.fov 在宽屏是横向角）
         near: cam.frustum.near,
         far: cam.frustum.far,
         dir: Cartesian3.clone(cam.direction),

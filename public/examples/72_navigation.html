@@ -144,7 +144,8 @@
       function updateScale(cam) {
         const h = cameraHeightM(cam);
         const canvasH = viewer.canvas.clientHeight || 600;
-        const mpp = 2 * h * Math.tan(cam.frustum.fov / 2) / canvasH;
+        // 纵向半角取 frustum.fovy（Cesium 规则下 fov 在宽屏是横向角，2026-12-03 起）
+        const mpp = 2 * h * Math.tan(cam.frustum.fovy / 2) / canvasH;
         // 取 1/2/5×10^n 的“好看”长度，让线条约 100px
         const target = Math.max(mpp * 100, 1e-6);
         const pow = Math.pow(10, Math.floor(Math.log10(target)));

@@ -412,9 +412,11 @@ export class BowSpray implements IPass {
     const d = this._drawData;
     const cam = this._scene.camera;
     d.set(cam.viewProjectionMatrix.values, 0);
-    const tanHalfFov = Math.tan(cam.frustum.fov * 0.5);
-    d[16] = 1 / (tanHalfFov * cam.frustum.aspectRatio);
-    d[17] = 1 / tanHalfFov;
+    // 半视场角正切按 Cesium 规则走集中推导点（fov 作用于宽高较大边）：裁剪缩放 x = 1/tanHalfFovX、y = 1/tanHalfFovY
+    const { x: tanHalfFovX, y: tanHalfFovY } = Camera.tanHalfFovXY(
+      cam.frustum.fov, cam.frustum.aspectRatio);
+    d[16] = 1 / tanHalfFovX;
+    d[17] = 1 / tanHalfFovY;
     d[18] = Camera.EARTH_SCALE;
     this._context.writeBuffer(this._drawParamsBuffer, 0, d);
 

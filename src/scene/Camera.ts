@@ -23,14 +23,26 @@ export interface CameraGlobeSurface {
   terrainLayer?: { sampleHeight(lon: number, lat: number): number } | null;
 }
 
-/** Camera orientation expressed as heading / pitch / roll (radians). */
+/**
+ * Camera orientation expressed as heading / pitch / roll (radians).
+ *
+ * 基准 = 相机位置处的大地 ENU（东、北、大地法线 up；Cesium `setView` 语义，2026-12-03 起）：
+ * pitch = 0 看当地地平线，heading 从大地北顺时针，pitch ±π/2 = 沿 ±大地法线。
+ * 旧实现以地心径向为 up（30°N 处与大地法线差 ~0.17°：pitch −28° 实为 −27.84°）。
+ */
 export interface Orientation {
-  /** Yaw around the local up axis. 0 = north, positive = clockwise (toward east). */
+  /** Yaw around the local geodetic up axis. 0 = north, positive = clockwise (toward east). */
   heading?: number;
-  /** Pitch. 0 = look at the horizon, negative = look down, -π/2 = nadir. */
+  /** Pitch. 0 = look at the local horizon, negative = look down, -π/2 = nadir (−geodetic normal). */
   pitch?: number;
   /** Roll around the look direction. */
   roll?: number;
+}
+
+/** 半视场角正切对：x = 横向（tan(fovx/2)）、y = 纵向（tan(fovy/2)）。 */
+export interface TanHalfFov {
+  x: number;
+  y: number;
 }
 
 /**
@@ -125,12 +137,23 @@ interface RayInterval {
  * Earth's equatorial radius ≈ 1.0 (scaled by EARTH_SCALE).
  */
 export class Camera {
-  /** Vertical field of view in radians. */
+  /**
+   * 透视视锥（Cesium `PerspectiveFrustum` 同语义，2026-12-03 起）。`fov`（弧度）作用于
+   * 宽高中**较大的一边**（Cesium `PerspectiveFrustum.update`）：aspectRatio = 宽/高 ≥ 1 时
+   * `fov` 是横向角、纵向由 `fovy` 推导；< 1 时 `fov` 是纵向角。宽高比变化时按当时的
+   * aspectRatio 切换（投影矩阵 / 拾取射线 / SSE 全部随之）。
+   * 所有从 fov 推导 tanHalfFovX/Y 或 fovy 的代码必须走 {@link Camera.tanHalfFovXY} /
+   * {@link Camera.verticalFov} / `frustum.fovy`，不得自行 `tan(fov/2)`。
+   */
   frustum = {
     fov: CesiumMath.toRadians(60),
     aspectRatio: 1.0,
     near: 0.005,   // 0.5% of normalised Earth radius (≈32 km); safely below min camera-to-surface distance of 0.05
     far: 100.0,    // covers max orbit radius of 50 normalised units with generous margin
+    /** 纵向视场角（弧度），只读推导——Cesium `frustum.fovy`。 */
+    get fovy(): number {
+      return Camera.verticalFov(this.fov, this.aspectRatio);
+    },
   };
 
   /** World-space position in normalised ECEF (Earth radius = 1). */
@@ -267,6 +290,49 @@ export class Camera {
     return p.x === this.position.x && p.y === this.position.y && p.z === this.position.z;
   }
 
+  // ── 视场角（Cesium PerspectiveFrustum.update 规则）─────────────────────────
+
+  /** {@link Camera.tanHalfFovXY} 省略 result 时的共享 scratch（用前拷出，勿跨调用持有）。 */
+  private static readonly _scratchTanHalfFov: TanHalfFov = { x: 0, y: 0 };
+
+  /**
+   * `fov` / `aspectRatio` → 半视场角正切对（唯一推导点；Cesium `PerspectiveFrustum.update`：
+   * `fovy = aspectRatio < 1 ? fov : 2·atan(tan(fov/2)/aspectRatio)`）。
+   * - aspectRatio（宽/高）≥ 1：`fov` 是横向角 → y = tan(fov/2)/aspectRatio、x = tan(fov/2)；
+   * - aspectRatio < 1：`fov` 是纵向角 → y = tan(fov/2)、x = y·aspectRatio。
+   * aspectRatio = 1 两者相等。aspectRatio 非有限数（NaN / undefined）按纵向处理（= 旧行为，
+   * 结构化桩相机的兼容退路；真正的投影矩阵仍会因除以 NaN 而暴露问题）。
+   * @param result 省略时返回共享 scratch
+   */
+  static tanHalfFovXY(
+    fov: number,
+    aspectRatio: number,
+    result: TanHalfFov = Camera._scratchTanHalfFov,
+  ): TanHalfFov {
+    const tanHalf = Math.tan(fov * 0.5);
+    result.y = aspectRatio >= 1 ? tanHalf / aspectRatio : tanHalf;
+    result.x = result.y * aspectRatio;
+    return result;
+  }
+
+  /**
+   * 纵向视场角（弧度）——Cesium `frustum.fovy`；投影矩阵与按「每像素米数」推屏幕尺寸的
+   * 公式（SSE、minimumPixelSize、orbitSensitivity）要用这个而不是 `frustum.fov`。
+   */
+  static verticalFov(fov: number, aspectRatio: number): number {
+    return 2 * Math.atan(Camera.tanHalfFovXY(fov, aspectRatio).y);
+  }
+
+  /**
+   * {@link Camera.verticalFov} 的逆：要得到指定的纵向视场角 `fovY`，`frustum.fov` 应设的值
+   * （宽屏下 `fov` 是横向角 = 2·atan(tan(fovY/2)·aspectRatio)；竖屏下就等于 `fovY`）。
+   * 调用方须先设好 aspectRatio。
+   */
+  static fovFromVerticalFov(fovY: number, aspectRatio: number): number {
+    const tanHalf = Math.tan(fovY * 0.5);
+    return aspectRatio >= 1 ? 2 * Math.atan(tanHalf * aspectRatio) : fovY;
+  }
+
   // ── Public API ─────────────────────────────────────────────────────────────
 
   /**
@@ -275,8 +341,9 @@ export class Camera {
    *   or a `{ lon, lat, height }` shortcut (degrees / metres; `longitude` /
    *   `latitude` aliases accepted). Throws when lon/lat/height is missing or
    *   not a finite number.
-   * @param options.orientation - heading / pitch / roll in radians.  When omitted
-   *   the camera looks straight down at the Earth centre (nadir).
+   * @param options.orientation - heading / pitch / roll in radians, in the
+   *   geodetic ENU frame at the destination (see {@link Orientation}).  When
+   *   omitted the camera looks straight down at the Earth centre (nadir).
    */
   setView(options: SetViewOptions): void {
     if (options.destination) {
@@ -299,7 +366,9 @@ export class Camera {
   }
 
   /**
-   * Set aspect ratio (called when canvas is resized).
+   * Set aspect ratio (called when canvas is resized). `frustum.fov` keeps
+   * applying to the larger of width / height (Cesium rule, see `frustum`), so a
+   * resize across the 1:1 aspect switches the axis `fov` refers to.
    */
   setAspectRatio(aspect: number): void {
     this.frustum.aspectRatio = aspect;
@@ -518,6 +587,9 @@ export class Camera {
    * seen from the target; the view then looks straight back at the target,
    * which makes the *view* pitch equal the offset pitch and the view heading
    * equal offset heading + π.
+   *
+   * 目标处的局部系取**大地 ENU**（{@link Camera.geodeticEastNorthUp}；Cesium lookAt 的
+   * eastNorthUpToFixedFrame），与 `_applyOrientation` 在相机处的基准同一约定。
    */
   static lookAtPlacement(
     targetMetres: Cartesian3,
@@ -525,10 +597,7 @@ export class Camera {
   ): { position: Cartesian3; heading: number; pitch: number } {
     const invS = 1.0 / Camera.EARTH_SCALE;
     const target = new Cartesian3(targetMetres.x * invS, targetMetres.y * invS, targetMetres.z * invS);
-    const up = Cartesian3.normalize(target, new Cartesian3());
-    const east = new Cartesian3();
-    const north = new Cartesian3();
-    Camera._eastNorthUp(up, east, north);
+    const { east, north, up } = Camera.geodeticEastNorthUp(target);
 
     // Horizontal placement direction: heading clockwise from north.
     const cosH = Math.cos(offset.heading);
@@ -800,10 +869,11 @@ export class Camera {
 
   /**
    * 过某 NDC 点的世界空间视线方向（单位向量）。pickGlobe / 中键倾斜 / 滚轮锚点共用。
+   * 半视场角按 Cesium 规则由 `Camera.tanHalfFovXY` 推导（fov 作用于较大边）。
    */
   pickRayDirection(ndcX: number, ndcY: number, result: Cartesian3): Cartesian3 {
-    const tanHalfFovY = Math.tan(this.frustum.fov * 0.5);
-    const tanHalfFovX = tanHalfFovY * this.frustum.aspectRatio;
+    const { x: tanHalfFovX, y: tanHalfFovY } = Camera.tanHalfFovXY(
+      this.frustum.fov, this.frustum.aspectRatio);
     result.x = this.direction.x + ndcX * tanHalfFovX * this.right.x + ndcY * tanHalfFovY * this.up.x;
     result.y = this.direction.y + ndcX * tanHalfFovX * this.right.y + ndcY * tanHalfFovY * this.up.y;
     result.z = this.direction.z + ndcX * tanHalfFovX * this.right.z + ndcY * tanHalfFovY * this.up.z;
@@ -1293,20 +1363,28 @@ export class Camera {
     return result;
   }
 
-  /** 点的大地 ENU（x 东 / y 北 / z = 大地法线）——Cesium Transforms.eastNorthUpToFixedFrame。 */
-  private static _geodeticFrame(origin: Cartesian3): TiltFrame {
+  /**
+   * 点的大地 ENU 单位基（东 / 北 / 大地法线 up）——Cesium `Transforms.eastNorthUpToFixedFrame`
+   * 的旋转部分（`Cartographic.fromCartesian` 真椭球逆解）。setView/flyTo 的 heading·pitch·roll
+   * 与 tilt3D 的 pivot 局部系共用这一基准。
+   */
+  static geodeticEastNorthUp(point: Cartesian3): { east: Cartesian3; north: Cartesian3; up: Cartesian3 } {
     const carto = Cartographic.fromCartesian(
-      Cartesian3.multiplyByScalar(origin, Camera.EARTH_SCALE, new Cartesian3()),
+      Cartesian3.multiplyByScalar(point, Camera.EARTH_SCALE, new Cartesian3()),
       new Cartographic(),
     );
     const sinLat = Math.sin(carto.latitude), cosLat = Math.cos(carto.latitude);
     const sinLon = Math.sin(carto.longitude), cosLon = Math.cos(carto.longitude);
     return {
-      origin: origin.clone(),
       east: new Cartesian3(-sinLon, cosLon, 0),
       north: new Cartesian3(-sinLat * cosLon, -sinLat * sinLon, cosLat),
       up: new Cartesian3(cosLat * cosLon, cosLat * sinLon, sinLat),
     };
+  }
+
+  /** 点的大地 ENU pivot 局部系（{@link geodeticEastNorthUp} + 原点）——Cesium Transforms.eastNorthUpToFixedFrame。 */
+  private static _geodeticFrame(origin: Cartesian3): TiltFrame {
+    return { origin: origin.clone(), ...Camera.geodeticEastNorthUp(origin) };
   }
 
   /** 球面 ENU（法线 = 径向）：verticalCenter 所在的 |center| 球。 */
@@ -1528,6 +1606,7 @@ export class Camera {
    * 矢长差 |p|−surface 在两系都不准——米制 fromDegrees 系高估 ~3 倍（矢径 vs 法向），
    * resolveDestination 压扁系直接 ≤0（首版实锤：300m/2000m 灵敏度同为贴地下限）。
    * 下限 12.7 米防贴地时零速卡死。
+   * @param fovY 纵向视场角（`camera.frustum.fovy`，不是 `frustum.fov`——后者在宽屏下是横向角）
    */
   static orbitSensitivity(
     position: Cartesian3,
@@ -1629,15 +1708,13 @@ export class Camera {
 
   /**
    * Derive the heading / pitch (radians) implied by the camera's current
-   * direction vector relative to the local east-north-up frame at its position.
-   * heading: 0 = north, positive clockwise (toward east).
-   * pitch:   0 = horizon, negative = down, ±π/2 = zenith / nadir.
+   * direction vector relative to the geodetic east-north-up frame at its
+   * position (Cesium semantics; inverse of {@link _applyOrientation}).
+   * heading: 0 = geodetic north, positive clockwise (toward east).
+   * pitch:   0 = local horizon, negative = down, ±π/2 = zenith / nadir.
    */
   _deriveHeadingPitch(): { heading: number; pitch: number } {
-    const up = Cartesian3.normalize(this.position, new Cartesian3());
-    const east = new Cartesian3();
-    const north = new Cartesian3();
-    Camera._eastNorthUp(up, east, north);
+    const { east, north, up } = Camera.geodeticEastNorthUp(this.position);
 
     const pitch = Math.asin(CesiumMath.clamp(Cartesian3.dot(this.direction, up), -1, 1));
     const heading = Math.atan2(
@@ -1649,14 +1726,13 @@ export class Camera {
 
   /**
    * Rebuild direction / up / right from a heading / pitch / roll triple at the
-   * camera's current position.  heading = 0 / pitch = 0 looks north along the
-   * horizon; negative pitch tilts the look direction downward.
+   * camera's current position, in the geodetic ENU frame there (Cesium `setView`
+   * semantics): heading = 0 / pitch = 0 looks along geodetic north on the local
+   * horizon; negative pitch tilts the look direction downward; pitch −π/2 looks
+   * along −(geodetic normal).
    */
   _applyOrientation(heading: number, pitch: number, roll: number): void {
-    const up = Cartesian3.normalize(this.position, new Cartesian3());
-    const east = new Cartesian3();
-    const north = new Cartesian3();
-    Camera._eastNorthUp(up, east, north);
+    const { east, north, up } = Camera.geodeticEastNorthUp(this.position);
 
     // Heading: rotate north / east around the up axis (clockwise seen from
     // above, so positive heading turns the look direction toward east).
@@ -1842,8 +1918,9 @@ export class Camera {
     this._projPos.x = this.position.x;
     this._projPos.y = this.position.y;
     this._projPos.z = this.position.z;
+    // 纵向视场角（Cesium 规则：fov 作用于较大边；Matrix4.perspective 的入参是 fovy）
     Matrix4.perspective(
-      this.frustum.fov,
+      this.frustum.fovy,
       this.frustum.aspectRatio,
       this.frustum.near,
       this.frustum.far,

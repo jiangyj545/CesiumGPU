@@ -73,7 +73,10 @@ export function composeEntityFrameMatrix(
  * on-screen footprint must be at least `minimumPixelSize` pixels.
  *
  * `metresPerPixel = 2 · distance · tan(fovY/2) / viewportHeight` at the
- * entity; the required world size is `minimumPixelSize × metresPerPixel`
+ * entity (`fovY` = the **vertical** fov, i.e. `Camera.verticalFov(frustum.fov,
+ * frustum.aspectRatio)` / `frustum.fovy` — under the Cesium fov rule
+ * `frustum.fov` itself is the horizontal angle on a wide viewport); the
+ * required world size is `minimumPixelSize × metresPerPixel`
  * (converted to normalised units). Returns `scale` when the model already
  * covers the minimum.
  */

@@ -618,7 +618,7 @@ export class Viewer {
     // 出画（97 页「一拖动就看不到白膜」根因，2026-09-29）。
     const sensitivity = Camera.orbitSensitivity(
       camera.position,
-      camera.frustum.fov,
+      camera.frustum.fovy, // 纵向视场角（Cesium 规则：frustum.fov 在宽屏下是横向角）
       this._canvas.clientHeight,
     );
     // dy sign matches Cesium: drag DOWN → camera orbits northward (positive deltaLat)

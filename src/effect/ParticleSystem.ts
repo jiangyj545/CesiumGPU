@@ -342,11 +342,13 @@ export class ParticleSystem implements IPass {
     const d = this._drawData;
     const cam = this._scene.camera;
     d.set(cam.viewProjectionMatrix.values, 0);
-    const tanHalfFov = Math.tan(cam.frustum.fov * 0.5);
+    // 半视场角正切按 Cesium 规则走集中推导点（fov 作用于宽高较大边）
+    const { x: tanHalfFovX, y: tanHalfFovY } = Camera.tanHalfFovXY(
+      cam.frustum.fov, cam.frustum.aspectRatio);
     // NDC offset = sizeNorm / (dist * tan(fov/2))：基础系数 CPU 算一次，
     // 每粒子尺寸（sizeRange 米 → 归一化单位）在 vertex 阶段乘上。
-    d[16] = 1 / (tanHalfFov * cam.frustum.aspectRatio);
-    d[17] = 1 / tanHalfFov;
+    d[16] = 1 / tanHalfFovX;
+    d[17] = 1 / tanHalfFovY;
     d[18] = COLOR_MODE_INDEX[p.colorMode];
     d[20] = p.sizeRange[0];
     d[21] = p.sizeRange[1];

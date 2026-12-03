@@ -519,7 +519,8 @@ export class TerrainLayer {
 
     const maxLevel   = Math.min(this._maximumLevel, this.provider.maximumLevel);
     const rootLevel  = Math.min(this._rootLevel, maxLevel);
-    const tanHalfFov = Math.tan(camera.frustum.fov * 0.5);
+    // 纵向半视场角（Cesium 规则：frustum.fov 作用于宽高较大边，宽屏下是横向角）
+    const tanHalfFov = Camera.tanHalfFovXY(camera.frustum.fov, camera.frustum.aspectRatio).y;
 
     const selected: SelectedTerrainTile[] = [];
     const queue = new SelectQueue();

@@ -11,7 +11,8 @@ import { Matrix4 } from '../math/Matrix4';
  * - 旋转链与引擎主相机逐一对齐，保证叠加结果与渲染一致：
  *   - ENU 基底      → 镜像 `Camera._eastNorthUp`（east = normalize(cross(UNIT_Z, up))）
  *   - Rodrigues 旋转 → 镜像 `Camera._rotateByAxis`（公开为 `rotateAroundAxis`）
- *   - HPR 旋转链    → 镜像 `Camera._applyOrientation`
+ *   - HPR 旋转链    → 镜像 `Camera._applyOrientation`（注意：主相机自 2026-12-03 起以大地 ENU 为
+ *                     基准，本模块仍按地心 ENU——30°N 处两基准差 ≤ 0.19°，未同步）
  *   - 角射线生成    → 镜像 `Camera.pickGlobe` 的 NDC → 射线公式
  *   - 射线求交      → 椭球（仅 Z 压缩）替代 pickGlobe 的单位球
  *

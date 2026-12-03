@@ -103,13 +103,14 @@ export function computeCascadeCorners(
   const right = Cartesian3.normalize(
     Cartesian3.cross(dir, up, _csmRight), _csmRight);
 
-  const tanF    = Math.tan(camera.frustum.fov / 2);
-  const aspect  = camera.frustum.aspectRatio;
+  // 半视场角正切按 Cesium 规则走集中推导点（fov 作用于宽高较大边）
+  const { x: tanHalfFovX, y: tanHalfFovY } = Camera.tanHalfFovXY(
+    camera.frustum.fov, camera.frustum.aspectRatio);
   const dists   = [nearNorm, farNorm];
   let k = 0;
   for (const d of dists) {
-    const hw = d * tanF * aspect;
-    const hh = d * tanF;
+    const hw = d * tanHalfFovX;
+    const hh = d * tanHalfFovY;
     for (const sy of [-1, 1]) {
       for (const sx of [-1, 1]) {
         const c = out[k++];
