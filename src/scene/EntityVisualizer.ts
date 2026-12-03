@@ -23,7 +23,7 @@ import { Model } from './Model';
 import { composeEntityModelMatrix, resolveMinimumPixelScale } from './EntityModelMatrix';
 import { FlowArrowPolyline } from '../effect/FlowArrowPolyline';
 import type { FlowArrowPolylineMaterial } from '../effect/FlowArrowMath';
-import type { Camera } from './Camera';
+import { Camera } from './Camera';
 import { PathHistory, sampleLeadPositions } from './PathHistory';
 import type { TerrainTileBounds } from '../terrain/TerrainLayer';
 
@@ -37,8 +37,12 @@ export interface EntityVisualizerHost {
   addPrimitive(primitive: Primitive): void;
   /** Route a translucent primitive through the WBOIT transparent path. */
   addTransparentPrimitive(primitive: Primitive): void;
-  /** Camera used for `model.minimumPixelSize` distance scaling. */
-  readonly camera: { position: Cartesian3; frustum: { fov: number } };
+  /**
+   * Camera used for `model.minimumPixelSize` distance scaling. `aspectRatio`
+   * is optional on structural stubs; a missing value is treated as 1:1 (then
+   * `fov` is the vertical fov under the Cesium fov rule).
+   */
+  readonly camera: { position: Cartesian3; frustum: { fov: number; aspectRatio?: number } };
   /** CSS-pixel viewport height for `minimumPixelSize`. */
   readonly viewportHeightPx: number;
   /**
@@ -1083,13 +1087,16 @@ export class EntityVisualizer {
     }
 
     const orientation = resolveProperty(entity.orientation);
+    const frustum = this._host.camera.frustum;
     const distanceMetres =
       Cartesian3.distance(this._host.camera.position, position) * 6378137.0;
     const scale = resolveMinimumPixelScale(
       model.scale ?? 1.0,
       model.minimumPixelSize,
       distanceMetres,
-      this._host.camera.frustum.fov,
+      // 纵向视场角（Cesium 规则：frustum.fov 作用于宽高较大边）；按原始 fov/aspect 走静态推导，
+      // 不读 frustum.fovy——host.camera 在测试里是结构化桩
+      Camera.verticalFov(frustum.fov, frustum.aspectRatio ?? 1),
       this._host.viewportHeightPx
     );
     entry.model.modelMatrix = composeEntityModelMatrix(position, orientation, scale);

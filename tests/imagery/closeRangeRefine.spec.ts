@@ -35,8 +35,11 @@ import { Cartesian3 } from '../../src/math/Cartesian3';
 const SITE = { lon: 114.3, lat: 30.5 };
 /** 视口高度（px）：与仓库其它选层测试同款（`layer.update(camera, 1080)`）。 */
 const VIEWPORT_HEIGHT = 1080;
-/** Camera.frustum.fov 的默认值：60° 垂直视场角。 */
-const FOV_Y_RAD = (60 * Math.PI) / 180;
+/**
+ * 纵向视场角（弧度）：Camera.frustum.fov 缺省 60° 按 Cesium 规则作用于宽高较大边
+ * （2026-12-03），16:9 视口下它是横向角，纵向 = 2·atan(tan30°·9/16) ≈ 35.98°。
+ */
+const FOV_Y_RAD = 2 * Math.atan(Math.tan(Math.PI / 6) * (9 / 16));
 const TILE_SIZE = 256;
 const MAX_LEVEL = 18;
 /** ImageryLayer 的私有常量 MAX_SELECTED_TILES，测试按语义取值。 */
@@ -174,7 +177,7 @@ describe('ImageryLayer 近景选层（距离下限 1e-3 → 1e-9）', () => {
   it('a. 相机上空 50 m：最高选中层级 = provider.maximumLevel（18），站点所在的 L18 瓦片在选中集里', () => {
     const { layer, tiles } = selectAt({ ...SITE, height: 50 });
     // 手算：L17 瓦片边长 ≈ 262 m（worldSize ≈ 4.1e-5），相机到其中心最多
-    // ~190 m，sse ≈ 5 ~ 19 ≫ 1 → L17 仍细分；L18 就是 maximumLevel。
+    // ~190 m，sse ≈ 9 ~ 19 ≫ 1 → L17 仍细分；L18 就是 maximumLevel。
     expect(layer.provider.maximumLevel).toBe(MAX_LEVEL);
     expect(maxSelectedLevel(tiles)).toBe(layer.provider.maximumLevel);
     const nadir = nadirTile(MAX_LEVEL);
@@ -189,7 +192,7 @@ describe('ImageryLayer 近景选层（距离下限 1e-3 → 1e-9）', () => {
   it('b. 相机 1000 km 高度：最高选中层级明显更低（≤ 10）', () => {
     const { tiles } = selectAt({ ...SITE, height: 1_000_000 });
     // 手算：正下方距离 ≈ 1000 km（归一化 0.157），L7 瓦片 worldSize ≈ 0.0421，
-    // sse ≈ 0.98 ≤ 1 → 停在 L7；其余瓦片更远、sse 更小，层级只会更低。
+    // sse ≈ 1.74 > 1 → L8 ≈ 0.87 ≤ 1 → 停在 L8；其余瓦片更远、sse 更小，层级只会更低。
     // （此处距离 ≫ 旧下限 1e-3，修复前后结果相同。）
     expect(maxSelectedLevel(tiles)).toBeGreaterThan(ROOT_LEVEL);
     expect(maxSelectedLevel(tiles)).toBeLessThanOrEqual(10);
@@ -248,12 +251,12 @@ describe('ImageryLayer 近景选层（距离下限 1e-3 → 1e-9）', () => {
     }
 
     // 独立复算同一公式：距离取下限 1e-9 → 有限且仍 > 1（L18 瓦片手算
-    // ≈ 7.5e4）；距离取 0 → Infinity，正是下限要挡的情况。
+    // ≈ 1.34e5）；距离取 0 → Infinity，正是下限要挡的情况。
     const worldSize = worldSizeOf(tile);
     const tiny = sseFor(worldSize, NEW_DISTANCE_FLOOR);
     expect(Number.isFinite(tiny)).toBe(true);
-    expect(tiny).toBeGreaterThan(7e4);
-    expect(tiny).toBeLessThan(8e4);
+    expect(tiny).toBeGreaterThan(1.3e5);
+    expect(tiny).toBeLessThan(1.4e5);
     expect(sseFor(worldSize, 0)).toBe(Infinity);
   });
 
@@ -268,11 +271,11 @@ describe('ImageryLayer 近景选层（距离下限 1e-3 → 1e-9）', () => {
     expect(layer.stats.inFlightRequests).toBeLessThanOrEqual(10);
   });
 
-  it('f. 守卫自检：按旧下限 1e-3 复算，近景停层 = L14（720 px）/ L15（1080 px），真实选中集已越过它', () => {
-    // 距离钳到 1e-3 后，层级 L 的 SSE 约每级减半：1080 px 下 L14 = 1.203 > 1
-    // （仍细分）、L15 = 0.602 ≤ 1（停）；720 px 下 L14 = 0.802 ≤ 1（停）。
-    expect(stopLevelUnderOldFloor(720)).toBe(14);
-    expect(stopLevelUnderOldFloor(VIEWPORT_HEIGHT)).toBe(15);
+  it('f. 守卫自检：按旧下限 1e-3 复算，近景停层 = L15（720 px）/ L16（1080 px），真实选中集已越过它', () => {
+    // 距离钳到 1e-3 后，层级 L 的 SSE 约每级减半：1080 px 下 L15 = 1.069 > 1
+    // （仍细分）、L16 = 0.535 ≤ 1（停）；720 px 下 L14 = 1.426 > 1、L15 = 0.713 ≤ 1（停）。
+    expect(stopLevelUnderOldFloor(720)).toBe(15);
+    expect(stopLevelUnderOldFloor(VIEWPORT_HEIGHT)).toBe(16);
     // 自检不是恒真的：视口足够大时旧下限也挡不住（到 18 级都 > 1）。
     expect(stopLevelUnderOldFloor(1_000_000)).toBe(MAX_LEVEL + 1);
 

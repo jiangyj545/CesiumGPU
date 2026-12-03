@@ -7,6 +7,7 @@ import { Cartesian3 } from '../math/Cartesian3';
 import { Cartographic } from '../math/Cartographic';
 import { Color } from '../math/Color';
 import { Measure } from '../analysis/Measure';
+import { Camera } from '../scene/Camera';
 
 /**
  * Supported draw types (semantically aligned with EV-Globe's `EV_DrawHandler`).
@@ -340,8 +341,9 @@ export class DrawHandler {
     const ndcX = ((Math.round(pos.x) + 0.5) / Math.max(1, canvas.clientWidth)) * 2 - 1;
     const ndcY = 1 - ((Math.round(pos.y) + 0.5) / Math.max(1, canvas.clientHeight)) * 2;
 
-    const tanHalfFovY = Math.tan(camera.frustum.fov * 0.5);
-    const tanHalfFovX = tanHalfFovY * camera.frustum.aspectRatio;
+    // 半视场角按 Cesium 规则（fov 作用于宽高较大边）走集中推导点——与 Camera.pickRayDirection 同源
+    const { x: tanHalfFovX, y: tanHalfFovY } = Camera.tanHalfFovXY(
+      camera.frustum.fov, camera.frustum.aspectRatio);
     const direction = new Cartesian3(
       camera.direction.x + ndcX * tanHalfFovX * camera.right.x + ndcY * tanHalfFovY * camera.up.x,
       camera.direction.y + ndcX * tanHalfFovX * camera.right.y + ndcY * tanHalfFovY * camera.up.y,

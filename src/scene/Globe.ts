@@ -1269,7 +1269,8 @@ export class Globe {
     let drapeResolve = false;
     if (drapeEnabled && layer !== null) {
       const camPos = camera.position;
-      const fov = camera.frustum.fov;
+      // 指纹取纵向视场角（随 aspectRatio 变；Cesium 规则下 frustum.fov 本身不含宽高比信息）
+      const fov = camera.frustum.fovy;
       const viewportHeight = this._context.drawingBufferHeight;
       const threshold = this.terrainDrapingScreenSpaceError;
       drapeResolve =

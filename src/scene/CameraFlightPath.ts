@@ -29,7 +29,11 @@ import type { FlyToOptions } from './Camera';
  *
  * Orientation (heading/pitch) is interpolated numerically along the shortest
  * angular path for heading (wrap at 2π); the start values are derived from the
- * camera's current direction/up via {@link Camera._deriveHeadingPitch}.
+ * camera's current direction/up via {@link Camera._deriveHeadingPitch}. Both
+ * ends are expressed in the **geodetic** ENU frame of their own position
+ * (`Camera.geodeticEastNorthUp`, Cesium setView semantics), and every
+ * intermediate frame is re-applied by `Camera._applyOrientation` in the
+ * geodetic ENU at that intermediate position — one basis for the whole flight.
  */
 export class CameraFlightPath {
   /** Flight duration in seconds (>= 1 frame). */
