@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>CesiumJS 1.121 输入参照（中键 tilt 实测）</title><!-- 由 .omc/tmp/midtilt/cesium_input.html 固化入仓（scripts/cesium-parity/）；仅加本注释，其余原样 -->
+<script>window.CESIUM_BASE_URL = 'https://unpkg.com/cesium@1.121.1/Build/Cesium/';</script>
+<script src="https://unpkg.com/cesium@1.121.1/Build/Cesium/Cesium.js"></script>
+<link href="https://unpkg.com/cesium@1.121.1/Build/Cesium/Widgets/widgets.css" rel="stylesheet">
+<style>
+  html, body, #cesiumContainer { width: 100%; height: 100%; margin: 0; padding: 0; overflow: hidden; background: #000; }
+  .cesium-viewer-bottom, .cesium-widget-credits, .cesium-viewer-toolbar { display: none !important; }
+</style>
+</head>
+<body>
+<div id="cesiumContainer"></div>
+<script>
+(async () => {
+  window.__refReady = false; window.__refError = null;
+  try {
+    const q = new URLSearchParams(location.search);
+    const useTerrain = q.get('terrain') === '1';
+    const imagery = new Cesium.UrlTemplateImageryProvider({
+      url: 'https://t{s}.tianditu.gov.cn/DataServer?T=img_w&x={x}&y={y}&l={z}&tk=1006be64546f4c8fe11ea687163c54f7',
+      subdomains: ['0','1','2','3','4','5','6','7'], maximumLevel: 18, credit: new Cesium.Credit(''),
+    });
+    const opts = {
+      animation: false, timeline: false, baseLayerPicker: false, geocoder: false, homeButton: false,
+      sceneModePicker: false, navigationHelpButton: false, fullscreenButton: false, infoBox: false,
+      selectionIndicator: false, shadows: false, terrainShadows: Cesium.ShadowMode.DISABLED,
+      baseLayer: new Cesium.ImageryLayer(imagery),
+      contextOptions: { webgl: { antialias: true } },
+    };
+    if (useTerrain) {
+      opts.terrain = new Cesium.Terrain(await Cesium.ArcGISTiledElevationTerrainProvider.fromUrl(
+        'https://elevation3d.arcgis.com/arcgis/rest/services/WorldElevation3D/Terrain3D/ImageServer'));
+    }
+    const viewer = new Cesium.Viewer('cesiumContainer', opts);
+    const scene = viewer.scene;
+    scene.skyBox.show = false; scene.skyAtmosphere.show = false;
+    scene.backgroundColor = Cesium.Color.BLACK.clone(); scene.fog.enabled = false;
+    scene.moon.show = false; scene.sun.show = false; scene.globe.showGroundAtmosphere = false;
+    scene.globe.baseColor = Cesium.Color.BLACK.clone();
+    window.viewer = viewer;
+    // fov：保持 Cesium 默认（60° 作用于宽高较大的一边）。引擎自 2026-12-03 起采用同一规则，
+    // 无需再在参照页侧做纵向对齐（2026-12-02 对照时曾临时对齐，见 README「已知怪癖」）。
+    window.__setPose = (p) => {
+      viewer.camera.cancelFlight();
+      viewer.camera.setView({
+        destination: Cesium.Cartesian3.fromDegrees(p.lon, p.lat, p.height),
+        orientation: { heading: Cesium.Math.toRadians(p.heading), pitch: Cesium.Math.toRadians(p.pitch), roll: 0 },
+      });
+      return true;
+    };
+    const D = 180 / Math.PI;
+    window.__pose = () => {
+      const c = viewer.camera, g = c.positionCartographic;
+      return { lon: g.longitude * D, lat: g.latitude * D, height: g.height,
+               heading: Cesium.Math.toDegrees(c.heading), pitch: Cesium.Math.toDegrees(c.pitch), roll: Cesium.Math.toDegrees(c.roll) };
+    };
+    // 世界点 → 窗口坐标（CSS px）；不可见返回 null
+    window.__project = (lon, lat, h) => {
+      const w = Cesium.SceneTransforms.worldToWindowCoordinates(scene, Cesium.Cartesian3.fromDegrees(lon, lat, h));
+      return w ? { x: w.x, y: w.y } : null;
+    };
+    // 屏幕点 → 拾取地形/椭球点（经纬高）
+    window.__pick = (x, y) => {
+      const cart = viewer.camera.pickEllipsoid(new Cesium.Cartesian2(x, y), scene.globe.ellipsoid);
+      const pos = scene.pickPosition(new Cesium.Cartesian2(x, y));
+      const g = scene.globe.pick(viewer.camera.getPickRay(new Cesium.Cartesian2(x, y)), scene);
+      const toDeg = (p) => { if (!p) return null; const c = Cesium.Cartographic.fromCartesian(p); return { lon: c.longitude * D, lat: c.latitude * D, height: c.height }; };
+      return { ellipsoid: toDeg(cart), terrain: toDeg(g), pickPosition: toDeg(pos) };
+    };
+    window.__tilesLoaded = () => scene.globe.tilesLoaded;
+    window.__ctrl = () => {
+      const s = viewer.scene.screenSpaceCameraController; const f = viewer.camera.frustum;
+      return { enableTilt: s.enableTilt, enableRotate: s.enableRotate, enableLook: s.enableLook, enableZoom: s.enableZoom,
+               inertiaSpin: s.inertiaSpin, inertiaTranslate: s.inertiaTranslate, inertiaZoom: s.inertiaZoom,
+               minimumZoomDistance: s.minimumZoomDistance, maximumZoomDistance: s.maximumZoomDistance,
+               enableCollisionDetection: s.enableCollisionDetection, maximumTiltAngle: s.maximumTiltAngle,
+               fovX_deg: Cesium.Math.toDegrees(f.fov), fovY_deg: f.fovy ? Cesium.Math.toDegrees(f.fovy) : null };
+    };
+    window.__refReady = true;
+  } catch (e) {
+    window.__refError = String(e && e.stack || e); console.error('[ref] init failed', e);
+  }
+})();
+</script>
+</body>
+</html>

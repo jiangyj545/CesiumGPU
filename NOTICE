@@ -1,0 +1,92 @@
+CesiumGPU
+Copyright 2026 CesiumGPU contributors
+
+This product includes software and algorithms derived from the following
+third-party sources:
+
+1.  Esri lerc.js (npm package "lerc" 2.0.0)
+    License: Apache-2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+    Copyright: 2015-2018 Esri
+    Used for: LERC1 ("CntZImage") terrain tile codec, ported and trimmed in
+    src/terrain/LercDecoder.ts (F32 terrain path only).
+    Verified via: npm registry (registry.npmjs.org/lerc/latest -> Apache-2.0,
+    repository Esri/lerc).
+
+2.  Hillaire 2020 atmosphere rendering technique
+    Reference: Sebastien Hillaire, "A Scalable and Production Ready Sky and
+    Atmosphere Rendering Technique" (Eurographics 2020) and its reference
+    implementation https://github.com/sebh/UnrealEngineSkyAtmosphere
+    License: MIT (verified via GitHub API license endpoint).
+    Used for: algorithmic basis of the atmosphere LUT chain in
+    src/shaders/AtmosphereSkyShader.ts (WGSL ported from tidewater
+    Atmosphere.js; the reference implementation code itself was not copied).
+
+3.  CesiumJS official sample models (assets)
+    License: Apache-2.0 (CesiumGS/cesium repository, verified via GitHub API)
+    Copyright: Analytical Graphics, Inc. / Cesium GS
+    Files: public/data/model/CesiumAir/, public/data/model/CesiumMan/,
+    public/data/model/CesiumMilkTruck/, public/data/model/GroundVehicle/,
+    public/data/gltf/groundvehicle.gltf, public/data/model/threeGltf/CesiumMan.gltf,
+    and public/data/tilesets/demo/*.glb.
+
+4.  threejs-water-pro (local reference copy ".omc/tmp/surfing/", v1.1.0)
+    License: Commercial License, Copyright (c) 2025 DRG Software Solutions LLC.
+    Used for: visual/preset reference only -- this project reproduces the look
+    of its TROPICAL preset and aligns parameter names (fresnel.power, sparkle,
+    wrap-SSS) in src/shaders/OceanFFTShader.ts. No code was copied.
+
+5.  Saltline (local copy ".omc/tmp/saltline/", GitHub mirror
+    realcodebear/saltline-fable-5.2)
+    License: none found (repository contains only README.md and index.html).
+    Used for: technique distillation only -- quality presets with adapter.info
+    tiering, random ambient event scheduling, audio token throttling, and
+    synthesized ocean soundscape ideas implemented in src/core/QualityTier.ts,
+    src/core/Scheduler.ts, src/audio/AudioBus.ts, src/audio/OceanSoundscape.ts.
+    No code was copied.
+
+6.  vue3-threejs (local copy ".omc/tmp/vue3-threejs/")
+    License: none found; upstream not recorded.
+    Used for: numeric alignment reference only (foam.ts foamCoverage parameters
+    in src/effect/FoamFilamentsTexture.ts and src/shaders/OceanFFTShader.ts;
+    weather.ts conventions in src/celestial/CelestialClock.ts).
+
+7.  tidewater — https://github.com/dgreenheck/tidewater
+    (commit 4811ba48d795197de5621985f404e765c0b7c0ef)
+    Copyright (c) 2026 DRG Software Solutions LLC. Licensed under the MIT License.
+    Source of the local reference copy (".omc/tmp/tidewater/", obtained via
+    https://github.com/ledengmig29/tidewater-coast whose THIRD_PARTY_NOTICES.md
+    attributes these modules to dgreenheck/tidewater under MIT; verified 2026-12-03
+    via the GitHub public API). The following src files are faithful ports of
+    tidewater modules: src/shaders/OceanFFTShader.ts (OceanFFT.js),
+    src/shaders/AtmosphereSkyShader.ts (Atmosphere.js / Sky.js, Hillaire 2020),
+    src/shaders/OceanCausticsShader.ts (Caustics.js, photon-splatting caustics as
+    in Evan Wallace "WebGL Water"), src/shaders/FoamPatternShader.ts
+    (FoamTexture.js), plus look-chasing in src/shaders/CloudShader.ts and ~20 more
+    src files referencing tidewater in comments.
+    The MIT License requires that this copyright and permission notice be
+    included in all copies or substantial portions of the Software.
+
+8.  webgpu-cesium (external repository)
+    TODO(confirm source): ideas only -- "terrain-as-base surface / skirt /
+    missing-tile fallback chain" approach; no attribution comments exist in
+    src/ (grep found none) and no upstream URL is recorded.
+
+9.  Runtime dependency: pngjs (npm, ^7.0.0), MIT (verified via npm registry,
+    github.com/pngjs/pngjs). Dev-only tooling (typescript, vite, vitest,
+    eslint, typedoc, @webgpu/types) is not distributed at runtime.
+
+10. External services consumed by example pages (not distributed by this
+    repository; their terms apply, no license claim is made here): Tianditu
+    img_w imagery tiles, local Mapnik tile service, ASTER GDEM elevation data,
+    ArcGIS WorldElevation3D (reference page only).
+
+Other assets of unrecorded origin (geojson/json datasets, skybox and image
+files, Mapbox SDF glyph fonts) are listed in CREDITS.md as pending
+confirmation.
+TODO(confirm source): EarthView-CesiumModelTool converted models (CVN-76,
+J10C, MisYJ88, DF26, 750kV transformer, z9), city.gltf, and other
+unattributed data files require source and license confirmation.
+
+Assets generated procedurally by this project (procedural city blocks, point
+cloud mountains, the demo boat hull, triangle_ext.gltf) are NOT third-party
+material.

@@ -164,3 +164,22 @@ src/
 - **WebGPU** + **WGSL** 着色器
 - **TypeScript**
 - **Vite** 构建工具
+
+## 第三方来源与致谢
+
+CesiumGPU 是独立实现的 WebGPU 三维球引擎：API 对齐 CesiumJS，但**不含 CesiumJS 源码、不依赖 CesiumJS**。部分视觉效果（海洋/大气/云/焦散）、地形解码与示例素材来自第三方代码移植、算法参考或公开示例资源，相关许可证与来源记录（含待确认清单）见：
+
+- [CREDITS.md](CREDITS.md) — 第三方来源与致谢明细（中文）
+- [NOTICE](NOTICE) — 归属声明（Apache-2.0 第 4(d) 条风格，英文）
+
+## 对照 CesiumJS 回归
+
+引擎的相机/输入/投影行为以 CesiumJS 为基准。`scripts/cesium-parity/` 提供可重复运行的对照回归：同一机位、同一条合成鼠标事件分别打到 CesiumJS 1.121.1 参照页与本引擎示例页，逐步比较相机位姿；并提供并排截图。
+
+```bash
+npx vite --port 3010 --strictPort   # 引擎示例服务器
+npm run parity                      # 中键 + Ctrl 组合（约 15 分钟）
+npm run parity:shots                # 并排截图 P1–P5（目视）
+```
+
+改动相机输入、`setView/flyTo` 朝向、fov/投影、拾取射线或地形/影像 LOD 后运行；口径、Cesium 自身怪癖与扩展方法见 [scripts/cesium-parity/README.md](scripts/cesium-parity/README.md)。

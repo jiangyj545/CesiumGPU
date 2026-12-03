@@ -1,0 +1,133 @@
+# CREDITS — 第三方来源与致谢
+
+本文件记录 CesiumGPU 仓库中使用的第三方代码来源、算法参考、素材与外部服务的归属信息。配套的 `NOTICE` 文件（英文，Apache-2.0 第 4(d) 条风格）列出同等信息。
+
+## 本项目与 CesiumJS 的关系
+
+CesiumGPU 是**独立实现的 WebGPU 三维球引擎**：
+
+- **API 对齐** CesiumJS（Viewer、Camera、Entity API 等），方便熟悉 CesiumJS 的开发者上手；
+- **不含任何 CesiumJS 源码**（未复制、未翻译、未引用），**不依赖** CesiumJS 运行；
+- 本仓库 `package.json` 自身许可证为 Apache-2.0。
+
+以下三类信息互相独立：代码移植/算法参考（表 1）、素材（表 2）、依赖与外部服务（表 3）。凡未明确记录来源的条目均列入文末「待确认清单」；本文件**不猜测、不编造**来源或许可证。
+
+## 表 1 · 代码移植与算法参考
+
+### tidewater（WebGPU 海洋/大气/云演示项目，本地参考副本 `.omc/tmp/tidewater/`）
+
+| 本仓库文件 | tidewater 源文件 | 内容与证据 |
+|---|---|---|
+| `src/shaders/OceanFFTShader.ts` | OceanFFT.js | 「算法忠实移植 tidewater OceanFFT.js」（头注 `src/shaders/OceanFFTShader.ts:2`）：多级联 Tessendorf 谱海洋、JONSWAP×方向谱（Horvath 参数化）、row/column 双 dispatch、256 点 radix-2 IFFT、Jacobian 泡沫 |
+| `src/shaders/AtmosphereSkyShader.ts` | Atmosphere.js / Sky.js | 「忠实移植 tidewater Atmosphere.js / Sky.js」（头注 `src/shaders/AtmosphereSkyShader.ts:2-3`，多散射 kernel 注释 `:259`）：Hillaire 2020 物理大气，transmittance / multiScat / skyView 三级 LUT 链 |
+| `src/shaders/CloudShader.ts` | CloudShader 头注「tidewater 观感追赶 Track C」（`src/shaders/CloudShader.ts:2`） | 观感追赶（Beer-Powder 散射 + 银边 + 半球环境光 + 3 方向能量传播的云渲染手法），非逐行移植 |
+| `src/shaders/OceanCausticsShader.ts` | Caustics.js | 「移植 tidewater Caustics.js——Evan Wallace "WebGL Water" 同法」（头注 `src/shaders/OceanCausticsShader.ts:2-3`）：光子溅射光栅化焦散 |
+| `src/shaders/FoamPatternShader.ts` | FoamTexture.js | 头注提及 tidewater（grep 命中）：GPU 程序化泡沫贴图（fbm 密度场阈值化） |
+| （影响面） | — | grep 全仓：20+ 个 src 文件在注释中标注了 tidewater 来源（OceanFFTWater、UnderwaterFog、WakeField、BowSpray、SwashField、CausticsFloor 等 96 页海洋链路） |
+
+**tidewater 许可证：MIT（2026-12-03 核实）**——本地参考副本本身无 LICENSE/README，经 GitHub 公开 API 追溯：副本与 [ledengmig29/tidewater-coast](https://github.com/ledengmig29/tidewater-coast)（仓库自身无许可证）的渲染模块同源，而该仓库 `THIRD_PARTY_NOTICES.md` 声明其 `src/tidewater/` 抽取自 **[dgreenheck/tidewater](https://github.com/dgreenheck/tidewater)**（commit `4811ba48d795197de5621985f404e765c0b7c0ef`），**Copyright (c) 2026 DRG Software Solutions LLC，MIT License**（上游自述其云实现改编自同一版权方的 Sky Pro WebGPU，亦为 MIT）。按 MIT 条款，本仓库须在分发时保留该版权声明与许可声明（见 `NOTICE`）。注意：同一版权方的另一产品 **Three.js Water Pro（"surfing"）为商业许可**，见下节。
+
+### Hillaire 2020 大气渲染论文与参考实现
+
+| 项目 | 说明 |
+|---|---|
+| 论文：Sébastien Hillaire, "A Scalable and Production Ready Sky and Atmosphere Rendering Technique"（Eurographics 2020） | `AtmosphereSkyShader.ts:2` 头注引用；本项目 WGSL 移植自 tidewater Atmosphere.js，未复制论文参考实现代码（算法同源：split-sum 近似 + 多散射 LUT 链） |
+| 参考实现：https://github.com/sebh/UnrealEngineSkyAtmosphere | MIT（已核实：GitHub API license 端点 → MIT License）。仅算法同源，未复制代码 |
+
+### threejs-water-pro（本地参考副本 `.omc/tmp/surfing/`）
+
+| 项目 | 说明 |
+|---|---|
+| threejs-water-pro v1.1.0（"surfing"，Three.js FFT 海洋，DRG Software Solutions LLC） | 商业许可产品（LICENSE 首行 "Commercial License Agreement"，Copyright (c) 2025 DRG Software Solutions LLC，本地副本核实）。本项目**仅复刻其 TROPICAL 预设的观感与对齐参数**（fresnel.power 2.2、sparkle/wrap-SSS 等参数名，`src/shaders/OceanFFTShader.ts:973-975、1291-1360`），未复制其代码 |
+
+### vue3-threejs（本地参考副本 `.omc/tmp/vue3-threejs/`）
+
+| 项目 | 说明 |
+|---|---|
+| vue3-threejs（私人学习项目，package.json name "vue-project"） | 无 LICENSE、无仓库 URL、上游未记录。仅作**数值对齐参考**：foam.ts 的 foamCoverage 参数（`src/shaders/OceanFFTShader.ts:1152`、`src/effect/FoamFilamentsTexture.ts:8-11`）、weather.ts 的天象约定（`src/celestial/CelestialClock.ts:10`）。来源待确认 |
+
+### Saltline（本地副本 `.omc/tmp/saltline/`，GitHub 镜像 realcodebear/saltline-fable-5.2）
+
+| 项目 | 说明 |
+|---|---|
+| Saltline — Fable 5.2 FPS | AI 单提示词生成的单文件 FPS（Claude Fable 5.2，Felix Rieseberg 发布，本地 README 核实；仓库仅含 README.md + index.html，**无 LICENSE 文件**）。本项目仅提炼**技巧**（quality presets + adapter.info 选档、随机环境事件调度、音频 token 节流、合成海浪声景）落地为 `src/core/QualityTier.ts:2-3`、`src/core/Scheduler.ts:3-5`、`src/audio/AudioBus.ts:2`、`src/audio/OceanSoundscape.ts:2-3`，未复制代码。无许可证 → 仅思路参考，归属待确认 |
+
+### Esri lerc.js（npm 包 `lerc` 2.0.0）
+
+| 项目 | 说明 |
+|---|---|
+| Esri lerc.js | Apache-2.0（已核实：npm registry `registry.npmjs.org/lerc/latest` → Apache-2.0，repo Esri/lerc；Copyright 2015-2018 Esri，本地头注 `src/terrain/LercDecoder.ts:2-4` 同载）。LercDecoder 为格式/算法**移植裁剪**（只保留 F32 地形路径），须保留 Esri Apache-2.0 归属声明 |
+
+### webgpu-cesium（外部仓库，思路参考）
+
+| 项目 | 说明 |
+|---|---|
+| webgpu-cesium | src/ 内无对应归属注释（grep 零命中）；「基面即地形 / 裙边 / 缺瓦降级链」为**思路参考**，无代码移植、无上游链接记录 → 来源待确认 |
+
+## 表 2 · 素材
+
+### CesiumJS 官方示例模型（Apache-2.0，Copyright Analytical Graphics, Inc. / Cesium GS）
+
+| 仓库内文件 | 说明 |
+|---|---|
+| `public/data/model/CesiumAir/`（Cesium_Air.gltf/.glb）、`public/data/tilesets/demo/CesiumAir_l0/l1.glb` | CesiumJS SampleData 的 Cesium_Air 飞机模型（本仓库副本 generator：collada2gltf / Khronos glTF Blender I/O v1.0.5，转换产物）；Apache-2.0（已核实：GitHub API `api.github.com/repos/CesiumGS/cesium` → Apache-2.0） |
+| `public/data/model/CesiumMan/`（Cesium_Man.gltf/.glb）、`public/data/model/threeGltf/CesiumMan.gltf`、`public/data/tilesets/demo/CesiumMan_l0/l1.glb` | CesiumJS SampleData 的 Cesium_Man 模型（COLLADA2GLTF 转换产物）；Apache-2.0（同上核实） |
+| `public/data/model/CesiumMilkTruck/`（含 CesiumMilkTruck-kmc 变体）与 `tilesets/demo/CesiumMilkTruck_l0/l1.glb` | CesiumJS SampleData 的 CesiumMilkTruck 模型；Apache-2.0（同上核实） |
+| `public/data/gltf/groundvehicle.gltf`、`public/data/model/GroundVehicle/GroundVehicle.glb` | CesiumJS SampleData 的 GroundVehicle 模型；gltf 内嵌 `copyright: "Copyright 2018 Analytical Graphics"`（本地文件核实）；Apache-2.0（同上核实） |
+
+### EarthView-CesiumModelTool 转换模型（来源未记录）
+
+| 仓库内文件 | 说明 |
+|---|---|
+| `public/data/gltf/CVN-76/ligen.gltf`（+ 纹理 CV16xx.jpg/png）、`public/data/gltf/J10C.gltf`、`public/data/gltf/MisYJ88.gltf`、`public/data/model/DF26/BN2.gltf`、`public/data/model/750kV变压器模型/…01.gltf`、`public/data/model/plane/z9.gltf` | generator 均为 EarthView-CesiumModelTool（本地 gltf asset 字段核实）。原始模型来源/作者/许可证**未记录** → 待确认 |
+
+### 其它素材
+
+| 仓库内文件 | 说明 |
+|---|---|
+| `public/data/gltf/city.gltf` + `city.buf.json` | generator "glTF-Transform v4.5.0"（本地核实）；原始来源/许可证未记录 → 待确认 |
+| `public/data/model/triangle_ext.gltf` | generator "CesiumGPU external-bin demo"（本地核实）：项目自产演示几何，非外部素材 |
+| 程序化生成内容（城市白模、点云山体、96 页船体等演示几何） | 项目代码程序化生成，**非外部素材** |
+| `public/data/*.geojson/json`（china.geojson、buildings.geojson、flights.json、deqing.json、gis_osm_places_free_1.json、huangpuRever.json 等） | 来源未记录。其中 `gis_osm_places_free_1.json` 文件名符合 Geofabrik OSM 提取命名惯例，但未核实 → 待确认 |
+| `public/data/custom_skybox/`（2 组 6 面 jpg 天空盒）、`public/data/images/`（gugong.jpg、leida.jpg、marker.png、poly-lake.jpg） | 来源未记录 → 待确认 |
+| `public/data/json/mapbox_glyphs/`（Arial Unicode MS Regular SDF 字形 pbf） | 字体数据来源未记录 → 待确认 |
+
+## 表 3 · 依赖与外部服务
+
+### 运行时依赖（package.json dependencies）
+
+| 包名 | 许可证 | 核实方式 |
+|---|---|---|
+| `pngjs` ^7.0.0 | MIT | 已核实（npm registry `registry.npmjs.org/pngjs/latest` → MIT，repo github.com/pngjs/pngjs） |
+
+### 仅开发期依赖（devDependencies，不进入运行时）
+
+| 包名 | 用途 |
+|---|---|
+| typescript / vite / vitest / eslint（+ @typescript-eslint） | 构建 / 测试 / 代码检查 |
+| typedoc | API 文档生成 |
+| @webgpu/types | WebGPU 类型定义 |
+
+### 使用的外部服务（示例页消费，非本仓库分发内容；许可证不在本文件判定）
+
+| 服务 | 说明 |
+|---|---|
+| 天地图 img_w 影像瓦片服务 | 在线影像底图（示例中使用公开服务密钥；使用受天地图服务条款约束） |
+| 本地 Mapnik 瓦片服务 | 离线影像瓦片（本地部署渲染） |
+| ASTER GDEM 地形数据 | 地形高程数据源（离线地形服务的数据源） |
+| ArcGIS WorldElevation3D 地形服务 | 仅参照对比页使用 |
+
+## 待确认清单（需补充来源）
+
+| # | 条目 | 已核查位置 | 需要补充 |
+|---|---|---|--|
+| ~~1~~ | ~~tidewater 上游仓库与许可证~~ **已解决（2026-12-03）**：上游 dgreenheck/tidewater，MIT，Copyright (c) 2026 DRG Software Solutions LLC（经 ledengmig29/tidewater-coast 的 THIRD_PARTY_NOTICES.md 溯源，GitHub 公开 API 核实） | 见表 1 tidewater 节 | — |
+| 2 | EarthView-CesiumModelTool 模型原始来源（CVN-76 / J10C / MisYJ88 / DF26 / 750kV 变压器 / z9） | 各 gltf 的 `asset.generator` 字段（本地核实，无 copyright 字段） | 原始模型作者与许可证 |
+| 3 | `city.gltf` 来源与许可证 | asset.generator "glTF-Transform v4.5.0"，无 copyright 字段 | 原始来源与许可证 |
+| 4 | vue3-threejs 上游（foam.ts / weather.ts 数值参考） | `.omc/tmp/vue3-threejs/`（package.json name "vue-project"，无 license/repository 字段；README 为 Vue 脚手架模板文本） | 上游项目地址与许可证 |
+| 5 | webgpu-cesium 上游仓库 URL | src/ 内 grep 零命中；无本地副本 | 仓库 URL 与许可证 |
+| 6 | geojson/json 数据（china.geojson、buildings.geojson、flights.json、deqing.json 等）与 skybox/图片素材 | `public/data/` 目录盘点，文件内无版权字段 | 各文件来源与许可证 |
+| 7 | mapbox_glyphs 字形 pbf（Arial Unicode MS Regular） | `public/data/json/mapbox_glyphs/` 目录盘点 | 字体许可（Arial Unicode MS 属商业字体家族） |
+| 8 | Saltline 上游是否补发 LICENSE | `.omc/tmp/saltline/` 本地副本；GitHub 镜像仓库文件列表仅 README.md + index.html（repo-listing.json 核实） | 若上游补发许可证，重新评估「技巧提炼」的定位 |
+
+> 维护者补充来源后，请同步更新本文件与 `NOTICE`。

@@ -1,0 +1,4 @@
+[
+  {"name": "flick_down40",  "dx": 0,   "dy": 40,  "steps": 5,  "stepDelay": 0.016},
+  {"name": "flick_right40", "dx": 40,  "dy": 0,   "steps": 5,  "stepDelay": 0.016}
+]

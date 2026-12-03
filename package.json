@@ -20,7 +20,10 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "docs:api": "typedoc",
-    "build:lib": "vite build --config vite.lib.config.ts && tsc -p tsconfig.lib.json"
+    "build:lib": "vite build --config vite.lib.config.ts && tsc -p tsconfig.lib.json",
+    "parity": "node scripts/cesium-parity/run.mjs",
+    "parity:all": "node scripts/cesium-parity/run.mjs --groups camera,flick,ctrl,terrain",
+    "parity:shots": "node scripts/cesium-parity/run.mjs --groups shots"
   },
   "devDependencies": {
     "@typescript-eslint/eslint-plugin": "^7.0.0",
