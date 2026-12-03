@@ -1,0 +1,6 @@
+[
+  {"name": "ctrlleft_down80",  "dx": 0,   "dy": 80,  "steps": 10, "button": "left", "ctrl": true},
+  {"name": "ctrlleft_right80", "dx": 80,  "dy": 0,   "steps": 10, "button": "left", "ctrl": true},
+  {"name": "ctrlright_down80", "dx": 0,   "dy": 80,  "steps": 10, "button": "right", "ctrl": true},
+  {"name": "ctrlleft_flick_down40", "dx": 0, "dy": 40, "steps": 5, "stepDelay": 0.016, "button": "left", "ctrl": true}
+]

@@ -1,0 +1,8 @@
+[
+  {"name": "mid_down80",  "dx": 0,   "dy": 80,  "steps": 10},
+  {"name": "mid_up80",    "dx": 0,   "dy": -80, "steps": 10},
+  {"name": "mid_right80", "dx": 80,  "dy": 0,   "steps": 10},
+  {"name": "mid_down300", "dx": 0,   "dy": 300, "steps": 20},
+  {"name": "mid_right300","dx": 300, "dy": 0,   "steps": 20},
+  {"name": "left_down80", "dx": 0,   "dy": 80,  "steps": 10, "button": "left"}
+]
