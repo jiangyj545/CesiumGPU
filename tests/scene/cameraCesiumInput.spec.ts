@@ -21,6 +21,9 @@ import { CesiumMath } from '../../src/math/CesiumMath';
  *  - tiltInertiaStep / tiltInertiaEnabled：CesiumJS maintainInertia（按住 <0.4 s 才启用，
  *    每帧增量 = 末段位移·0.5·exp(−2.5t)，<0.5 px 停）——左键 / 中键共用；
  *  - zoomTo：滚轮缩放锚在光标下的地表点（锚点屏幕位置不动，距离按 exp(delta)）；
+ *  - 地下 / 水下（CesiumJS scene.cameraUnderground，2026-12-03）：pickPositionOnTerrain / isCameraUnderground
+ *    （地下拾取 = 射线穿出地表点）、spin3D → strafe（力臂 = 离地距离 |地形高 − 相机高|，纯平移）、
+ *    tilt3D 地下 pivot = max(dSurf/5, 100 m)、wheelAnchor（有地形 = 真·射线 ∩ 地形）；
  *  - pickRayDirection：NDC → 世界视线方向（pickGlobe / 中键 / 滚轮共用）。
  */
 
@@ -383,16 +386,20 @@ describe('Camera.spin3D（左键：CesiumJS spin3D → pan3D 语义）', () => {
 
 describe('Camera 碰撞检测守卫（enableCollisionDetection / 手势开始时 collisionArmed）', () => {
   const pressNdc = (): [number, number] => [(PX / W) * 2 - 1, 1 - (PY / H) * 2];
-  it('① 水下机位（椭球下 5 m）开始左键拖：collisionArmed=false，整段手势不抬，高度仍为负', () => {
+  it('① 水下机位（椭球下 5 m）开始左键拖：collisionArmed=false，整段手势不抬，高度仍为负（拖 = Cesium 地下 strafe）', () => {
     const camera = panCamera(-35, -5);
     expect(heightM(camera.position)).toBeLessThan(0);
     camera.armCollisionDetection();
     expect(camera.collisionArmed).toBe(false);
     expect(camera.enableCollisionDetection).toBe(true); // 默认 true（Cesium 同）
-    const state = mkPanState(PX, PY, camera.pickTerrainOnRay(...pressNdc())); // 水下朝下 → null → look
-    expect(state.p0).toBeNull();
+    // 水下朝下：pickTerrainOnRay（地上口径）脱靶 null；Cesium 地下 pickPosition 关背面剔除 → 远侧出射点，
+    // spin3D 走 strafe（力臂 = 离地距离 5 m），不是 look
+    expect(camera.pickTerrainOnRay(...pressNdc())).toBeNull();
+    const p0 = camera.pickPositionOnTerrain(...pressNdc());
+    expect(p0).not.toBeNull();
+    const state = mkPanState(PX, PY, p0);
     camera.spin3D(state, PX, PY, PX, PY + 40, W, H);
-    expect(state.mode).toBe('look');
+    expect(state.mode).toBe('strafe');
     expect(heightM(camera.position)).toBeLessThan(0); // 未被抬到地形高(0) + 1 m
     expect(Math.abs(heightM(camera.position) + 5)).toBeLessThan(0.5);
   });
@@ -402,9 +409,9 @@ describe('Camera 碰撞检测守卫（enableCollisionDetection / 手势开始时
     camera.globe = { terrainLayer: { sampleHeight: () => 600 } };
     camera.armCollisionDetection();
     expect(camera.collisionArmed).toBe(false);
-    const state = mkPanState(PX, PY, camera.pickTerrainOnRay(...pressNdc())!);
+    const state = mkPanState(PX, PY, camera.pickPositionOnTerrain(...pressNdc())!);
     camera.spin3D(state, PX, PY, PX, PY + 40, W, H);
-    expect(state.mode).toBe('strafe'); // 地下相机 → strafe
+    expect(state.mode).toBe('strafe'); // 地下相机 → strafe（力臂 = 离地距离 100 m）
     expect(heightM(camera.position)).toBeLessThan(600); // 基线会抬到 601
     expect(heightM(camera.position)).toBeGreaterThan(450); // strafe 沿切面平移只改几十米
   });
@@ -704,6 +711,189 @@ describe('Camera.tilt3D（中键倾斜，CesiumJS tilt3D 语义）', () => {
     // 轴 = cross(up, direction)（两叉积共线——旋转角为负时反向，用 |cos| 判；acos 在 0 附近精度差）
     const ax1 = cross(dir1, camera.direction), ax2 = cross(up, dir1);
     expect(Math.abs(dot(ax1, ax2) / (len(ax1) * len(ax2)))).toBeGreaterThan(1 - 1e-10);
+  });
+});
+
+describe('Camera 地下 / 水下拖拽（CesiumJS underground：spin3D→strafe / tilt3D 地下 pivot / 滚轮锚点）', () => {
+  const pressNdc = (): [number, number] => [(PX / W) * 2 - 1, 1 - (PY / H) * 2];
+  /**
+   * 80 px 竖拖在过起点、⊥视线的 strafe 平面上的位移（m）：h·tanHalfFovY·(160/H)，h = d·cos(按下射线与视线夹角)
+   * （平面上的点按透视投影线性映射到 NDC：X_y = h·ndc_y·tanY，start 与 X 同在平面上）。独立于被测 _strafe 推导。
+   */
+  const strafe80 = (camera: Camera, d: number): number => {
+    const { y: tanHalfFovY } = Camera.tanHalfFovXY(camera.frustum.fov, camera.frustum.aspectRatio);
+    return d * dot(rayAt(camera, PX, PY), camera.direction) * tanHalfFovY * (160 / H);
+  };
+  const hprDeg = (camera: Camera) => {
+    const h = camera._deriveHeadingPitch();
+    return { h: (h.heading * 180) / Math.PI, p: (h.pitch * 180) / Math.PI };
+  };
+  /** 点在参考点 ENU 里的东 / 北坐标（m）——水平差用。 */
+  const enuOf = (p: Cartesian3, ref: Cartesian3): [number, number] => {
+    const c = Cartographic.fromCartesian(Cartesian3.multiplyByScalar(ref, A, new Cartesian3()), new Cartographic());
+    const east = new Cartesian3(-Math.sin(c.longitude), Math.cos(c.longitude), 0);
+    const north = new Cartesian3(-Math.sin(c.latitude) * Math.cos(c.longitude), -Math.sin(c.latitude) * Math.sin(c.longitude), Math.cos(c.latitude));
+    const d = sub(p, ref);
+    return [dot(d, east) * A, dot(d, north) * A];
+  };
+  /**
+   * 地下左键拖：分派 strafe、纯平移（沿 camera.up、视线方向分量 0、pitch/heading 不变——大地 ENU 基准随位置
+   * 非刚体转动，25 m 位移漂移 ~1e-4°），返回位移（m）与拖前位置。
+   */
+  const strafeDown = (camera: Camera, dy: number): { moved: Cartesian3; state: PanState; pos: Cartesian3; p0: Cartesian3 } => {
+    camera.armCollisionDetection(); // 地下开始的手势不做碰撞抬升（Viewer 同款）
+    expect(camera.collisionArmed).toBe(false);
+    const p0 = camera.pickPositionOnTerrain(...pressNdc())!;
+    const state = mkPanState(PX, PY, p0);
+    const pos = camera.position.clone();
+    const dir = camera.direction.clone();
+    const up = camera.up.clone();
+    const hpr0 = hprDeg(camera);
+    camera.spin3D(state, PX, PY, PX, PY + dy, W, H);
+    expect(state.mode).toBe('strafe');
+    expect(state.strafeStart).not.toBeNull();
+    const moved = sub(camera.position, pos);
+    const hpr1 = hprDeg(camera);
+    expect(len(sub(camera.direction, dir))).toBeLessThan(1e-15);
+    expect(len(sub(camera.up, up))).toBeLessThan(1e-15);
+    expect(Math.abs(dot(moved, dir))).toBeLessThan(1e-12); // ⊥视线
+    expect(dot(moved, up) / len(moved)).toBeCloseTo(1, 9);   // 沿 camera.up（下拖 = 相机后退 / 上浮）
+    expect(Math.abs(hpr1.p - hpr0.p)).toBeLessThan(1e-3);
+    expect(Math.abs(hpr1.h - hpr0.h)).toBeLessThan(1e-3);
+    return { moved, state, pos, p0 };
+  };
+
+  it('① U5 等价（椭球下 5 m、无地形层 → underground）：左键下拖 80 px = 力臂 5 m 的平移 ≈ 0.29 m，pitch/heading 不变', () => {
+    const camera = panCamera(-20, -5); // dragtest POSES.U5：heading 0 / pitch −20°
+    expect(camera.isCameraUnderground).toBe(true);
+    // Cesium 地下 pickPosition = 远侧出射点（≫ 10 km）→ getStrafeStartPositionUnderground 用离地距离 5 m
+    const { moved, state, pos, p0 } = strafeDown(camera, 80);
+    expect(len(sub(p0, pos)) * A).toBeGreaterThan(Camera.PAN_MAX_UNDERGROUND_PICK_DISTANCE);
+    // 力臂 = 离地距离（容差 0.01 m：归一化 ECEF × 6378137 的 Cartographic 往返精度 ≈1e-5 m）
+    expect(len(sub(state.strafeStart!, pos)) * A).toBeCloseTo(5, 2);
+    expect((len(moved) * A) / strafe80(camera, 5)).toBeCloseTo(1, 5);
+    expect(len(moved) * A).toBeGreaterThan(0.28);
+    expect(len(moved) * A).toBeLessThan(0.30);
+    expect(heightM(camera.position)).toBeLessThan(0); // 不抬
+  });
+
+  it('② UG 等价（高 100 m、脚下地形 540 m → underground，dSurf = 440）：下拖 80 px 位移 = 2·d·tan(fovX/2)/W·80 沿像平面；朝天 → 头顶地表近拾取', () => {
+    const camera = panCamera(-20, 100); // dragtest POSES.UG
+    camera.globe = { terrainLayer: { sampleHeight: () => 540 } };
+    expect(camera.isCameraUnderground).toBe(true);
+    const { moved, state, pos, p0 } = strafeDown(camera, 80);
+    // 起点在按下射线上、距相机 440 m（远侧出射点 > 10000 m → 离地距离），80 px 位移 25.6 m
+    expect(len(sub(p0, pos)) * A).toBeGreaterThan(Camera.PAN_MAX_UNDERGROUND_PICK_DISTANCE);
+    expect(rayDistance(pos, rayAt(camera, PX, PY), state.strafeStart!)).toBeLessThan(1e-9);
+    expect(len(sub(state.strafeStart!, pos)) * A).toBeCloseTo(440, 2);
+    expect((len(moved) * A) / strafe80(camera, 440)).toBeCloseTo(1, 5);
+    expect(len(moved) * A).toBeGreaterThan(25.3);
+    expect(len(moved) * A).toBeLessThan(25.9);
+    // 朝天（pitch +30°，按下射线仰角 ≈ 28.1°）：穿出头顶地表（高 540）的近点，力臂 = 该距离
+    const up = panCamera(30, 100);
+    up.globe = { terrainLayer: { sampleHeight: () => 540 } };
+    const p0Up = up.pickPositionOnTerrain(...pressNdc())!;
+    const dUp = len(sub(p0Up, up.position)) * A;
+    expect(Math.abs(heightM(p0Up) - 540)).toBeLessThan(0.5);
+    expect(rayDistance(up.position, rayAt(up, PX, PY), p0Up)).toBeLessThan(1e-9);
+    expect(dUp).toBeGreaterThan(925);
+    expect(dUp).toBeLessThan(945);
+    const r = strafeDown(up, 80);
+    expect(len(sub(r.state.strafeStart!, p0Up))).toBeLessThan(1e-15); // ≤ 10000 m → 起点 = 拾取点本身
+    expect((len(r.moved) * A) / strafe80(up, dUp)).toBeCloseTo(1, 7);
+  });
+
+  it('③ 地下中键 pivot = max(dSurf/5, 100)：U5 → 100 m，pitch −20° 下拖 80 px → −48.16±0.1，高度 +39 m', () => {
+    const camera = panCamera(-20, -5);
+    camera.armCollisionDetection();
+    const pos0 = camera.position.clone();
+    const ray0 = rayAt(camera, PX, PY);
+    const hpr0 = hprDeg(camera);
+    const state = mkState(PX, PY);
+    camera.tilt3D(state, 0, 80, W, H);
+    expect(state.onEllipsoid).toBe(false);
+    expect(state.looking).toBe(false);
+    const pivot = state.center!;
+    expect(len(sub(pivot, pos0)) * A).toBeCloseTo(Camera.TILT_MIN_UNDERGROUND_PIVOT, 6);
+    expect(len(sub(pivot, camera.position)) * A).toBeCloseTo(Camera.TILT_MIN_UNDERGROUND_PIVOT, 6); // 刚体：绕 pivot
+    expect(rayDistance(pos0, ray0, pivot)).toBeLessThan(1e-9); // pivot 在按下射线上
+    const hpr1 = hprDeg(camera);
+    expect(hpr1.p - hpr0.p).toBeCloseTo(-28.16, 1); // Cesium 真值 −20 → −48.163
+    expect(Math.abs(hpr1.h - hpr0.h)).toBeLessThan(0.01);
+    // 升高 ≈ 100·(cos(68.11° − 28.17°) − cos(68.11°)) = 39.4 m（Cesium 真值 +39）
+    expect(heightM(camera.position) - heightM(pos0)).toBeCloseTo(39.4, 0);
+    expect(heightM(camera.position)).toBeGreaterThan(30);
+  });
+
+  it('④ 地下中键下拖 80 px 高度上升 ≈ 39 m（U5 / UG），不飞走；更深（地形 1200 m → dSurf 1100）→ pivot = dSurf/5', () => {
+    const ug = panCamera(-20, 100);
+    ug.globe = { terrainLayer: { sampleHeight: () => 540 } };
+    ug.armCollisionDetection();
+    const posUg = ug.position.clone();
+    const hprUg = hprDeg(ug);
+    const sUg = mkState(PX, PY);
+    ug.tilt3D(sUg, 0, 80, W, H);
+    expect(len(sub(sUg.center!, posUg)) * A).toBeCloseTo(100, 6); // max(440/5, 100) = 100
+    expect(hprDeg(ug).p - hprUg.p).toBeCloseTo(-28.16, 1);
+    expect(heightM(ug.position) - heightM(posUg)).toBeCloseTo(39.4, 0);
+    expect(heightM(ug.position)).toBeLessThan(200); // 旧实现 pivot 取远侧出射点 → 相机甩到 460 km
+    const deep = panCamera(-20, 100);
+    deep.globe = { terrainLayer: { sampleHeight: () => 1200 } };
+    deep.armCollisionDetection();
+    const posD = deep.position.clone();
+    const sD = mkState(PX, PY);
+    deep.tilt3D(sD, 0, 80, W, H);
+    expect(len(sub(sD.center!, posD)) * A).toBeCloseTo((1200 - heightM(posD)) / 5, 5); // 220 m：dSurf/5 > 100
+    expect(heightM(deep.position) - heightM(posD)).toBeCloseTo(86.7, 0);
+  });
+
+  it('⑤ 非地下掠射分支不受影响：有地形层但相机在地形之上（1000 m、pitch −0.5°）→ strafe 起点 = P₀，不用离地距离', () => {
+    const camera = panCamera(-0.5, 1000);
+    camera.globe = { terrainLayer: { sampleHeight: () => 0 } };
+    expect(camera.isCameraUnderground).toBe(false);
+    const p0 = camera.pickPositionOnTerrain(...pressNdc())!;
+    // 地上：同一函数（按值比较，两次调用返回不同对象）
+    expect(len(sub(p0, camera.pickTerrainOnRay(...pressNdc())!))).toBeLessThan(1e-15);
+    const ray = rayAt(camera, PX, PY);
+    expect(Math.abs(dot(ray, geodeticUp(p0)))).toBeLessThan(Camera.PAN_TANGENT_PICK_DOT);
+    const pos = camera.position.clone();
+    const state = mkPanState(PX, PY, p0);
+    camera.spin3D(state, PX, PY, PX, PY + 80, W, H);
+    expect(state.mode).toBe('strafe');
+    expect(len(sub(state.strafeStart!, p0))).toBeLessThan(1e-15); // 起点 = P₀（掠射）
+    expect(len(sub(p0, pos)) * A).toBeGreaterThan(20_000);       // 力臂 = |P₀ − cam| ≈ 1000/sin(2.4°) ≈ 24 km，≠ 离地距离 1000 m
+  });
+
+  it('⑥ 滚轮锚点：合成斜坡（高程随纬度线性 0→600 m）下 wheelAnchor = pickTerrainOnRay（在射线∩地形上），与 pickGlobe 水平差 > 100 m', () => {
+    const camera = panCamera(-35, 3000); // P6
+    const slope = (lon: number, lat: number): number => CesiumMath.clamp(((lat - 31.6) / 0.05) * 600, 0, 600);
+    camera.globe = { terrainLayer: { sampleHeight: slope } };
+    const anchor = camera.wheelAnchor(...pressNdc())!;
+    const onRay = camera.pickTerrainOnRay(...pressNdc())!;
+    expect(len(sub(anchor, onRay))).toBeLessThan(1e-15);
+    // 锚点在光标视线上、在地形面上
+    expect(rayDistance(camera.position, rayAt(camera, PX, PY), anchor)).toBeLessThan(1e-9);
+    const carto = Cartographic.fromCartesian(Cartesian3.multiplyByScalar(anchor, A, new Cartesian3()), new Cartographic());
+    expect(Math.abs(heightM(anchor) - slope(carto.longitude, (carto.latitude * 180) / Math.PI))).toBeLessThan(1.0);
+    // pickGlobe：h=0 求交再贴地形高 → 落在更远处（水平差数百米、更高）
+    const pg = camera.pickGlobe(...pressNdc())!;
+    const [e, n] = enuOf(pg, anchor);
+    expect(Math.hypot(e, n)).toBeGreaterThan(100);
+    expect(heightM(pg)).toBeGreaterThan(heightM(anchor) + 30);
+    expect(rayDistance(camera.position, rayAt(camera, PX, PY), pg)).toBeGreaterThan(1e-6); // 不在视线上
+  });
+
+  it('⑦ 无地形层时锚点仍走 pickGlobe；地形高 0 时锚点 = 精确射线∩椭球（与 pickGlobe 的球面近似差 < 50 m）；天空 → null', () => {
+    const camera = panCamera(-35, 3000);
+    const anchor = camera.wheelAnchor(...pressNdc())!;
+    expect(len(sub(anchor, camera.pickGlobe(...pressNdc())!))).toBeLessThan(1e-15);
+    camera.globe = { terrainLayer: { sampleHeight: () => 0 } };
+    const anchor0 = camera.wheelAnchor(...pressNdc())!;
+    // 有地形层 → pickTerrainOnRay（精确 WGS84 求交）；pickGlobe 是双约定球面近似，中纬度差 ~20 m，不能要求相等
+    expect(rayDistance(camera.position, rayAt(camera, PX, PY), anchor0)).toBeLessThan(1e-9);
+    expect(Math.abs(heightM(anchor0))).toBeLessThan(0.5);
+    expect(len(sub(anchor0, anchor)) * A).toBeLessThan(50);
+    expect(panCamera(30, 14_000).wheelAnchor(0, 0.5)).toBeNull();
   });
 });
 

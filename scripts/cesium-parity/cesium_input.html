@@ -19,6 +19,8 @@
   try {
     const q = new URLSearchParams(location.search);
     const useTerrain = q.get('terrain') === '1';
+    // ?collision=0 → 关闭碰撞检测（Cesium 水下/地下导航的前提；默认 true 时 -5 m 一拖即被抬到地表 +1 m）
+    const collisionOff = q.get('collision') === '0';
     const imagery = new Cesium.UrlTemplateImageryProvider({
       url: 'https://t{s}.tianditu.gov.cn/DataServer?T=img_w&x={x}&y={y}&l={z}&tk=1006be64546f4c8fe11ea687163c54f7',
       subdomains: ['0','1','2','3','4','5','6','7'], maximumLevel: 18, credit: new Cesium.Credit(''),
@@ -40,6 +42,8 @@
     scene.backgroundColor = Cesium.Color.BLACK.clone(); scene.fog.enabled = false;
     scene.moon.show = false; scene.sun.show = false; scene.globe.showGroundAtmosphere = false;
     scene.globe.baseColor = Cesium.Color.BLACK.clone();
+    if (collisionOff) viewer.scene.screenSpaceCameraController.enableCollisionDetection = false;
+    window.__underground = () => !!scene.isCameraUnderground?.();
     window.viewer = viewer;
     // fov：保持 Cesium 默认（60° 作用于宽高较大的一边）。引擎自 2026-12-03 起采用同一规则，
     // 无需再在参照页侧做纵向对齐（2026-12-02 对照时曾临时对齐，见 README「已知怪癖」）。
