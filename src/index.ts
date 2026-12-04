@@ -799,3 +799,76 @@ export type {
   ContextMenuItem,
   CaptureRect,
 } from './ui/Widgets';
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 集成债轮（2026-12-04）：局部光源 + SSAO 真实接入 LightingPass
+// （scene.localLightingEnabled / scene.ssao.enabled 默认关闭，16 个原管线变体逐字节零回归）
+// ═══════════════════════════════════════════════════════════════════════════
+
+// LightingShader 高级变体：组 3 空闲 binding 分配（8 = 局部光 UBO，9/10 = SSAO 纹理/采样器）
+export {
+  selectLightingShader,
+  injectLocalLightCore,
+  injectSsaoCore,
+  LIGHTING_GROUP3_BINDINGS,
+} from './shaders/LightingShader';
+export type { LightingAdvancedOptions } from './shaders/LightingShader';
+
+// SSAO（屏幕空间环境光遮蔽）着色器与纯函数：视图变换 / 屏幕投影 / 切线基
+export {
+  SSAO_AO_WGSL,
+  SSAO_DENOISE_WGSL,
+  SSAO_CAMERA_STRUCT_WGSL,
+  SSAO_DEFAULTS,
+  SSAO_RANGE_MULTIPLIER,
+  SSAO_KERNEL_SAMPLES,
+  SSAO_NOISE_SIZE,
+  SSAO_PARAMS_UBO_BYTES,
+  SSAO_KERNEL_UBO_BYTES,
+  SSAO_DENOISE_PARAMS_UBO_BYTES,
+  SSAO_RAW_FORMAT,
+  SSAO_AO_FORMAT,
+  ssaoViewTransform,
+  ssaoProjectToUv,
+  ssaoTangentFrame,
+} from './shaders/SsaoShader';
+export type { Vec3Tuple } from './shaders/SsaoShader';
+
+// SSAO pass（GBuffer 之后、Lighting 之前执行；读 gNormal + gWorldPos，输出带预览标志的 AO 纹理）
+export { SsaoPass, createDefaultSsaoSettings } from './scene/passes/SsaoPass';
+export type { SsaoBinding, SsaoOptions, SsaoSettings } from './scene/passes/SsaoPass';
+export type { SsaoReceiverBinding } from './scene/passes/LightingPass';
+
+// 矩形面光源正交基（right / up / 正交化后的法向）
+export { rectAreaLightBasis } from './scene/LocalLight';
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 集成债轮（2026-12-04）：地形高度修改器接入真实 TerrainLayer
+// （terrainLayer.setHeightModifier(fn | null) / refreshHeightModifier(bounds)，null 默认零回归）
+// ═══════════════════════════════════════════════════════════════════════════
+
+// 高度修改器组合工具：压平 / 开挖区域 → 单一纯函数修改器；受影响包围盒；夸张修改器
+export {
+  createModificationHeightModifier,
+  collectModifierBounds,
+  composeHeightModifiers,
+  createExaggerationModifier,
+} from './terrain/TerrainHeightModifier';
+export type {
+  TerrainHeightRegion,
+  ModificationHeightModifierOptions,
+} from './terrain/TerrainHeightModifier';
+export type { TerrainHeightModifier } from './terrain/TerrainLayer';
+
+// 合成 DEM 地形提供器（离线确定性，供示例与测试使用）
+export {
+  SyntheticTerrainProvider,
+  buildSyntheticTile,
+  syntheticMountainDem,
+  syntheticValleyDem,
+  syntheticPlateauDem,
+} from './terrain/SyntheticTerrainProvider';
+export type {
+  SyntheticDemFunction,
+  SyntheticTerrainProviderOptions,
+} from './terrain/SyntheticTerrainProvider';

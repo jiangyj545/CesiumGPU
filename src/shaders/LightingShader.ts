@@ -17,6 +17,7 @@ import {
   AERIAL_PARAMS_STRUCT_WGSL,
   ATMO_AERIAL_WGSL,
 } from './AtmosphereSkyShader';
+import { LOCAL_LIGHT_WGSL_MODULE } from '../scene/LocalLight';
 
 /**
  * 地表环境光下限：地球表面（影像 / 地形瓦片、底座椭球、极地填充）在光照循环后
@@ -451,12 +452,168 @@ export const LIGHTING_SHADER_AP_SHADOW_CLOUD =
 export const LIGHTING_SHADER_AP_SHADOW_CLOUD_HDR =
   injectAPCore(injectCloudShadowCore(injectShadowCore(SHADER_CORE))) + TAIL_HDR;
 
+// ── 高级光照变体（局部光源 + SSAO，组 3 binding 8 / 9-10）────────────────────
+//
+// adapter `maxBindGroups = 4`（本机实测，requestDevice 提不上去）：组 0-3 已被
+// 相机+光照 UBO / GBuffer / CSSM 阴影 / 扩展组合组占满，局部光与 SSAO 只能共用
+// 组 3 的空闲 binding。allocation 单一来源 = LIGHTING_GROUP3_BINDINGS（LightingPass
+// 建 BGL3 时按「云影 / AP / 局部光 / SSAO 激活并集」取 entries，本文件着色器声明
+// 与之一一对应）。
+
+/** 组 3 扩展组合组的 binding 分配表（BGL3 entries 与 WGSL 声明共用）。 */
+export const LIGHTING_GROUP3_BINDINGS = Object.freeze({
+  /** 云影 UBO（CloudShadowParams 96B）。 */
+  cloudUbo: 0,
+  /** 云影烘焙纹理。 */
+  cloudTex: 1,
+  /** 云影 filtering 采样器。 */
+  cloudSampler: 2,
+  /** 大气透视 AerialParams UBO（32B）。 */
+  aerialUbo: 4,
+  /** skyView LUT 纹理。 */
+  aerialTex: 5,
+  /** AP 线性 clamp 采样器。 */
+  aerialSampler: 6,
+  /** AtmosphereParams UBO（64B）。 */
+  aerialAtmoUbo: 7,
+  /** 局部光源 UBO（LocalLightBlock，LOCAL_LIGHT_UBO_BYTES）。 */
+  localLightsUbo: 8,
+  /** SSAO 纹理（R = AO，G = 预览标志）。 */
+  ssaoTex: 9,
+  /** SSAO 线性 clamp 采样器。 */
+  ssaoSampler: 10,
+});
+
 /**
- * 16 变体选择单一来源（LightingPass.prepare 与单测共用）：hdr × CSSM 阴影 ×
- * 云影 × AP 四开关正交组合 → 对应 shader 源串。任一未就绪开关恒走原变体
- * （逐字节零回归——关闭 AP/CSSM/云影时管线与 T5 前完全一致）。
+ * `selectLightingShader` 的可选第 5 参数：惰性高级变体的激活集合。
+ * - `true` = 只接入局部光源（binding 8）；
+ * - 对象形式可独立控制局部光 / SSAO（SSAO 激活 → binding 9/10）。
+ * 两者都为 false 等价于不传：走原 16 变体。
  */
-export function selectLightingShader(
+export interface LightingAdvancedOptions {
+  /** 接入局部光源（点 / 聚光 / 矩形面 + 半球光）。 */
+  localLights?: boolean;
+  /** 接入 SSAO（AO 乘环境光项）。 */
+  ssao?: boolean;
+}
+
+/** 环境光遮蔽系数（模块级）：fs_main 采样 SSAO 后写入；只开局部光时恒 1。 */
+const OCCLUSION_DECL = 'var<private> gAmbientOcclusion : f32 = 1.0;';
+
+/**
+ * 局部光 receiver 模块：WGSL 计算模块（LocalLight.ts）+ 组 3 binding 8 绑定声明。
+ * 首行是注释（不带前导换行）：插入逻辑统一加「模块 + 换行 + 锚点」，两个高级模块的
+ * 先后顺序才与调用顺序无关（见 insertAdvancedModule）。
+ */
+const LOCAL_LIGHT_RECEIVER_MODULE = /* wgsl */`// ── 局部光源 + 半球环境光（组 3 binding 8）receiver ───────────────────────
+${LOCAL_LIGHT_WGSL_MODULE}
+@group(3) @binding(8) var<uniform> localLights : LocalLightBlock;
+`;
+
+/** SSAO receiver 模块的首行（局部光模块的插入位锚点：有它就插在它之前，保证局部光恒在 SSAO 之前）。 */
+const SSAO_RECEIVER_HEAD = '// ── SSAO 环境光遮蔽（组 3 binding 9/10）';
+
+/** SSAO receiver 模块：组 3 binding 9/10 绑定声明（AO 纹理 + 采样器）；首行即 SSAO_RECEIVER_HEAD。 */
+const SSAO_RECEIVER_MODULE = /* wgsl */`${SSAO_RECEIVER_HEAD}：R = AO，G = 预览标志 ──────────────
+@group(3) @binding(9) var ssaoTex     : texture_2d<f32>;
+@group(3) @binding(10) var ssaoSampler : sampler;
+`;
+
+/** 地表下限块锚点（SHADER_CORE 唯一）：局部光累加插在它之前（下限只抬不降，不吞局部光贡献）。 */
+const FLOOR_ANCHOR = `  if (isGlobe) {
+    color = max(color, albedo * vec3<f32>(${GLOBE_AMBIENT_FLOOR}));
+  }`;
+
+/** 局部光累加 + 原地表下限块。 */
+const FLOOR_LOCAL_LIGHTS = `  // ── 局部光源 + 半球环境光（组 3 binding 8）──────────────────────────────
+  // 半球光项乘 gAmbientOcclusion（SSAO 只遮蔽环境光的约定）；高光乘 gGlobeSpecScale
+  //（地表像素为 0：地形 / 影像是漫反射表面）。累加在下限之前——下限只抬不降。
+  color += evaluateLocalLightsWGSL(worldPos, normal, viewDir, albedo, localLights, gAmbientOcclusion, gGlobeSpecScale);
+
+${FLOOR_ANCHOR}`;
+
+/** computeDirectionalLight 的环境光行锚点（SHADER_CORE 唯一）。 */
+const AMBIENT_ANCHOR = '  let ambient = albedo * light.ambientIntensity;';
+
+/** 环境光行乘 AO：方向光的环境分量被遮蔽，直射（diffuse + specular）不动。 */
+const AMBIENT_OCCLUDED = '  let ambient = albedo * light.ambientIntensity * gAmbientOcclusion;';
+
+/** fs_main 光照累加器声明锚点（SHADER_CORE 唯一）：SSAO 采样 + 预览早退插在它之前。 */
+const VAR_COLOR_ANCHOR = '  var color = vec3<f32>(0.0);';
+
+/** SSAO 采样 + AO 预览早退 + 原累加器声明。 */
+const SSAO_SAMPLE = `  // ── SSAO（组 3 binding 9/10）───────────────────────────────────────────
+  // AO 只乘环境光项（方向光 ambient + 半球光），**不衰减太阳直射**：直射光的遮挡
+  // 由阴影贴图表达，屏幕空间 AO 在受光面上做暗化会出现与太阳方向无关的污渍。
+  // 纹理 G 通道 = 预览标志：> 0.5 时直接输出 AO 灰度——在色调映射 / gamma 之前
+  // 返回，屏幕值即 AO 原值，便于验收判读（背景已 discard、unlit 已原样返回）。
+  let ssaoSample = textureSampleLevel(ssaoTex, ssaoSampler, texCoord, 0.0);
+  gAmbientOcclusion = ssaoSample.r;
+  if (ssaoSample.g > 0.5) {
+    return vec4<f32>(vec3<f32>(ssaoSample.r), 1.0);
+  }
+
+${VAR_COLOR_ANCHOR}`;
+
+/** 保证模块级 `gAmbientOcclusion` 声明恰好出现一次（两个注入函数任意先后链式组合）。 */
+function ensureOcclusionDecl(core: string): string {
+  if (core.includes(OCCLUSION_DECL)) return core;
+  return core.replace(FRAGMENT_ANCHOR, () => OCCLUSION_DECL + '\n' + FRAGMENT_ANCHOR);
+}
+
+/**
+ * 高级模块的固定插入位（结果与调用先后无关）：
+ *  - SSAO 模块插在 `gAmbientOcclusion` 声明之前（该声明由 {@link ensureOcclusionDecl} 放在
+ *    fs_main 紧前）；
+ *  - 局部光模块插在 SSAO 模块首行之前（SSAO 尚未注入时同样落在 `gAmbientOcclusion` 之前）。
+ * 于是无论谁先调用，最终顺序恒为「局部光模块 → SSAO 模块 → gAmbientOcclusion → fs_main」。
+ * 替换文本以函数形式给出：WGSL 里的 `$` 不被 String.replace 当作替换模式。
+ */
+function insertAdvancedModule(core: string, module: string, anchor: string): string {
+  if (!core.includes(anchor)) {
+    throw new Error('LightingShader.insertAdvancedModule: advanced-module anchor missing — internal invariant broken');
+  }
+  return core.replace(anchor, () => module + '\n' + anchor);
+}
+
+/**
+ * 把局部光源 receiver 模块注入光照核心（可与 injectShadowCore / injectCloudShadowCore /
+ * injectAPCore / injectSsaoCore 任意先后链式组合——互不改对方锚点区；与 injectSsaoCore
+ * 彼此可交换，结果逐字节相同）。
+ * 三处改动：① 声明模块级 gAmbientOcclusion 之前插入 LocalLightBlock + 绑定 + 求值函数；
+ * ② 地表下限块之前累加 `evaluateLocalLightsWGSL(...)`；③ 声明 gAmbientOcclusion（半球光项乘它）。
+ * 锚点必须恰好命中且未重复注入，否则抛错（禁止静默产出错误 shader）。
+ */
+export function injectLocalLightCore(core: string): string {
+  if (!core.includes(FRAGMENT_ANCHOR) || !core.includes(FLOOR_ANCHOR) ||
+      core.includes('localLights : LocalLightBlock')) {
+    throw new Error('LightingShader.injectLocalLightCore: anchors drifted or already injected — update FLOOR_ANCHOR/FRAGMENT_ANCHOR');
+  }
+  const withDecl = ensureOcclusionDecl(core);
+  const anchor = withDecl.includes(SSAO_RECEIVER_HEAD) ? SSAO_RECEIVER_HEAD : OCCLUSION_DECL;
+  return insertAdvancedModule(withDecl, LOCAL_LIGHT_RECEIVER_MODULE, anchor)
+    .replace(FLOOR_ANCHOR, () => FLOOR_LOCAL_LIGHTS);
+}
+
+/**
+ * 把 SSAO receiver 模块注入光照核心（可与其它注入函数任意先后链式组合；与
+ * injectLocalLightCore 彼此可交换）。
+ * 三处改动：① 声明 gAmbientOcclusion 之前插入组 3 binding 9/10 声明；② 方向光环境光行乘
+ * gAmbientOcclusion；③ 光照累加器之前采样 AO，预览模式下直接输出灰度。
+ * 锚点必须恰好命中且未重复注入，否则抛错。
+ */
+export function injectSsaoCore(core: string): string {
+  if (!core.includes(FRAGMENT_ANCHOR) || !core.includes(VAR_COLOR_ANCHOR) ||
+      !core.includes(AMBIENT_ANCHOR) || core.includes('var ssaoTex')) {
+    throw new Error('LightingShader.injectSsaoCore: anchors drifted or already injected — update VAR_COLOR_ANCHOR/AMBIENT_ANCHOR/FRAGMENT_ANCHOR');
+  }
+  return insertAdvancedModule(ensureOcclusionDecl(core), SSAO_RECEIVER_MODULE, OCCLUSION_DECL)
+    .replace(AMBIENT_ANCHOR, () => AMBIENT_OCCLUDED)
+    .replace(VAR_COLOR_ANCHOR, () => SSAO_SAMPLE);
+}
+
+/** 4 参数原选择逻辑（16 变体，逐字节零回归；被带高级参数的入口复用）。 */
+function selectBaseLightingShader(
   hdr: boolean,
   shadowReady: boolean,
   cloudReady: boolean,
@@ -480,6 +637,52 @@ export function selectLightingShader(
   return cloudReady
     ? (hdr ? LIGHTING_SHADER_CLOUD_HDR : LIGHTING_SHADER_CLOUD)
     : (hdr ? LIGHTING_SHADER_HDR       : LIGHTING_SHADER);
+}
+
+/** 高级变体缓存：key = hdr|shadow|cloud|aerial|local|ssao 六位，首次请求时构建。 */
+const advancedShaderCache = new Map<string, string>();
+
+/**
+ * 变体选择单一来源（LightingPass.prepare 与单测共用）：hdr × CSSM 阴影 × 云影 × AP
+ * 四开关正交组合 → 对应 shader 源串。任一未就绪开关恒走原变体（逐字节零回归——
+ * 关闭 AP/CSSM/云影时管线与 T5 前完全一致）。
+ *
+ * 可选第 5 参 `advanced`（缺省 false）：激活局部光源 / SSAO 时，在对应原变体的核心上
+ * 叠加 injectLocalLightCore / injectSsaoCore（惰性构建 + 缓存；未开启的页面永不付出
+ * 成本，原 16 变体逐字节不变）。
+ */
+export function selectLightingShader(
+  hdr: boolean,
+  shadowReady: boolean,
+  cloudReady: boolean,
+  aerialReady: boolean,
+  advanced?: boolean | LightingAdvancedOptions,
+): string {
+  const base = selectBaseLightingShader(hdr, shadowReady, cloudReady, aerialReady);
+  if (advanced === undefined || advanced === false) return base;
+
+  const localLights = advanced === true || (advanced.localLights ?? false);
+  const ssao = advanced !== true && (advanced.ssao ?? false);
+  if (!localLights && !ssao) return base;
+
+  const key = `${hdr ? 1 : 0}${shadowReady ? 1 : 0}${cloudReady ? 1 : 0}${aerialReady ? 1 : 0}`
+    + `${localLights ? 1 : 0}${ssao ? 1 : 0}`;
+  const cached = advancedShaderCache.get(key);
+  if (cached !== undefined) return cached;
+
+  // 原变体 = 核心 + 尾段（TAIL_LDR / TAIL_HDR）；剥掉尾段拿核心，注入后接回同一尾段
+  //——高级变体的基础部分与原变体逐字节相同（零漂移）。
+  const tail = hdr ? TAIL_HDR : TAIL_LDR;
+  if (!base.endsWith(tail)) {
+    throw new Error('LightingShader.selectLightingShader: base variant does not end with its tail — internal invariant broken');
+  }
+  const core = base.slice(0, base.length - tail.length);
+  let injected = core;
+  if (localLights) injected = injectLocalLightCore(injected);
+  if (ssao) injected = injectSsaoCore(injected);
+  const code = injected + tail;
+  advancedShaderCache.set(key, code);
+  return code;
 }
 
 export default LIGHTING_SHADER;

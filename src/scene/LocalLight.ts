@@ -15,9 +15,12 @@ export const FLOATS_PER_LOCAL_LIGHT = 16;
 
 /**
  * 头部 3 个 vec4<f32>：
- * - [0..3]: (lightCount, hemiEnabled, hemiIntensity, 0)
+ * - [0..3]: (lightCount, hemiEnabled, hemiIntensity, specularScale)
  * - [4..7]: (hemiSkyR, hemiSkyG, hemiSkyB, 0)
  * - [8..11]: (hemiGroundR, hemiGroundG, hemiGroundB, 0)
+ *
+ * 第 4 个浮点原为填充 0，2026-12-04 起写入 {@link LocalLightManager.specularScale}
+ * （默认 1.0 = CPU 参考同款高光），字节布局不变。
  */
 export const LOCAL_LIGHT_HEADER_FLOATS = 12;
 
@@ -87,15 +90,53 @@ export class SpotLight extends PointLight {
 }
 
 export interface RectAreaLightOptions {
+  /**
+   * 光源中心。单位 = **归一化 ECEF**（米 ÷ 6378137，与引擎世界空间一致；
+   * `Cartesian3.fromDegreesNormalized(lon, lat, heightM)` 即得）。
+   */
   position: Cartesian3;
+  /** 矩形平面法线（发射方向），构造时归一化。 */
   direction: Cartesian3;
+  /**
+   * 矩形「右」方向（宽边方向）。构造时会先去掉沿法线的分量再归一化
+   * （投影到矩形平面内）；与法线平行时改用 {@link rectAreaLightBasis} 的参考右方向。
+   */
   right?: Cartesian3;
+  /** 宽（归一化单位 = 米 ÷ 6378137）。 */
   width: number;
+  /** 高（归一化单位 = 米 ÷ 6378137）。 */
   height: number;
   color?: RgbColor;
   intensity?: number;
+  /** 作用半径（归一化单位 = 米 ÷ 6378137）。 */
   range?: number;
   enabled?: boolean;
+}
+
+/**
+ * 矩形平面内的正交参考基：`right0` = normalize(法线 × 参考轴)，`up0` = 法线 × right0。
+ * 参考轴取 |dir.z| < 0.9 时的地轴 (0,0,1)，否则取 (1,0,0)——叉积长度下界 0.436 / 0.9，
+ * 任何法线方向都不退化。WGSL `localLightRectRight` 同式：UBO 的 slot3 只给「右」方向
+ * 留了两个分量，所以传它在 (right0, up0) 上的角 (cosφ, sinφ)，三个分量都能精确还原。
+ */
+export function rectAreaLightBasis(direction: Cartesian3): {
+  right0: Cartesian3;
+  up0: Cartesian3;
+} {
+  const aZ = Math.abs(direction.z) < 0.9 ? 1 : 0;
+  const aX = 1 - aZ;
+  const dx = direction.x, dy = direction.y, dz = direction.z;
+  // right0 = normalize(direction × refAxis)（refAxis = (0,0,1) 或 (1,0,0)）
+  const cx = dy * aZ;
+  const cy = dz * aX - dx * aZ;
+  const cz = -dy * aX;
+  const cm = Math.hypot(cx, cy, cz);
+  const rx = cx / cm, ry = cy / cm, rz = cz / cm;
+  // up0 = direction × right0
+  return {
+    right0: new Cartesian3(rx, ry, rz),
+    up0: new Cartesian3(dy * rz - dz * ry, dz * rx - dx * rz, dx * ry - dy * rx),
+  };
 }
 
 /** 矩形面光源：适用于建筑幕墙灯箱、隧道灯带、展台面光照明。 */
@@ -103,6 +144,7 @@ export class RectAreaLight {
   readonly kind: LocalLightKind = LocalLightKind.RectArea;
   position: Cartesian3;
   direction: Cartesian3;
+  /** 平面内单位「右」方向（与 {@link direction} 正交）。 */
   right: Cartesian3;
   width: number;
   height: number;
@@ -118,12 +160,18 @@ export class RectAreaLight {
       dm > 1e-12
         ? new Cartesian3(options.direction.x / dm, options.direction.y / dm, options.direction.z / dm)
         : new Cartesian3(0, 0, -1);
+    // 把 right 投影到矩形平面内（去掉沿法线的分量）再归一化；与法线平行时退回参考右方向。
     const rawR = options.right ?? new Cartesian3(1, 0, 0);
-    const rm = Cartesian3.magnitude(rawR);
-    this.right =
-      rm > 1e-12
-        ? new Cartesian3(rawR.x / rm, rawR.y / rm, rawR.z / rm)
-        : new Cartesian3(1, 0, 0);
+    const along = rawR.x * this.direction.x + rawR.y * this.direction.y + rawR.z * this.direction.z;
+    let rx = rawR.x - this.direction.x * along;
+    let ry = rawR.y - this.direction.y * along;
+    let rz = rawR.z - this.direction.z * along;
+    const rm = Math.hypot(rx, ry, rz);
+    if (rm > 1e-9) {
+      this.right = new Cartesian3(rx / rm, ry / rm, rz / rm);
+    } else {
+      this.right = rectAreaLightBasis(this.direction).right0;
+    }
     this.width = Number.isFinite(options.width) ? Math.max(1e-6, options.width) : 0.0001;
     this.height = Number.isFinite(options.height) ? Math.max(1e-6, options.height) : 0.0001;
     this.color = options.color ? [...options.color] : [1, 1, 1];
@@ -161,6 +209,11 @@ export type LocalLight = PointLight | SpotLight | RectAreaLight;
 export class LocalLightManager {
   private readonly _lights: LocalLight[] = [];
   hemisphere: HemisphereLight | null = null;
+  /**
+   * 局部光 Blinn-Phong 高光倍率（写入 header.w）：1 = CPU/GPU 参考同款高光，
+   * 0 = 关闭高光。地表像素的局部光高光另由光照着色器按地表标记置零。
+   */
+  specularScale = 1.0;
 
   get list(): readonly LocalLight[] {
     return this._lights;
@@ -191,7 +244,11 @@ export class LocalLightManager {
    * - slot0: (pos.x, pos.y, pos.z, range)
    * - slot1: (color.r, color.g, color.b, intensity)
    * - slot2: (dir.x, dir.y, dir.z, kind)
-   * - slot3: Point=(decay, 0, 0, 0) | Spot=(decay, cosInner, cosOuter, 0) | Rect=(width, height, right.x, right.y)
+   * - slot3: Point=(decay, 0, 0, 0) | Spot=(decay, cosInner, cosOuter, 0)
+   *          | Rect=(width, height, cosPhi, sinPhi)——phi 为 right 在平面正交基
+   *            {@link rectAreaLightBasis} (right0, up0) 上的角，right = right0·cosPhi + up0·sinPhi
+   *
+   * 单位：position / range / width / height 均为**归一化 ECEF**（米 ÷ 6378137）。
    */
   packUniformBuffer(target?: Float32Array): Float32Array {
     const out =
@@ -203,6 +260,7 @@ export class LocalLightManager {
     const active = this._lights.filter((l) => l.enabled && l.intensity > 0);
     const count = Math.min(MAX_LOCAL_LIGHTS, active.length);
     out[0] = count;
+    out[3] = Number.isFinite(this.specularScale) ? Math.max(0, this.specularScale) : 1.0;
     if (this.hemisphere && this.hemisphere.enabled) {
       out[1] = 1;
       out[2] = this.hemisphere.intensity;
@@ -243,8 +301,9 @@ export class LocalLightManager {
         out[base + 11] = LocalLightKind.RectArea;
         out[base + 12] = l.width;
         out[base + 13] = l.height;
-        out[base + 14] = l.right.x;
-        out[base + 15] = l.right.y;
+        const { right0, up0 } = rectAreaLightBasis(l.direction);
+        out[base + 14] = l.right.x * right0.x + l.right.y * right0.y + l.right.z * right0.z;
+        out[base + 15] = l.right.x * up0.x + l.right.y * up0.y + l.right.z * up0.z;
       } else {
         out[base + 11] = LocalLightKind.Point;
         out[base + 12] = l.decay;
@@ -264,19 +323,34 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
   return t * t * (3 - 2 * t);
 }
 
-/** 物理平滑窗距离衰减因子（d=0 处有限无奇异，d>=range 处严格归 0）。 */
+/**
+ * 物理平滑窗距离衰减因子（d=0 处有限无奇异，d>=range 处严格归 0）。
+ * `dist` / `range` / 返回值与单位无关（同单位即可）：归一化 ECEF 下 range 量级
+ * 1e-5（64 m）～1e-3（6.4 km），分母里的防零下限取 1e-12（= 6 µm，f32 可表示）
+ * ——WGSL `computeLocalLightAtten` 同式。
+ */
 export function computeDistanceAttenuation(dist: number, range: number, decay: number = 2.0): number {
   if (!Number.isFinite(dist) || !Number.isFinite(range) || range <= 0 || dist >= range) {
     return 0;
   }
   const ratio = dist / range;
   const windowFactor = Math.pow(Math.max(0, 1 - Math.pow(ratio, 4)), 2);
-  const denom = 1 + Math.pow(Math.max(0, dist) / Math.max(1e-6, range * 0.25), Math.max(0, decay));
+  const denom = 1 + Math.pow(Math.max(0, dist) / Math.max(1e-12, range * 0.25), Math.max(0, decay));
   return windowFactor / denom;
 }
 
 /**
- * CPU 参考光照求值（与 WGSL 着色器同式，供单测和离线验证使用）。
+ * CPU 参考光照求值（与 WGSL 着色器 `evaluateLocalLightsWGSL` 同式，供单测和离线验证使用）。
+ * @param worldPos 着色点（归一化 ECEF）
+ * @param normal 表面法线（世界空间，内部归一化）
+ * @param viewDir 指向相机的方向（内部归一化）
+ * @param albedo 反照率
+ * @param lights 局部光（`enabled=false` 或 `intensity<=0` 的跳过）
+ * @param hemisphere 半球环境光（可省）
+ * @param upDir 半球光天顶方向，缺省取地心方向 `worldPos`（WGSL 同款）
+ * @param specularScale 高光倍率（= `LocalLightManager.specularScale`；地表像素由光照
+ *   着色器传 0），默认 1
+ * @returns 累加的 RGB 辐亮度（不含方向光）
  */
 export function evaluateLocalLighting(
   worldPos: Cartesian3,
@@ -286,6 +360,7 @@ export function evaluateLocalLighting(
   lights: readonly LocalLight[],
   hemisphere?: HemisphereLight | null,
   upDir?: Cartesian3,
+  specularScale = 1.0,
 ): RgbColor {
   const nMag = Cartesian3.magnitude(normal);
   const nx = nMag > 1e-12 ? normal.x / nMag : 0;
@@ -381,7 +456,7 @@ export function evaluateLocalLighting(
     const hz = dirZ + vz;
     const hMag = Math.hypot(hx, hy, hz);
     const ndoth = hMag > 1e-12 ? Math.max(0, (nx * hx + ny * hy + nz * hz) / hMag) : 0;
-    const spec = 0.25 * Math.pow(ndoth, 32);
+    const spec = 0.25 * Math.pow(ndoth, 32) * specularScale;
 
     const weight = light.intensity * atten;
     r += (albedo[0] * ndotl + spec) * light.color[0] * weight;
@@ -394,73 +469,123 @@ export function evaluateLocalLighting(
 
 /**
  * 配套 WGSL 局部光源计算模块（全部使用 vec4<f32> 数组，兼容 Chrome 157+ WGSL 对齐规范）。
+ * 未绑定 group：由 LightingShader.injectLocalLightCore 以 `@group(3) @binding(8)` 绑定后
+ * 注入光照核心。CPU/GPU 单位约定：position / range / width / height 均为归一化 ECEF
+ * （米 ÷ 6378137）。
  */
 export const LOCAL_LIGHT_WGSL_MODULE = /* wgsl */ `
+// ══ 局部光源（点 / 聚光 / 矩形面）+ 半球环境光 ═════════════════════════════════
+// UBO 布局 = LocalLightManager.packUniformBuffer（严格 16B 对齐，全 vec4<f32>）：
+//   header     (lightCount, hemiEnabled, hemiIntensity, specularScale)
+//   hemiSky    (skyR, skyG, skyB, 0)
+//   hemiGround (groundR, groundG, groundB, 0)
+//   slots[16]  每盏 4 个 vec4：
+//     s0 (pos.xyz, range)
+//     s1 (color.rgb, intensity)
+//     s2 (dir.xyz, kind: 0 = Point, 1 = Spot, 2 = RectArea)
+//     s3 Point = (decay, 0, 0, 0) | Spot = (decay, cosInner, cosOuter, 0)
+//        RectArea = (width, height, cosPhi, sinPhi)
 struct LocalLightBlock {
-  header: vec4<f32>,      // x=count, y=hemiEnabled, z=hemiIntensity
-  hemiSky: vec4<f32>,     // rgb
-  hemiGround: vec4<f32>,  // rgb
-  // 16 lights * 4 vec4 = 64 vec4
-  slots: array<vec4<f32>, 64>,
+  header     : vec4<f32>,
+  hemiSky    : vec4<f32>,
+  hemiGround : vec4<f32>,
+  slots      : array<vec4<f32>, 64>,
 };
 
+// 平滑窗距离衰减（与 CPU computeDistanceAttenuation 同式；防零下限 1e-12 = 6 µm）。
 fn computeLocalLightAtten(dist: f32, range: f32, decay: f32) -> f32 {
   if (range <= 0.0 || dist >= range) {
     return 0.0;
   }
-  let r = dist / range;
-  let r2 = r * r;
-  let w = max(0.0, 1.0 - r2 * r2);
-  let denom = 1.0 + pow(max(0.0, dist) / max(1e-6, range * 0.25), max(0.0, decay));
-  return (w * w) / denom;
+  let ratio = dist / range;
+  let window = max(0.0, 1.0 - ratio * ratio * ratio * ratio);
+  let denom = 1.0 + pow(max(0.0, dist) / max(1e-12, range * 0.25), max(0.0, decay));
+  return (window * window) / denom;
 }
 
+// 矩形面光源的「右」方向：s3.zw = (cosPhi, sinPhi) 是 right 在平面正交基 (r0, u0)
+// 上的角；r0 = normalize(法线 × 参考轴)，u0 = 法线 × r0（CPU rectAreaLightBasis 同式）。
+// slot 布局只给 right 留了两个分量——传角而不是传向量，三个分量都能精确还原。
+fn localLightRectRight(dir: vec3<f32>, s3: vec4<f32>) -> vec3<f32> {
+  let refAxis = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(dir.z) >= 0.9);
+  let r0 = normalize(cross(dir, refAxis));
+  let u0 = cross(dir, r0);
+  return r0 * s3.z + u0 * s3.w;
+}
+
+// 局部光照求值（与 CPU evaluateLocalLighting 同式）：
+//   hemiScale     乘在半球环境光项上（SSAO 只遮蔽环境光的约定；未接 SSAO 时为 1）
+//   specularScale 乘在 Blinn-Phong 高光项上（地表像素传 0：地形 / 影像是漫反射表面）
 fn evaluateLocalLightsWGSL(
   worldPos: vec3<f32>,
   normal: vec3<f32>,
   viewDir: vec3<f32>,
   albedo: vec3<f32>,
   block: LocalLightBlock,
+  hemiScale: f32,
+  specularScale: f32,
 ) -> vec3<f32> {
-  var accum = vec3<f32>(0.0);
-  let N = normalize(normal);
-  let V = normalize(viewDir);
+  let llN = normalize(normal);
+  let llV = normalize(viewDir);
+  var llAccum = vec3<f32>(0.0);
 
+  // 1) 半球环境光：按法线与当地天顶（地心方向）夹角在地面色与天空色之间插值
   if (block.header.y > 0.5) {
-    let upDir = normalize(worldPos);
-    let hw = 0.5 * dot(N, upDir) + 0.5;
-    let hemiColor = mix(block.hemiGround.rgb, block.hemiSky.rgb, hw);
-    accum += albedo * hemiColor * block.header.z;
+    let llUp = normalize(worldPos);
+    let llHemiW = 0.5 * dot(llN, llUp) + 0.5;
+    let llHemiColor = mix(block.hemiGround.rgb, block.hemiSky.rgb, llHemiW);
+    llAccum += albedo * llHemiColor * block.header.z * hemiScale;
   }
 
-  let count = min(16u, u32(max(0.0, block.header.x)));
-  for (var i: u32 = 0u; i < count; i = i + 1u) {
-    let b = i * 4u;
-    let s0 = block.slots[b + 0u];
-    let s1 = block.slots[b + 1u];
-    let s2 = block.slots[b + 2u];
-    let s3 = block.slots[b + 3u];
+  let llCount = min(16u, u32(max(0.0, block.header.x)));
+  for (var i: u32 = 0u; i < llCount; i = i + 1u) {
+    let llBase = i * 4u;
+    let llS0 = block.slots[llBase + 0u];
+    let llS1 = block.slots[llBase + 1u];
+    let llS2 = block.slots[llBase + 2u];
+    let llS3 = block.slots[llBase + 3u];
 
-    let toLight = s0.xyz - worldPos;
-    let dist = length(toLight);
-    let range = s0.w;
-    if (dist >= range) { continue; }
-    let L = select(N, toLight / dist, dist > 1e-6);
-    let ndotl = max(0.0, dot(N, L));
-    if (ndotl <= 0.0) { continue; }
+    let llDir = normalize(llS2.xyz);
+    let llKind = u32(llS2.w + 0.5);
+    var llToLight = llS0.xyz - worldPos;
 
-    var atten = computeLocalLightAtten(dist, range, s3.x);
-    let kind = u32(s2.w + 0.5);
-    if (kind == 1u) {
-      let cosA = dot(-L, normalize(s2.xyz));
-      atten *= smoothstep(s3.z, s3.y, cosA);
-    } else if (kind == 2u) {
-      atten *= max(0.0, dot(-L, normalize(s2.xyz)));
+    // 矩形面光源：把着色点投影到矩形平面内，取最近点作为代表光源位置
+    if (llKind == 2u) {
+      let llRight = localLightRectRight(llDir, llS3);
+      let llUp = cross(llDir, llRight);
+      let llToP = worldPos - llS0.xyz;
+      let llProjR = max(-llS3.x * 0.5, min(llS3.x * 0.5, dot(llToP, llRight)));
+      let llProjU = max(-llS3.y * 0.5, min(llS3.y * 0.5, dot(llToP, llUp)));
+      llToLight = llRight * llProjR + llUp * llProjU - llToP;
     }
-    let H = normalize(L + V);
-    let spec = 0.25 * pow(max(0.0, dot(N, H)), 32.0);
-    accum += (albedo * ndotl + vec3<f32>(spec)) * s1.rgb * (s1.w * atten);
+
+    let llDist = length(llToLight);
+    let llRange = llS0.w;
+    if (llDist >= llRange) { continue; }
+    // 阈值 1e-9（= 6 mm）：低于它才退化成沿法线，米级及以上与 CPU 参考（f64，1e-12）一致
+    let llL = select(llN, llToLight / llDist, llDist > 1e-9);
+    let llNdotL = max(0.0, dot(llN, llL));
+    if (llNdotL <= 0.0) { continue; }
+
+    // Point 的 decay 在 s3.x；Spot / RectArea 固定 2.0（与 CPU 参考一致）
+    var llAtten = computeLocalLightAtten(llDist, llRange, select(2.0, llS3.x, llKind == 0u));
+    if (llKind == 1u) {
+      // 聚光：光源出射方向与光源→着色点方向夹角余弦，内外锥之间 smoothstep
+      let llCosA = dot(-llL, llDir);
+      llAtten *= smoothstep(llS3.z, llS3.y, llCosA);
+    } else if (llKind == 2u) {
+      // 矩形面：只从正面出射（近似）
+      llAtten *= max(0.0, dot(-llL, llDir));
+    }
+    if (llAtten <= 0.0) { continue; }
+
+    // Blinn-Phong 高光（可选：header.w × specularScale，任一为 0 即关）
+    let llHalf = llL + llV;
+    let llNdotH = max(0.0, dot(llN, llHalf / max(length(llHalf), 1e-6)));
+    let llSpec = 0.25 * pow(llNdotH, 32.0) * block.header.w * specularScale;
+    let llWeight = llS1.w * llAtten;
+    llAccum += (albedo * llNdotL + vec3<f32>(llSpec)) * llS1.rgb * llWeight;
   }
-  return accum;
+  return llAccum;
 }
 `;

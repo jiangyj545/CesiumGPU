@@ -37,8 +37,10 @@ function lcg(seed: number): () => number {
 /**
  * 生成切线空间单位半球内 SSAO 采样核（长度 `sampleCount * 4` 便于直接写入 `array<vec4<f32>>`）。
  * 样本全部满足 `z >= 0`、`length <= 1` 且采用二次加速分布使更多样本聚集在原点附近。
+ * 返回类型钉 `Float32Array<ArrayBuffer>`（TS 5.7 泛型 TypedArray）：可直接作
+ * `queue.writeBuffer` 的 BufferSource 上传（SsaoPass 采样核 UBO）。
  */
-export function generateSsaoKernel(sampleCount: number = 16, seed: number = 42): Float32Array {
+export function generateSsaoKernel(sampleCount: number = 16, seed: number = 42): Float32Array<ArrayBuffer> {
   const n = Math.max(4, Math.min(64, Math.floor(sampleCount)));
   const rand = lcg(seed);
   const out = new Float32Array(n * 4);
@@ -56,10 +58,15 @@ export function generateSsaoKernel(sampleCount: number = 16, seed: number = 42):
     const t = i / n;
     const scale = 0.1 + 0.9 * t * t;
     const mag = scale * (0.3 + 0.7 * rand());
+    // 压扁系数：法线分量取平方根（z ∈ [0,1) → √z 更大？否——这里取 z 的 1.6 次幂把样本
+    // 推向切平面（近地平线方向），因为楼群场景的遮蔽体几乎都在地平线方向（墙面、邻楼），
+    // 朝天的样本在屏幕空间里只会落到更远的地面、永远测不到遮蔽（2026-12-04 真机 CPU 参考：
+    // 均匀半球核贴墙 1 px 带平均 AO 0.85，压扁后同等样本数暗带明显加宽）。
+    const flat = 1.6;
 
     out[i * 4 + 0] = x * mag;
     out[i * 4 + 1] = y * mag;
-    out[i * 4 + 2] = z * mag;
+    out[i * 4 + 2] = Math.pow(z, flat) * mag;
     out[i * 4 + 3] = 0;
   }
   return out;

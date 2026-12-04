@@ -5,15 +5,16 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>示例 107：局部光源 / SSAO / LUT 与传感器成像后期 - CesiumGPU</title>
   <style>
-    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:340px;max-width:400px;
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:340px;max-width:420px;
       padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
       border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);
       font:13px/1.6 system-ui,sans-serif}
     .cg-panel h1{font-size:15px;margin:0 0 8px;color:#9fd0ff}
+    .cg-panel h2{font-size:13px;margin:10px 0 4px;color:#7fb8ff;font-weight:600}
     .cg-panel label{display:flex;align-items:center;gap:8px;margin:4px 0}
     .cg-panel input[type=range]{flex:1}
     .cg-panel select{background:#12233a;color:#d8e8ff;border:1px solid rgba(120,180,255,.3);border-radius:4px;padding:2px 6px}
-    .cg-panel .val{min-width:46px;text-align:right;color:#8fc7ff;font-variant-numeric:tabular-nums}
+    .cg-panel .val{min-width:52px;text-align:right;color:#8fc7ff;font-variant-numeric:tabular-nums}
     .cg-panel .metrics{margin-top:8px;padding:8px;background:rgba(20,38,62,.65);border-radius:6px;font-size:12px;white-space:pre-line}
   </style>
 </head>
@@ -21,10 +22,23 @@
   <div id="cesiumContainer" style="position:absolute;inset:0"></div>
   <div class="cg-panel">
     <h1>107 局部光源 · SSAO · LUT · 传感器成像滤镜</h1>
+    <h2>局部光照（逐像素：点光 / 聚光 / 半球光）</h2>
+    <label><input type="checkbox" id="llChk" checked /> 启用局部光照 <code>scene.localLightingEnabled</code></label>
+    <label>点光强度<input type="range" id="ptInt" min="0" max="8" step="0.1" value="3" /><span class="val" id="ptIntVal">3.0</span></label>
+    <label>点光半径<input type="range" id="ptRange" min="50" max="600" step="10" value="260" /><span class="val" id="ptRangeVal">260 m</span></label>
+    <label>点光颜色<input type="range" id="ptHue" min="0" max="360" step="1" value="36" /><span class="val" id="ptHueVal">36°</span></label>
+    <label>聚光强度<input type="range" id="spInt" min="0" max="10" step="0.1" value="4" /><span class="val" id="spIntVal">4.0</span></label>
+    <label>半球光强度<input type="range" id="hemiInt" min="0" max="1.2" step="0.05" value="0.5" /><span class="val" id="hemiIntVal">0.50</span></label>
+    <h2>SSAO 屏幕空间环境光遮蔽</h2>
+    <label><input type="checkbox" id="ssaoChk" /> 启用 SSAO <code>scene.ssao.enabled</code></label>
+    <label>采样半径<input type="range" id="ssaoR" min="2" max="48" step="0.5" value="32" /><span class="val" id="ssaoRVal">32.0 m</span></label>
+    <label>强度<input type="range" id="ssaoI" min="0" max="4" step="0.05" value="2.5" /><span class="val" id="ssaoIVal">2.50</span></label>
+    <label><input type="checkbox" id="ssaoPrev" /> AO 预览（直接输出 AO 灰度）</label>
+    <h2>成像/电影后期（SensorPostEffect）</h2>
     <label>成像/后期风格
       <select id="presetSel">
-        <option value="none">关闭（原画）</option>
-        <option value="thermal" selected>红外热成像 Thermal</option>
+        <option value="none" selected>关闭（原画）</option>
+        <option value="thermal">红外热成像 Thermal</option>
         <option value="nightvision">绿荧光夜视仪 NightVision</option>
         <option value="drone_osd">无人机 OSD 图传画质</option>
         <option value="film">电影胶片 Film</option>
@@ -49,59 +63,45 @@
       return new engine.Cartesian3(o[0], o[1], o[2]);
     }
 
+    /** 色相（0–360°）→ 饱和度 0.85、明度 0.62 的 RGB（局部光颜色）。 */
+    function hueToRgb(hue) {
+      const h = ((hue % 360) + 360) % 360 / 360;
+      const s = 0.85, l = 0.62;
+      const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+      const p = 2 * l - q;
+      const chan = (t) => {
+        let x = t;
+        if (x < 0) x += 1;
+        if (x > 1) x -= 1;
+        if (x < 1 / 6) return p + (q - p) * 6 * x;
+        if (x < 1 / 2) return q;
+        if (x < 2 / 3) return p + (q - p) * (2 / 3 - x) * 6;
+        return p;
+      };
+      return [chan(h + 1 / 3), chan(h), chan(h - 1 / 3)];
+    }
+
     async function demo(viewer) {
       const centerLon = 121.499, centerLat = 31.239;
+      const EARTH_M = engine.Camera.EARTH_SCALE; // 米 → 归一化 ECEF 的换算基数（6378137）
       viewer.camera.setView({
-        destination: { lon: centerLon, lat: centerLat - 0.012, height: 1100 },
-        orientation: { heading: 0, pitch: -0.58, roll: 0 },
+        destination: { lon: centerLon, lat: centerLat - 0.011, height: 900 },
+        orientation: { heading: 0, pitch: -0.5, roll: 0 },
       });
 
-      // 构造局部光源场景（点光源 + 聚光灯 + 半球光）并可视化建筑受照效果
-      const lightMgr = new engine.LocalLightManager();
-      lightMgr.hemisphere = new engine.HemisphereLight({
-        skyColor: [0.35, 0.55, 0.95],
-        groundColor: [0.18, 0.14, 0.12],
-        intensity: 0.45,
-      });
-      const ptLight = new engine.PointLight({
-        position: toEcef(centerLon, centerLat, 240),
-        color: [1.0, 0.72, 0.28],
-        intensity: 2.2,
-        range: 900 / 6378137,
-      });
-      const spotLight = new engine.SpotLight({
-        position: toEcef(centerLon + 0.004, centerLat, 320),
-        direction: new engine.Cartesian3(0, 0, -1),
-        color: [0.25, 0.85, 1.0],
-        intensity: 2.8,
-        range: 1200 / 6378137,
-        innerConeRad: 0.25,
-        outerConeRad: 0.55,
-      });
-      lightMgr.add(ptLight);
-      lightMgr.add(spotLight);
+      // 黄昏氛围：太阳（方向光）调暗、环境分量抬高——局部光的光晕与 SSAO 的暗角才看得清
+      const sun = viewer.scene.lights[0];
+      sun.intensity = 0.45;
+      sun.ambientIntensity = 0.22;
 
-      // 搭建 5×5 城市立体建筑方阵（ExtrudedGeometry + Primitive）并按局部光源实时着色
+      // ── 楼群：灰色 ExtrudedGeometry 真实 3D 建筑，受光由 LightingPass 逐像素计算 ──
+      // （不再 CPU 逐栋着色：楼面朝向 / 高度 / 与光源的距离不同，受光自然不同）
+      const buildingColor = new engine.Color(0.62, 0.66, 0.72, 1.0);
       for (let gx = -2; gx <= 2; gx++) {
         for (let gy = -2; gy <= 2; gy++) {
           const lon = centerLon + gx * 0.0018;
           const lat = centerLat + gy * 0.0015;
           const h = 80 + ((Math.abs(gx * 7 + gy * 13) % 5) * 45);
-          const pos = toEcef(lon, lat, h * 0.5);
-          const lit = engine.evaluateLocalLighting(
-            pos,
-            new engine.Cartesian3(pos.x, pos.y, pos.z),
-            new engine.Cartesian3(pos.x, pos.y, pos.z),
-            [0.65, 0.72, 0.82],
-            lightMgr.list,
-            lightMgr.hemisphere,
-          );
-          const col = new engine.Color(
-            Math.min(1, lit[0] * 1.15),
-            Math.min(1, lit[1] * 1.15),
-            Math.min(1, lit[2] * 1.15),
-            1.0,
-          );
           const d = 0.00058;
           const origin = [0, 0, 0];
           engine.ecefFromLonLatHeight(lon, lat, 0, origin);
@@ -120,43 +120,120 @@
           viewer.scene.addPrimitive(new engine.Primitive(viewer.context, {
             vertices: geo.vertices,
             indices: geo.indices,
-            color: col,
+            color: buildingColor,
             origin,
           }));
         }
       }
 
-      // 挂载传感器/电影后期全屏特效
+      // ── 局部光源（scene.localLights，惰性管理器；单位 = 归一化 ECEF）──────────
+      const lightMgr = viewer.scene.localLights;
+      lightMgr.hemisphere = new engine.HemisphereLight({
+        skyColor: [0.35, 0.55, 0.95],
+        groundColor: [0.2, 0.16, 0.13],
+        intensity: 0.5,
+      });
+      // 暖色点光：沿两排楼之间的街道（gx = 0 与 1 之间）南北往返，高度 22 m
+      const streetLon = centerLon + 0.0009;
+      const ptLight = lightMgr.add(new engine.PointLight({
+        position: toEcef(streetLon, centerLat, 22),
+        color: hueToRgb(36),
+        intensity: 3,
+        range: 260 / EARTH_M,
+      }));
+      // 冷色聚光：悬在街口上空 300 m，沿当地天顶向下打（方向 = −天顶）
+      const spotPos = toEcef(streetLon, centerLat + 0.0032, 300);
+      const spotDir = engine.Cartesian3.negate(
+        engine.Cartesian3.normalize(spotPos, new engine.Cartesian3()), new engine.Cartesian3());
+      const spotLight = lightMgr.add(new engine.SpotLight({
+        position: spotPos,
+        direction: spotDir,
+        color: [0.25, 0.85, 1.0],
+        intensity: 4,
+        range: 700 / EARTH_M,
+        innerConeRad: 0.2,
+        outerConeRad: 0.45,
+      }));
+      viewer.scene.localLightingEnabled = true;
+
+      // 指示灯（点实体）跟随点光源；街道中线 polyline 标出运动路径
+      viewer.scene.entities.add({
+        position: new engine.CallbackProperty(() => ptLight.position),
+        point: { pixelSize: 10, color: new engine.Color(1.0, 0.85, 0.45, 1.0) },
+      });
+      viewer.scene.entities.add({
+        polyline: {
+          positions: [toEcef(streetLon, centerLat - 0.0038, 22), toEcef(streetLon, centerLat + 0.0038, 22)],
+          width: 2,
+          color: new engine.Color(1.0, 0.75, 0.3, 0.8),
+        },
+      });
+
+      // 点光往返运动：viewer.preRender 每帧渲染前推进（同帧生效）
+      let phase = 0;
+      let lastTs = performance.now();
+      viewer.preRender = () => {
+        const now = performance.now();
+        const dt = Math.min(0.1, (now - lastTs) / 1000);
+        lastTs = now;
+        phase += dt * 0.35;
+        const s = 0.5 + 0.5 * Math.sin(phase); // 0..1 往返
+        const lat = centerLat - 0.0035 + s * 0.007;
+        ptLight.position = toEcef(streetLon, lat, 22);
+      };
+
+      // ── 传感器 / 电影后期全屏特效（保留既有预设；默认原画，不掩盖局部光颜色）──
       const postFx = new engine.SensorPostEffect(viewer.context, {
-        preset: 'thermal',
+        preset: 'none',
         intensity: 0.85,
         exposure: 1.0,
         vignette: 0.65,
       });
       viewer.scene.effects.add(postFx);
 
-      const kernel = engine.generateSsaoKernel(16);
-      const ubo = lightMgr.packUniformBuffer();
+      const kernel = engine.generateSsaoKernel(engine.SSAO_KERNEL_SAMPLES ?? 32);
       const $ = (id) => document.getElementById(id);
+      const ssao = viewer.scene.ssao;
 
       function syncUi() {
+        viewer.scene.localLightingEnabled = $('llChk').checked;
+        ptLight.intensity = Number($('ptInt').value);
+        ptLight.range = Number($('ptRange').value) / EARTH_M;
+        ptLight.color = hueToRgb(Number($('ptHue').value));
+        spotLight.intensity = Number($('spInt').value);
+        lightMgr.hemisphere.intensity = Number($('hemiInt').value);
+
+        ssao.enabled = $('ssaoChk').checked;
+        ssao.radius = Number($('ssaoR').value);
+        ssao.intensity = Number($('ssaoI').value);
+        ssao.preview = $('ssaoPrev').checked;
+
         postFx.preset = $('presetSel').value;
         postFx.intensity = Number($('intSlider').value);
         postFx.exposure = Number($('expSlider').value);
         postFx.vignette = Number($('vigSlider').value);
+        $('ptIntVal').textContent = ptLight.intensity.toFixed(1);
+        $('ptRangeVal').textContent = `${Math.round(Number($('ptRange').value))} m`;
+        $('ptHueVal').textContent = `${$('ptHue').value}°`;
+        $('spIntVal').textContent = spotLight.intensity.toFixed(1);
+        $('hemiIntVal').textContent = lightMgr.hemisphere.intensity.toFixed(2);
+        $('ssaoRVal').textContent = `${ssao.radius.toFixed(1)} m`;
+        $('ssaoIVal').textContent = ssao.intensity.toFixed(2);
         $('intVal').textContent = postFx.intensity.toFixed(2);
         $('expVal').textContent = postFx.exposure.toFixed(2);
         $('vigVal').textContent = postFx.vignette.toFixed(2);
+        const ubo = engine.LOCAL_LIGHT_UBO_BYTES;
         $('metrics').textContent =
-          `局部光源 UBO: ${ubo.byteLength} B (${lightMgr.list.length} 盏局部光 + 半球光)\n` +
-          `SSAO 半球核: ${kernel.length / 4} 样本 | 3D LUT: 16³\n` +
+          `局部光 UBO: ${ubo} B (${lightMgr.list.length} 盏局部光 + 半球光) | ` +
+          `局部光照: ${viewer.scene.localLightingEnabled ? '开' : '关'}\n` +
+          `SSAO: ${ssao.enabled ? `开 r=${ssao.radius.toFixed(1)} m ×${ssao.intensity.toFixed(2)}` : '关'}` +
+          `${ssao.preview ? '（预览）' : ''} | 半球核 ${kernel.length / 4} 样本\n` +
           `当前滤镜: ${postFx.preset} | 曝光: ${postFx.exposure.toFixed(2)} EV`;
       }
 
-      $('presetSel').onchange = syncUi;
-      $('intSlider').oninput = syncUi;
-      $('expSlider').oninput = syncUi;
-      $('vigSlider').oninput = syncUi;
+      for (const id of ['llChk', 'ssaoChk', 'ssaoPrev', 'presetSel']) $(id).onchange = syncUi;
+      for (const id of ['ptInt', 'ptRange', 'ptHue', 'spInt', 'hemiInt', 'ssaoR', 'ssaoI',
+        'intSlider', 'expSlider', 'vigSlider']) $(id).oninput = syncUi;
       syncUi();
 
       // 可选动态自动曝光演示
