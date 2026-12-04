@@ -303,11 +303,11 @@ describe('SensorRecorder 调度时序（setInterval 驱动，非 rAF）', () => 
     expect(pending[0]!.cleared).toBe(false);
   });
 
-  it('inFlight 期间再触发不重叠采样（去重），完成后恢复', async () => {
+  it('inFlight 期间再触发不重叠采样（maxInFlight=1 去重），完成后恢复', async () => {
     const { cam, captureCalls } = makeMockCam();
     const { timers } = makeFakeTimers();
     const rec = new SensorRecorder(cam, {
-      hz: 10, scenarioId: 's', episodeId: 'e', poseAt: poseMock, timers,
+      hz: 10, scenarioId: 's', episodeId: 'e', poseAt: poseMock, timers, maxInFlight: 1,
     });
     rec.start();
     const p1 = tickOf(rec);   // 第 1 tick：同步置 inFlight

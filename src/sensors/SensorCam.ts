@@ -40,6 +40,17 @@ import { CesiumMath } from '../math/CesiumMath';
 import { EARTH_SCALE } from '../media/GimbalMath';
 import { Camera } from '../scene/Camera';
 import type { Scene } from '../scene/Scene';
+import type { PngFilterType } from './pngEncoder';
+import {
+  decodeNormalReadback,
+  f16ToF32,
+  f32ToBase64,
+  linearizeDepthMeters,
+} from './readbackCodec';
+import type { EncodeJobPayload } from './sensorEncodeCore';
+import { SensorEncodeWorkerPool } from './sensorWorkerPool';
+
+export { decodeNormalReadback, f16ToF32, f32ToBase64, linearizeDepthMeters };
 
 /** 调色板版本（对齐 dataset-tools schema `palette-v0.1`，引用式版本化）。 */
 export const PALETTE_MAP_VERSION = 'palette-v0.1';
@@ -141,6 +152,61 @@ export interface SensorFrameMeta {
   height: number;
 }
 
+/** 分阶段计时统计摘要（ms）。 */
+export interface SensorStageTiming {
+  count: number;
+  meanMs: number;
+  maxMs: number;
+}
+
+/** 录制器聚合的分阶段计时报告（由 `__SENSOR_RECORD.status().timing` 暴露）。 */
+export interface SensorTimingReport {
+  frames: number;
+  stages: Record<string, SensorStageTiming>;
+}
+
+/** 分阶段耗时聚合器（每阶段跟踪 count / total / max）。 */
+export class SensorTimingAccumulator {
+  private _frames = 0;
+  private readonly _stages = new Map<string, { count: number; totalMs: number; maxMs: number }>();
+
+  reset(): void {
+    this._frames = 0;
+    this._stages.clear();
+  }
+
+  recordStage(name: string, ms: number): void {
+    if (!Number.isFinite(ms) || ms < 0) return;
+    let s = this._stages.get(name);
+    if (!s) {
+      s = { count: 0, totalMs: 0, maxMs: 0 };
+      this._stages.set(name, s);
+    }
+    s.count += 1;
+    s.totalMs += ms;
+    if (ms > s.maxMs) s.maxMs = ms;
+  }
+
+  recordFrame(stages: Record<string, number>): void {
+    this._frames += 1;
+    for (const [k, v] of Object.entries(stages)) {
+      this.recordStage(k, v);
+    }
+  }
+
+  snapshot(): SensorTimingReport {
+    const stages: Record<string, SensorStageTiming> = {};
+    for (const [k, v] of this._stages) {
+      stages[k] = {
+        count: v.count,
+        meanMs: v.count > 0 ? v.totalMs / v.count : 0,
+        maxMs: v.maxMs,
+      };
+    }
+    return { frames: this._frames, stages };
+  }
+}
+
 /** 一帧合成传感器数据（三通道同帧同视锥）。 */
 export interface SensorFrame {
   /** 实际渲染宽（= 主 canvas drawing buffer 宽）。 */
@@ -186,6 +252,14 @@ export interface SensorFrame {
     rightMeta: SensorFrameMeta;
   };
   meta: SensorFrameMeta;
+  /** Worker 预编码的内联 URI 缓存（SensorRecorder 优先复用，避免主线程重复 base64）。 */
+  encodedUris?: {
+    depthUri?: string;
+    normalUri?: string;
+    rightDepthUri?: string;
+  };
+  /** 单帧采集分阶段耗时（ms，诊断用，不进 FrameRecord）。 */
+  timing?: Record<string, number>;
 }
 
 /** pickId → 语义 id 的可注入映射（0 = 天空/背景）。 */
@@ -221,61 +295,12 @@ export interface SensorCamOptions extends SensorCamParams {
   palette?: Readonly<Record<number, readonly [number, number, number]>>;
   /** 双目立体（可选，缺省不渲染右目——单目行为与历史版本逐位一致）。 */
   stereo?: StereoOptions;
-}
-
-/**
- * 深度线性化：归一化 [0,1] 深度 → 归一化视空间深度 → 米。
- * 纯函数（单测锚点）：d=0 → nearM，d=1 → farM，中间单调。
- */
-export function linearizeDepthMeters(
-  d: number,
-  nearNorm: number,
-  farNorm: number,
-  earthScaleM: number = EARTH_SCALE,
-): number {
-  const n = nearNorm;
-  const f = farNorm;
-  // z_v = f·n / (f - d·(f - n))（见模块头注释推导）
-  const denom = f - d * (f - n);
-  return ((f * n) / denom) * earthScaleM;
-}
-
-/**
- * IEEE 754 binary16 位型 → JS number（F74 法向读回解码用）。
- * sign×2^(exp-15)×(1+m/1024)；exp=0 子正规 ±2^-14·m/1024（含 ±0）；
- * exp=31 → ±Inf（m=0）/NaN（m≠0）。纯函数（单测锚点）。
- */
-export function f16ToF32(bits: number): number {
-  const s = (bits >> 15) & 1;
-  const exp = (bits >> 10) & 0x1f;
-  const man = bits & 0x3ff;
-  if (exp === 0) return (s ? -1 : 1) * man * 2 ** -24;
-  if (exp === 0x1f) return man === 0 ? (s ? -1 : 1) * Infinity : NaN;
-  return (s ? -1 : 1) * (1024 + man) * 2 ** (exp - 25);
-}
-
-/**
- * G-Buffer normal 附件读回字节（rgba16float，256B 行 stride）→ xyz f32 平面。
- * 每像素 4×f16：xyz 进输出（行主序、左上原点，length = w*h*3），a 通道
- * （globe 标记 2.0 / unlit 零法向标记，见 GBufferShader）丢弃。纯函数（单测锚点）。
- */
-export function decodeNormalReadback(
-  raw: Uint8Array, w: number, h: number, bytesPerRow: number,
-): Float32Array {
-  const out = new Float32Array(w * h * 3);
-  const raw16 = new Uint16Array(raw.buffer, raw.byteOffset, raw.byteLength >> 1);
-  const stride16 = bytesPerRow >> 1;
-  for (let y = 0; y < h; y++) {
-    const rowBase = y * stride16;
-    for (let x = 0; x < w; x++) {
-      const p = rowBase + x * 4;
-      const di = (y * w + x) * 3;
-      out[di] = f16ToF32(raw16[p]);
-      out[di + 1] = f16ToF32(raw16[p + 1]);
-      out[di + 2] = f16ToF32(raw16[p + 2]);
-    }
-  }
-  return out;
+  /** 编码 Worker 池并发数（缺省按 CPU 核心数取 2..4）。 */
+  workerPoolSize?: number;
+  /** Worker PNG 编码行滤波算法（0..4；缺省 0=None）。 */
+  pngFilter?: PngFilterType;
+  /** Worker PNG 编码后端（'auto' 缺省：紧凑 RGBA 优先 OffscreenCanvas.convertToBlob；'deflate' 强制纯 CompressionStream）。 */
+  pngCodec?: 'auto' | 'deflate';
 }
 
 /**
@@ -351,32 +376,39 @@ export function decodeSegPixel(
   return { semanticId, rgba: [c[0], c[1], c[2], 255] };
 }
 
-/** 读回缓冲行 stride 剥离（copyTextureToBuffer bytesPerRow 256 对齐补隙）。 */
-function destrideBytes(
-  src: Uint8Array, w: number, h: number, bytesPerRow: number, elemBytes: number,
-): Uint8Array {
-  const out = new Uint8Array(w * h * elemBytes);
-  for (let y = 0; y < h; y++) {
-    const row = src.subarray(y * bytesPerRow, y * bytesPerRow + w * elemBytes);
-    out.set(row, y * w * elemBytes);
-  }
-  return out;
-}
-
-/** Float32Array → base64（分块 btoa，避免 String.fromCharCode 爆栈）。 */
-export function f32ToBase64(arr: Float32Array): string {
-  const bytes = new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength);
-  let bin = '';
-  const CHUNK = 0x8000;
-  for (let i = 0; i < bytes.length; i += CHUNK) {
-    bin += String.fromCharCode.apply(null, Array.from(bytes.subarray(i, i + CHUNK)));
-  }
-  return btoa(bin);
+/** 单目 GPU 阶段原始读回产物（供后台 Worker 编码）。 */
+interface RawEyeReadback {
+  w: number;
+  h: number;
+  rgbBuffer: ArrayBuffer | null;
+  rgbBytesPerRow: number;
+  fallbackRgbDataUrl: string | null;
+  depthBuffer: ArrayBuffer | null;
+  depthBytesPerRow: number;
+  normalBuffer: ArrayBuffer | null;
+  normalBytesPerRow: number;
+  pickDump: { w: number; h: number; data: Uint8Array } | null;
+  meta: SensorFrameMeta;
+  nearNorm: number;
+  farNorm: number;
+  gpuTiming: {
+    render: number;
+    rgbReadback: number;
+    gpuWait: number;
+    bufferCopy: number;
+  };
 }
 
 /**
- * SensorCam —— 绑定 Scene 的合成传感器相机。
- * Phase 0 复用主 canvas 临时换相机方案（渲染→还原），不新增离屏管线。
+ * SensorCam —— 绑定 Scene 的合成传感器相机（P1-11 异步回读 + Worker 编码）。
+ *
+ * 每帧拆为两阶段：
+ *  1. GPU 阶段（串行互斥，~5-10ms）：设位姿 → scene.render() → 同步 camSnap →
+ *     OffscreenCanvas 2D drawImage+getImageData 锁存 RGB（零侵入主管线）→
+ *     pick/depth/normal 并行 mapAsync → slice 成可 transfer 的 ArrayBuffer → 还原相机；
+ *  2. 编码阶段（Worker 池并行，主线程不阻塞）：transfer 原始缓冲入 Worker，后台完成
+ *     PNG 编码（filter + CompressionStream deflate + CRC32 + base64）、深度 stride 剥离+
+ *     线性化+base64、法向 f16→f32+base64；同时主线程零分配解码 seg 平面。
  */
 export class SensorCam {
   private readonly _scene: Scene;
@@ -386,6 +418,17 @@ export class SensorCam {
   private readonly _stereo: { baselineM: number; mode: 'rgb' | 'full' } | null;
   /** F74：法向导出开关（缺省 false → 缺省路径逐位兼容）。 */
   private readonly _exportNormal: boolean;
+  private readonly _pngFilter: PngFilterType;
+  private readonly _pngCodec: 'auto' | 'deflate';
+  private readonly _workerPool: SensorEncodeWorkerPool;
+
+  /** 复用的 OffscreenCanvas（路径 A：WebGPU canvas → 2D drawImage → getImageData）。 */
+  private _rgbCanvas: OffscreenCanvas | null = null;
+  private _rgbCtx: OffscreenCanvasRenderingContext2D | null = null;
+
+  /** GPU 渲染与读回阶段 FIFO 互斥锁（编码阶段不持锁，允许多帧流水线重叠）。 */
+  private _gpuBusy = false;
+  private readonly _gpuWaiters: Array<() => void> = [];
 
   constructor(scene: Scene, options: SensorCamOptions) {
     this._scene = scene;
@@ -402,6 +445,11 @@ export class SensorCam {
       ? { baselineM: options.stereo.baselineM, mode: options.stereo.mode ?? 'rgb' }
       : null;
     this._exportNormal = options.exportNormal === true;
+    // filter=0(None) 在 CompressionStream('deflate') 下仅 ~49ms vs filter=1 ~115ms（实测快 2.3×）
+    this._pngFilter = options.pngFilter ?? 0;
+    this._pngCodec = options.pngCodec ?? 'auto';
+    this._workerPool = new SensorEncodeWorkerPool(options.workerPoolSize);
+    this._workerPool.warmup();
   }
 
   get params(): Readonly<SensorCamParams> { return this._params; }
@@ -411,18 +459,46 @@ export class SensorCam {
     return this._scene.getDepthTexture() !== null && this._scene.gbufferPass !== null;
   }
 
+  /** 释放后台编码 Worker 池与离屏画布引用。 */
+  dispose(): void {
+    this._workerPool.dispose();
+    this._rgbCanvas = null;
+    this._rgbCtx = null;
+  }
+
   /**
    * 以给定位姿渲染一帧并导出三通道（stereo 开启时额外渲染右目）。
-   * 渲染前保存相机状态、渲染后原样还原（position/direction/up/right/frustum
-   * 全量），主循环渲染不受污染。单目路径行为与历史版本逐位一致（重构自
-   * 原 capture 主体，见 {@link renderEye}）。
+   * 渲染前保存相机状态、渲染后原样还原，主循环渲染不受污染。
    */
   async capture(pose: SensorPose, tCaptureSim?: number): Promise<SensorFrame> {
+    return this.captureDeferred(() => ({
+      pose,
+      tCaptureSim: tCaptureSim ?? performance.now() / 1000,
+    }));
+  }
+
+  /**
+   * 流水线专用入口：拿到 GPU 阶段互斥锁后再同步调用 `snapPose()` 获取当刻位姿与
+   * `tCaptureSim`，随即零 await 同步执行 `scene.render()`，确保位姿快照与渲染帧
+   * 之间无异步间隙；GPU 读回结束后立即释放 GPU 锁，后台 Worker 并行完成编码。
+   */
+  async captureDeferred(
+    snapPose: () => { pose: SensorPose; tCaptureSim: number },
+  ): Promise<SensorFrame> {
     const scene = this._scene;
     if (!this.isReady()) throw new Error('SensorCam.capture: scene 尚未 initialize（G-Buffer 不存在）');
 
+    // FIFO 进入 GPU 阶段锁：空闲时零 await 同步直达 scene.render()
+    if (this._gpuBusy) {
+      await new Promise<void>((resolve) => { this._gpuWaiters.push(resolve); });
+    }
+    this._gpuBusy = true;
+
+    let leftRaw: RawEyeReadback;
+    let rightRaw: RawEyeReadback | null = null;
+    const st = this._stereo;
+
     const cam = scene.camera;
-    // ── 保存相机（左右目共用一次保存/还原）──
     const saved = {
       position: Cartesian3.clone(cam.position),
       direction: Cartesian3.clone(cam.direction),
@@ -435,64 +511,35 @@ export class SensorCam {
     };
 
     try {
-      const tSim = tCaptureSim ?? performance.now() / 1000;
+      // 在 render 那一刻同步取位姿与 tSim（任何 await 之前）
+      const { pose, tCaptureSim: tSim } = snapPose();
 
-      // ── 左目：原单目全通道路径（depth + seg）──
-      const left = await this.renderEye({
+      // ── 左目 GPU 阶段 ──
+      leftRaw = await this.renderEyeGpu({
         pose,
         tCaptureSim: tSim,
         wantDepth: true,
         wantSeg: true,
-        // F74：法向仅左目（主视）导出——右目契约无 normal 通道
         wantNormal: this._exportNormal,
       });
 
-      // ── 右目（stereo 开启时）：平行光轴矩形对 ──
-      // 光心 = 左目光心沿 body-left 反向平移 baselineM（ECEF 米制，见
-      // stereoRightEyeEcefM）；orientation（heading/pitch/roll）不变 →
-      // 两目 cam_quat 相同。右目 meta 用右目 render 时刻快照
-      // （"渲染用什么记什么"；camQuat 与左目重算值应逐位一致）。
-      const st = this._stereo;
-      let stereo: SensorFrame['stereo'];
+      // ── 右目 GPU 阶段（stereo 开启时）──
       if (st) {
         const rightPose: SensorPose = {
           ...pose,
-          posEcefM: stereoRightEyeEcefM(left.meta.camPosEcefM, left.meta.camQuat, st.baselineM),
+          posEcefM: stereoRightEyeEcefM(leftRaw.meta.camPosEcefM, leftRaw.meta.camQuat, st.baselineM),
         };
-        const right = await this.renderEye({
+        rightRaw = await this.renderEyeGpu({
           pose: rightPose,
           tCaptureSim: tSim,
-          // mode='rgb'：跳过右目深度读回省带宽；契约 stereo.right 无 seg
           wantDepth: st.mode === 'full',
           wantSeg: false,
-          // 两目深度基准同帧：右目锁定左目 render 时刻 near/far（见
-          // renderEye lockNearNorm 注释）
-          lockNearNorm: left.nearNorm,
-          lockFarNorm: left.farNorm,
+          lockNearNorm: leftRaw.nearNorm,
+          lockFarNorm: leftRaw.farNorm,
         });
-        stereo = {
-          baselineM: st.baselineM,
-          mode: st.mode,
-          rightRgb: right.rgb,
-          rightDepth: right.depth,
-          rightMeta: right.meta,
-        };
       }
-
-      return {
-        width: left.w,
-        height: left.h,
-        rgb: left.rgb,
-        depth: left.depth!,
-        seg: left.seg!,
-        segIds: left.segIds!,
-        instanceSegIds: left.instanceSegIds!,
-        ...(left.normal ? { normal: left.normal } : {}),
-        ...(stereo ? { stereo } : {}),
-        meta: left.meta,
-      };
     } finally {
-      // ── 还原相机（无论成败；renderEye 自有资源由其自身 finally 清理）──
+      // ── 还原相机并释放 GPU 锁（无论成败；下一帧立即可开始 GPU 渲染）──
       cam.position.x = saved.position.x;
       cam.position.y = saved.position.y;
       cam.position.z = saved.position.z;
@@ -505,38 +552,263 @@ export class SensorCam {
       cam.right.x = saved.right.x;
       cam.right.y = saved.right.y;
       cam.right.z = saved.right.z;
-      // 视矩阵脏标记：位置/基向量已整体回写，标记后主循环按原值重建
       (cam as unknown as { _viewDirty: boolean })._viewDirty = true;
       cam.frustum.fov = saved.fov;
       cam.frustum.near = saved.near;
       cam.frustum.far = saved.far;
       cam.setAspectRatio(saved.aspect);
+      this._releaseGpuLock();
+    }
+
+    // ── 阶段 2（GPU 锁已释放）：Worker 并行编码 + 主线程零分配 seg 解码 ──
+    const encodeJob: EncodeJobPayload = {
+      width: leftRaw.w,
+      height: leftRaw.h,
+      ...(leftRaw.rgbBuffer
+        ? {
+            rgb: {
+              buffer: leftRaw.rgbBuffer,
+              bytesPerRow: leftRaw.rgbBytesPerRow,
+              pixelFormat: 'rgba' as const,
+              filter: this._pngFilter,
+              codec: this._pngCodec,
+            },
+          }
+        : {}),
+      ...(leftRaw.depthBuffer
+        ? {
+            depth: {
+              buffer: leftRaw.depthBuffer,
+              bytesPerRow: leftRaw.depthBytesPerRow,
+              nearNorm: leftRaw.nearNorm,
+              farNorm: leftRaw.farNorm,
+              wantUri: true,
+            },
+          }
+        : {}),
+      ...(leftRaw.normalBuffer
+        ? {
+            normal: {
+              buffer: leftRaw.normalBuffer,
+              bytesPerRow: leftRaw.normalBytesPerRow,
+              wantUri: true,
+            },
+          }
+        : {}),
+      ...(rightRaw && rightRaw.rgbBuffer
+        ? {
+            rightRgb: {
+              buffer: rightRaw.rgbBuffer,
+              bytesPerRow: rightRaw.rgbBytesPerRow,
+              pixelFormat: 'rgba' as const,
+              filter: this._pngFilter,
+              codec: this._pngCodec,
+            },
+          }
+        : {}),
+      ...(rightRaw && rightRaw.depthBuffer
+        ? {
+            rightDepth: {
+              buffer: rightRaw.depthBuffer,
+              bytesPerRow: rightRaw.depthBytesPerRow,
+              nearNorm: rightRaw.nearNorm,
+              farNorm: rightRaw.farNorm,
+              wantUri: true,
+            },
+          }
+        : {}),
+    };
+
+    const tEncodeWait0 = performance.now();
+    const encodePromise = this._workerPool.encode(encodeJob);
+
+    // 与 Worker 编码重叠执行 seg 平面解码（零堆对象分配快路径）
+    const tSeg0 = performance.now();
+    const segOut = leftRaw.pickDump
+      ? this._decodeSegPlane(leftRaw.pickDump, leftRaw.w, leftRaw.h)
+      : {
+          seg: new Uint8Array(leftRaw.w * leftRaw.h * 4),
+          segIds: new Uint32Array(leftRaw.w * leftRaw.h),
+          instanceSegIds: new Uint32Array(leftRaw.w * leftRaw.h),
+        };
+    const segDecodeMs = performance.now() - tSeg0;
+
+    const encoded = await encodePromise;
+    const workerWallMs = performance.now() - tEncodeWait0;
+
+    const leftRgb = encoded.rgbDataUrl ?? leftRaw.fallbackRgbDataUrl ?? '';
+    const stereo: SensorFrame['stereo'] = st && rightRaw
+      ? {
+          baselineM: st.baselineM,
+          mode: st.mode,
+          rightRgb: encoded.rightRgbDataUrl ?? rightRaw.fallbackRgbDataUrl ?? '',
+          rightDepth: encoded.rightDepth,
+          rightMeta: rightRaw.meta,
+        }
+      : undefined;
+
+    const timing: Record<string, number> = {
+      render: leftRaw.gpuTiming.render + (rightRaw?.gpuTiming.render ?? 0),
+      rgbReadback: leftRaw.gpuTiming.rgbReadback + (rightRaw?.gpuTiming.rgbReadback ?? 0),
+      gpuWait: leftRaw.gpuTiming.gpuWait + (rightRaw?.gpuTiming.gpuWait ?? 0),
+      bufferCopy: leftRaw.gpuTiming.bufferCopy + (rightRaw?.gpuTiming.bufferCopy ?? 0),
+      segDecode: segDecodeMs,
+      rgbEncode: encoded.timing.rgbEncode,
+      depthLinearize: encoded.timing.depthLinearize,
+      base64: encoded.timing.base64,
+      workerTotal: encoded.timing.workerTotal,
+      workerWall: workerWallMs,
+    };
+    if (leftRaw.normalBuffer) {
+      timing.normalDecode = encoded.timing.normalDecode;
+    }
+
+    return {
+      width: leftRaw.w,
+      height: leftRaw.h,
+      rgb: leftRgb,
+      depth: encoded.depth!,
+      seg: segOut.seg,
+      segIds: segOut.segIds,
+      instanceSegIds: segOut.instanceSegIds,
+      ...(encoded.normal ? { normal: encoded.normal } : {}),
+      ...(stereo ? { stereo } : {}),
+      meta: leftRaw.meta,
+      encodedUris: {
+        depthUri: encoded.depthUri,
+        normalUri: encoded.normalUri,
+        rightDepthUri: encoded.rightDepthUri,
+      },
+      timing,
+    };
+  }
+
+  private _releaseGpuLock(): void {
+    const next = this._gpuWaiters.shift();
+    if (next) {
+      next();
+    } else {
+      this._gpuBusy = false;
     }
   }
 
+  /** 懒创建/复用与 canvas 同尺寸的 OffscreenCanvas 2D 上下文（路径 A）。 */
+  private _ensureRgbCanvas(w: number, h: number): OffscreenCanvasRenderingContext2D | null {
+    if (typeof OffscreenCanvas === 'undefined') return null;
+    if (!this._rgbCanvas || this._rgbCanvas.width !== w || this._rgbCanvas.height !== h) {
+      this._rgbCanvas = new OffscreenCanvas(w, h);
+      // 实测 WebGPU canvas drawImage→getImageData：默认 2D 上下文 ~4ms，
+      // willReadFrequently:true 反而触发慢速回读 ~6-12ms
+      this._rgbCtx = this._rgbCanvas.getContext('2d');
+    }
+    return this._rgbCtx;
+  }
+
   /**
-   * 单目渲染一轮（capture 的核心，左右目共用）。相机保存/还原由调用方
-   * （capture 层）一次成对，本方法只负责：设位姿 → render → render 时刻
-   * 快照（W10）→ 读回 rgb/depth/seg → meta。
-   *
-   * @param opts.wantDepth 建 G-Buffer 深度读回缓冲 + 一次性帧钩子与线性化
-   *   （右目 mode='rgb' 关——省带宽）。
-   * @param opts.wantSeg 建 pick pass 全幅编码并解码 seg（契约 stereo.right
-   *   无 seg 通道，右目恒关）。
-   * @param opts.wantNormal 建 G-Buffer normal 附件读回缓冲 + 帧钩子（F74，
-   *   SensorCamOptions.exportNormal 开启才有；仅左目导出）。
-   * @param opts.lockNearNorm/lockFarNorm 渲染前锁定动态 near/far（stereo
-   *   右目传左目 render 时刻快照值）。背景：引擎 near/far 由海拔动态收紧
-   *   （Camera._updateProjMatrix：near=min(0.005, max(alt·0.1, 3e-7))、far 同
-   *   式），投影矩阵 getter 按 `_projDirty || 位置快照不匹配` 按需重算并
-   *   **覆盖** near/far——右目 setView 改了位置必然触发重算，b=0.12m 基线在
-   *   120m 高度下两目 near 差 ~12mm（0.1% 深度基准漂移，立体匹配不可接受）。
-   *   锁定做法：写回左目 near/far 后清 _projDirty 并同步 _projPos 位置快照
-   *   （与还原路径的 _viewDirty 直写同私有字段惯例），render 的 getter 判定
-   *   "无变化"跳过重算——右目复用左目投影矩阵（fov/aspect/near/far 全同 →
-   *   矩阵逐位一致），两目深度基准严格同帧。
+   * 零分配 seg 平面解码：利用画面水平局部性做单变量 run 缓存 + 扁平调色板，
+   * 与 `decodeSegPixel` 逐像素结果逐字节一致，避免堆分配与 Map 哈希开销。
    */
-  private async renderEye(opts: {
+  private _decodeSegPlane(
+    dump: { w: number; h: number; data: Uint8Array },
+    w: number,
+    h: number,
+  ): { seg: Uint8Array; segIds: Uint32Array; instanceSegIds: Uint32Array } {
+    const seg = new Uint8Array(w * h * 4);
+    const segIds = new Uint32Array(w * h);
+    const instanceSegIds = new Uint32Array(w * h);
+    const sw = Math.min(dump.w, w);
+    const sh = Math.min(dump.h, h);
+    const src = dump.data;
+    const dw = dump.w;
+    const mapFn = this._pickIdToSemantic;
+    const palette = this._palette;
+
+    // 扁平化常用语义 id [0..15] 调色板（小端 32 位打包 RGBA：r | g<<8 | b<<16 | 255<<24）
+    const palU32 = new Uint32Array(16);
+    for (let k = 0; k < 16; k++) {
+      const c = palette[k];
+      palU32[k] = c
+        ? ((c[0] | (c[1] << 8) | (c[2] << 16) | 0xff000000) >>> 0)
+        : 0xff000000;
+    }
+
+    const isLittleEndian = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+    if (isLittleEndian && (src.byteOffset & 3) === 0 && (src.byteLength & 3) === 0) {
+      const src32 = new Uint32Array(src.buffer, src.byteOffset, src.byteLength >> 2);
+      const seg32 = new Uint32Array(seg.buffer);
+
+      let lastRawId = 0;
+      let lastSemId = 0;
+      let lastInstId = 0;
+      let lastRgba32 = palU32[0]!;
+
+      for (let y = 0; y < sh; y++) {
+        const srcRow = y * dw;
+        const dstRow = y * w;
+        for (let x = 0; x < sw; x++) {
+          const di = dstRow + x;
+          const rawId = src32[srcRow + x]! & 0x00ffffff;
+          if (rawId !== lastRawId) {
+            lastRawId = rawId;
+            lastSemId = rawId === 0 ? 0 : mapFn(rawId);
+            lastInstId = (rawId & PICK_INSTANCE_FLAG) !== 0 ? rawId : 0;
+            if (lastSemId >= 0 && lastSemId < 16) {
+              lastRgba32 = palU32[lastSemId]!;
+            } else {
+              const c = palette[lastSemId];
+              lastRgba32 = c
+                ? ((c[0] | (c[1] << 8) | (c[2] << 16) | 0xff000000) >>> 0)
+                : 0xff000000;
+            }
+          }
+          segIds[di] = lastSemId;
+          instanceSegIds[di] = lastInstId;
+          seg32[di] = lastRgba32;
+        }
+      }
+      return { seg, segIds, instanceSegIds };
+    }
+
+    // 非小端或非对齐缓冲兜底
+    let lastRawId = 0;
+    let lastSemId = 0;
+    let lastInstId = 0;
+    let lastR = palette[0]?.[0] ?? 0;
+    let lastG = palette[0]?.[1] ?? 0;
+    let lastB = palette[0]?.[2] ?? 0;
+
+    for (let y = 0; y < sh; y++) {
+      const srcRow = y * dw * 4;
+      const dstRow = y * w;
+      for (let x = 0; x < sw; x++) {
+        const si = srcRow + x * 4;
+        const di = dstRow + x;
+        const rawId = src[si]! | (src[si + 1]! << 8) | (src[si + 2]! << 16);
+        if (rawId !== lastRawId) {
+          lastRawId = rawId;
+          lastSemId = rawId === 0 ? 0 : mapFn(rawId);
+          lastInstId = (rawId & PICK_INSTANCE_FLAG) !== 0 ? rawId : 0;
+          const c = palette[lastSemId];
+          lastR = c ? c[0] : 0;
+          lastG = c ? c[1] : 0;
+          lastB = c ? c[2] : 0;
+        }
+        segIds[di] = lastSemId;
+        instanceSegIds[di] = lastInstId;
+        const outOff = di * 4;
+        seg[outOff] = lastR;
+        seg[outOff + 1] = lastG;
+        seg[outOff + 2] = lastB;
+        seg[outOff + 3] = 255;
+      }
+    }
+    return { seg, segIds, instanceSegIds };
+  }
+
+  /**
+   * 单目 GPU 渲染 + 并行异步读回阶段（不执行 PNG/深度/法向 CPU 编码）。
+   */
+  private async renderEyeGpu(opts: {
     pose: SensorPose;
     tCaptureSim: number;
     wantDepth: boolean;
@@ -544,19 +816,7 @@ export class SensorCam {
     wantNormal?: boolean;
     lockNearNorm?: number;
     lockFarNorm?: number;
-  }): Promise<{
-    w: number;
-    h: number;
-    rgb: string;
-    depth?: Float32Array;
-    seg?: Uint8Array;
-    segIds?: Uint32Array;
-    instanceSegIds?: Uint32Array;
-    normal?: Float32Array;
-    meta: SensorFrameMeta;
-    nearNorm: number;
-    farNorm: number;
-  }> {
+  }): Promise<RawEyeReadback> {
     const scene = this._scene;
     const cam = scene.camera;
     const context = scene.context;
@@ -567,7 +827,6 @@ export class SensorCam {
     const h = depthTex.height;
     const device = context.device;
 
-    // 深度读回缓冲（bytesPerRow 256 对齐；depth32float 每像素 4B；wantDepth 才建）
     const depthBytesPerRow = Math.ceil((w * 4) / 256) * 256;
     const depthBuf = opts.wantDepth
       ? device.createBuffer({
@@ -577,7 +836,6 @@ export class SensorCam {
         })
       : null;
 
-    // 一次性帧钩子：把 G-Buffer 深度全幅拷进读回缓冲（同帧、同投影）
     const depthHook = depthBuf
       ? (encoder: GPUCommandEncoder): void => {
           encoder.copyTextureToBuffer(
@@ -589,7 +847,6 @@ export class SensorCam {
       : null;
     if (depthHook) scene.frameHooks.push(depthHook);
 
-    // F74 法向读回缓冲（rgba16float 每像素 8B，bytesPerRow 256 对齐；wantNormal 才建）
     const normalTex = (opts.wantNormal && scene.gbufferPass
       ? scene.gbufferPass.textures.normal
       : null) as GPUTexture | null;
@@ -602,9 +859,6 @@ export class SensorCam {
         })
       : null;
 
-    // 一次性帧钩子（与 depthHook 同生命周期：render submit 前入队，提交后
-    // 立即摘除——留在 hooks 里会与 mapAsync 的 mapped 生命周期交错，复刻
-    // depth 路径注释里的 "used in submit while mapped" 翻车记录）
     const normalHook = normalBuf && normalTex
       ? (encoder: GPUCommandEncoder): void => {
           encoder.copyTextureToBuffer(
@@ -616,14 +870,10 @@ export class SensorCam {
       : null;
     if (normalHook) scene.frameHooks.push(normalHook);
 
-    // 全幅 id 纹理模式：本次 render 编码的 pick view 不做 1×1 scissor
     const savedDebugFull = pickPass ? pickPass.debugFullViewport : null;
     if (pickPass) pickPass.debugFullViewport = true;
 
     try {
-      // ── 设传感器位姿（fov/aspect 变更需经 setAspectRatio 触发 proj 重算）──
-      // destination 走米制 ECEF（真椭球，城市/SSE pos_ecef 同约定）——
-      // 不走 setView 的 {lon,lat,height} 压扁世界分支（见 sensorCamEcefDestination）。
       cam.setView({
         destination: sensorCamEcefDestination(opts.pose),
         orientation: {
@@ -632,16 +882,12 @@ export class SensorCam {
           roll: opts.pose.rollRad,
         },
       });
-      // 传感器内参契约是垂直 FOV（fovYDeg）。Cesium 规则下 frustum.fov 作用于宽高较大边
-      //（宽屏 = 横向角），所以先定 aspectRatio 再按 Camera.fovFromVerticalFov 反算 fov，
-      // 投影矩阵的纵向视场角才等于 fovYDeg（fx = (h/2)/tan(fovy/2) 才与画面自洽）。
       cam.setAspectRatio(w / h);
       cam.frustum.fov = Camera.fovFromVerticalFov(
         CesiumMath.toRadians(this._params.fovYDeg), w / h);
       if (opts.lockNearNorm != null && opts.lockFarNorm != null) {
         cam.frustum.near = opts.lockNearNorm;
         cam.frustum.far = opts.lockFarNorm;
-        // 抑制 render 时 proj getter 的动态重算（见方法注释 lockNearNorm）
         (cam as unknown as { _projDirty: boolean })._projDirty = false;
         const projPos = (cam as unknown as { _projPos: Cartesian3 })._projPos;
         projPos.x = cam.position.x;
@@ -649,9 +895,8 @@ export class SensorCam {
         projPos.z = cam.position.z;
       }
 
-      // 注册 pending pick：本次 render 的帧钩子会全幅编码 id 平面
+      const tRender0 = performance.now();
       const pickPromise = opts.wantSeg ? scene.pick(0, 0) : null;
-      // W4 TEMP DEBUG: render-time camera snapshot（诊断后移除；双目各记一条）
       const w4log = (window as unknown as { __W4_CAMLOG?: unknown[] }).__W4_CAMLOG
         ?? ((window as unknown as { __W4_CAMLOG?: unknown[] }).__W4_CAMLOG = []);
       if (Array.isArray(w4log)) {
@@ -666,14 +911,11 @@ export class SensorCam {
         if (w4log.length > 24) w4log.shift();
       }
       scene.render();
+      const renderMs = performance.now() - tRender0;
 
-      // W10 渲染时刻相机快照：render() 提交后本帧画面/投影已定格，但下方
-      // debugDumpPickTexture/mapAsync 两个 await 挂起期间，页面跟随 tick 的
-      // setView（新 SSE 位姿 + W4 动态 near/far）会改写相机——meta（camQuat/
-      // fx/near/far）与深度线性化必须用本快照，否则"帧 A 画面配帧 B 投影/
-      // 姿态"（W9/F20-2 记录的 0.2-1m 时戳竞态残差源，根因即此）。
+      // W10 渲染时刻相机快照（任何 await 之前）
       const camSnap = {
-        fov: cam.frustum.fovy, // 纵向视场角（Cesium 规则下 frustum.fov 在宽屏是横向角）
+        fov: cam.frustum.fovy,
         near: cam.frustum.near,
         far: cam.frustum.far,
         dir: Cartesian3.clone(cam.direction),
@@ -681,11 +923,7 @@ export class SensorCam {
         pos: Cartesian3.clone(cam.position),
       };
 
-      // 一次性帧钩子已完成使命：本次 render 的 submit 已包含深度拷贝，
-      // 立即摘除（finally 里的移除兜底异常路径）。若留到 finally，主循环
-      // RAF 的每一帧都会重复编码 copy → depthBuf，与下方 mapAsync 的
-      // mapped 生命周期交错 → "used in submit while mapped" validation
-      // error → 整帧 submit 作废 → 录制态渐进黑帧（深度采样归零）。
+      // 立即摘除一次性帧钩子，防止主循环 rAF 复用 mapped buffer
       if (depthHook) {
         const hookIdx = scene.frameHooks.indexOf(depthHook);
         if (hookIdx !== -1) scene.frameHooks.splice(hookIdx, 1);
@@ -695,71 +933,54 @@ export class SensorCam {
         if (hookIdx !== -1) scene.frameHooks.splice(hookIdx, 1);
       }
 
-      // ── RGB：主 canvas 原生导出（同帧已呈现）──
-      const rgb = context.canvas.toDataURL('image/png');
-
-      // ── seg：全幅 id 纹理读回（wantSeg 才有）──
-      const dump = pickPass ? await pickPass.debugDumpPickTexture() : null;
-      void pickPromise; // pick 结果本身不消费（取整幅 id 纹理）
-
-      // ── depth：map + 剥离行 stride + 线性化（wantDepth 才有）──
-      let depthM: Float32Array | undefined;
-      if (depthBuf) {
-        await depthBuf.mapAsync(GPUMapMode.READ);
-        const raw = new Uint8Array(depthBuf.getMappedRange());
-        const tightlyPacked = destrideBytes(raw, w, h, depthBytesPerRow, 4);
-        depthBuf.unmap();
-        const f32 = new Float32Array(tightlyPacked.buffer);
-        depthM = new Float32Array(w * h);
-        for (let i = 0; i < f32.length; i++) {
-          depthM[i] = linearizeDepthMeters(f32[i], camSnap.near, camSnap.far);
-        }
+      // ── RGB 读回（路径 A：OffscreenCanvas drawImage + getImageData，立即锁存本帧像素）──
+      const tRgb0 = performance.now();
+      let rgbBuffer: ArrayBuffer | null = null;
+      let fallbackRgbDataUrl: string | null = null;
+      const rgbCtx = this._ensureRgbCanvas(w, h);
+      if (rgbCtx) {
+        rgbCtx.drawImage(context.canvas, 0, 0);
+        const imgData = rgbCtx.getImageData(0, 0, w, h);
+        const d = imgData.data;
+        rgbBuffer = (d.byteOffset === 0 && d.byteLength === d.buffer.byteLength)
+          ? d.buffer
+          : d.slice().buffer;
+      } else {
+        fallbackRgbDataUrl = context.canvas.toDataURL('image/png');
       }
+      const rgbReadbackMs = performance.now() - tRgb0;
 
-      // ── normal：map + 剥 stride + f16→f32 解码（wantNormal 才有，F74）──
-      let normalOut: Float32Array | undefined;
+      // ── pick / depth / normal 并行 GPU readback（同轮 await，不再串行往返）──
+      const tGpuWait0 = performance.now();
+      const pickDumpPromise = pickPass ? pickPass.debugDumpPickTexture() : Promise.resolve(null);
+      const depthMapPromise = depthBuf ? depthBuf.mapAsync(GPUMapMode.READ) : Promise.resolve();
+      const normalMapPromise = normalBuf ? normalBuf.mapAsync(GPUMapMode.READ) : Promise.resolve();
+
+      const [, pickDump] = await Promise.all([
+        pickPromise ?? Promise.resolve(null),
+        pickDumpPromise,
+        depthMapPromise,
+        normalMapPromise,
+      ]);
+      const gpuWaitMs = performance.now() - tGpuWait0;
+
+      // mapped range 不可直接 transfer：slice 成独立 ArrayBuffer 后立刻 unmap
+      const tCopy0 = performance.now();
+      let depthBuffer: ArrayBuffer | null = null;
+      if (depthBuf) {
+        depthBuffer = depthBuf.getMappedRange().slice(0);
+        depthBuf.unmap();
+      }
+      let normalBuffer: ArrayBuffer | null = null;
       if (normalBuf) {
-        await normalBuf.mapAsync(GPUMapMode.READ);
-        const raw = new Uint8Array(normalBuf.getMappedRange());
-        normalOut = decodeNormalReadback(raw, w, h, normalBytesPerRow);
+        normalBuffer = normalBuf.getMappedRange().slice(0);
         normalBuf.unmap();
       }
+      const bufferCopyMs = performance.now() - tCopy0;
 
-      // ── seg 解码：pickId → 语义 → 调色板（F12：同轮填充实例段平面）──
-      let seg: Uint8Array | undefined;
-      let segIds: Uint32Array | undefined;
-      let instanceSegIds: Uint32Array | undefined;
-      if (dump) {
-        seg = new Uint8Array(w * h * 4);
-        segIds = new Uint32Array(w * h);
-        instanceSegIds = new Uint32Array(w * h);
-        const sw = Math.min(dump.w, w);
-        const sh = Math.min(dump.h, h);
-        for (let y = 0; y < sh; y++) {
-          for (let x = 0; x < sw; x++) {
-            const si = (y * dump.w + x) * 4;
-            const di = y * w + x;
-            const rawId =
-              dump.data[si] | (dump.data[si + 1] << 8) | (dump.data[si + 2] << 16);
-            const dec = decodeSegPixel(
-              dump.data[si], dump.data[si + 1], dump.data[si + 2],
-              this._pickIdToSemantic, this._palette,
-            );
-            seg[di * 4]     = dec.rgba[0];
-            seg[di * 4 + 1] = dec.rgba[1];
-            seg[di * 4 + 2] = dec.rgba[2];
-            seg[di * 4 + 3] = dec.rgba[3];
-            segIds[di] = dec.semanticId;
-            // F12：bit23 置位 = 建筑实例像素，原值保留（含序号）；其余归 0
-            instanceSegIds[di] = (rawId & PICK_INSTANCE_FLAG) !== 0 ? rawId : 0;
-          }
-        }
-      }
-
-      // ── meta：内参 / 位姿真值（W10：全部取 render 时刻快照，见 camSnap 注释）──
+      // ── meta：内参 / 位姿真值（全部取 render 时刻快照）──
       const fx = (h / 2) / Math.tan(camSnap.fov / 2);
       const hfovRad = 2 * Math.atan((w / 2) / fx);
-      // FLU 基（forward/left/up）→ body→ENU 四元数
       const fwd = Cartesian3.normalize(camSnap.dir, new Cartesian3());
       const upW = Cartesian3.normalize(camSnap.up, new Cartesian3());
       const left = Cartesian3.normalize(Cartesian3.cross(upW, fwd, new Cartesian3()), new Cartesian3());
@@ -769,12 +990,14 @@ export class SensorCam {
       return {
         w,
         h,
-        rgb,
-        ...(depthM ? { depth: depthM } : {}),
-        ...(seg && segIds && instanceSegIds
-          ? { seg, segIds, instanceSegIds }
-          : {}),
-        ...(normalOut ? { normal: normalOut } : {}),
+        rgbBuffer,
+        rgbBytesPerRow: w * 4,
+        fallbackRgbDataUrl,
+        depthBuffer,
+        depthBytesPerRow,
+        normalBuffer,
+        normalBytesPerRow,
+        pickDump,
         meta: {
           intrinsics: { fx, fy: fx, cx: w / 2, cy: h / 2 },
           hfovDeg: CesiumMath.toDegrees(hfovRad),
@@ -791,9 +1014,14 @@ export class SensorCam {
         },
         nearNorm: camSnap.near,
         farNorm: camSnap.far,
+        gpuTiming: {
+          render: renderMs,
+          rgbReadback: rgbReadbackMs,
+          gpuWait: gpuWaitMs,
+          bufferCopy: bufferCopyMs,
+        },
       };
     } finally {
-      // ── 清理 renderEye 自有资源（无论成败）──
       if (depthHook) {
         const hookIdx = scene.frameHooks.indexOf(depthHook);
         if (hookIdx !== -1) scene.frameHooks.splice(hookIdx, 1);
@@ -1123,23 +1351,35 @@ export interface SensorRecorderOptions {
   };
   /** 每帧落盘回调（预览 UI 用；不影响录制主流程）。 */
   onFrame?: (record: FrameRecord, frame: SensorFrame) => void;
+  /** 最大并发在飞帧数（有界流水线深度；缺省 2，最小 1；设为 1 时等价单帧串行但编码异步）。 */
+  maxInFlight?: number;
 }
 
-/** 默认附件编码：rgb 用 dataURL，depth/seg 内联 base64（不写文件）。 */
+/** 默认附件编码：rgb 用 dataURL，depth/seg 内联 base64（优先复用 Worker 预编码缓存）。 */
 export function defaultEncodeUris(frame: SensorFrame, _stepIndex: number): {
   rgbUri: string; depthUri: string; segUri: string;
 } {
   return {
     rgbUri: frame.rgb,
-    depthUri: `inline:f32-base64;${f32ToBase64(frame.depth)}`,
+    depthUri: frame.encodedUris?.depthUri ?? `inline:f32-base64;${f32ToBase64(frame.depth)}`,
     segUri: 'inline:rgba-base64',
   };
 }
 
+interface ReadyCommitEntry {
+  record: FrameRecord;
+  frame: SensorFrame;
+  tTick0: number;
+  base64FallbackMs: number;
+}
+
 /**
  * SensorRecorder —— 按 hz 定时采样（setInterval 驱动，显式调 scene.render()，
- * 不依赖 rAF 回调；后台标签页也能持续出帧）。上一帧未完成时本次触发丢弃，
- * 等效超时部分计入 droppedMs。
+ * 不依赖 rAF 回调；后台标签页也能持续出帧）。
+ *
+ * P1-11 有界流水线：允许最多 `maxInFlight`（缺省 2）帧同时在飞（GPU 阶段串行、
+ * Worker 编码并行）；在飞槽满时跳过本次 tick 并累加 1 个周期到 `droppedMs`；
+ * 帧按序号严格保序落入 `frames` 并触发 `onFrame`。
  */
 export class SensorRecorder {
   private readonly _cam: SensorCam;
@@ -1147,16 +1387,23 @@ export class SensorRecorder {
   private readonly _timers: NonNullable<SensorRecorderOptions['timers']>;
 
   private _handle: unknown = null;
-  private _inFlight = false;
+  private _maxInFlight: number;
+  private _inFlightCount = 0;
   private _tStartSim = 0;
   private _stepIndex = 0;
+  private _nextSeq = 0;
+  private _nextCommitSeq = 0;
+  private readonly _ready = new Map<number, ReadyCommitEntry | null>();
+  private readonly _pending = new Set<Promise<void>>();
   private readonly _frames: FrameRecord[] = [];
   private _droppedMs = 0;
   private _recording = false;
+  private readonly _timing = new SensorTimingAccumulator();
 
   constructor(cam: SensorCam, opts: SensorRecorderOptions) {
     this._cam = cam;
     this._opts = opts;
+    this._maxInFlight = Math.max(1, Math.floor(opts.maxInFlight ?? 2));
     this._timers = opts.timers ?? {
       set: (fn, ms) => setInterval(fn, ms),
       clear: (h) => clearInterval(h as ReturnType<typeof setInterval>),
@@ -1165,10 +1412,17 @@ export class SensorRecorder {
 
   get recording(): boolean { return this._recording; }
 
-  /** capture 在飞（render→copy→mapAsync 异步窗口）——外部相机驱动
-   * （90 页跟随 tick 等）应在此期间让路，防 setView 打进 capture 渲染
-   * 窗口污染深度帧（SSE 位姿时戳竞态的 0.2-1m 残差源，W9/F20-2 记录）。 */
-  get inFlight(): boolean { return this._inFlight; }
+  /** 是否存在在飞帧（向后兼容 boolean，90 页跟随 tick 据此互斥让路）。 */
+  get inFlight(): boolean { return this._inFlightCount > 0; }
+
+  /** 当前在飞帧数。 */
+  get inFlightCount(): number { return this._inFlightCount; }
+
+  /** 有界流水线最大在飞数（可运行时调整，最小 1）。 */
+  get maxInFlight(): number { return this._maxInFlight; }
+  set maxInFlight(v: number) {
+    if (Number.isFinite(v) && v >= 1) this._maxInFlight = Math.floor(v);
+  }
 
   /** 启动采样。间隔 = 1000/hz（setInterval，非 rAF）。 */
   start(): void {
@@ -1177,91 +1431,181 @@ export class SensorRecorder {
     this._frames.length = 0;
     this._droppedMs = 0;
     this._stepIndex = 0;
-    this._inFlight = false;
+    this._nextSeq = 0;
+    this._nextCommitSeq = 0;
+    this._inFlightCount = 0;
+    this._ready.clear();
+    this._pending.clear();
+    this._timing.reset();
+    if (this._opts.maxInFlight != null) {
+      this._maxInFlight = Math.max(1, Math.floor(this._opts.maxInFlight));
+    }
     this._tStartSim = performance.now() / 1000;
     const periodMs = 1000 / this._opts.hz;
     this._handle = this._timers.set(() => { void this._tick(); }, periodMs);
   }
 
-  /** 停止采样并等待在帧落盘，返回 episode 结果。 */
+  /** 停止采样并排空全部在飞帧（严格保序落盘），返回 episode 结果。 */
   async stop(): Promise<EpisodeResult> {
     if (this._handle !== null) {
       this._timers.clear(this._handle);
       this._handle = null;
     }
     this._recording = false;
-    while (this._inFlight) {
-      await new Promise<void>((r) => setTimeout(r, 0));
+    while (this._pending.size > 0) {
+      await Promise.allSettled([...this._pending]);
     }
+    this._drainReady();
     return {
       frames: this._frames,
       stats: { nFrames: this._frames.length, droppedMs: this._droppedMs },
     };
   }
 
-  status(): { recording: boolean; nFrames: number; droppedMs: number; hz: number } {
+  status(): {
+    recording: boolean;
+    nFrames: number;
+    droppedMs: number;
+    hz: number;
+    inFlight: number;
+    queueDepth: number;
+    timing: SensorTimingReport;
+  } {
     return {
       recording: this._recording,
       nFrames: this._frames.length,
       droppedMs: this._droppedMs,
       hz: this._opts.hz,
+      inFlight: this._inFlightCount,
+      queueDepth: this._ready.size,
+      timing: this._timing.snapshot(),
     };
   }
 
   /** 单次采样触发（定时器回调本体；fake-timer 单测可直接调用）。 */
   async _tick(): Promise<void> {
-    if (!this._recording || this._inFlight) return;
-    const t0 = performance.now();
-    this._inFlight = true;
-    const tSim = t0 / 1000 - this._tStartSim;
+    if (!this._recording) return;
+    const periodMs = 1000 / this._opts.hz;
+    if (this._inFlightCount >= this._maxInFlight) {
+      // 有界流水线满队：跳过本次采样，记 1 个采样周期到 droppedMs
+      this._droppedMs += periodMs;
+      return;
+    }
+
+    this._inFlightCount += 1;
+    const seq = this._nextSeq++;
+    const tTick0 = performance.now();
+
+    const task = this._runSlot(seq, tTick0);
+    this._pending.add(task);
     try {
-      const mock = this._opts.poseAt(tSim);
-      const step = this._stepIndex++;
-      const frame = await this._cam.capture(mock.pose, tSim);
+      await task;
+    } finally {
+      this._pending.delete(task);
+    }
+  }
+
+  private async _runSlot(seq: number, tTick0: number): Promise<void> {
+    let snappedMock: PoseMock | null = null;
+    let snappedTSim = 0;
+    let snappedStep = -1;
+
+    try {
+      const deferredCam = this._cam as unknown as {
+        captureDeferred?: (
+          snapPose: () => { pose: SensorPose; tCaptureSim: number },
+        ) => Promise<SensorFrame>;
+      };
+
+      let frame: SensorFrame;
+      if (typeof deferredCam.captureDeferred === 'function') {
+        // 位姿与 tSim 快照在进入 render 那一刻同步取（任何 await 之前）
+        frame = await deferredCam.captureDeferred(() => {
+          snappedTSim = performance.now() / 1000 - this._tStartSim;
+          snappedMock = this._opts.poseAt(snappedTSim);
+          snappedStep = this._stepIndex++;
+          return { pose: snappedMock.pose, tCaptureSim: snappedTSim };
+        });
+      } else {
+        // 兼容无 captureDeferred 的 mock SensorCam（单测）
+        snappedTSim = tTick0 / 1000 - this._tStartSim;
+        snappedMock = this._opts.poseAt(snappedTSim);
+        snappedStep = this._stepIndex++;
+        frame = await this._cam.capture(snappedMock.pose, snappedTSim);
+      }
+
+      const mock = snappedMock!;
+      const tB640 = performance.now();
       const uris = this._opts.encodeUris
-        ? this._opts.encodeUris(frame, step)
-        : defaultEncodeUris(frame, step);
-      this._frames.push(buildFrameRecord({
+        ? this._opts.encodeUris(frame, snappedStep)
+        : defaultEncodeUris(frame, snappedStep);
+      const normalUri = frame.normal
+        ? (frame.encodedUris?.normalUri ?? `inline:f32xyz-base64;${f32ToBase64(frame.normal)}`)
+        : undefined;
+      const rightDepthUri = frame.stereo?.rightDepth
+        ? (frame.encodedUris?.rightDepthUri ?? `inline:f32-base64;${f32ToBase64(frame.stereo.rightDepth)}`)
+        : undefined;
+      const base64FallbackMs = performance.now() - tB640;
+
+      const rec = buildFrameRecord({
         frame,
         scenarioId: this._opts.scenarioId,
         episodeId: this._opts.episodeId,
-        stepIndex: step,
-        simTimeS: tSim,
+        stepIndex: snappedStep,
+        simTimeS: snappedTSim,
         seed: this._opts.seed ?? 0n,
         rgbUri: uris.rgbUri,
         depthUri: uris.depthUri,
         segUri: uris.segUri,
-        // F74：exportNormal 相机的帧带 normal 时组装 inline b64 uri（与
-        // stereo 右目 depth 同构的 default 编码路径；自定义 encodeUris 仅
-        // 作用左目 rgb/depth/seg，法向固定 inline——分块 take() 自包含）
-        normalUri: frame.normal
-          ? `inline:f32xyz-base64;${f32ToBase64(frame.normal)}`
-          : undefined,
-        // 双目右目附件编码固定走 default 路径（dataURL / inline f32-base64，
-        // 与 defaultEncodeUris 同构——见 FrameRecordInput.stereo 注释）
+        normalUri,
         stereo: frame.stereo
           ? {
               baselineM: frame.stereo.baselineM,
               mode: frame.stereo.mode,
               rightRgbUri: frame.stereo.rightRgb,
-              rightDepthUri: frame.stereo.rightDepth
-                ? `inline:f32-base64;${f32ToBase64(frame.stereo.rightDepth)}`
-                : undefined,
+              rightDepthUri,
             }
           : undefined,
         commandTargetEnu: mock.targetEnu,
         commandSetpoint: mock.setpoint,
         velEnu: mock.velEnu,
         posEnu: mock.posEnu,
-      }));
-      this._opts.onFrame?.(this._frames[this._frames.length - 1]!, frame);
+      });
+
+      this._ready.set(seq, { record: rec, frame, tTick0, base64FallbackMs });
     } catch (err) {
-      // 采集中失败按丢帧计（GPU 忙/设备丢失），不中断录制
+      // 采集中失败按丢帧计，放入 null 哨兵防止队头阻塞后续序号
       console.warn('[SensorRecorder] capture 失败，本帧丢弃:', err);
+      this._ready.set(seq, null);
     } finally {
-      const overrun = performance.now() - t0 - 1000 / this._opts.hz;
-      if (overrun > 0) this._droppedMs += overrun;
-      this._inFlight = false;
+      this._drainReady();
+      this._inFlightCount -= 1;
+    }
+  }
+
+  /** 按 seq 序号严格保序提交已完成帧并触发 onFrame。 */
+  private _drainReady(): void {
+    while (this._ready.has(this._nextCommitSeq)) {
+      const entry = this._ready.get(this._nextCommitSeq)!;
+      this._ready.delete(this._nextCommitSeq);
+      this._nextCommitSeq += 1;
+      if (!entry) continue;
+
+      this._frames.push(entry.record);
+      const tOnFrame0 = performance.now();
+      this._opts.onFrame?.(entry.record, entry.frame);
+      const onFrameMs = performance.now() - tOnFrame0;
+      const totalMs = performance.now() - entry.tTick0;
+
+      const stageMap: Record<string, number> = {
+        ...(entry.frame.timing ?? {}),
+        onFrame: onFrameMs,
+        total: totalMs,
+      };
+      if (entry.base64FallbackMs > 0.05 || stageMap.base64 === undefined) {
+        stageMap.base64Main = entry.base64FallbackMs;
+      }
+      this._timing.recordFrame(stageMap);
     }
   }
 }
