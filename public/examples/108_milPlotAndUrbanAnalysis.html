@@ -56,12 +56,55 @@
       return new engine.Cartesian3(o[0], o[1], o[2]);
     }
 
-    const BASE_CTRL = [
-      [114.296, 30.538],
-      [114.306, 30.538],
-      [114.298, 30.549],
-      [114.308, 30.549],
+    // 各标绘类型的默认控制点（按语义给出，避免同一组点套用所有类型造成箭头骨架自折）：
+    // - 沿脊线箭头类（直线/进攻/燕尾/曲线/直角/贝塞尔）：[起点, 脊线中间点, 终点]
+    // - 钳击双箭头：[尾左, 尾右, 左翼终点, 右翼终点]
+    // - 区域类（集结地/正多边形/弓形/扇形）：[中心或起点, 第二点, 第三点]
+    // - 两点类（圆角矩形/三类旗标）：[对角点或旗杆底, 对角点或旗杆顶]
+    const SPINE_CTRL = [
+      [114.2975, 30.5395],
+      [114.3035, 30.5445],
+      [114.3095, 30.5495],
     ];
+    const CTRL_BY_TYPE = {
+      straight_arrow: SPINE_CTRL,
+      attack_arrow: SPINE_CTRL,
+      swallowtail_arrow: SPINE_CTRL,
+      curve_arrow: [
+        [114.2975, 30.5395],
+        [114.3065, 30.5425],
+        [114.3095, 30.5495],
+      ],
+      right_angle_arrow: [
+        [114.2975, 30.5395],
+        [114.3055, 30.5395],
+        [114.3055, 30.5495],
+      ],
+      bezier_curve: [
+        [114.2975, 30.5395],
+        [114.3045, 30.5485],
+        [114.3095, 30.5425],
+      ],
+      pincer_arrow: [
+        [114.3005, 30.5395],
+        [114.3065, 30.5395],
+        [114.2965, 30.5495],
+        [114.3105, 30.5495],
+      ],
+      staging_area: [
+        [114.3005, 30.5415],
+        [114.3085, 30.5425],
+        [114.3035, 30.5495],
+      ],
+      regular_polygon: [[114.3035, 30.5445], [114.3085, 30.5445]],
+      bow: [[114.3035, 30.5395], [114.2985, 30.5465], [114.3085, 30.5465]],
+      sector: [[114.3035, 30.5395], [114.2985, 30.5465], [114.3085, 30.5465]],
+      round_rectangle: [[114.2985, 30.5405], [114.3085, 30.5485]],
+      flag_rectangle: [[114.3035, 30.5395], [114.3035, 30.5495]],
+      flag_triangle: [[114.3035, 30.5395], [114.3035, 30.5495]],
+      flag_curve: [[114.3035, 30.5395], [114.3035, 30.5495]],
+    };
+    const BASE_CTRL = SPINE_CTRL;
     const BUILDINGS = [
       { id: 'T1', lon: 114.312, lat: 30.541, baseHeight: 0, topHeight: 135 },
       { id: 'T2', lon: 114.315, lat: 30.541, baseHeight: 0, topHeight: 82 },
@@ -92,7 +135,8 @@
         $('rotVal').textContent = rot + '°';
         $('limVal').textContent = String(limitH);
 
-        const transformed = engine.transformControlPoints(BASE_CTRL, { rotateDeg: rot });
+        const ctrlPts = CTRL_BY_TYPE[plotType] ?? BASE_CTRL;
+        const transformed = engine.transformControlPoints(ctrlPts, { rotateDeg: rot });
         mgr.addPlot({ id: 'active-plot', type: plotType, controlPoints: transformed });
         const geom = mgr.getGeometry('active-plot');
         const plotPositions = geom.coordinates.map(([lo, la]) => toEcef(lo, la, 30));

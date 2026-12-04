@@ -3,25 +3,27 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>示例 105：地形开挖 / 压平 / 土方填挖方与衍生因子 - CesiumGPU</title>
+  <title>示例 105：地形开挖 / 压平 / 土方填挖方与衍生因子（真实 TerrainLayer） - CesiumGPU</title>
   <style>
-    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:340px;max-width:410px;
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:350px;max-width:430px;
       padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
       border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);
       font:13px/1.6 system-ui,sans-serif}
     .cg-panel h1{font-size:15px;margin:0 0 8px;color:#9fd0ff}
     .cg-panel label{display:flex;align-items:center;gap:8px;margin:4px 0}
-    .cg-panel input[type=range]{flex:1}
+    .cg-panel input[type=range]{flex:1;min-width:0}
     .cg-panel select{background:#12233a;color:#d8e8ff;border:1px solid rgba(120,180,255,.3);border-radius:4px;padding:2px 6px}
     .cg-panel .val{min-width:56px;text-align:right;color:#8fc7ff;font-variant-numeric:tabular-nums}
     .cg-panel .metrics{margin-top:8px;padding:8px;background:rgba(20,38,62,.65);border-radius:6px;font-size:12px;white-space:pre-line}
+    .cg-panel .status{margin-top:6px;font-size:11px;color:#8fa8c8;white-space:pre-line}
+    .cg-panel .hidden{display:none}
   </style>
 </head>
 <body style="margin:0;background:#000">
   <div id="cesiumContainer" style="position:absolute;inset:0"></div>
   <div class="cg-panel">
     <h1>105 地形开挖 · 压平 · 土方分析 · 衍生因子</h1>
-    <label>分析模式
+    <label>模式
       <select id="modeSel">
         <option value="excavate" selected>凹多边形地形开挖</option>
         <option value="flatten">多边形地形压平（羽化过渡）</option>
@@ -33,172 +35,691 @@
         <option value="ridge">山脊线 / 山谷线提取</option>
       </select>
     </label>
-    <label>目标高程/挖深(m)<input type="range" id="heightSlider" min="20" max="420" step="5" value="180" /><span class="val" id="heightVal">180</span></label>
-    <label>地形夸张倍率<input type="range" id="exagSlider" min="0.5" max="4" step="0.1" value="1.5" /><span class="val" id="exagVal">1.5x</span></label>
-    <label><input type="checkbox" id="contourChk" checked /> 叠加等高线（Marching Squares）</label>
+    <label id="depthRow">开挖深度(m)<input type="range" id="depthSlider" min="20" max="300" step="5" value="120" /><span class="val" id="depthVal">120</span></label>
+    <label id="targetRow" class="hidden">压平目标高程(m)<input type="range" id="targetSlider" min="120" max="720" step="5" value="330" /><span class="val" id="targetVal">330</span></label>
+    <label id="featherRow" class="hidden">羽化带宽(m)<input type="range" id="featherSlider" min="0" max="600" step="20" value="250" /><span class="val" id="featherVal">250</span></label>
+    <label>地形夸张倍率<input type="range" id="exagSlider" min="0.5" max="3" step="0.1" value="1" /><span class="val" id="exagVal">1.0x</span></label>
+    <label><input type="checkbox" id="contourChk" checked /> 叠加等高线（Marching Squares，间距 40 m）</label>
     <div class="metrics" id="metrics">计算中…</div>
+    <div class="status" id="status">地形加载中…</div>
   </div>
   <script src="./js/demo-utils.js"></script>
   <script type="module">
     import * as engine from '/src/index.ts';
 
-    function toEcef(lon, lat, h) {
+    const EARTH_A = 6378137.0;                                   // WGS84 长半轴（米），引擎内部归一化 ECEF
+    /** 分析范围（度）：约 6 km × 6.7 km，落在合成双峰山地的两峰之间。 */
+    const BOUNDS = { west: 114.28, east: 114.34, south: 30.52, north: 30.58 };
+    const BOUNDS_CENTRE = [(BOUNDS.west + BOUNDS.east) / 2, (BOUNDS.south + BOUNDS.north) / 2];
+    /** 凹 L 形开挖 / 压平区（缺右上角）。 */
+    const CONCAVE_POLY = [
+      [114.298, 30.538], [114.324, 30.538], [114.324, 30.550],
+      [114.310, 30.550], [114.310, 30.562], [114.298, 30.562],
+    ];
+    /** 多边形下臂内的实测点（顶点均值恰落在缺口边界线上，内外有歧义，不能当中心用）。 */
+    const PROBE = [114.306, 30.544];
+    const GRID_N = 41;                                           // 衍生因子网格（41×41 ≈ 150 m 格距）
+    const CONTOUR_INTERVAL = 40;                                 // 等高线间距（米）
+    const ANALYZE_LEVEL = 14;                                    // 分析区定点预载层级
+    const REFRESH_THROTTLE_MS = 100;                             // 区域滑杆节流（局部重建）
+    const FULL_REFRESH_THROTTLE_MS = 250;                        // 夸张倍率节流（全量重建，慢一个量级）
+    // 叠加层（合成图元）参数
+    const OVERLAY_LIFT_M = 2.5;                                  // 线抬离地表（米）：防与地形面共面闪烁
+    const OVERLAY_FOLLOW_MS = 700;                               // 渲染集变化后重建叠加层的最小间隔
+    const CONTOUR_SURFACE_TOL_M = 25;                            // 等高线段中点处地形与高程层差超过它 → 该段不在面上（坑壁 / 陡坎），不画
+    const PALETTE_MAX = 64;                                      // 调色板纹理槽数（本页用色 ≤ 50）
+    const LINE_PX = { grid: 2.4, contour: 1.5 };                 // 线宽（屏幕像素，构建时按相机距离折成米）
+    const FACTOR_MODES = ['slope', 'aspect', 'tri', 'twi', 'ridge'];
+
+    /** 度制经纬度 → 归一化 ECEF（真 WGS84 椭球，与地形网格顶点同式）。 */
+    function toEcef(lon, lat, hM) {
       const o = [0, 0, 0];
-      engine.ecefFromLonLatHeight(lon, lat, h, o);
+      engine.ecefFromLonLatHeight(lon, lat, hM, o);
       return new engine.Cartesian3(o[0], o[1], o[2]);
     }
 
-    // 离线合成双峰山地高程场（确保无外网地形服务时立即可视）
-    const BOUNDS = { west: 114.28, east: 114.34, south: 30.52, north: 30.58 };
-    function rawDem(lon, lat) {
-      const u = (lon - BOUNDS.west) / (BOUNDS.east - BOUNDS.west);
-      const v = (lat - BOUNDS.south) / (BOUNDS.north - BOUNDS.south);
-      const p1 = 360 * Math.exp(-((u - 0.35) ** 2 + (v - 0.55) ** 2) / 0.045);
-      const p2 = 290 * Math.exp(-((u - 0.72) ** 2 + (v - 0.38) ** 2) / 0.055);
-      const ridge = 75 * Math.sin(u * Math.PI * 2.5) * Math.cos(v * Math.PI * 2.0);
-      return Math.max(15, 80 + p1 + p2 + ridge);
+    function polyCenter(poly) {
+      let lon = 0;
+      let lat = 0;
+      for (const p of poly) { lon += p[0]; lat += p[1]; }
+      return [lon / poly.length, lat / poly.length];
     }
 
-    // 凹 L 形工程开挖/压平区
-    const CONCAVE_POLY = [
-      [114.298, 30.538],
-      [114.324, 30.538],
-      [114.324, 30.550],
-      [114.310, 30.550],
-      [114.310, 30.562],
-      [114.298, 30.562],
-    ];
+    /** 多边形每条边细分 `sub` 段后的环上采样点（不含闭合重复点）。 */
+    function sampleRing(poly, sub) {
+      const pts = [];
+      for (let i = 0; i < poly.length; i++) {
+        const a = poly[i];
+        const b = poly[(i + 1) % poly.length];
+        for (let s = 0; s < sub; s++) {
+          const t = s / sub;
+          pts.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+        }
+      }
+      return pts;
+    }
+
+    /** HSL → RGB 各分量 [0,1]。 */
+    function hslToRgb(h, s, l) {
+      const f = (n) => {
+        const k = (n + h * 12) % 12;
+        return l - s * Math.min(l, 1 - l) * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+      };
+      return [f(0), f(8), f(4)];
+    }
+
+    /** 土方体积：< 1 亿 m³ 用「万m³」，否则「亿m³」。 */
+    function fmtVolume(m3) {
+      return m3 >= 1e8 ? (m3 / 1e8).toFixed(2) + ' 亿m³' : (m3 / 1e4).toFixed(2) + ' 万m³';
+    }
+
+    /** 三维向量小工具（普通数组，float64）。 */
+    const v3 = {
+      sub: (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]],
+      add: (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]],
+      scale: (a, s) => [a[0] * s, a[1] * s, a[2] * s],
+      cross: (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]],
+      len: (a) => Math.hypot(a[0], a[1], a[2]),
+      norm: (a) => {
+        const l = Math.hypot(a[0], a[1], a[2]) || 1;
+        return [a[0] / l, a[1] / l, a[2] / l];
+      },
+    };
 
     async function demo(viewer) {
+      const $ = (id) => document.getElementById(id);
       viewer.camera.setView({
-        destination: { lon: 114.31, lat: 30.485, height: 6800 },
-        orientation: { heading: 0, pitch: -0.62, roll: 0 },
+        destination: { lon: 114.311, lat: 30.497, height: 7500 },
+        orientation: { heading: 0, pitch: -0.75, roll: 0 },
       });
 
-      const $ = (id) => document.getElementById(id);
-      const flattenMgr = new engine.TerrainFlattenManager();
+      // ── 1. 真实地形层：离线合成 DEM provider（零网络依赖，接线同 14 / 18 / 100 页）──
+      // maximumLevel 与 ANALYZE_LEVEL=14 对齐（65×65 顶点下格距 ~35 m），避免 7500 m 高空展开 774 块超细瓦片。
+      const provider = new engine.SyntheticTerrainProvider({ heightFunction: engine.syntheticMountainDem, maximumLevel: ANALYZE_LEVEL });
+      viewer.globe.setTerrainProvider(provider);
+      const terrain = viewer.globe.terrainLayer;
+      // 分析区的 z14 瓦片定点预载：之后的采样不依赖视锥流送时序（合成源即时返回）。
+      await terrain.ensureRegion(BOUNDS, ANALYZE_LEVEL);
+
+      // ── 2. 高度修改器：区域参数放在调用方的压平管理器里，修改器实时读它 ──
+      // 滑杆只改参数 + refreshHeightModifier(bounds)（局部重建）；夸张倍率变了才
+      // 重新 compose + setHeightModifier（全量重建）。
+      const manager = new engine.TerrainFlattenManager();
+      const pitRegion = { id: 'pit', kind: 'excavate', polygon: CONCAVE_POLY, targetHeight: 0 };
+      const padRegion = {
+        id: 'pad', kind: 'flatten', polygon: CONCAVE_POLY,
+        targetHeight: Number($('targetSlider').value), featherMeters: Number($('featherSlider').value),
+      };
+      const regionsModifier = engine.createModificationHeightModifier([pitRegion, padRegion], { manager });
+      const state = { mode: 'excavate', exaggeration: 1, bottom: 0, lastRefreshMs: 0, lastFullMs: 0 };
+      const baseDem = provider.heightFunction;
+      // 未做区域修改、但含夸张的地形面：坑壁顶缘高程取它（原始地貌，不受修改器影响）。
+      const surfaceDem = (lon, lat) => (state.exaggeration === 1
+        ? baseDem(lon, lat)
+        : engine.applyTerrainExaggeration(baseDem(lon, lat), state.exaggeration, 0));
+
+      /** 坑底高程 = 环上原始地貌最低点 − 开挖深度。 */
+      function pitBottom() {
+        let rimMin = Infinity;
+        for (const [lon, lat] of sampleRing(CONCAVE_POLY, 12)) rimMin = Math.min(rimMin, surfaceDem(lon, lat));
+        return rimMin - Number($('depthSlider').value);
+      }
+
+      /** 当前生效区域（含其羽化带）的包围盒；没有生效区域 → null。 */
+      function activeBounds() {
+        const active = [];
+        if (state.mode === 'excavate') active.push(pitRegion);
+        if (state.mode === 'flatten') active.push(padRegion);
+        return active.length > 0 ? engine.collectModifierBounds(active) : null;
+      }
+
+      function unionBounds(a, b) {
+        if (!a) return b ? { ...b } : null;
+        if (!b) return a;
+        return {
+          west: Math.min(a.west, b.west), south: Math.min(a.south, b.south),
+          east: Math.max(a.east, b.east), north: Math.max(a.north, b.north),
+        };
+      }
+
+      // 上次刷新时生效区域的范围：下次局部刷新与本次生效范围取并集——切模式 / 改羽化时，
+      // 上一次改过的瓦片（含多边形外的羽化带）必须在本次刷新里一并恢复或更新。
+      let dirtyBounds = null;
+
+      function installModifier() {
+        const t0 = performance.now();
+        const exaggeration = state.exaggeration === 1 ? null : engine.createExaggerationModifier(state.exaggeration, 0);
+        // 先夸张、再压平 / 开挖：目标高程是绝对高程，不随夸张倍率漂移。
+        terrain.setHeightModifier(engine.composeHeightModifiers(exaggeration, regionsModifier));
+        state.lastFullMs = performance.now() - t0;
+        state.lastRefreshMs = state.lastFullMs;
+        dirtyBounds = activeBounds();                                 // 全量刷新已覆盖一切
+      }
+
+      function refreshRegions() {
+        const current = activeBounds();
+        const bounds = unionBounds(current, dirtyBounds);
+        dirtyBounds = current;
+        if (!bounds) return;                                          // 前后都没有生效区域：无事可做
+        const t0 = performance.now();
+        terrain.refreshHeightModifier(bounds);
+        state.lastRefreshMs = performance.now() - t0;
+      }
+
+      // ── 3. 图元：坑壁 / 底面网格 ──
+      let pitPrimitive = null;
+      function clearPrimitives() {
+        if (pitPrimitive) {
+          viewer.scene.primitives.remove(pitPrimitive);
+          pitPrimitive = null;
+        }
+      }
+
+      /**
+       * buildExcavationMesh 的侧壁 / 底面 → 图元（RTC：顶点相对坑底中心，亚毫米 f32 精度）。
+       * 底面与侧壁下缘抬高 2.5 m、侧壁顶缘抬高 1 m：地形已被压到同一坑底高程，共面会
+       * 深度打架闪烁。侧壁法线朝坑内，管线背面剔除 → 从坑内 / 俯视看到清晰坑壁，
+       * 从坑外看穿到地形边坡。
+       */
+      function buildPitPrimitive(exc, bottom) {
+        const ringCount = exc.wallTriangleCount / 2;              // 每条环边 2 个侧壁三角形、4 个顶点
+        const wallVertexCount = ringCount * 4;                     // 其后是底面顶点
+        const vertexCount = exc.positions.length / 3;
+        const centre = polyCenter(CONCAVE_POLY);
+        const origin = [0, 0, 0];
+        engine.ecefFromLonLatHeight(centre[0], centre[1], bottom, origin);
+        const vertices = new Float32Array(vertexCount * 8);        // [位置(3), 法线(3), uv(2)]
+        for (let v = 0; v < vertexCount; v++) {
+          const isWallTop = v < wallVertexCount && (v % 4) < 2;
+          const lift = isWallTop ? 1.0 : 2.5;
+          const f = (1 + (bottom + lift) / EARTH_A) / (1 + bottom / EARTH_A);
+          for (let k = 0; k < 3; k++) {
+            vertices[v * 8 + k] = exc.positions[v * 3 + k] * f - origin[k];
+            vertices[v * 8 + 3 + k] = exc.normals[v * 3 + k];
+          }
+          vertices[v * 8 + 6] = exc.uvs[v * 2];
+          vertices[v * 8 + 7] = exc.uvs[v * 2 + 1];
+        }
+        return new engine.Primitive(viewer.context, {
+          vertices,
+          indices: exc.indices,
+          color: new engine.Color(0.80, 0.56, 0.34, 1.0),
+          origin,
+        });
+      }
+
+      /** 设计面薄板（原生实体半透明多边形，抬离同高程地形面 2 m 防共面闪烁）。 */
+      function addSlabEntity(heightM, color) {
+        viewer.scene.entities.add({
+          polygon: {
+            hierarchy: { positions: CONCAVE_POLY.map(([lon, lat]) => toEcef(lon, lat, heightM + 2)) },
+            height: (heightM + 2) / EARTH_A,
+            color,
+          },
+        });
+      }
+
+      // ── 4. 叠加层：所有彩色线合成一个图元（静态高度，不贴地、不逐点采样）──
+      // 为什么不用 clampToGround 折线实体：每条贴地折线每段至少细分 32 步、每步一次
+      // terrain.sampleRenderedHeight，而且地形每变一次（瓦片流送期间每几帧一次）全部贴地
+      // 实体重贴地；因子模式的 82 条测线按色带拆成 327 个实体 → 一次重建十几万次采样
+      // （真机 profile：主线程阻塞 11 s）。现在线的高程直接取因子网格 / 等高线高程（+
+      // OVERLAY_LIFT_M 抬离地表），合成一个按「调色板纹理」着色的折带网格：重建不采样
+      // 地形（只有等高线每段一次采样做「在不在面上」的判定）、只建 1 个图元；地形 LOD
+      // 变化（renderSetVersion）时按 ≥ OVERLAY_FOLLOW_MS 节流重建一次，让线跟住渲染面。
+      let overlay = null;                     // { prim, texture }
+      let lastOverlayVersion = -1;
+      let lastOverlayBuildAt = 0;
+      let overlayBuildMs = 0;
+
+      function destroyOverlay() {
+        if (!overlay) return;
+        viewer.scene.primitives.remove(overlay.prim);              // remove() 会销毁图元
+        overlay.texture.destroy();
+        overlay = null;
+      }
+
+      function ecefOf(lon, lat, hM) {
+        const o = [0, 0, 0];
+        engine.ecefFromLonLatHeight(lon, lat, hM, o);
+        return o;
+      }
+
+      /** 一次重建的累积缓冲：顶点（相对 RTC 中心）、索引、调色板。 */
+      function newOverlayBuffer() {
+        return { origin: null, pos: [], nrm: [], uv: [], idx: [], palette: new Map(), rgba: [] };
+      }
+
+      /** 颜色 → 调色板纹理坐标 u（槽中心）。同色复用同槽。 */
+      function paletteU(ov, color) {
+        const bytes = [color.red, color.green, color.blue, color.alpha]
+          .map((c) => Math.round(Math.max(0, Math.min(1, c)) * 255));
+        const key = bytes.join(',');
+        let i = ov.palette.get(key);
+        if (i === undefined) {
+          if (ov.palette.size >= PALETTE_MAX) return (PALETTE_MAX - 0.5) / PALETTE_MAX; // 超出容量：退回最后一槽
+          i = ov.palette.size;
+          ov.palette.set(key, i);
+          ov.rgba.push(...bytes);
+        }
+        return (i + 0.5) / PALETTE_MAX;
+      }
+
+      /**
+       * 往叠加缓冲加一条折线（节点 [lon, lat, 高程米]），世界宽度 widthM。
+       * 每段 4 个顶点（a−, a+, b−, b+，+/− = 沿切平面内侧向偏移半宽）、2 个三角形，
+       * 绕序朝上（法线取径向）；顶点相对首点的 RTC 中心存偏移（幅度 ~1e-3，f32 亚毫米）。
+       */
+      function addRibbon(ov, pts, widthM, color) {
+        if (pts.length < 2) return;
+        const u = paletteU(ov, color);
+        const half = widthM / (2 * EARTH_A);
+        for (let i = 0; i + 1 < pts.length; i++) {
+          const a = ecefOf(pts[i][0], pts[i][1], pts[i][2]);
+          const b = ecefOf(pts[i + 1][0], pts[i + 1][1], pts[i + 1][2]);
+          const d = v3.sub(b, a);
+          if (v3.len(d) < 1e-12) continue;                         // 重复点
+          if (ov.origin === null) ov.origin = a.slice();
+          // 侧向 = 线方向 × 径向（位于切平面内、垂直于线）
+          const side = v3.norm(v3.cross(d, v3.norm(v3.add(a, b))));
+          const o = v3.scale(side, half);
+          const base = ov.pos.length / 3;
+          for (const p of [a, b]) {
+            const n = v3.norm(p);
+            for (const s of [-1, 1]) {
+              const w = v3.add(p, v3.scale(o, s));
+              ov.pos.push(w[0] - ov.origin[0], w[1] - ov.origin[1], w[2] - ov.origin[2]);
+              ov.nrm.push(n[0], n[1], n[2]);
+              ov.uv.push(u, 0.5);
+            }
+          }
+          ov.idx.push(base, base + 1, base + 2, base + 1, base + 3, base + 2);
+        }
+      }
+
+      /** 按配色把一条测线切成同色段，逐段加折带。nodes: [{ pt: [lon, lat], h }]。 */
+      function addBandedRibbon(ov, nodes, colorOf, widthM) {
+        let run = null;
+        let runColor = null;
+        const flush = () => {
+          if (run && run.length >= 2) addRibbon(ov, run, widthM, runColor);
+          run = null;
+        };
+        for (const n of nodes) {
+          const c = colorOf(n);
+          if (!c) { flush(); continue; }
+          const pt = [n.pt[0], n.pt[1], n.h + OVERLAY_LIFT_M];
+          if (run && c === runColor) run.push(pt);
+          else { flush(); run = [pt]; runColor = c; }
+        }
+        flush();
+      }
+
+      /** 把累积缓冲做成图元：交错顶点 [pos(3), nrm(3), uv(2)] + 调色板纹理（最近邻采样）。 */
+      function buildOverlay(ov) {
+        const vertexCount = ov.pos.length / 3;
+        if (vertexCount === 0 || ov.idx.length === 0) return null;
+        const pos = Float32Array.from(ov.pos);
+        const nrm = Float32Array.from(ov.nrm);
+        const uv = Float32Array.from(ov.uv);
+        const vertices = new Float32Array(vertexCount * 8);
+        for (let v = 0; v < vertexCount; v++) {
+          vertices[v * 8] = pos[v * 3];
+          vertices[v * 8 + 1] = pos[v * 3 + 1];
+          vertices[v * 8 + 2] = pos[v * 3 + 2];
+          vertices[v * 8 + 3] = nrm[v * 3];
+          vertices[v * 8 + 4] = nrm[v * 3 + 1];
+          vertices[v * 8 + 5] = nrm[v * 3 + 2];
+          vertices[v * 8 + 6] = uv[v * 2];
+          vertices[v * 8 + 7] = uv[v * 2 + 1];
+        }
+        const prim = new engine.Primitive(viewer.context, {
+          vertices,
+          indices: Uint32Array.from(ov.idx),
+          origin: ov.origin.slice(),
+          unlit: true,                     // 原色输出，不受光照影响（与叠加层的语义一致）
+          groundDepthBias: true,           // 贴地表画线：深度朝相机偏几个量化步长，不被地形面吃掉
+        });
+        const device = viewer.context.device;
+        const data = new Uint8Array(PALETTE_MAX * 4);
+        data.set(ov.rgba, 0);
+        const texture = device.createTexture({
+          label: 'terrain105.overlayPalette',
+          size: { width: PALETTE_MAX, height: 1 },
+          format: 'rgba8unorm',
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+        });
+        device.queue.writeTexture({ texture }, data, { bytesPerRow: PALETTE_MAX * 4 }, { width: PALETTE_MAX, height: 1 });
+        const sampler = device.createSampler({
+          magFilter: 'nearest', minFilter: 'nearest',
+          addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge',
+        });
+        prim.setTexture(texture, sampler);
+        viewer.scene.addPrimitive(prim);
+        return { prim, texture };
+      }
+
+      /** 屏幕像素 → 当前机位下分析区附近的世界米数（fov 作用于宽高较大边）。 */
+      function pxToMetres(px) {
+        const cam = viewer.camera;
+        const centre = ecefOf(BOUNDS_CENTRE[0], BOUNDS_CENTRE[1], 400);
+        const dist = v3.len(v3.sub([cam.position.x, cam.position.y, cam.position.z], centre)) * EARTH_A;
+        const container = $('cesiumContainer');
+        const w = container.clientWidth || 1600;
+        const h = container.clientHeight || 900;
+        const metresPerPixel = (2 * dist * Math.tan(cam.frustum.fov / 2)) / Math.max(w, h);
+        return Math.max(3, Math.min(120, px * metresPerPixel));
+      }
+
+      const paletteCache = new Map();
+      function cachedColor(key, maker) {
+        let c = paletteCache.get(key);
+        if (!c) { c = maker(); paletteCache.set(key, c); }
+        return c;
+      }
+      /** 连续量 → 6 档渐变色（同一档复用同一个 Color 对象，便于同色段合并）。 */
+      function rampColor(t, hue0, hue1) {
+        const band = Math.max(0, Math.min(5, Math.floor(t * 6)));
+        return cachedColor(`ramp${hue0}-${hue1}-${band}`, () => {
+          const rgb = hslToRgb(hue0 + (hue1 - hue0) * (band / 5), 0.85, 0.55);
+          return new engine.Color(rgb[0], rgb[1], rgb[2], 1.0);
+        });
+      }
+
+      function factorColor(mode, factors, i) {
+        if (mode === 'slope') return rampColor(Math.min(1, factors.slopeDeg[i] / 45), 0.36, 0.0);   // 绿 → 红
+        if (mode === 'tri') return rampColor(Math.min(1, factors.tri[i] / 30), 0.14, 0.0);          // 黄 → 红
+        if (mode === 'twi') return rampColor(Math.max(0, Math.min(1, (factors.twi[i] - 4) / 8)), 0.58, 0.62); // 青 → 蓝
+        if (mode === 'aspect') {
+          const a = factors.aspectDeg[i];
+          if (a < 0) return cachedColor('aspect-flat', () => new engine.Color(0.6, 0.6, 0.6, 1.0));
+          const hue = ((a + 360) % 360) / 360;                                       // 北 = 红，顺时针转色相
+          return cachedColor(`aspect${Math.round(hue * 24)}`, () => {
+            const rgb = hslToRgb(Math.round(hue * 24) / 24, 0.8, 0.55);
+            return new engine.Color(rgb[0], rgb[1], rgb[2], 1.0);
+          });
+        }
+        if (mode === 'ridge') {
+          const m = factors.ridgeValleyMask[i];
+          if (m > 0) return cachedColor('ridge', () => new engine.Color(1.0, 0.25, 0.2, 1.0));
+          if (m < 0) return cachedColor('valley', () => new engine.Color(0.2, 0.7, 1.0, 1.0));
+          return cachedColor('slope-face', () => new engine.Color(0.5, 0.6, 0.68, 1.0));
+        }
+        return null;
+      }
+
+      /** 因子彩色折线网格：行、列各 GRID_N 条，节点值来自 terrainLayer.sampleHeight 的因子网格。 */
+      function addFactorGrid(ov, mode, factors, widthM) {
+        const dLon = (BOUNDS.east - BOUNDS.west) / (GRID_N - 1);
+        const dLat = (BOUNDS.north - BOUNDS.south) / (GRID_N - 1);
+        const node = (ix, iy) => ({
+          pt: [BOUNDS.west + ix * dLon, BOUNDS.south + iy * dLat],
+          h: factors.heights[iy * GRID_N + ix],
+          i: iy * GRID_N + ix,
+        });
+        const colorOf = (n) => factorColor(mode, factors, n.i);
+        for (let iy = 0; iy < GRID_N; iy++) {
+          const row = [];
+          for (let ix = 0; ix < GRID_N; ix++) row.push(node(ix, iy));
+          addBandedRibbon(ov, row, colorOf, widthM);
+        }
+        for (let ix = 0; ix < GRID_N; ix++) {
+          const col = [];
+          for (let iy = 0; iy < GRID_N; iy++) col.push(node(ix, iy));
+          addBandedRibbon(ov, col, colorOf, widthM);
+        }
+      }
+
+      /** 挖填分布：因子网格节点相对设计面的高差 → 红（挖）/ 蓝（填）/ 灰（±1 m 内），区外不画。 */
+      function addCutFillGrid(ov, factors, target, widthM) {
+        const dLon = (BOUNDS.east - BOUNDS.west) / (GRID_N - 1);
+        const dLat = (BOUNDS.north - BOUNDS.south) / (GRID_N - 1);
+        const node = (ix, iy) => ({
+          pt: [BOUNDS.west + ix * dLon, BOUNDS.south + iy * dLat],
+          h: factors.heights[iy * GRID_N + ix],
+        });
+        const colorOf = (n) => {
+          if (!engine.pointInPolygon2D(n.pt[0], n.pt[1], CONCAVE_POLY)) return null;
+          const d = n.h - target;
+          if (d > 1) return cachedColor('cut', () => new engine.Color(1.0, 0.25, 0.2, 1.0));
+          if (d < -1) return cachedColor('fill', () => new engine.Color(0.2, 0.6, 1.0, 1.0));
+          return cachedColor('balance', () => new engine.Color(0.75, 0.75, 0.75, 1.0));
+        };
+        for (let iy = 0; iy < GRID_N; iy++) {
+          const row = [];
+          for (let ix = 0; ix < GRID_N; ix++) row.push(node(ix, iy));
+          addBandedRibbon(ov, row, colorOf, widthM);
+        }
+        for (let ix = 0; ix < GRID_N; ix++) {
+          const col = [];
+          for (let iy = 0; iy < GRID_N; iy++) col.push(node(ix, iy));
+          addBandedRibbon(ov, col, colorOf, widthM);
+        }
+      }
+
+      /**
+       * 等高线：Marching Squares 的每条折线按「该段中点处地形是否等于高程层」切成在面上的
+       * 连续段（坑壁 / 陡坎处的高程线堆、以及悬在挖坑上方的线段不在面上，不画）。
+       */
+      function addContours(ov, factors, widthM) {
+        const contours = engine.extractContours(factors.heights, factors.nx, factors.ny, BOUNDS, CONTOUR_INTERVAL);
+        const color = new engine.Color(1.0, 0.96, 0.72, 1.0);
+        let drawn = 0;
+        let dropped = 0;
+        for (const level of contours) {
+          const h = level.elevation + OVERLAY_LIFT_M;
+          for (const line of level.polylines) {
+            if (line.length < 2) continue;
+            let run = [[line[0][0], line[0][1], h]];
+            for (let i = 0; i + 1 < line.length; i++) {
+              const a = line[i];
+              const b = line[i + 1];
+              const mid = terrain.sampleHeight((a[0] + b[0]) / 2, (a[1] + b[1]) / 2);
+              if (Math.abs(mid - level.elevation) <= CONTOUR_SURFACE_TOL_M) {
+                run.push([b[0], b[1], h]);
+              } else {
+                if (run.length >= 2) { addRibbon(ov, run, widthM, color); drawn++; }
+                run = [[b[0], b[1], h]];
+                dropped++;
+              }
+            }
+            if (run.length >= 2) { addRibbon(ov, run, widthM, color); drawn++; }
+          }
+        }
+        return { levels: contours.length, drawn, dropped };
+      }
+
+      /** 多边形轮廓：一条实体折线（显式高程，不贴地、不采样）。heightAt 给每个环点的地表高程。 */
+      function addOutline(heightAt) {
+        const pts = sampleRing(CONCAVE_POLY, 40);                   // 每边 40 段（≈ 65 m），直段足以跟住起伏
+        pts.push(pts[0]);
+        viewer.scene.entities.add({
+          polyline: {
+            positions: pts.map(([lon, lat]) => toEcef(lon, lat, heightAt(lon, lat) + 1.5)),
+            width: 4,
+            color: new engine.Color(1.0, 0.85, 0.18, 1.0),
+          },
+        });
+      }
+
+      // ── 5. 重建：读 UI 参数 → 改压平管理器 → 刷新地形层 → 重建叠加层 ──
+      function syncParams() {
+        const depth = Number($('depthSlider').value);
+        const target = Number($('targetSlider').value);
+        const feather = Number($('featherSlider').value);
+        state.exaggeration = Number($('exagSlider').value);
+        state.bottom = pitBottom();                                 // 依赖夸张倍率
+        manager.setTargetHeight('pit', state.bottom);
+        manager.setTargetHeight('pad', target);
+        if (padRegion.featherMeters !== feather) {
+          padRegion.featherMeters = feather;
+          manager.addRegion({ ...padRegion });                      // 羽化宽度只能整区重写
+        }
+        manager.setEnabled('pit', state.mode === 'excavate');
+        manager.setEnabled('pad', state.mode === 'flatten');        // 须在 addRegion 之后（它会把区域恢复为启用）
+        $('depthVal').textContent = String(depth);
+        $('targetVal').textContent = String(target);
+        $('featherVal').textContent = String(feather);
+        $('exagVal').textContent = state.exaggeration.toFixed(1) + 'x';
+        $('depthRow').classList.toggle('hidden', state.mode !== 'excavate');
+        $('targetRow').classList.toggle('hidden', state.mode !== 'flatten');
+        $('featherRow').classList.toggle('hidden', state.mode !== 'flatten');
+      }
 
       function rebuild() {
+        const t0 = performance.now();
+        destroyOverlay();
         viewer.scene.entities.removeAll();
-        const mode = $('modeSel').value;
-        const targetH = Number($('heightSlider').value);
-        const exag = Number($('exagSlider').value);
-        $('heightVal').textContent = String(targetH);
-        $('exagVal').textContent = exag.toFixed(1) + 'x';
+        clearPrimitives();
+        const mode = state.mode;
+        const target = Number($('targetSlider').value);
+        const depth = Number($('depthSlider').value);
+        const feather = Number($('featherSlider').value);
+        const sampleLayer = (lon, lat) => terrain.sampleHeight(lon, lat);
+        const factorMode = FACTOR_MODES.includes(mode);
+        const wantContours = $('contourChk').checked;
+        // 衍生因子网格直接采真实地形层（含修改后的几何）；只在用得到时算
+        const factors = factorMode || mode === 'cutfill' || wantContours
+          ? engine.computeTerrainFactors(BOUNDS, GRID_N, GRID_N, sampleLayer)
+          : null;
+        const ov = newOverlayBuffer();
+        const sampled = terrain.sampleHeight(PROBE[0], PROBE[1]);
+        let text = '';
 
-        const dem = (lon, lat) => engine.applyTerrainExaggeration(rawDem(lon, lat), exag, 0);
-        const factors = engine.computeTerrainFactors(BOUNDS, 28, 28, dem);
-
-        // 1) 渲染山地因子网格点/瓦片色块
-        const stepLon = (BOUNDS.east - BOUNDS.west) / (factors.nx - 1);
-        const stepLat = (BOUNDS.north - BOUNDS.south) / (factors.ny - 1);
-
-        let extraText = '';
-        if (mode === 'flatten') {
-          flattenMgr.clear();
-          flattenMgr.addRegion({ id: 'pad', polygon: CONCAVE_POLY, targetHeight: targetH, featherMeters: 220 });
-          extraText = `压平目标高程: ${targetH} m\n羽化带宽度: 220 m`;
-        } else if (mode === 'excavate') {
-          const exc = engine.buildExcavationMesh(CONCAVE_POLY, targetH * 0.4, dem, { edgeSubdivisions: 2 });
-          extraText =
-            `凹多边形开挖深度: ${(targetH * 0.4).toFixed(0)} m\n` +
+        if (mode === 'excavate') {
+          const exc = engine.buildExcavationMesh(CONCAVE_POLY, depth, surfaceDem, {
+            absoluteBottomHeight: state.bottom, edgeSubdivisions: 3,
+          });
+          pitPrimitive = buildPitPrimitive(exc, state.bottom);
+          viewer.scene.addPrimitive(pitPrimitive);
+          // 轮廓画在原始地貌的坑沿上（多边形边上的地形已被压到坑底，贴地线会掉进坑里）
+          addOutline((lon, lat) => surfaceDem(lon, lat));
+          text =
+            `开挖深度: ${depth} m（坑底高程 ${state.bottom.toFixed(1)} m）\n` +
             `侧壁三角数: ${exc.wallTriangleCount} | 底面三角数: ${exc.bottomTriangleCount}\n` +
-            `开挖面积: ${(exc.areaM2 / 1e4).toFixed(2)} 公顷 | 土方: ${(exc.volumeM3 / 1e4).toFixed(2)} 万m³`;
+            `开挖面积: ${(exc.areaM2 / 1e4).toFixed(2)} 公顷 | 挖方: ${fmtVolume(exc.volumeM3)}\n` +
+            `地形层实测（区内探针点，原始地貌 ${surfaceDem(PROBE[0], PROBE[1]).toFixed(1)} m）: ${sampled.toFixed(1)} m`;
+        } else if (mode === 'flatten') {
+          addSlabEntity(target, new engine.Color(0.3, 0.95, 0.6, 0.42));
+          addOutline((lon, lat) => manager.sampleModifiedHeight(lon, lat, surfaceDem));
+          let minH = Infinity;
+          let maxH = -Infinity;
+          if (factors) {
+            for (const h of factors.heights) { minH = Math.min(minH, h); maxH = Math.max(maxH, h); }
+          }
+          text =
+            `压平目标高程: ${target} m | 羽化带宽: ${feather} m\n` +
+            (factors ? `分析区高程: ${minH.toFixed(0)} – ${maxH.toFixed(0)} m\n` : '') +
+            `地形层实测（区内探针点，原始地貌 ${surfaceDem(PROBE[0], PROBE[1]).toFixed(1)} m）: ${sampled.toFixed(1)} m`;
         } else if (mode === 'cutfill') {
-          const cf = engine.computeCutFill(CONCAVE_POLY, targetH, dem, { gridN: 40 });
-          extraText =
-            `设计基准高程: ${targetH} m\n` +
-            `挖方: ${(cf.cutVolumeM3 / 1e4).toFixed(2)} 万m³ (${(cf.cutAreaM2 / 1e4).toFixed(1)} 公顷)\n` +
-            `填方: ${(cf.fillVolumeM3 / 1e4).toFixed(2)} 万m³ (${(cf.fillAreaM2 / 1e4).toFixed(1)} 公顷)\n` +
-            `净土方: ${(cf.netVolumeM3 / 1e4).toFixed(2)} 万m³`;
+          // 设计基准面 = 目标高程；土方统计基于真实地形层采样
+          const cf = engine.computeCutFill(CONCAVE_POLY, target, sampleLayer, { gridN: 48 });
+          addSlabEntity(target, new engine.Color(1.0, 0.72, 0.2, 0.4));
+          addCutFillGrid(ov, factors, target, pxToMetres(LINE_PX.grid));
+          addOutline((lon, lat) => surfaceDem(lon, lat));
+          text =
+            `设计基准高程: ${target} m\n` +
+            `挖方: ${fmtVolume(cf.cutVolumeM3)}（${(cf.cutAreaM2 / 1e4).toFixed(1)} 公顷，红）\n` +
+            `填方: ${fmtVolume(cf.fillVolumeM3)}（${(cf.fillAreaM2 / 1e4).toFixed(1)} 公顷，蓝）\n` +
+            `净土方: ${fmtVolume(cf.netVolumeM3)} | 采样 ${cf.sampleCount} 格`;
         } else {
-          let maxSlope = 0, maxTri = 0, ridgeCnt = 0, valleyCnt = 0;
+          addFactorGrid(ov, mode, factors, pxToMetres(LINE_PX.grid));
+          let maxSlope = 0;
+          let maxTri = 0;
+          let ridgeCnt = 0;
+          let valleyCnt = 0;
           for (let i = 0; i < factors.slopeDeg.length; i++) {
             if (factors.slopeDeg[i] > maxSlope) maxSlope = factors.slopeDeg[i];
             if (factors.tri[i] > maxTri) maxTri = factors.tri[i];
             if (factors.ridgeValleyMask[i] > 0) ridgeCnt++;
             if (factors.ridgeValleyMask[i] < 0) valleyCnt++;
           }
-          extraText =
+          text =
             `最大坡度: ${maxSlope.toFixed(1)}° | 最大 TRI: ${maxTri.toFixed(1)} m\n` +
-            `山脊格点: ${ridgeCnt} | 山谷格点: ${valleyCnt}`;
+            `山脊格点: ${ridgeCnt} | 山谷格点: ${valleyCnt}\n` +
+            `网格: ${GRID_N}×${GRID_N}（terrainLayer.sampleHeight）`;
         }
 
-        // 用折线网格展示地形着色曲面
-        for (let iy = 0; iy < factors.ny; iy += 2) {
-          const lat = BOUNDS.south + iy * stepLat;
-          const pts = [];
-          for (let ix = 0; ix < factors.nx; ix++) {
-            const lon = BOUNDS.west + ix * stepLon;
-            const h = mode === 'flatten'
-              ? flattenMgr.sampleModifiedHeight(lon, lat, dem)
-              : (mode === 'excavate' && engine.pointInPolygon2D(lon, lat, CONCAVE_POLY)
-                ? Math.max(0, dem(lon, lat) - targetH * 0.4)
-                : dem(lon, lat));
-            pts.push(toEcef(lon, lat, h));
-          }
-          const cIdx = iy * factors.nx + Math.floor(factors.nx / 2);
-          let col = new engine.Color(0.35, 0.78, 0.95, 0.85);
-          if (mode === 'slope') {
-            const t = Math.min(1, factors.slopeDeg[cIdx] / 45);
-            col = new engine.Color(0.2 + 0.8 * t, 0.85 - 0.65 * t, 0.25, 0.9);
-          } else if (mode === 'aspect') {
-            const a = (factors.aspectDeg[cIdx] + 360) % 360;
-            col = new engine.Color(0.5 + 0.5 * Math.cos(a * Math.PI / 180), 0.5 + 0.5 * Math.sin(a * Math.PI / 180), 0.65, 0.9);
-          } else if (mode === 'tri') {
-            const t = Math.min(1, factors.tri[cIdx] / 35);
-            col = new engine.Color(0.95, 0.85 - 0.6 * t, 0.2, 0.9);
-          } else if (mode === 'twi') {
-            const t = Math.max(0, Math.min(1, (factors.twi[cIdx] - 4) / 8));
-            col = new engine.Color(0.15, 0.45 + 0.45 * t, 0.95, 0.9);
-          } else if (mode === 'ridge') {
-            col = factors.ridgeValleyMask[cIdx] > 0
-              ? new engine.Color(1.0, 0.35, 0.2, 0.95)
-              : (factors.ridgeValleyMask[cIdx] < 0
-                ? new engine.Color(0.2, 0.65, 1.0, 0.95)
-                : new engine.Color(0.45, 0.55, 0.6, 0.6));
-          }
-          viewer.scene.entities.add({ polyline: { positions: pts, width: 2, color: col } });
+        if (wantContours) {
+          const c = addContours(ov, factors, pxToMetres(LINE_PX.contour));
+          text += `\n等高线: ${c.levels} 层 / ${c.drawn} 段（间距 ${CONTOUR_INTERVAL} m；不在面上的 ${c.dropped} 段不画）`;
         }
-
-        // 凹多边形轮廓高亮 + 坑底半透明填充提示
-        const polyPts = [...CONCAVE_POLY, CONCAVE_POLY[0]].map(([lon, lat]) =>
-          toEcef(lon, lat, dem(lon, lat) + 18),
-        );
-        viewer.scene.entities.add({
-          polygon: {
-            hierarchy: { positions: CONCAVE_POLY.map(([lon, lat]) => toEcef(lon, lat, 35)) },
-            height: 35 / 6378137,
-            color: new engine.Color(1.0, 0.55, 0.15, 0.42),
-          },
-        });
-        viewer.scene.entities.add({
-          polyline: { positions: polyPts, width: 4.0, color: new engine.Color(1.0, 0.85, 0.18, 1.0) },
-        });
-
-        // 等高线叠加
-        if ($('contourChk').checked) {
-          const contours = engine.extractContours(factors.heights, factors.nx, factors.ny, BOUNDS, 60);
-          for (const lv of contours) {
-            for (const line of lv.polylines) {
-              if (line.length < 2) continue;
-              const pts = line.map(([lon, lat]) => toEcef(lon, lat, lv.elevation + 6));
-              viewer.scene.entities.add({
-                polyline: { positions: pts, width: 1.5, color: new engine.Color(1.0, 0.95, 0.7, 0.75) },
-              });
-            }
-          }
-          extraText += `\n等高线层数: ${contours.length} (间距 60 m)`;
-        }
-
-        $('metrics').textContent = extraText;
+        overlay = buildOverlay(ov);
+        lastOverlayVersion = terrain.renderSetVersion;
+        lastOverlayBuildAt = performance.now();
+        overlayBuildMs = lastOverlayBuildAt - t0;
+        text += `\n叠加层: ${ov.idx.length / 3} 个三角形 / 1 个图元，构建 ${overlayBuildMs.toFixed(0)} ms`;
+        text += `\n地形刷新耗时: ${state.lastRefreshMs.toFixed(1)} ms（全量 ${state.lastFullMs.toFixed(0)} ms）`;
+        $('metrics').textContent = text;
       }
 
-      $('modeSel').onchange = rebuild;
-      $('heightSlider').oninput = rebuild;
-      $('exagSlider').oninput = rebuild;
-      $('contourChk').onchange = rebuild;
+      // ── 6. 节流调度 ──
+      // 'full' = 夸张倍率变（重新 compose + setHeightModifier，全量重建）；
+      // 'regions' = 区域参数 / 开关变（refreshHeightModifier(bounds)，局部重建）；
+      // 'overlay' = 只重建叠加层。
+      let pendingKind = null;
+      let timer = 0;
+      let pendingDelay = 0;
+      const KIND_RANK = { overlay: 0, regions: 1, full: 2 };
+      /** `delay` 缺省 100 ms；夸张倍率走全量重建（数百块瓦片逐顶点重算），单独放宽到 250 ms。 */
+      function requestUpdate(kind, delay = REFRESH_THROTTLE_MS) {
+        pendingKind = pendingKind && KIND_RANK[pendingKind] > KIND_RANK[kind] ? pendingKind : kind;
+        pendingDelay = Math.max(pendingDelay, delay);
+        if (timer) return;
+        timer = setTimeout(() => {
+          timer = 0;
+          pendingDelay = 0;
+          const runKind = pendingKind;
+          pendingKind = null;
+          syncParams();
+          if (runKind === 'full') {
+            installModifier();                 // 全量重建地形缓冲（数百块瓦片，数百毫秒）……
+            setTimeout(rebuild, 0);             // ……叠加层放下一个宏任务：中间先出一帧地形
+            return;
+          }
+          if (runKind === 'regions') refreshRegions();
+          rebuild();
+        }, pendingDelay);
+      }
+
+      $('modeSel').onchange = () => { state.mode = $('modeSel').value; requestUpdate('regions'); };
+      for (const id of ['depthSlider', 'targetSlider', 'featherSlider']) {
+        $(id).oninput = () => requestUpdate('regions');
+      }
+      $('exagSlider').oninput = () => requestUpdate('full', FULL_REFRESH_THROTTLE_MS);
+      $('contourChk').onchange = () => requestUpdate('overlay');
+
+      // 状态行（4 Hz）：地形瓦片数、修改器状态；地形 LOD 变了 → 节流重建叠加层
+      const statusTick = setInterval(() => {
+        const s = terrain.stats;
+        $('status').textContent =
+          `真实 TerrainLayer：缓存 ${s.cachedMeshes} 块 / 渲染 ${s.renderTiles} 块 · 待通知 Globe ${terrain.pendingModifierNotifications} 块\n` +
+          `高度修改器：${terrain.heightModifier ? '已挂载' : '无'} · 模式 ${state.mode}` +
+          ` · 夸张 ${state.exaggeration.toFixed(1)}x`;
+        if (terrain.renderSetVersion !== lastOverlayVersion && performance.now() - lastOverlayBuildAt >= OVERLAY_FOLLOW_MS) {
+          lastOverlayBuildAt = performance.now();                 // 先记下时间，避免下一个 tick 重复排队
+          requestUpdate('overlay');
+        }
+      }, 250);
+
+      // 首次：挂修改器 + 建叠加层
+      syncParams();
+      installModifier();
       rebuild();
+
+      // QA 探针：验证「真实地形层被开挖 / 压平」用（原始地貌 vs 地形层实测）
+      window.__terrain105 = {
+        terrain,
+        provider,
+        manager,
+        state,
+        poly: CONCAVE_POLY,
+        sampleBase: (lon, lat) => surfaceDem(lon, lat),
+        sampleLayer: (lon, lat) => terrain.sampleHeight(lon, lat),
+        rebuild,
+        overlayInfo: () => (overlay ? { triangles: overlay.prim.indices.length / 3 } : null),
+        stop: () => { clearInterval(statusTick); },
+      };
     }
 
     // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return）────────
@@ -210,7 +731,7 @@
           engine,
           view: null, // 各示例自行 setView
           imagery: 'tianditu',
-          title: "105 · 地形开挖 / 压平 / 土方 / 衍生因子",
+          title: '105 · 地形开挖 / 压平 / 土方 / 衍生因子',
         }));
       } catch (err) {
         window.__DEMO_OK = false;
@@ -219,8 +740,8 @@
       try {
         window.viewer = viewer; // debug hook for QA probes
         await demo(viewer);
-        DemoUtils.showCode(demo, "105 · 地形开挖 / 压平 / 土方 / 衍生因子 · 核心代码");
-        window.__DEMO_OK = true; // 初始化 + 特效挂载 + UI 绑定全部成功
+        DemoUtils.showCode(demo, '105 · 地形开挖 / 压平 / 土方 / 衍生因子 · 核心代码');
+        window.__DEMO_OK = true; // 初始化 + 地形挂载 + UI 绑定全部成功
       } catch (err) {
         window.__DEMO_OK = false;
         DemoUtils.showError('示例逻辑执行失败', err);

@@ -36,6 +36,13 @@ import {
  * {@link sampleRenderedHeight} interpolates the same way but only over the
  * tiles that are actually being rendered (highest surface wins), for clamping
  * geometry onto the surface the viewer sees.
+ *
+ * 高度修改器（{@link setHeightModifier}）：挂载后缓存里每块瓦片的顶点按
+ * `(lon, lat, 原始高程) => 修改后高程` 重算——位置沿地心径向缩放到新高程
+ * （经纬度不动），采样 / 缝合 / 渲染全部读修改后的几何。实现上缓存条目同时
+ * 持有 provider 的原始网格（`sourceMesh`，其逆变换 `llh` 永不改动）与生效网格
+ * （`mesh` + 高程覆盖层 `modifiedHeights`）；未挂修改器（缺省）时两者是同一个
+ * 对象、覆盖层为 `null`，所有缓冲与查询走原路径，逐字节等于未接入修改器。
  */
 export class TerrainLayer {
   /** The terrain source backing this layer. */
@@ -163,6 +170,32 @@ export class TerrainLayer {
   /** Frustum planes (a, b, c, d) × 6, normalised, refreshed per update. */
   private readonly _frustumPlanes = new Float32Array(24);
 
+  /**
+   * 高度修改器；`null`（缺省）= 不修改。非 `null` 时缓存条目的生效网格
+   * `mesh` 是原始网格按修改后高程径向缩放的副本（见 {@link setHeightModifier}）；
+   * 卸载后全部恢复为原始网格对象。
+   */
+  private _heightModifier: TerrainHeightModifier | null = null;
+
+  /**
+   * 上一帧渲染集各瓦片的缓存条目，与 {@link _renderTiles} 同序（{@link _buildRenderSet}
+   * 末尾按当前成员解析一次）。{@link sampleRenderedHeight} 每次查询都要扫全部渲染
+   * 瓦片，原先逐块拼 `"z/x/y"` 键再查 Map——600 块渲染瓦片下单次查询 68 μs，其中
+   * 自用时几乎全是这一圈字符串拼接（2026-12-04 真机 profile：贴地折线一次重建
+   * 16.1 万次查询 = 11 s）。渲染集成员在下一帧之前不会被逐出（`_renderKeys`
+   * 豁免），直接持有条目等价于每块都命中 Map。
+   */
+  private readonly _renderEntries: TerrainCacheEntry[] = [];
+
+  /**
+   * 高度修改器刷新后待通知 Globe 的瓦片键（有序去重，先排先发）。一次刷新改动几百块
+   * 时若同步全部通知，Globe 下一帧要一次性重建几百个地形图元（每块约 1 ms），
+   * 单帧阻塞近秒；改为只同步通知最前面的 {@link MODIFIER_NOTIFY_SYNC_LIMIT} 块，
+   * 其余排在这里，由之后每次 {@link update} 取 {@link MODIFIER_NOTIFY_PER_UPDATE}
+   * 块（见 {@link _drainPendingNotify}）。未挂修改器时恒为空。
+   */
+  private readonly _pendingNotify = new Map<string, true>();
+
   private _destroyed = false;
 
   constructor(options: TerrainLayerOptions) {
@@ -183,6 +216,28 @@ export class TerrainLayer {
 
   /** Root level the quadtree selection starts from. */
   static readonly ROOT_LEVEL = 1;
+
+  /**
+   * 高度修改器刷新时**同步**通知 Globe 的瓦片数上限（缺省 16）：不超过它时行为与
+   * 分帧机制引入前完全相同（全部当场通知）；超过时只有前这么多块当场通知，其余进
+   * {@link _pendingNotify} 分帧。Globe 在下一帧为每块重建地形图元约 1–1.5 ms（65×65
+   * 网格：交错顶点 + 法线 + UV + 4 个 GPU 缓冲），16 块 ≈ 20 ms。
+   */
+  static readonly MODIFIER_NOTIFY_SYNC_LIMIT = 16;
+
+  /**
+   * 之后每次 {@link update} 从 {@link _pendingNotify} 取出并通知的瓦片数上限（缺省 24）。
+   * 真机（1600×900、约 770 块渲染瓦片）实测：48 块/帧时 Globe 每帧重建 50–70 ms、
+   * 整帧 75–156 ms，连续十几帧首尾相接，页面对外表现为 340 ms 的连续忙；24 块/帧时
+   * 每帧重建约 30 ms，帧间留出空隙。770 块的全量刷新约 32 帧（1 s 量级，期间帧率
+   * 下降但可交互）内更新完。
+   */
+  static readonly MODIFIER_NOTIFY_PER_UPDATE = 24;
+
+  /** 还在排队、等后续 update() 分帧通知 Globe 的瓦片数（诊断 / 测试用；未挂修改器恒为 0）。 */
+  get pendingModifierNotifications(): number {
+    return this._pendingNotify.size;
+  }
 
   /** Aggregate counters for HUD/debug. */
   get stats(): TerrainLayerStats {
@@ -257,12 +312,18 @@ export class TerrainLayer {
    */
   update(camera: Camera, viewportHeight: number = 1080): void {
     if (this._destroyed) return;
+    // 先把上一批排队的修改器通知发掉（按上一帧的渲染集重算缝合并通知，Globe 在本帧
+    // 同步里重建这批图元）；队列为空时是一次 Map.size 判断，不影响原路径。
+    this._drainPendingNotify();
     this._selectTiles(camera, viewportHeight);
     this._launchRequests();
     this._buildRenderSet();
   }
 
-  /** Cached mesh for a tile, or `null` (LRU recency refreshed on hit). */
+  /**
+   * Cached mesh for a tile, or `null` (LRU recency refreshed on hit). 挂了高度
+   * 修改器时返回的是套用修改器后的生效网格（原始网格的径向缩放副本）。
+   */
   getMesh(z: number, x: number, y: number): TerrainMeshData | null {
     const entry = this._touch(`${z}/${x}/${y}`);
     return entry ? entry.mesh : null;
@@ -274,6 +335,7 @@ export class TerrainLayer {
    * tile covers it (consumers treat that as "clamp to the base ellipsoid").
    *
    * `level` (optional) restricts the search to tiles at or below that level.
+   * 挂了高度修改器时返回的是修改后几何上的高程（压平 / 开挖 / 夸张一并生效）。
    */
   sampleHeight(lon: number, lat: number, level?: number): number {
     if (this._destroyed) return 0;
@@ -308,12 +370,15 @@ export class TerrainLayer {
    * - 没有任何图元命中（渲染集为空：首帧 / 已清空 / 没跑过 update；或点在
    *   所有渲染图元范围之外）→ 退回 {@link sampleHeight}（缓存里最细的）；
    * - 不 `_touch`：采样不改变 LRU 顺序（与缝合 pass 一样只用 `Map.get`）。
+   *
+   * 遍历的是 {@link _renderEntries}（上一帧渲染集的条目，`_buildRenderSet` 解析一次），
+   * 不在每次查询里逐块拼键查 Map——逐块的判定与命中顺序和直接 `Map.get` 完全一致。
    */
   sampleRenderedHeight(lon: number, lat: number): number {
     let best: number | null = null;
-    for (const tile of this._renderTiles) {
-      const entry = this._meshes.get(renderTileKey(tile.z, tile.x, tile.y));
-      if (entry === undefined) continue;
+    const entries = this._renderEntries;
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
       if (lon < entry.bounds.west || lon > entry.bounds.east) continue;
       if (lat < entry.bounds.south || lat > entry.bounds.north) continue;
       const h = this._sampleMeshHeight(entry, lon, lat, null, SAMPLE_BARYCENTRIC_EPSILON);
@@ -321,6 +386,162 @@ export class TerrainLayer {
       if (best === null || h > best) best = h;
     }
     return best === null ? this.sampleHeight(lon, lat) : best;
+  }
+
+  // ── 高度修改器（开挖 / 压平 / 地形夸张）────────────────────────────────────
+
+  /** 当前高度修改器；`null` = 未挂（地形为 provider 原始网格）。 */
+  get heightModifier(): TerrainHeightModifier | null {
+    return this._heightModifier;
+  }
+
+  /**
+   * 挂载 / 替换 / 卸载高度修改器。
+   *
+   * 修改器必须是 `(经度, 纬度, 原始高程)` 的**纯函数**：相邻瓦片对同一经纬度要给出
+   * 同一高程，缝合与裙边才不开裂（裙边顶点随它的地表副本一起移动，裙深保持）。
+   * 挂载后：
+   * - 缓存里的全部瓦片立刻按新修改器重建（{@link refreshHeightModifier} 的全量形态，
+   *   耗时 ∝ 缓存瓦片数 × 顶点数；只改局部时请改用带 bounds 的 refresh）；
+   * - 之后到达的瓦片入库时直接套用；
+   * - {@link sampleHeight} / {@link sampleRenderedHeight} / {@link getMesh} /
+   *   渲染集的缝合位置全部是修改后的几何；法线由 Globe 按修改后的位置重算
+   *   （几何变化的瓦片经 `onTileReady` 通知 Globe 重建图元）。
+   *
+   * 传 `null` 卸载：所有瓦片恢复为 provider 原始网格对象，采样回到原始高程，
+   * 逐字节等于从未挂过。入参是非 `null` 的非函数抛 `TypeError`（挂载前校验，
+   * 不动任何缓存）。与当前修改器是同一个引用时为无操作（纯函数 ⇒ 结果已一致）。
+   */
+  setHeightModifier(modifier: TerrainHeightModifier | null): void {
+    if (modifier !== null && typeof modifier !== 'function') {
+      throw new TypeError('TerrainLayer.setHeightModifier: modifier 必须是函数或 null');
+    }
+    if (modifier === this._heightModifier) return;
+    this._heightModifier = modifier;
+    this.refreshHeightModifier();
+  }
+
+  /**
+   * 按当前修改器重建已缓存瓦片的派生数据，返回本次几何发生变化的瓦片数（0 = 没有
+   * 任何变化）。
+   *
+   * - 不传 `bounds`：重建缓存里的全部瓦片；传 `bounds`（度）只重建与之相交的
+   *   瓦片——修改器只在其内部起了变化时用它（例如滑杆改某个压平区的目标高程：
+   *   `refreshHeightModifier(collectModifierBounds(regions))`），未挂修改器时为无操作。
+   *   相交判定按瓦片矩形闭区间（贴着 bounds 的瓦片也算）。
+   * - 解码网格缓存保留：只在已有顶点上重算，不重新请求网络。
+   * - 一块瓦片的新位置与当前几何逐元素相同时不重建、不通知——同一修改器重复
+   *   调用零开销（幂等）；与原始网格相同则回到未修改态（丢弃副本）。
+   * - 缝合缓存：被重建的瓦片、以及以它们为粗邻居的瓦片的缝合结果作废并**立即**
+   *   重算（渲染集上的 `stitchedPositions` 同步更新），缝合位置发生变化的邻居
+   *   同样经 `onTileReady` 通知 Globe。
+   * - 通知分帧：变化瓦片不超过 {@link MODIFIER_NOTIFY_SYNC_LIMIT}（缺省 32）块时全部
+   *   当场通知（行为与引入分帧前完全相同）；超过时只当场通知最前面的那么多块（细层级
+   *   优先——相机近处多为细瓦片），其余按 {@link MODIFIER_NOTIFY_PER_UPDATE}（缺省
+   *   48）块/次在后续每次 {@link update} 里通知——Globe 为每块重建图元约 1 ms，几百块
+   *   一次性通知会让下一帧阻塞近秒。排队期间那些瓦片的 `getMesh` / 采样已是新几何，
+   *   只是图元还画着旧几何（{@link pendingModifierNotifications} 为剩余块数）。
+   * - 修改器返回非有限值（或算出非正缩放系数）的顶点保持原高程，每次调用最多
+   *   `console.warn` 一条（给出瓦片与顶点计数），不让 NaN 进位置缓冲。
+   *
+   * bounds 含非有限数或 west > east / south > north（跨 180° 经线的 bounds 不支持）时
+   * 抛错，抛错前不改任何缓存。
+   */
+  refreshHeightModifier(bounds?: TerrainTileBounds): number {
+    if (this._destroyed) return 0;
+    if (bounds !== undefined) validateRefreshBounds(bounds);
+
+    const modifier = this._heightModifier;
+    const changed = new Set<string>();
+    let nonFinite = 0;
+    let firstNonFiniteKey = '';
+    for (const entry of this._meshes.values()) {
+      if (bounds !== undefined && !tileBoundsIntersect(entry.bounds, bounds)) continue;
+      const result = modifier === null
+        ? { changed: this._restoreEntry(entry, true), nonFinite: 0 }
+        : this._applyModifierToEntry(entry, modifier);
+      if (result.nonFinite > 0) {
+        nonFinite += result.nonFinite;
+        if (firstNonFiniteKey === '') firstNonFiniteKey = entry.key;
+      }
+      if (result.changed) changed.add(entry.key);
+    }
+    if (nonFinite > 0) {
+      console.warn(
+        `TerrainLayer: 高度修改器对 ${nonFinite} 个顶点返回了非有限高程（或算出非正的缩放系数，` +
+        `首次见于瓦片 ${firstNonFiniteKey}），这些顶点保持原始高程`
+      );
+    }
+    if (changed.size === 0) return 0;
+
+    const ordered = [...changed];
+    const syncLimit = TerrainLayer.MODIFIER_NOTIFY_SYNC_LIMIT;
+    if (ordered.length > syncLimit) {
+      // 细层级在前；超出同步上限的排进分帧队列（有序去重：已在队列里的不重复排）。
+      ordered.sort((a, b) => levelOfKey(b) - levelOfKey(a));
+      for (let i = syncLimit; i < ordered.length; i++) this._pendingNotify.set(ordered[i], true);
+      ordered.length = syncLimit;
+    }
+    this._commitStitchAndNotify(new Set(ordered));
+    return changed.size;
+  }
+
+  /**
+   * 把一批「几何已变」的瓦片落实到位：作废它们与以它们为粗邻居的瓦片的缝合缓存、
+   * 立即重算缝合（渲染集上的 `stitchedPositions` 同步更新），再经 `onTileReady` 通知
+   * Globe 重建——本批瓦片 + 缝合位置发生变化的邻居。{@link refreshHeightModifier} 的
+   * 同步部分与 {@link _drainPendingNotify} 的每帧批次都走这里。
+   */
+  private _commitStitchAndNotify(keys: ReadonlySet<string>): void {
+    // 缝合缓存作废：自身重建的瓦片 + 生效 / 候选签名里引用了它们的瓦片
+    // （细瓦片的边缘贴在粗邻居表面上，粗邻居几何变了它的缝合结果就得重算）。
+    for (const key of keys) this._stitchCache.delete(key);
+    for (const [key, cached] of this._stitchCache) {
+      if (
+        signatureReferences(cached.signature, keys) ||
+        (cached.pendingSignature !== null && signatureReferences(cached.pendingSignature, keys))
+      ) {
+        this._stitchCache.delete(key);
+      }
+    }
+
+    // 立即重算缝合，使渲染集上的 stitchedPositions 与新几何同步（不等下一帧）。
+    const renderTiles = this._renderTiles;
+    const before: (Float32Array | null)[] = [];
+    for (const tile of renderTiles) before.push(tile.stitchedPositions);
+    this._stitchRenderSet(renderTiles);
+
+    // 通知 Globe 重建：几何变化的瓦片 + 缝合位置变化的邻居。
+    for (const key of keys) {
+      const entry = this._meshes.get(key);
+      if (entry === undefined) continue; // 排队期间被逐出：已不在缓存，无需重建
+      this._onTileReady?.(entry.z, entry.x, entry.y, entry.mesh);
+    }
+    for (let i = 0; i < renderTiles.length; i++) {
+      const tile = renderTiles[i];
+      const key = renderTileKey(tile.z, tile.x, tile.y);
+      if (keys.has(key)) continue;
+      if (samePositions(tile.stitchedPositions, before[i])) continue;
+      const entry = this._meshes.get(key);
+      if (entry === undefined) continue;
+      this._onTileReady?.(entry.z, entry.x, entry.y, entry.mesh);
+    }
+  }
+
+  /**
+   * 取一批排队中的修改器通知（{@link MODIFIER_NOTIFY_PER_UPDATE} 块）落实：
+   * 按上一帧的渲染集重算缝合并通知，Globe 在本帧的同步里只为这一批重建图元。
+   * 队列为空时立即返回。
+   */
+  private _drainPendingNotify(): void {
+    if (this._pendingNotify.size === 0) return;
+    const batch = new Set<string>();
+    for (const key of this._pendingNotify.keys()) {
+      batch.add(key);
+      this._pendingNotify.delete(key);
+      if (batch.size >= TerrainLayer.MODIFIER_NOTIFY_PER_UPDATE) break;
+    }
+    this._commitStitchAndNotify(batch);
   }
 
   /** Release everything and abort activity. In-flight fetches drain to no-ops. */
@@ -339,6 +560,8 @@ export class TerrainLayer {
     this._enterFrames.clear();
     this._selected = [];
     this._renderTiles = [];
+    this._renderEntries.length = 0;
+    this._pendingNotify.clear();
     // 清空 = 渲染集成员变了：版本号同样 +1（贴地轮询据此重贴地，此时采样
     // 退回 sampleHeight 的 0）。范围记全球：任何实体都可能受影响。
     this._renderSetVersion++;
@@ -851,6 +1074,14 @@ export class TerrainLayer {
     // 的邻居解析会与它当前绘制的内容不一致。
     this._stitchRenderSet(renderTiles);
     this._renderTiles = renderTiles;
+    // 渲染集各瓦片的缓存条目快照（sampleRenderedHeight 用）：成员都在缓存里（候选
+    // 集只收 own-or-ancestor 有网格的瓦片，且成员在下一帧前不被逐出），逐块解析一次
+    // 等价于每次查询时对同一批瓦片做 Map.get。
+    this._renderEntries.length = 0;
+    for (const tile of renderTiles) {
+      const entry = this._meshes.get(renderTileKey(tile.z, tile.x, tile.y));
+      if (entry !== undefined) this._renderEntries.push(entry);
+    }
     // Publish membership BEFORE any later `_putMesh` (fetch callbacks fire
     // between frames) so the eviction scan sees the set this frame decided.
     this._renderKeys.clear();
@@ -952,7 +1183,19 @@ export class TerrainLayer {
       tile.stitchSignature = step.signature;
 
       if (cached === undefined) {
-        if (this._stitchCache.size >= STITCH_CACHE_CAPACITY) this._stitchCache.clear();
+        const stitchCap = Math.max(STITCH_CACHE_CAPACITY, renderTiles.length * 2);
+        if (this._stitchCache.size >= stitchCap) {
+          for (const oldKey of this._stitchCache.keys()) {
+            if (!rendered.has(oldKey)) {
+              this._stitchCache.delete(oldKey);
+              if (this._stitchCache.size < stitchCap) break;
+            }
+          }
+          if (this._stitchCache.size >= stitchCap) {
+            const firstKey = this._stitchCache.keys().next().value;
+            if (firstKey !== undefined) this._stitchCache.delete(firstKey);
+          }
+        }
         this._stitchCache.set(self.key, {
           signature: step.signature,
           positions,
@@ -1042,6 +1285,10 @@ export class TerrainLayer {
    * its skirt copies share lon/lat but not height, and the whole group moves
    * with one radial factor so the skirt keeps its depth below the snapped
    * rim (residual-seam coverage is preserved).
+   *
+   * 高度修改器（{@link setHeightModifier}）：`llh` 是原始网格的逆变换，顶点的
+   * 生效高程经 {@link _vertexHeight} 取（有修改时读高程覆盖层），采样的粗邻居
+   * 表面同样是修改后的几何——细瓦片边缘贴到的是「修改后的粗面」。
    */
   private _stitchTile(
     self: TerrainCacheEntry,
@@ -1050,7 +1297,7 @@ export class TerrainLayer {
     south: StitchNeighbour,
     north: StitchNeighbour
   ): Float32Array | null {
-    if (self.llh === null) self.llh = this._buildVertexLonLatHeight(self.mesh);
+    if (self.llh === null) self.llh = this._buildVertexLonLatHeight(self.sourceMesh);
     const llh     = self.llh;
     const b       = self.bounds;
     const lonEps  = (b.east - b.west) * EDGE_EPSILON;
@@ -1095,7 +1342,7 @@ export class TerrainLayer {
         }
         const group = groups[gi];
         group.members.push(vi);
-        if (llh[i + 2] > llh[group.rim * 3 + 2]) group.rim = vi; // rim = surface copy
+        if (this._vertexHeight(self, vi) > this._vertexHeight(self, group.rim)) group.rim = vi; // rim = surface copy
       }
       if (groups.length === 0) continue;
 
@@ -1122,7 +1369,8 @@ export class TerrainLayer {
 
         // Radial rescale folding the sampled height in; applied to the whole
         // group so rim + skirt copies translate together.
-        const factor = (1 + newH / WGS84_SEMI_MAJOR) / (1 + llh[group.rim * 3 + 2] / WGS84_SEMI_MAJOR);
+        const factor = (1 + newH / WGS84_SEMI_MAJOR) /
+          (1 + this._vertexHeight(self, group.rim) / WGS84_SEMI_MAJOR);
         if (!Number.isFinite(factor) || factor <= 0) continue;
         for (const vi of group.members) {
           snapped[vi] = 1;
@@ -1146,7 +1394,7 @@ export class TerrainLayer {
    */
   private _edgeTriangles(entry: TerrainCacheEntry): EdgeTriangleLists {
     if (entry.edgeTris !== null) return entry.edgeTris;
-    if (entry.llh === null) entry.llh = this._buildVertexLonLatHeight(entry.mesh);
+    if (entry.llh === null) entry.llh = this._buildVertexLonLatHeight(entry.sourceMesh);
 
     const llh    = entry.llh;
     const b      = entry.bounds;
@@ -1217,15 +1465,200 @@ export class TerrainLayer {
       }
       if (!evicted) break; // 全员 pin/粗层/渲染成员/在途 → 允许超限容纳
     }
-    this._meshes.set(key, {
+    const entry: TerrainCacheEntry = {
       key,
       z, x, y,
       mesh,
+      sourceMesh: mesh,
       bounds: this._boundsOf(z, x, y),
-      llh: null,       // built lazily by sampleHeight / stitching
+      llh: null,       // built lazily by sampleHeight / stitching（恒取 sourceMesh 的逆变换）
       edgeTris: null,  // built lazily by the stitch pass
-    });
-    this._onTileReady?.(z, x, y, mesh);
+      modifiedHeights: null,
+      llhOwnedByModifier: false,
+      skirtPartners: null,
+    };
+    this._meshes.set(key, entry);
+    // 已挂高度修改器：入库即套用，Globe 首次拿到的就是修改后的几何。未挂时不进
+    // 此分支——入库路径（mesh 即 provider 对象、onTileReady 收到同一个对象）与未
+    // 接入修改器时逐字节一致。同 key 的旧缝合缓存条目（瓦片曾被逐出又回来）按旧
+    // 修改器算过，一并作废。
+    if (this._heightModifier !== null) {
+      this._stitchCache.delete(key);
+      this._applyModifierToEntry(entry, this._heightModifier);
+    }
+    this._onTileReady?.(z, x, y, entry.mesh);
+  }
+
+  /**
+   * 把一块瓦片恢复为原始网格（卸载修改器，或修改器在它上面恰好是恒等）：丢弃径向
+   * 缩放副本与高程覆盖层。返回「几何是否变化」（此前确实是修改态才变化）。
+   *
+   * `releaseLlh`：是否连同「只为求修改器而建」的 `llh` 一起释放——卸载修改器时传
+   * `true`（之后不再逐顶点求值，下次用到时按原路径惰性重建，内存回到未挂修改器时的
+   * 水位）；修改器仍挂着的局部刷新里传 `false`（与 bounds 相交却没被改动的瓦片下次
+   * 刷新还要再求值一遍，留着省一次逆变换）。
+   */
+  private _restoreEntry(entry: TerrainCacheEntry, releaseLlh: boolean): boolean {
+    const wasModified = entry.mesh !== entry.sourceMesh;
+    entry.mesh = entry.sourceMesh;
+    entry.modifiedHeights = null;
+    if (releaseLlh && entry.llhOwnedByModifier) {
+      entry.llh = null;
+      entry.llhOwnedByModifier = false;
+    }
+    return wasModified;
+  }
+
+  /**
+   * 把高度修改器套到一块缓存瓦片上，返回「几何是否变化」与非有限高程的顶点数。
+   *
+   * 逐顶点求值（纯函数）后：
+   * 1. **地表顶点**（index < skirtVertexStart）：`h' = modifier(lon, lat, h)`，位置沿
+   *    地心径向缩放到新高程——`p' = p × (1 + h'/a) / (1 + h/a)`，经纬度不动（贴地
+   *    UV、缝合分组、采样所依赖的经纬度列都不变）。修改器返回非有限值或算出非正
+   *    缩放系数的顶点保持原高程（不让 NaN 进位置缓冲），只计数、由调用方告警。
+   * 2. **裙边顶点**：跟随它的地表副本（{@link _skirtPartners}）用同一个径向系数，
+   *    裙深随副本平移而保持——若直接对裙边求值，「压到目标高程」会把裙边也压到
+   *    地表高度，裙深归零，瓦片边界露缝。找不到副本的裙边顶点保持原样。
+   * 3. 新位置与当前生效几何逐元素相同 → 不重建（只刷新高程覆盖层里的 f64 值），
+   *    同一修改器重复 refresh 零通知；与原始网格相同 → 回到未修改态（丢弃副本）。
+   *
+   * 修改后的高程写进 `entry.modifiedHeights`（采样 / 缝合读它）；`entry.llh` 永远
+   * 是原始网格的逆变换，不为求值而建过时在此建一次。
+   */
+  private _applyModifierToEntry(
+    entry: TerrainCacheEntry,
+    modifier: TerrainHeightModifier
+  ): { changed: boolean; nonFinite: number } {
+    const source = entry.sourceMesh;
+    const srcPos = source.positions;
+    const vertexCount = srcPos.length / 3;
+    if (vertexCount === 0) return { changed: false, nonFinite: 0 };
+    if (entry.llh === null) {
+      entry.llh = this._buildVertexLonLatHeight(source);
+      entry.llhOwnedByModifier = true;
+    }
+    const llh = entry.llh;
+    const skirtStart = skirtStartOf(source, vertexCount);
+    const current = entry.mesh === source ? null : entry.mesh.positions;
+    const heights = new Float64Array(vertexCount);
+    const out = new Float32Array(srcPos.length);
+    let sameAsSource = true;
+    let sameAsCurrent = current !== null;
+    let minHeight = Number.POSITIVE_INFINITY;
+    let maxHeight = Number.NEGATIVE_INFINITY;
+    let nonFinite = 0;
+
+    // 地表顶点：求值 + 径向缩放 + 与原始 / 当前几何逐元素比较，一趟做完。
+    for (let i = 0; i < skirtStart; i++) {
+      const o = i * 3;
+      const base = llh[o + 2];
+      const modified = modifier(llh[o], llh[o + 1], base);
+      let height = base;
+      let factor = 1;
+      if (Number.isFinite(modified)) {
+        const f = (1 + modified / WGS84_SEMI_MAJOR) / (1 + base / WGS84_SEMI_MAJOR);
+        if (Number.isFinite(f) && f > 0) {
+          height = modified;
+          factor = f;
+        }
+      } else if (Number.isFinite(base)) {
+        nonFinite++; // 原始位置本就非有限的顶点不算修改器的错
+      }
+      heights[i] = height;
+      if (height < minHeight) minHeight = height;
+      if (height > maxHeight) maxHeight = height;
+      // 先舍入到 f32 再存、再比：比较对象是 Float32Array 里已舍入的值，拿未舍入的
+      // 乘积去比会在每个非平凡缩放的顶点上误判为「有变化」。
+      const x = Math.fround(srcPos[o] * factor);
+      const y = Math.fround(srcPos[o + 1] * factor);
+      const z = Math.fround(srcPos[o + 2] * factor);
+      out[o] = x;
+      out[o + 1] = y;
+      out[o + 2] = z;
+      if (sameAsSource) {
+        sameAsSource = sameFloat(x, srcPos[o]) && sameFloat(y, srcPos[o + 1]) && sameFloat(z, srcPos[o + 2]);
+      }
+      if (current !== null && sameAsCurrent) {
+        sameAsCurrent = sameFloat(x, current[o]) && sameFloat(y, current[o + 1]) && sameFloat(z, current[o + 2]);
+      }
+    }
+
+    // 裙边顶点：与地表副本同一个径向系数（由副本的生效高程反算，与地表顶点的系数逐位相同）。
+    if (skirtStart < vertexCount) {
+      const partners = this._skirtPartners(entry);
+      for (let j = skirtStart; j < vertexCount; j++) {
+        const o = j * 3;
+        const base = llh[o + 2];
+        const partner = partners[j - skirtStart];
+        let height = base;
+        let factor = 1;
+        if (partner >= 0) {
+          factor = (1 + heights[partner] / WGS84_SEMI_MAJOR) / (1 + llh[partner * 3 + 2] / WGS84_SEMI_MAJOR);
+          height = ((1 + base / WGS84_SEMI_MAJOR) * factor - 1) * WGS84_SEMI_MAJOR;
+        }
+        heights[j] = height;
+        const x = Math.fround(srcPos[o] * factor);
+        const y = Math.fround(srcPos[o + 1] * factor);
+        const z = Math.fround(srcPos[o + 2] * factor);
+        out[o] = x;
+        out[o + 1] = y;
+        out[o + 2] = z;
+        if (sameAsSource) {
+          sameAsSource = sameFloat(x, srcPos[o]) && sameFloat(y, srcPos[o + 1]) && sameFloat(z, srcPos[o + 2]);
+        }
+        if (current !== null && sameAsCurrent) {
+          sameAsCurrent = sameFloat(x, current[o]) && sameFloat(y, current[o + 1]) && sameFloat(z, current[o + 2]);
+        }
+      }
+    }
+
+    if (sameAsSource) {
+      // 结果就是原始网格：回到未修改态（已是则无事可做）；修改器还挂着，llh 留着。
+      return { changed: this._restoreEntry(entry, false), nonFinite };
+    }
+    if (sameAsCurrent) {
+      // f32 位置与当前修改态相同：只刷新覆盖层里的 f64 高程，不触发任何重建。
+      entry.modifiedHeights = heights;
+      return { changed: false, nonFinite };
+    }
+
+    if (!Number.isFinite(minHeight) || !Number.isFinite(maxHeight)) {
+      minHeight = source.minHeight;
+      maxHeight = source.maxHeight;
+    }
+    const mesh: TerrainMeshData = {
+      positions: out,
+      indices: source.indices,
+      minHeight,
+      maxHeight,
+      center: source.center,
+    };
+    if (source.skirtVertexStart !== undefined) mesh.skirtVertexStart = source.skirtVertexStart;
+    if (source.heightGrid !== undefined) mesh.heightGrid = source.heightGrid;
+    entry.mesh = mesh;
+    entry.modifiedHeights = heights;
+    return { changed: true, nonFinite };
+  }
+
+  /**
+   * 顶点的生效高程（米）：挂了修改器的瓦片读高程覆盖层，其余读 `llh` 的高程列
+   * （两处读取同一套数值，未挂修改器时与直接读 `llh` 逐位相同）。
+   */
+  private _vertexHeight(entry: TerrainCacheEntry, vertex: number): number {
+    const modified = entry.modifiedHeights;
+    return modified !== null ? modified[vertex] : (entry.llh as Float64Array)[vertex * 3 + 2];
+  }
+
+  /**
+   * 裙边顶点 → 地表副本 的映射（每块网格建一次，挂在缓存条目上）：下标
+   * `j - skirtVertexStart` 处是裙边顶点 j 的地表副本下标，-1 = 找不到。
+   */
+  private _skirtPartners(entry: TerrainCacheEntry): Int32Array {
+    if (entry.skirtPartners !== null) return entry.skirtPartners;
+    const partners = buildSkirtPartners(entry.llh as Float64Array, entry.sourceMesh, entry.bounds);
+    entry.skirtPartners = partners;
+    return partners;
   }
 
   /**
@@ -1276,6 +1709,11 @@ export class TerrainLayer {
    *   13 万个三角形）线性扫描，单次采样从 0.2–2.5 毫秒降到微秒级；
    * - **线性扫描**（TIN、缝合路径的边三角形表、直查未命中时的兜底）：按索引顺序
    *   扫全部（或 `triangles` 限定的）非裙边三角形，返回第一个含该点的。
+   *
+   * 高度修改器（{@link setHeightModifier}）：经纬度仍读 `llh`（原始网格的逆变换，
+   * 径向缩放不改经纬度），高程读生效值——{@link barycentricMeshHeight} 的 `heights`
+   * 参数取 `entry.modifiedHeights`，未修改的瓦片为 `null` ⇒ 读 `llh` 高程列，与未
+   * 接入修改器时逐位相同。
    */
   private _sampleMeshHeight(
     entry: TerrainCacheEntry,
@@ -1284,8 +1722,9 @@ export class TerrainLayer {
     triangles: ArrayLike<number> | null,
     epsilon: number = -1e-6
   ): number | null {
-    if (entry.llh === null) entry.llh = this._buildVertexLonLatHeight(entry.mesh);
+    if (entry.llh === null) entry.llh = this._buildVertexLonLatHeight(entry.sourceMesh);
     const llh     = entry.llh;
+    const heights = entry.modifiedHeights;
     const indices = entry.mesh.indices;
     // 裙边排除（几何级）：含裙边顶点（index ≥ skirtVertexStart）的三角形
     // 是贴边墙，插值出的高度是裙深伪高程（可比真实地形低数百米）。
@@ -1304,7 +1743,7 @@ export class TerrainLayer {
     const grid = entry.mesh.heightGrid;
     if (triangles === null && grid !== undefined) {
       const hit = this._sampleHeightGrid(
-        entry, grid, lonDeg, latDeg, px, py, epsilon, llh, indices, skirtStart, ox, oy,
+        entry, grid, lonDeg, latDeg, px, py, epsilon, llh, heights, indices, skirtStart, ox, oy,
       );
       if (hit !== null) return hit;
     }
@@ -1312,7 +1751,7 @@ export class TerrainLayer {
     const triCount = triangles === null ? indices.length / 3 : triangles.length;
     for (let t = 0; t < triCount; t++) {
       const i = triangles === null ? t * 3 : triangles[t];
-      const h = barycentricMeshHeight(llh, indices, skirtStart, i, ox, oy, px, py, epsilon);
+      const h = barycentricMeshHeight(llh, heights, indices, skirtStart, i, ox, oy, px, py, epsilon);
       if (h !== null) return h;
     }
     return null; // point fell in a skirt seam / outside the mesh
@@ -1342,6 +1781,7 @@ export class TerrainLayer {
     py: number,
     epsilon: number,
     llh: Float64Array,
+    heights: Float64Array | null,
     indices: ArrayLike<number>,
     skirtStart: number,
     ox: number,
@@ -1361,9 +1801,9 @@ export class TerrainLayer {
       for (let cc = c - 1; cc <= c + 1; cc++) {
         if (cc < 0 || cc > cellsPerRow - 1) continue;
         const i = (rr * cellsPerRow + cc) * 6;
-        const first = barycentricMeshHeight(llh, indices, skirtStart, i, ox, oy, px, py, epsilon);
+        const first = barycentricMeshHeight(llh, heights, indices, skirtStart, i, ox, oy, px, py, epsilon);
         if (first !== null) return first;
-        const second = barycentricMeshHeight(llh, indices, skirtStart, i + 3, ox, oy, px, py, epsilon);
+        const second = barycentricMeshHeight(llh, heights, indices, skirtStart, i + 3, ox, oy, px, py, epsilon);
         if (second !== null) return second;
       }
     }
@@ -1639,9 +2079,13 @@ interface FetchCandidate {
  *
  * 返回 `null`：裙边墙（含裙边顶点）/ 退化（分母 ≈ 0）/ 点不在容差扩大后的三角形内 /
  * 插值高程非有限。坐标都在瓦片局部（减去 bounds 西南角）。
+ *
+ * 高程取自 `heights`（高度修改器写入的逐顶点生效高程）；`null` = 未修改，读 `llh`
+ * 的高程列——同一套算术，未挂修改器时与直接读 `llh` 逐位相同。
  */
 function barycentricMeshHeight(
   llh: Float64Array,
+  heights: Float64Array | null,
   indices: ArrayLike<number>,
   skirtStart: number,
   i: number,
@@ -1676,8 +2120,136 @@ function barycentricMeshHeight(
   const v = (d00 * d21 - d01 * d20) / denom;
   if (u < epsilon || v < epsilon || u + v > 1 - epsilon) return null;
 
-  const h = llh[a + 2] + u * (llh[b + 2] - llh[a + 2]) + v * (llh[c + 2] - llh[a + 2]);
+  const ha = heights !== null ? heights[ia] : llh[a + 2];
+  const hb = heights !== null ? heights[ib] : llh[b + 2];
+  const hc = heights !== null ? heights[ic] : llh[c + 2];
+  const h = ha + u * (hb - ha) + v * (hc - ha);
   return Number.isFinite(h) ? h : null;
+}
+
+/**
+ * 裙边起始下标的防御读取：`skirtVertexStart` 为 [0, vertexCount] 内的整数才采信，
+ * 其余（缺省 / NaN / 越界）视为无裙边。
+ */
+function skirtStartOf(mesh: TerrainMeshData, vertexCount: number): number {
+  const start = mesh.skirtVertexStart;
+  if (start === undefined || !Number.isInteger(start) || start < 0 || start > vertexCount) {
+    return vertexCount;
+  }
+  return start;
+}
+
+/** 两个位置分量相同（NaN 与 NaN 视为相同：源位置非有限的顶点两边都不变）。 */
+function sameFloat(a: number, b: number): boolean {
+  return a === b || (a !== a && b !== b);
+}
+
+/** 两个位置缓冲逐元素相同（NaN 与 NaN 视为相同：源位置非有限的顶点两边都不变）。 */
+function samePositions(a: Float32Array | null, b: Float32Array | null): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (!sameFloat(a[i], b[i])) return false;
+  }
+  return true;
+}
+
+/** 瓦片键 `"z/x/y"` 的层级（非法键 → NaN，排序时视作最靠后）。 */
+function levelOfKey(key: string): number {
+  return Number(key.slice(0, key.indexOf('/')));
+}
+
+/** 缝合签名（`"west|east|south|north"`，`-` = 无粗邻居）是否引用了给定瓦片键之一。 */
+function signatureReferences(signature: string, keys: ReadonlySet<string>): boolean {
+  const parts = signature.split('|');
+  for (const part of parts) {
+    if (part !== '-' && keys.has(part)) return true;
+  }
+  return false;
+}
+
+/** 两个经纬度矩形（度）是否相交——闭区间，贴边也算。 */
+function tileBoundsIntersect(a: TerrainTileBounds, b: TerrainTileBounds): boolean {
+  return a.west <= b.east && a.east >= b.west && a.south <= b.north && a.north >= b.south;
+}
+
+/** {@link TerrainLayer.refreshHeightModifier} 的 bounds 入参校验（改缓存之前）。 */
+function validateRefreshBounds(bounds: TerrainTileBounds): void {
+  const { west, south, east, north } = bounds;
+  if (
+    !Number.isFinite(west) || !Number.isFinite(south) ||
+    !Number.isFinite(east) || !Number.isFinite(north)
+  ) {
+    throw new TypeError(
+      `TerrainLayer.refreshHeightModifier: bounds 含非有限数 (west=${west}, south=${south}, east=${east}, north=${north})`
+    );
+  }
+  if (west > east || south > north) {
+    throw new RangeError(
+      `TerrainLayer.refreshHeightModifier: bounds 需满足 west<=east 且 south<=north ` +
+        `(跨 180° 经线的范围请拆成两段)，收到 (west=${west}, south=${south}, east=${east}, north=${north})`
+    );
+  }
+}
+
+/**
+ * 裙边顶点 → 地表副本 的映射（{@link TerrainLayer._skirtPartners} 的纯计算部分）：
+ * 返回长度 = 裙边顶点数 的数组，`j - skirtStart` 处是裙边顶点 j 的地表副本下标，
+ * -1 = 找不到。无裙边的网格返回空数组。
+ *
+ * 裙边副本 = 地表顶点沿径向下压后的 float32 位置，经纬度与副本只差 float32 舍入
+ * （≤ 1e-7 rad ≈ 6e-6°）。候选只取贴边的地表顶点（裙边只可能是它们的副本），每个
+ * 裙边顶点在候选里取 (lon, lat) 最近者，且距离须在容差内：容差 = max(瓦片跨度的
+ * EDGE_EPSILON 倍, 绝对下限 {@link SKIRT_PARTNER_MIN_TOLERANCE_DEG})——深层级瓦片
+ * 跨度很小，相对容差会低于 float32 舍入本身，绝对下限兜住。「最近者」保证密网格下
+ * 不会认错邻居（邻居至少隔一个格距，远大于舍入）。复杂度 O(裙边数 × 贴边顶点数)，
+ * 65 格网约 6.5 万次、每块网格只算一次。
+ */
+function buildSkirtPartners(
+  llh: Float64Array,
+  mesh: TerrainMeshData,
+  bounds: TerrainTileBounds
+): Int32Array {
+  const vertexCount = mesh.positions.length / 3;
+  const skirtStart = skirtStartOf(mesh, vertexCount);
+  const partners = new Int32Array(vertexCount - skirtStart).fill(-1);
+  if (skirtStart >= vertexCount) return partners;
+
+  const tol = Math.max(
+    EDGE_EPSILON * Math.max(bounds.east - bounds.west, bounds.north - bounds.south),
+    SKIRT_PARTNER_MIN_TOLERANCE_DEG
+  );
+  const candidates: number[] = [];
+  for (let i = 0; i < skirtStart; i++) {
+    const lon = llh[i * 3];
+    const lat = llh[i * 3 + 1];
+    if (
+      Math.abs(lon - bounds.west) <= tol || Math.abs(lon - bounds.east) <= tol ||
+      Math.abs(lat - bounds.south) <= tol || Math.abs(lat - bounds.north) <= tol
+    ) {
+      candidates.push(i);
+    }
+  }
+  const tolSq = tol * tol;
+  for (let j = skirtStart; j < vertexCount; j++) {
+    const lon = llh[j * 3];
+    const lat = llh[j * 3 + 1];
+    if (!Number.isFinite(lon) || !Number.isFinite(lat)) continue;
+    let best = -1;
+    let bestDistSq = tolSq;
+    for (let k = 0; k < candidates.length; k++) {
+      const c = candidates[k] * 3;
+      const dLon = llh[c] - lon;
+      const dLat = llh[c + 1] - lat;
+      const distSq = dLon * dLon + dLat * dLat;
+      if (distSq <= bestDistSq) {
+        bestDistSq = distSq;
+        best = candidates[k];
+      }
+    }
+    partners[j - skirtStart] = best;
+  }
+  return partners;
 }
 
 /** @internal Cached mesh plus the metadata height sampling needs. */
@@ -1686,13 +2258,35 @@ interface TerrainCacheEntry {
   z: number;
   x: number;
   y: number;
+  /**
+   * 生效网格（渲染 / 采样 / 拾取读它）：未挂高度修改器或修改器没改动这块瓦片时
+   * 就是 `sourceMesh` 本身；否则是原始网格按修改后高程径向缩放的副本（索引、
+   * 裙边起点、格网信息与原始网格共享）。
+   */
   mesh: TerrainMeshData;
+  /** provider 交付的原始网格（不可变；卸载修改器时 `mesh` 回到它）。 */
+  sourceMesh: TerrainMeshData;
   /** Tile bounds in degrees (fast containment test for sampleHeight). */
   bounds: TerrainTileBounds;
-  /** Lazily built per-vertex [lonDeg, latDeg, heightM] triplets. */
+  /**
+   * Lazily built per-vertex [lonDeg, latDeg, heightM] triplets —— 恒为 `sourceMesh`
+   * 的逆变换（经纬度与原始高程），不随修改器改动；修改后的高程在 `modifiedHeights`。
+   */
   llh: Float64Array | null;
   /** Lazily built per-boundary triangle lists (crack stitching). */
   edgeTris: EdgeTriangleLists | null;
+  /**
+   * 高度修改器写入的逐顶点生效高程（米，含裙边）；`null` = 这块瓦片未被修改
+   * （采样 / 缝合读 `llh` 的高程列）。
+   */
+  modifiedHeights: Float64Array | null;
+  /**
+   * `llh` 是为求修改器而建、此外没人用过：卸载修改器时释放它（下次用到时按原
+   * 路径惰性重建），避免只为套修改器给全部缓存瓦片常驻一份逆变换。
+   */
+  llhOwnedByModifier: boolean;
+  /** 裙边顶点 → 地表副本 的映射（惰性、每块网格一次，见 `buildSkirtPartners`）。 */
+  skirtPartners: Int32Array | null;
 }
 
 /** @internal CPU-side tile bounds used by the culling / LOD tests. */
@@ -1760,6 +2354,26 @@ export interface TerrainTileBounds {
   east: number;
   north: number;
 }
+
+/**
+ * 地形高度修改器：`(lonDeg, latDeg, baseHeightM) => 修改后高程（米）`。
+ *
+ * - `lonDeg` / `latDeg`：顶点的经纬度（度，由 provider 网格位置按真 WGS84 椭球逆算）；
+ * - `baseHeightM`：provider 网格在该顶点的原始高程（米）；
+ * - 返回值：修改后的高程（米）。返回非有限值的顶点保持原始高程（引擎侧有防护，
+ *   但那说明修改器有 bug——每次刷新会 `console.warn` 一条计数）。
+ *
+ * **必须是 (经度, 纬度, 原始高程) 的纯函数**：相邻瓦片在共享边上对同一经纬度要给出
+ * 同一高程，缝合与裙边才不开裂；不要在里面积累状态或依赖调用顺序。
+ *
+ * 挂到 {@link TerrainLayer.setHeightModifier}；现成实现见
+ * `src/terrain/TerrainHeightModifier.ts`（压平 / 开挖 / 夸张及其组合）。
+ */
+export type TerrainHeightModifier = (
+  lonDeg: number,
+  latDeg: number,
+  baseHeightM: number
+) => number;
 
 /** 渲染集一次成员变化涉及到的瓦片范围（新增 + 移除，经纬度、度）。 */
 export interface RenderSetChange { version: number; bounds: TerrainTileBounds[] }
@@ -1923,6 +2537,14 @@ const STITCH_BARYCENTRIC_EPSILON = -2e-3;
  * tolerance, so interior queries are unaffected.
  */
 const SAMPLE_BARYCENTRIC_EPSILON = -2e-3;
+
+/**
+ * 裙边 → 地表副本 匹配的绝对容差下限（度）。裙边副本与地表顶点的经纬度只差
+ * float32 位置舍入（≤ 约 6e-6°）；容差随瓦片跨度按 {@link EDGE_EPSILON} 缩放，
+ * 深层级（z≥16，跨度 < 0.01°）会缩到舍入量级以下，这里兜住。仍远小于任何实际
+ * 格网的格距（z17 的 65 格网约 4e-5°）。
+ */
+const SKIRT_PARTNER_MIN_TOLERANCE_DEG = 3e-5;
 
 /** Cap on the stitch-result cache. */
 const STITCH_CACHE_CAPACITY = 512;
