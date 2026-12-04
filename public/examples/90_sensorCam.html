@@ -625,7 +625,7 @@
 
       let episode = null;
       let recording = false;
-      const pendingSseQueue = [];   // 流水线并发安全：poseAt 入队、onFrame 按序出队
+      const pendingSseQueue = [];   // 流水线并发安全：poseAt 入队 {tSim,sse}、onFrame 按 tCaptureSim 配对出队
       let watchHandle = null;       // 收窗看门狗
       let watchT0 = 0;
       let durationCapS = 0;         // 录制窗口上限（0 = 不限，仅等 __POSE_DONE）
@@ -721,13 +721,20 @@
         episodeId: POSE_SSE && URL_SEED ? `ep-${URL_SEED}` : `ep-${Date.now()}`,
         seed: URL_SEED ? BigInt(URL_SEED) : 42n,
         poseAt: (t) => {
-          // 包装位姿源：捕获当帧 SSE 真值按序入队，供 onFrame 保序消费
+          // 包装位姿源：当帧 SSE 真值连同 tSim 入队，供 onFrame 按 tCaptureSim 精确配对
           const m = POSE_SSE ? poseAtSse(t) : poseAt(t);
-          pendingSseQueue.push(m.sseFrame ?? null);
+          pendingSseQueue.push({ tSim: t, sse: m.sseFrame ?? null });
           return m;
         },
         onFrame: (record, frame) => {
-          const curSse = pendingSseQueue.length > 0 ? pendingSseQueue.shift() : null;
+          // 按 tCaptureSim 精确配对（poseAt 与 onFrame 由 GPU FIFO 锁保证同序）：
+          // 队头 tSim 不等于本帧 = 该次 capture 失败/被丢弃帧的残留位姿，跳过——
+          // 否则 SSE 模式下失败帧无 onFrame 消费，后续整集回填错位一帧
+          let curSse = null;
+          while (pendingSseQueue.length > 0) {
+            const head = pendingSseQueue.shift();
+            if (head.tSim === frame.meta.tCaptureSim) { curSse = head.sse; break; }
+          }
           if (POSE_SSE && curSse) patchWithSse(record, curSse);
           else if (!POSE_SSE) {
             // mock 航线模式：无 SSE 真值，回填 validator 约束缺省（电池满/晴空

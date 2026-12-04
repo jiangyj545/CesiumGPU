@@ -8,9 +8,9 @@
  *     法向 65536 全值 f16 LUT 与 f16ToF32 逐位一致、全通道 processEncodeJob 往返、WorkerPool 降级；
  *  3. SensorRecorder 有界流水线（fake timer）：在飞上限 maxInFlight（缺省 2 / 可配 1,3）、
  *     乱序完成严格保序 + queueDepth、droppedMs 仅在队满时计、单帧失败不卡队头、位姿快照时机、
- *     status() 字段增补兼容性。
+ *     onFrame 回调异常不泄漏在飞槽位且不阻断排空、status() 字段增补兼容性。
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { PNG } from 'pngjs';
 import {
   bytesToBase64,
@@ -554,5 +554,130 @@ describe('SensorRecorder 有界多帧流水线（fake timer）', () => {
     expect(res.frames[1]!.action.pos_enu[0]).toBeCloseTo(10, 6);
     expect(res.frames[0]!.vision.rgb.uri).toBe('data:image/png;base64,FRAME_0');
     expect(res.frames[1]!.vision.rgb.uri).toBe('data:image/png;base64,FRAME_1');
+  });
+
+  it('onFrame 回调抛异常不泄漏在飞槽位：下一 tick 仍正常出帧、inFlight 归零（回归旧实现每帧自恢复语义）', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const cam = {
+      capture: async (_pose: SensorPose, t: number) => makeFrameWithTag(0, t),
+    } as unknown as SensorCam;
+    let onFrameCalls = 0;
+    const { timers } = makeFakeTimers();
+    // maxInFlight=1：若槽位泄漏（计数停在 1），第 2 次 tick 必被当作队满跳过
+    const rec = new SensorRecorder(cam, {
+      hz: 10, maxInFlight: 1, scenarioId: 's', episodeId: 'e', poseAt: () => makePoseMock(), timers,
+      onFrame: () => {
+        onFrameCalls += 1;
+        if (onFrameCalls === 1) throw new Error('consumer boom');
+      },
+    });
+    rec.start();
+    try {
+      await tickOf(rec);   // 第 1 帧：onFrame 抛异常
+      expect(rec.status().inFlight).toBe(0);
+      expect(rec.status().queueDepth).toBe(0);
+      expect(rec.status().nFrames).toBe(1);   // 帧已保留（与旧实现 push 后 catch 语义一致）
+      expect(rec.status().droppedMs).toBe(0);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(String(warnSpy.mock.calls[0]![1])).toContain('consumer boom');
+
+      await tickOf(rec);   // 第 2 帧：正常出帧，证明槽位未泄漏
+      expect(rec.status().inFlight).toBe(0);
+      expect(rec.status().nFrames).toBe(2);
+      expect(onFrameCalls).toBe(2);
+      expect(warnSpy).toHaveBeenCalledTimes(1);   // 第 2 帧不再告警
+
+      const res = await rec.stop();
+      expect(res.stats.nFrames).toBe(2);
+      expect(res.frames.map((f) => f.step_index)).toEqual([0, 1]);
+      // 异常帧的 timing 仍被记录（onFrame 抛异常不跳过 recordFrame）
+      expect(rec.status().timing.frames).toBe(2);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('onFrame 抛异常不阻断同批其余 ready 帧排空（乱序完成后 0→1 连续提交）', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const resolvers: Array<() => void> = [];
+    const cam = {
+      capture: (_pose: SensorPose, t: number) =>
+        new Promise<SensorFrame>((resolve) => {
+          const idx = resolvers.length;
+          resolvers.push(() => resolve(makeFrameWithTag(idx, t)));
+        }),
+    } as unknown as SensorCam;
+    const onFrameOrder: number[] = [];
+    const { timers } = makeFakeTimers();
+    const rec = new SensorRecorder(cam, {
+      hz: 10, maxInFlight: 2, scenarioId: 's', episodeId: 'e', poseAt: () => makePoseMock(), timers,
+      onFrame: (record: FrameRecord) => {
+        onFrameOrder.push(record.step_index);
+        if (record.step_index === 0) throw new Error('first-frame consumer boom');
+      },
+    });
+    rec.start();
+    try {
+      const p0 = tickOf(rec);
+      const p1 = tickOf(rec);
+      // 帧 1 先完成（队头 0 未到，暂存）；帧 0 后完成且其 onFrame 抛异常
+      resolvers[1]!();
+      await p1;
+      expect(rec.status().queueDepth).toBe(1);
+      resolvers[0]!();
+      await p0;
+
+      // 同一次 drain 内：帧 0 的异常被捕获后继续提交帧 1，两帧均入集、inFlight 归零
+      expect(onFrameOrder).toEqual([0, 1]);
+      expect(rec.status().nFrames).toBe(2);
+      expect(rec.status().inFlight).toBe(0);
+      expect(rec.status().queueDepth).toBe(0);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      const res = await rec.stop();
+      expect(res.frames.map((f) => f.step_index)).toEqual([0, 1]);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('配对契约：poseAt 入参 === snapPose.tCaptureSim === record.sim_time_s，乱序完成下仍按序一一对应（90 页 SSE 真值按 tCaptureSim 配对的依据）', async () => {
+    const poseAtArgs: number[] = [];
+    const snappedArgs: number[] = [];
+    const encodeResolvers: Array<() => void> = [];
+    const cam = {
+      captureDeferred: (snapPose: () => { pose: SensorPose; tCaptureSim: number }) => {
+        const snapped = snapPose();
+        snappedArgs.push(snapped.tCaptureSim);
+        return new Promise<SensorFrame>((resolve) => {
+          encodeResolvers.push(() => resolve(makeFrameWithTag(snappedArgs.length, snapped.tCaptureSim)));
+        });
+      },
+    } as unknown as SensorCam;
+    const onFramePairs: Array<[number, number]> = [];
+    const { timers } = makeFakeTimers();
+    const rec = new SensorRecorder(cam, {
+      hz: 10, maxInFlight: 2, scenarioId: 's', episodeId: 'e',
+      poseAt: (t) => { poseAtArgs.push(t); return makePoseMock(); },
+      timers,
+      onFrame: (record: FrameRecord, frame: SensorFrame) => {
+        onFramePairs.push([record.sim_time_s, frame.meta.tCaptureSim]);
+      },
+    });
+    rec.start();
+    const p0 = tickOf(rec);
+    const p1 = tickOf(rec);
+    expect(poseAtArgs).toHaveLength(2);
+    expect(snappedArgs).toEqual(poseAtArgs);   // 逐帧恒等（同一 number 值，非近似）
+
+    encodeResolvers[1]!();
+    encodeResolvers[0]!();
+    await Promise.all([p0, p1]);
+    await rec.stop();
+
+    // onFrame 按 seq 顺序收到 [sim_time_s, tCaptureSim]，且与 poseAt 入参按序精确相等
+    expect(onFramePairs).toEqual([
+      [poseAtArgs[0], poseAtArgs[0]],
+      [poseAtArgs[1], poseAtArgs[1]],
+    ]);
   });
 });
