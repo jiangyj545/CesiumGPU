@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 113：三维演示漫游制作工作台与可复用 GIS 控件套件 - CesiumGPU</title>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:330px;max-width:390px;
+      padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);
+      font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 8px;color:#9fd0ff}
+    .cg-panel label{display:flex;align-items:center;gap:8px;margin:4px 0}
+    .cg-panel select{background:#12233a;color:#d8e8ff;border:1px solid rgba(120,180,255,.3);border-radius:4px;padding:2px 6px}
+    .cg-panel .btns{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
+    .cg-panel button{flex:1;padding:6px 8px;border-radius:5px;border:1px solid rgba(120,190,255,.4);background:rgba(40,100,180,.35);color:#e6f2ff;cursor:pointer;font-size:12px}
+    #rightDock{position:absolute;top:56px;right:12px;z-index:9000;display:flex;flex-direction:column;gap:10px;align-items:flex-end}
+    #bottomDock{position:absolute;left:50%;bottom:18px;transform:translateX(-50%);z-index:9000;width:min(640px,86vw)}
+    #captionBanner{position:absolute;left:50%;bottom:74px;transform:translateX(-50%);z-index:9000;
+      padding:6px 18px;background:rgba(8,14,24,.82);border:1px solid rgba(92,207,255,.4);border-radius:20px;color:#e8f6ff;font:14px/1.5 system-ui,sans-serif}
+  </style>
+</head>
+<body style="margin:0;background:#000">
+  <div id="cesiumContainer" style="position:absolute;inset:0"></div>
+  <div class="cg-panel">
+    <h1>113 演示漫游制作台 · GIS 控件 · 多模式相机</h1>
+    <label>相机模式
+      <select id="camMode">
+        <option value="presentation" selected>演示漫游编排模式 (Step+Action)</option>
+        <option value="fp">第一人称步行 (WASD)</option>
+        <option value="fpv">FPV 穿越机 6DoF</option>
+        <option value="iso">标准等轴测视图 (-35.26°)</option>
+      </select>
+    </label>
+    <div class="btns">
+      <button id="btnExportProj">导出工程 JSON</button>
+      <button id="btnRec">开始/停止录制</button>
+      <button id="btnShot">区域截图</button>
+    </div>
+    <div id="status" style="margin-top:8px;font-size:12px;color:#9fe0b0">右键地图打开上下文菜单，使用右侧视角立方体/图层树交互</div>
+  </div>
+  <div id="rightDock"></div>
+  <div id="captionBanner">步骤 1：长江大桥高空总览</div>
+  <div id="bottomDock"></div>
+
+  <script src="./js/demo-utils.js"></script>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+
+    async function demo(viewer) {
+      const container = document.getElementById('cesiumContainer');
+      const rightDock = document.getElementById('rightDock');
+      const bottomDock = document.getElementById('bottomDock');
+      const captionEl = document.getElementById('captionBanner');
+      const statusEl = document.getElementById('status');
+
+      // 1) 初始化三维演示漫游编排引擎（3 个预设步骤）
+      const studio = new engine.PresentationEngine('武汉两江四岸演示漫游');
+      studio.loop = true;
+      studio.addStep({
+        id: 'step-1',
+        title: '长江大桥高空总览',
+        durationSec: 5,
+        camera: { lon: 114.285, lat: 30.540, height: 2200, headingDeg: 25, pitchDeg: -42, rollDeg: 0 },
+        caption: '步骤 1：长江大桥高空总览',
+      });
+      studio.addStep({
+        id: 'step-2',
+        title: '黄鹤楼低空巡航',
+        durationSec: 5,
+        camera: { lon: 114.302, lat: 30.545, height: 680, headingDeg: 75, pitchDeg: -28, rollDeg: 0 },
+        caption: '步骤 2：黄鹤楼低空巡航',
+      });
+      studio.addStep({
+        id: 'step-3',
+        title: '东湖方向等轴测收尾',
+        durationSec: 5,
+        camera: engine.computeIsometricPose({ lon: 114.345, lat: 30.555, height: 40 }, 1600, 45),
+        caption: '步骤 3：东湖方向标准等轴测视图',
+      });
+
+      // 添加地标参照实体（位于演示路线核心视野中，气泡实时跟随投影）
+      const lmOut = [0, 0, 0];
+      engine.ecefFromLonLatHeight(114.298, 30.556, 120, lmOut);
+      const landmarkPos = new engine.Cartesian3(lmOut[0], lmOut[1], lmOut[2]);
+      const landmark = viewer.scene.entities.add({
+        position: landmarkPos,
+        point: { pixelSize: 12, color: new engine.Color(0.3, 0.92, 1.0, 1.0) },
+      });
+
+      // 2) 挂载 6 套可复用 GIS 控件
+      const viewCube = new engine.ViewCubeWidget();
+      viewCube.onViewSelect = (preset) => {
+        const pose = preset.id === 'iso'
+          ? engine.computeIsometricPose({ lon: 114.302, lat: 30.545, height: 40 }, 1400, 45)
+          : { lon: 114.302, lat: 30.545, height: 1400, headingDeg: preset.headingDeg, pitchDeg: preset.pitchDeg, rollDeg: 0 };
+        viewer.camera.setView({
+          destination: { lon: pose.lon, lat: pose.lat, height: pose.height },
+          orientation: { heading: pose.headingDeg * Math.PI / 180, pitch: pose.pitchDeg * Math.PI / 180, roll: 0 },
+        });
+        statusEl.textContent = `视角立方体已切换至：${preset.label}`;
+      };
+      viewCube.mount(rightDock);
+
+      const layerTree = new engine.LayerTreeWidget([
+        { id: 'landmark', label: '核心地标标注', visible: true, opacity: 1 },
+        { id: 'imagery', label: '卫星底图', visible: true, opacity: 1 },
+      ]);
+      layerTree.onToggle = (id, vis) => {
+        if (id === 'landmark') landmark.show = vis;
+        statusEl.textContent = `图层 [${id}] 可见性 → ${vis}`;
+      };
+      layerTree.mount(rightDock);
+
+      const timeline = new engine.TimelineWidget();
+      timeline.onPlayToggle = () => {
+        if (studio.playing) studio.pause(); else studio.play();
+      };
+      timeline.onSeek = (p) => {
+        const res = studio.seek(p * studio.totalDurationSec);
+        if (res.evaluatedCamera) applyPose(res.evaluatedCamera);
+      };
+      timeline.mount(bottomDock);
+
+      const popup = new engine.GeoPopupWidget();
+      popup.mount(container);
+      popup.setContent('黄鹤楼地标', '114.302°E, 30.545°N');
+
+      const ctxMenu = new engine.ContextMenuWidget([
+        { id: 'iso', label: '切换到标准等轴测视角', onSelect: () => viewCube.onViewSelect(engine.VIEW_CUBE_PRESETS[5]) },
+        { id: 'play', label: '播放/暂停演示漫游', onSelect: () => timeline.onPlayToggle() },
+      ]);
+      ctxMenu.mount(container);
+      container.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        ctxMenu.showAt(e.clientX, e.clientY, window.innerWidth, window.innerHeight);
+      });
+      container.addEventListener('click', () => ctxMenu.hide());
+
+      // 3) 多模式相机控制器
+      const fpCtrl = new engine.FirstPersonController({ lon: 114.302, lat: 30.545, height: 120, moveSpeedMs: 40, clampToGround: false });
+      const fpvCtrl = new engine.FpvDroneController({ lon: 114.302, lat: 30.545, height: 150 });
+      const keys = {};
+      window.addEventListener('keydown', (e) => { keys[e.code] = true; });
+      window.addEventListener('keyup', (e) => { keys[e.code] = false; });
+
+      function applyPose(p) {
+        viewer.camera.setView({
+          destination: { lon: p.lon, lat: p.lat, height: p.height },
+          orientation: {
+            heading: p.headingDeg * Math.PI / 180,
+            pitch: p.pitchDeg * Math.PI / 180,
+            roll: p.rollDeg * Math.PI / 180,
+          },
+        });
+      }
+
+      document.getElementById('camMode').onchange = (e) => {
+        if (e.target.value === 'iso') {
+          studio.pause();
+          applyPose(engine.computeIsometricPose({ lon: 114.302, lat: 30.545, height: 40 }, 1500, 45));
+        } else if (e.target.value === 'presentation') {
+          studio.play();
+        } else {
+          studio.pause();
+        }
+      };
+
+      document.getElementById('btnExportProj').onclick = () => {
+        const blob = new Blob([studio.exportProjectJson()], { type: 'application/json' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'scene.cesium.presentation.json';
+        a.click();
+        statusEl.textContent = '已导出 .cesium.presentation.json 工程包';
+      };
+
+      // 对接引擎内置 VideoRecorder（宿主需提供 canvas 与 scene.resize）
+      let recorder = null;
+      document.getElementById('btnRec').onclick = async () => {
+        if (!recorder) {
+          const canvas = container.querySelector('canvas');
+          if (!canvas) {
+            statusEl.textContent = '未找到渲染画布，无法录制';
+            return;
+          }
+          recorder = new engine.VideoRecorder({ canvas, scene: viewer.scene });
+          if (!recorder.isSupported()) {
+            statusEl.textContent = '当前浏览器不支持 MediaRecorder 画布录制';
+            recorder = null;
+            return;
+          }
+          await recorder.startRecording();
+          statusEl.textContent = '视频录制中…再次点击停止并下载';
+        } else {
+          const blob = await recorder.stopRecording();
+          const finished = recorder;
+          recorder = null;
+          if (blob && blob.size > 0) {
+            finished.download('presentation-demo.webm');
+          }
+          statusEl.textContent = blob && blob.size > 0
+            ? '视频录制已停止并导出（webm）'
+            : '录制结束但没有产生数据';
+        }
+      };
+
+      document.getElementById('btnShot').onclick = () => {
+        const canvas = container.querySelector('canvas');
+        if (!canvas) return;
+        const rect = engine.RegionCaptureWidget.normalizeRect(
+          canvas.width * 0.25, canvas.height * 0.25, canvas.width * 0.75, canvas.height * 0.75,
+        );
+        const url = engine.captureCanvasRegion(canvas, rect);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'region-shot.png';
+        a.click();
+        statusEl.textContent = `已截取中心区域 (${Math.round(rect.width)}×${Math.round(rect.height)} px)`;
+      };
+
+      studio.play();
+      let lastTs = performance.now();
+      function frame(now) {
+        const dt = Math.min(0.05, (now - lastTs) / 1000);
+        lastTs = now;
+        const mode = document.getElementById('camMode').value;
+        if (mode === 'presentation') {
+          const res = studio.tick(dt);
+          if (res.evaluatedCamera) applyPose(res.evaluatedCamera);
+          timeline.update(res.timeSec, res.totalDurationSec);
+          captionEl.textContent = res.caption;
+        } else if (mode === 'fp') {
+          applyPose(fpCtrl.step(dt, {
+            forward: keys.KeyW, backward: keys.KeyS, left: keys.KeyA, right: keys.KeyD,
+            up: keys.KeyE, down: keys.KeyQ,
+          }));
+        } else if (mode === 'fpv') {
+          applyPose(fpvCtrl.step(dt, {
+            throttle: keys.Space ? 0.72 : (keys.ShiftLeft ? 0.3 : 0.5),
+            pitchInput: (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0),
+            rollInput: (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0),
+            yawInput: (keys.ArrowRight ? 1 : 0) - (keys.ArrowLeft ? 1 : 0),
+          }));
+        }
+        // 实时将地标世界坐标投影到屏幕，驱动地理锚定气泡弹窗跟随
+        const screenPt = engine.SceneTransforms.worldToWindowCoordinates(viewer.scene, landmarkPos);
+        if (screenPt && landmark.show !== false) {
+          popup.updateScreenPosition(screenPt.x, screenPt.y, true);
+        } else {
+          popup.updateScreenPosition(0, 0, false);
+        }
+        requestAnimationFrame(frame);
+      }
+      requestAnimationFrame(frame);
+    }
+
+    // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return）────────
+    (async () => {
+      let viewer;
+      window.viewer = null; // debug hook for QA probes
+      try {
+        ({ viewer } = await DemoUtils.startup({
+          engine,
+          view: null, // 各示例自行 setView
+          imagery: 'tianditu',
+          title: "113 · 演示漫游制作台与 GIS 控件套件",
+        }));
+      } catch (err) {
+        window.__DEMO_OK = false;
+        return; // 错误面板已由 DemoUtils 显示（无 WebGPU 环境属正常降级）
+      }
+      try {
+        window.viewer = viewer; // debug hook for QA probes
+        await demo(viewer);
+        DemoUtils.showCode(demo, "113 · 演示漫游制作台与 GIS 控件套件 · 核心代码");
+        window.__DEMO_OK = true; // 初始化 + 特效挂载 + UI 绑定全部成功
+      } catch (err) {
+        window.__DEMO_OK = false;
+        DemoUtils.showError('示例逻辑执行失败', err);
+      }
+    })();
+  </script>
+</body>
+</html>

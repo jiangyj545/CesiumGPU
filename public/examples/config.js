@@ -83,6 +83,8 @@ window.EXAMPLES_CONFIG = {
         { name: '地形剖面（多点路径）', fileName: '80_terrainProfile.html' },
         { name: '路径分析', fileName: '86_routeAnalysis.html' },
         { name: '水深/淹没模拟', fileName: '92_floodSim.html' },
+        { name: '地形开挖/压平/土方/衍生因子', fileName: '105_terrainModification.html' },
+        { name: '无人机航测规划（WPML）与视频投影', fileName: '109_droneWaylineAndVideoProj.html' },
       ],
     },
     {
@@ -94,6 +96,7 @@ window.EXAMPLES_CONFIG = {
         { name: '快捷键', fileName: '74_shortcutKey.html' },
         { name: '场景时间与昼夜', fileName: '75_sceneTime.html' },
         { name: '低空指挥大屏', fileName: '97_dashboard.html' },
+        { name: '演示漫游工作台与 GIS 控件套件', fileName: '113_presentationStudioAndWidgets.html' },
       ],
     },
     {
@@ -103,6 +106,7 @@ window.EXAMPLES_CONFIG = {
         { name: '弹簧弹跳物理', fileName: '82_ballWiggle.html' },
         { name: '合成传感器通道', fileName: '90_sensorCam.html' },
         { name: 'Episode 轨迹回放', fileName: '91_episodeReplay.html' },
+        { name: 'WebGPU CFD 绕流与工程物理仿真', fileName: '112_cfdAndPhysicsSim.html' },
       ],
     },
     {
@@ -111,6 +115,7 @@ window.EXAMPLES_CONFIG = {
         { name: '3D 雷达锥', fileName: '83_radar3D.html' },
         { name: '雷达融合', fileName: '84_radarFusion.html' },
         { name: '简版军标标绘', fileName: '85_milStdPlot.html' },
+        { name: '全套态势军标与城市空间分析', fileName: '108_milPlotAndUrbanAnalysis.html' },
       ],
     },
     {
@@ -119,6 +124,9 @@ window.EXAMPLES_CONFIG = {
         { name: 'mapV 迁徙图近似', fileName: '87_mapVMigrate.html' },
         { name: 'echarts 飞线近似', fileName: '88_echartsFlow.html' },
         { name: '独立后处理管线', fileName: '93_postProcess.html' },
+        { name: 'WebGPU 3D 体渲染（海洋/雷达/烟羽/云团）', fileName: '104_volumeRender.html' },
+        { name: 'DGGS 离散格网与 MVT/OGC 标准', fileName: '110_dggsAndOgcStandards.html' },
+        { name: 'KDE/IDW/Delaunay-Voronoi 与河道流场', fileName: '111_spatialBigDataAndRiver.html' },
       ],
     },
     {
@@ -159,6 +167,7 @@ window.EXAMPLES_CONFIG = {
         { name: '流动箭头线', fileName: '98_flowarrow.html' },
         { name: '雾染色 / 闪电', fileName: '99_weatherfx.html' },
         { name: 'LERC 地形 (ArcGIS)', fileName: '100_lercTerrain.html' },
+        { name: '局部光源 / SSAO / 传感器成像后期', fileName: '107_lightingAndSensorFx.html' },
       ],
     },
     {
@@ -179,6 +188,7 @@ window.EXAMPLES_CONFIG = {
         { name: '倾斜摄影样板城市（3DTiles）', fileName: '40_e3mProxy.html' },
         { name: '3DTiles 瓦片加载', fileName: '94_tileset3d.html' },
         { name: 'Google 摄影实景 3DTiles', fileName: '95_googleTiles.html' },
+        { name: '3D Tiles 压平/单体高亮与 XYZ Gizmo', fileName: '106_tilesetEditGizmo.html' },
       ],
     },
   ],

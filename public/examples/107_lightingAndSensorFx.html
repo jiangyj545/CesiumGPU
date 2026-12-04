@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 107：局部光源 / SSAO / LUT 与传感器成像后期 - CesiumGPU</title>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:340px;max-width:400px;
+      padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);
+      font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 8px;color:#9fd0ff}
+    .cg-panel label{display:flex;align-items:center;gap:8px;margin:4px 0}
+    .cg-panel input[type=range]{flex:1}
+    .cg-panel select{background:#12233a;color:#d8e8ff;border:1px solid rgba(120,180,255,.3);border-radius:4px;padding:2px 6px}
+    .cg-panel .val{min-width:46px;text-align:right;color:#8fc7ff;font-variant-numeric:tabular-nums}
+    .cg-panel .metrics{margin-top:8px;padding:8px;background:rgba(20,38,62,.65);border-radius:6px;font-size:12px;white-space:pre-line}
+  </style>
+</head>
+<body style="margin:0;background:#000">
+  <div id="cesiumContainer" style="position:absolute;inset:0"></div>
+  <div class="cg-panel">
+    <h1>107 局部光源 · SSAO · LUT · 传感器成像滤镜</h1>
+    <label>成像/后期风格
+      <select id="presetSel">
+        <option value="none">关闭（原画）</option>
+        <option value="thermal" selected>红外热成像 Thermal</option>
+        <option value="nightvision">绿荧光夜视仪 NightVision</option>
+        <option value="drone_osd">无人机 OSD 图传画质</option>
+        <option value="film">电影胶片 Film</option>
+        <option value="tiltshift">移轴微缩 Tilt-Shift</option>
+        <option value="cinematic_lut">电影级 Teal&amp;Orange LUT</option>
+        <option value="ssao_preview">SSAO 轮廓暗角预览</option>
+      </select>
+    </label>
+    <label>滤镜强度<input type="range" id="intSlider" min="0" max="1" step="0.05" value="0.85" /><span class="val" id="intVal">0.85</span></label>
+    <label>曝光倍率<input type="range" id="expSlider" min="0.4" max="2.5" step="0.05" value="1.0" /><span class="val" id="expVal">1.00</span></label>
+    <label>扫描/暗角<input type="range" id="vigSlider" min="0" max="1" step="0.05" value="0.65" /><span class="val" id="vigVal">0.65</span></label>
+    <label><input type="checkbox" id="autoExpChk" /> 启用动态自动曝光模拟</label>
+    <div class="metrics" id="metrics">初始化中…</div>
+  </div>
+  <script src="./js/demo-utils.js"></script>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+
+    function toEcef(lon, lat, h) {
+      const o = [0, 0, 0];
+      engine.ecefFromLonLatHeight(lon, lat, h, o);
+      return new engine.Cartesian3(o[0], o[1], o[2]);
+    }
+
+    async function demo(viewer) {
+      const centerLon = 121.499, centerLat = 31.239;
+      viewer.camera.setView({
+        destination: { lon: centerLon, lat: centerLat - 0.012, height: 1100 },
+        orientation: { heading: 0, pitch: -0.58, roll: 0 },
+      });
+
+      // 构造局部光源场景（点光源 + 聚光灯 + 半球光）并可视化建筑受照效果
+      const lightMgr = new engine.LocalLightManager();
+      lightMgr.hemisphere = new engine.HemisphereLight({
+        skyColor: [0.35, 0.55, 0.95],
+        groundColor: [0.18, 0.14, 0.12],
+        intensity: 0.45,
+      });
+      const ptLight = new engine.PointLight({
+        position: toEcef(centerLon, centerLat, 240),
+        color: [1.0, 0.72, 0.28],
+        intensity: 2.2,
+        range: 900 / 6378137,
+      });
+      const spotLight = new engine.SpotLight({
+        position: toEcef(centerLon + 0.004, centerLat, 320),
+        direction: new engine.Cartesian3(0, 0, -1),
+        color: [0.25, 0.85, 1.0],
+        intensity: 2.8,
+        range: 1200 / 6378137,
+        innerConeRad: 0.25,
+        outerConeRad: 0.55,
+      });
+      lightMgr.add(ptLight);
+      lightMgr.add(spotLight);
+
+      // 搭建 5×5 城市立体建筑方阵（ExtrudedGeometry + Primitive）并按局部光源实时着色
+      for (let gx = -2; gx <= 2; gx++) {
+        for (let gy = -2; gy <= 2; gy++) {
+          const lon = centerLon + gx * 0.0018;
+          const lat = centerLat + gy * 0.0015;
+          const h = 80 + ((Math.abs(gx * 7 + gy * 13) % 5) * 45);
+          const pos = toEcef(lon, lat, h * 0.5);
+          const lit = engine.evaluateLocalLighting(
+            pos,
+            new engine.Cartesian3(pos.x, pos.y, pos.z),
+            new engine.Cartesian3(pos.x, pos.y, pos.z),
+            [0.65, 0.72, 0.82],
+            lightMgr.list,
+            lightMgr.hemisphere,
+          );
+          const col = new engine.Color(
+            Math.min(1, lit[0] * 1.15),
+            Math.min(1, lit[1] * 1.15),
+            Math.min(1, lit[2] * 1.15),
+            1.0,
+          );
+          const d = 0.00058;
+          const origin = [0, 0, 0];
+          engine.ecefFromLonLatHeight(lon, lat, 0, origin);
+          const geo = engine.ExtrudedGeometry.create({
+            ring: [
+              { lon: lon - d, lat: lat - d },
+              { lon: lon + d, lat: lat - d },
+              { lon: lon + d, lat: lat + d },
+              { lon: lon - d, lat: lat + d },
+            ],
+            heightM: h,
+            baseHeightM: 0,
+            flattened: true,
+            origin,
+          });
+          viewer.scene.addPrimitive(new engine.Primitive(viewer.context, {
+            vertices: geo.vertices,
+            indices: geo.indices,
+            color: col,
+            origin,
+          }));
+        }
+      }
+
+      // 挂载传感器/电影后期全屏特效
+      const postFx = new engine.SensorPostEffect(viewer.context, {
+        preset: 'thermal',
+        intensity: 0.85,
+        exposure: 1.0,
+        vignette: 0.65,
+      });
+      viewer.scene.effects.add(postFx);
+
+      const kernel = engine.generateSsaoKernel(16);
+      const ubo = lightMgr.packUniformBuffer();
+      const $ = (id) => document.getElementById(id);
+
+      function syncUi() {
+        postFx.preset = $('presetSel').value;
+        postFx.intensity = Number($('intSlider').value);
+        postFx.exposure = Number($('expSlider').value);
+        postFx.vignette = Number($('vigSlider').value);
+        $('intVal').textContent = postFx.intensity.toFixed(2);
+        $('expVal').textContent = postFx.exposure.toFixed(2);
+        $('vigVal').textContent = postFx.vignette.toFixed(2);
+        $('metrics').textContent =
+          `局部光源 UBO: ${ubo.byteLength} B (${lightMgr.list.length} 盏局部光 + 半球光)\n` +
+          `SSAO 半球核: ${kernel.length / 4} 样本 | 3D LUT: 16³\n` +
+          `当前滤镜: ${postFx.preset} | 曝光: ${postFx.exposure.toFixed(2)} EV`;
+      }
+
+      $('presetSel').onchange = syncUi;
+      $('intSlider').oninput = syncUi;
+      $('expSlider').oninput = syncUi;
+      $('vigSlider').oninput = syncUi;
+      syncUi();
+
+      // 可选动态自动曝光演示
+      let t = 0;
+      setInterval(() => {
+        if (!$('autoExpChk').checked) return;
+        t += 0.1;
+        const simLum = 0.18 + 0.14 * Math.sin(t);
+        postFx.exposure = engine.computeAutoExposure(simLum, postFx.exposure, 0.1);
+        $('expSlider').value = postFx.exposure.toFixed(2);
+        syncUi();
+      }, 100);
+    }
+
+    // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return）────────
+    (async () => {
+      let viewer;
+      window.viewer = null; // debug hook for QA probes
+      try {
+        ({ viewer } = await DemoUtils.startup({
+          engine,
+          view: null, // 各示例自行 setView
+          imagery: 'tianditu',
+          title: "107 · 局部光源 / SSAO / 传感器成像后期",
+        }));
+      } catch (err) {
+        window.__DEMO_OK = false;
+        return; // 错误面板已由 DemoUtils 显示（无 WebGPU 环境属正常降级）
+      }
+      try {
+        window.viewer = viewer; // debug hook for QA probes
+        await demo(viewer);
+        DemoUtils.showCode(demo, "107 · 局部光源 / SSAO / 传感器成像后期 · 核心代码");
+        window.__DEMO_OK = true; // 初始化 + 特效挂载 + UI 绑定全部成功
+      } catch (err) {
+        window.__DEMO_OK = false;
+        DemoUtils.showError('示例逻辑执行失败', err);
+      }
+    })();
+  </script>
+</body>
+</html>

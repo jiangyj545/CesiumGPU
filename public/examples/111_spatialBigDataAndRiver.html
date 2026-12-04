@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 111：地理大数据空间分析（KDE/IDW/Delaunay/Voronoi）与河道 FlowMap - CesiumGPU</title>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:340px;max-width:410px;
+      padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);
+      font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 8px;color:#9fd0ff}
+    .cg-panel label{display:flex;align-items:center;gap:8px;margin:4px 0}
+    .cg-panel input[type=range]{flex:1}
+    .cg-panel select{background:#12233a;color:#d8e8ff;border:1px solid rgba(120,180,255,.3);border-radius:4px;padding:2px 6px}
+    .cg-panel .val{min-width:48px;text-align:right;color:#8fc7ff;font-variant-numeric:tabular-nums}
+    .cg-panel .metrics{margin-top:8px;padding:8px;background:rgba(20,38,62,.65);border-radius:6px;font-size:12px;white-space:pre-line}
+  </style>
+</head>
+<body style="margin:0;background:#000">
+  <div id="cesiumContainer" style="position:absolute;inset:0"></div>
+  <div class="cg-panel">
+    <h1>111 KDE · IDW 三维曲面 · Delaunay/Voronoi · 河道流场</h1>
+    <label>分析专题
+      <select id="vizMode">
+        <option value="kde" selected>KDE 核密度连续场（3D 抬升）</option>
+        <option value="idw">IDW 反距离加权插值 3D 曲面</option>
+        <option value="voronoi">Delaunay 三角网 + Voronoi 泰森邻域</option>
+        <option value="river">河道 FlowMap 泊肃叶流场水面</option>
+      </select>
+    </label>
+    <label>抬升高度/带宽<input type="range" id="scaleSlider" min="100" max="1500" step="50" value="700" /><span class="val" id="scaleVal">700</span></label>
+    <div class="metrics" id="metrics">计算中…</div>
+  </div>
+  <script src="./js/demo-utils.js"></script>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+
+    function toEcef(lon, lat, h) {
+      const o = [0, 0, 0];
+      engine.ecefFromLonLatHeight(lon, lat, h, o);
+      return new engine.Cartesian3(o[0], o[1], o[2]);
+    }
+
+    const BOUNDS = { west: 114.24, east: 114.38, south: 30.52, north: 30.64 };
+    const SITES = [
+      { lon: 114.27, lat: 30.55, value: 85, weight: 2.0 },
+      { lon: 114.31, lat: 30.59, value: 120, weight: 3.0 },
+      { lon: 114.35, lat: 30.56, value: 65, weight: 1.5 },
+      { lon: 114.29, lat: 30.62, value: 95, weight: 2.2 },
+      { lon: 114.34, lat: 30.61, value: 45, weight: 1.0 },
+      { lon: 114.26, lat: 30.60, value: 70, weight: 1.6 },
+      { lon: 114.32, lat: 30.54, value: 105, weight: 2.5 },
+      { lon: 114.36, lat: 30.62, value: 55, weight: 1.2 },
+    ];
+    const RIVER_LINE = [
+      [114.24, 30.54],
+      [114.28, 30.56],
+      [114.31, 30.57],
+      [114.34, 30.60],
+      [114.38, 30.63],
+    ];
+
+    async function demo(viewer) {
+      viewer.camera.setView({
+        destination: { lon: 114.31, lat: 30.43, height: 15500 },
+        orientation: { heading: 0, pitch: -0.72, roll: 0 },
+      });
+
+      const $ = (id) => document.getElementById(id);
+
+      function rebuild() {
+        viewer.scene.entities.removeAll();
+        const mode = $('vizMode').value;
+        const hScale = Number($('scaleSlider').value);
+        $('scaleVal').textContent = String(hScale);
+
+        if (mode === 'kde' || mode === 'idw') {
+          const field = mode === 'kde'
+            ? engine.computeKdeGrid(SITES, BOUNDS, 24, 24, 0.028)
+            : engine.computeIdwGrid(SITES, BOUNDS, 24, 24, 2.0);
+          const mesh = engine.buildLiftedSurfaceMesh(field, hScale, { baseHeightM: 25 });
+          for (let iy = 0; iy < field.ny; iy += 2) {
+            const pts = [];
+            let maxT = 0;
+            for (let ix = 0; ix < field.nx; ix++) {
+              const idx = iy * field.nx + ix;
+              pts.push(new engine.Cartesian3(mesh.positions[idx * 3], mesh.positions[idx * 3 + 1], mesh.positions[idx * 3 + 2]));
+              if (field.grid[idx] > maxT) maxT = field.grid[idx];
+            }
+            const rgb = engine.sampleHeatRamp(maxT);
+            viewer.scene.entities.add({
+              polyline: { positions: pts, width: 3.2, color: new engine.Color(rgb.r, rgb.g, rgb.b, 0.95) },
+            });
+          }
+          for (let ix = 0; ix < field.nx; ix += 2) {
+            const pts = [];
+            let maxT = 0;
+            for (let iy = 0; iy < field.ny; iy++) {
+              const idx = iy * field.nx + ix;
+              pts.push(new engine.Cartesian3(mesh.positions[idx * 3], mesh.positions[idx * 3 + 1], mesh.positions[idx * 3 + 2]));
+              if (field.grid[idx] > maxT) maxT = field.grid[idx];
+            }
+            const rgb = engine.sampleHeatRamp(maxT);
+            viewer.scene.entities.add({
+              polyline: { positions: pts, width: 2.6, color: new engine.Color(rgb.r, rgb.g, rgb.b, 0.88) },
+            });
+          }
+          $('metrics').textContent =
+            `模式: ${mode.toUpperCase()} 连续场 (${field.nx}×${field.ny})\n` +
+            `原始范围: ${field.rawMin.toFixed(2)} ~ ${field.rawMax.toFixed(2)}\n` +
+            `三维抬升曲面顶点数: ${mesh.vertexCount} | 三角形数: ${mesh.indexCount / 3}`;
+        } else if (mode === 'voronoi') {
+          const coords = SITES.map((s) => [s.lon, s.lat]);
+          const dl = engine.computeDelaunay(coords);
+          const vor = engine.computeVoronoi(coords, BOUNDS);
+          for (const [a, b] of dl.edges) {
+            viewer.scene.entities.add({
+              polyline: {
+                positions: [toEcef(dl.points[a][0], dl.points[a][1], 40), toEcef(dl.points[b][0], dl.points[b][1], 40)],
+                width: 1.8,
+                color: new engine.Color(0.35, 0.85, 1.0, 0.75),
+              },
+            });
+          }
+          for (const cell of vor.cells) {
+            if (cell.polygon.length < 3) continue;
+            const ring = [...cell.polygon, cell.polygon[0]].map(([lo, la]) => toEcef(lo, la, 80));
+            viewer.scene.entities.add({
+              polyline: { positions: ring, width: 3.0, color: new engine.Color(1.0, 0.78, 0.2, 0.95) },
+            });
+          }
+          const spider = engine.computeSpiderfyOffsets(0, 0, 12, 22);
+          $('metrics').textContent =
+            `Delaunay 三角形数: ${dl.triangles.length / 3} | 无向边: ${dl.edges.length}\n` +
+            `Voronoi 泰森单元数: ${vor.cells.length} (已裁剪至研究区)\n` +
+            `Spiderfy 12 点螺旋展开半径: ${Math.hypot(spider[11].x, spider[11].y).toFixed(1)} px`;
+        } else {
+          const river = engine.generateRiverFlowField(RIVER_LINE, 280, 3.2);
+          const centerPts = RIVER_LINE.map(([lo, la]) => toEcef(lo, la, 30));
+          viewer.scene.entities.add({
+            polyline: { positions: centerPts, width: 5, color: new engine.Color(0.15, 0.82, 1.0, 0.95) },
+          });
+          // 沿河道绘制流线箭头矢量
+          for (let i = 0; i < river.stationCount; i++) {
+            const st = river.stations[i];
+            const vel = river.sampleRiverVelocity(st[0], st[1]);
+            if (!vel) continue;
+            const p0 = toEcef(st[0], st[1], 45);
+            const p1 = toEcef(st[0] + vel.vx * 0.0008, st[1] + vel.vy * 0.0008, 45);
+            viewer.scene.entities.add({
+              polyline: { positions: [p0, p1], width: 2.5, color: new engine.Color(0.45, 1.0, 0.72, 0.95) },
+            });
+          }
+          const midVel = river.sampleRiverVelocity(114.31, 30.57);
+          $('metrics').textContent =
+            `河道 FlowMap 断面站数: ${river.stationCount} | 河宽: 560 m\n` +
+            `网格顶点数: ${river.positions.length / 3} | 索引数: ${river.indices.length}\n` +
+            `中心实测流速: ${midVel ? midVel.speedMs.toFixed(2) : '0'} m/s (抛物线泊肃叶分布)`;
+        }
+      }
+
+      $('vizMode').onchange = rebuild;
+      $('scaleSlider').oninput = rebuild;
+      rebuild();
+    }
+
+    // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return）────────
+    (async () => {
+      let viewer;
+      window.viewer = null; // debug hook for QA probes
+      try {
+        ({ viewer } = await DemoUtils.startup({
+          engine,
+          view: null, // 各示例自行 setView
+          imagery: 'tianditu',
+          title: "111 · KDE/IDW/Delaunay/Voronoi 与河道流场",
+        }));
+      } catch (err) {
+        window.__DEMO_OK = false;
+        return; // 错误面板已由 DemoUtils 显示（无 WebGPU 环境属正常降级）
+      }
+      try {
+        window.viewer = viewer; // debug hook for QA probes
+        await demo(viewer);
+        DemoUtils.showCode(demo, "111 · KDE/IDW/Delaunay/Voronoi 与河道流场 · 核心代码");
+        window.__DEMO_OK = true; // 初始化 + 特效挂载 + UI 绑定全部成功
+      } catch (err) {
+        window.__DEMO_OK = false;
+        DemoUtils.showError('示例逻辑执行失败', err);
+      }
+    })();
+  </script>
+</body>
+</html>

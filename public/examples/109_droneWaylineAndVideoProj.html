@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 109：无人机航测航线规划（WPML 导出）与 3D 羽化视频投影 - CesiumGPU</title>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:340px;max-width:410px;
+      padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);
+      font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 8px;color:#9fd0ff}
+    .cg-panel label{display:flex;align-items:center;gap:8px;margin:4px 0}
+    .cg-panel input[type=range]{flex:1}
+    .cg-panel select{background:#12233a;color:#d8e8ff;border:1px solid rgba(120,180,255,.3);border-radius:4px;padding:2px 6px}
+    .cg-panel .val{min-width:50px;text-align:right;color:#8fc7ff;font-variant-numeric:tabular-nums}
+    .cg-panel .btns{display:flex;gap:8px;margin-top:8px}
+    .cg-panel button{flex:1;padding:6px 10px;border-radius:5px;border:1px solid rgba(120,190,255,.4);background:rgba(40,100,180,.35);color:#e6f2ff;cursor:pointer}
+    .cg-panel button:hover{background:rgba(60,130,220,.5)}
+    .cg-panel .metrics{margin-top:8px;padding:8px;background:rgba(20,38,62,.65);border-radius:6px;font-size:12px;white-space:pre-line}
+  </style>
+</head>
+<body style="margin:0;background:#000">
+  <div id="cesiumContainer" style="position:absolute;inset:0"></div>
+  <div class="cg-panel">
+    <h1>109 无人机航测航线（WPML）· 3D 羽化视频投影</h1>
+    <label>航线模式
+      <select id="planMode">
+        <option value="ortho" selected>面状正射航线（弓字形）</option>
+        <option value="oblique">五向倾斜摄影航线（正射+四向）</option>
+        <option value="partition">多架次分块覆盖航线</option>
+      </select>
+    </label>
+    <label>航高(m)<input type="range" id="altSlider" min="50" max="240" step="10" value="110" /><span class="val" id="altVal">110</span></label>
+    <label>旁向重叠<input type="range" id="sideSlider" min="0.4" max="0.85" step="0.05" value="0.7" /><span class="val" id="sideVal">70%</span></label>
+    <label>主航向(°)<input type="range" id="hdgSlider" min="0" max="180" step="15" value="75" /><span class="val" id="hdgVal">75°</span></label>
+    <label>视频投影羽化<input type="range" id="fthSlider" min="0" max="0.4" step="0.02" value="0.14" /><span class="val" id="fthVal">0.14</span></label>
+    <div class="btns">
+      <button id="btnWpml">导出 waylines.wpml</button>
+      <button id="btnKml">导出 template.kml</button>
+    </div>
+    <div class="metrics" id="metrics">规划中…</div>
+  </div>
+  <script src="./js/demo-utils.js"></script>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+
+    function toEcef(lon, lat, h) {
+      const o = [0, 0, 0];
+      engine.ecefFromLonLatHeight(lon, lat, h, o);
+      return new engine.Cartesian3(o[0], o[1], o[2]);
+    }
+
+    const SURVEY_AREA = [
+      [114.300, 30.540],
+      [114.308, 30.540],
+      [114.308, 30.545],
+      [114.304, 30.547],
+      [114.300, 30.545],
+    ];
+
+    function downloadText(filename, content) {
+      const blob = new Blob([content], { type: 'application/xml;charset=utf-8' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = filename;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+    }
+
+    async function demo(viewer) {
+      viewer.camera.setView({
+        destination: { lon: 114.304, lat: 30.533, height: 1550 },
+        orientation: { heading: 0, pitch: -0.78, roll: 0 },
+      });
+
+      const $ = (id) => document.getElementById(id);
+      let latestMission = null;
+
+      function rebuild() {
+        viewer.scene.entities.removeAll();
+        const mode = $('planMode').value;
+        const heightM = Number($('altSlider').value);
+        const sideOverlap = Number($('sideSlider').value);
+        const headingDeg = Number($('hdgSlider').value);
+        const feather = Number($('fthSlider').value);
+
+        $('altVal').textContent = String(heightM);
+        $('sideVal').textContent = Math.round(sideOverlap * 100) + '%';
+        $('hdgVal').textContent = headingDeg + '°';
+        $('fthVal').textContent = feather.toFixed(2);
+
+        // 绘制测区多边形轮廓
+        const polyPts = [...SURVEY_AREA, SURVEY_AREA[0]].map(([lon, lat]) =>
+          toEcef(lon, lat, 10),
+        );
+        viewer.scene.entities.add({
+          polyline: { positions: polyPts, width: 3, color: new engine.Color(1.0, 0.85, 0.2, 1.0) },
+        });
+
+        let missions = [];
+        if (mode === 'ortho') {
+          missions = [engine.planOrthoWayline(SURVEY_AREA, { heightM, sideOverlap, headingDeg })];
+        } else if (mode === 'oblique') {
+          missions = engine.planObliqueWayline(SURVEY_AREA, { heightM, sideOverlap, headingDeg });
+        } else {
+          missions = engine.planPartitionedWayline(SURVEY_AREA, { heightM, sideOverlap, headingDeg, maxRangeMeters: 2200 });
+        }
+        latestMission = missions[0];
+
+        const palette = [
+          new engine.Color(0.25, 0.9, 1.0, 0.95),
+          new engine.Color(1.0, 0.55, 0.25, 0.85),
+          new engine.Color(0.45, 1.0, 0.45, 0.85),
+          new engine.Color(0.95, 0.45, 0.95, 0.85),
+          new engine.Color(1.0, 0.95, 0.35, 0.85),
+        ];
+
+        let totalDist = 0, totalPhotos = 0;
+        missions.forEach((m, idx) => {
+          totalDist += m.totalDistanceM;
+          totalPhotos += m.photoCount;
+          const pts = m.waypoints.map((w) => toEcef(w.lon, w.lat, w.height));
+          if (pts.length >= 2) {
+            viewer.scene.entities.add({
+              polyline: { positions: pts, width: 2.2, color: palette[idx % palette.length] },
+            });
+          }
+        });
+
+        // 在第一个航点绘制 3D 投影视频视锥线框
+        const firstWp = latestMission.waypoints[0];
+        const projPose = {
+          lon: firstWp.lon,
+          lat: firstWp.lat,
+          height: firstWp.height,
+          headingDeg: firstWp.headingDeg,
+          pitchDeg: firstWp.gimbalPitchDeg === -90 ? -55 : firstWp.gimbalPitchDeg,
+          fovYDeg: 42,
+          aspect: 16 / 9,
+          nearM: 8,
+          farM: heightM * 1.6,
+          feather,
+        };
+        const frustumEdges = engine.buildFrustumWireframePositions(projPose);
+        for (const [p0, p1] of frustumEdges) {
+          viewer.scene.entities.add({
+            polyline: { positions: [p0, p1], width: 1.8, color: new engine.Color(0.3, 1.0, 0.65, 0.9) },
+          });
+        }
+
+        $('metrics').textContent =
+          `架次/组数: ${missions.length} | 总航程: ${(totalDist / 1000).toFixed(2)} km\n` +
+          `总照片数: ${totalPhotos} 张 | GSD: ${latestMission.gsdCmPerPx.toFixed(2)} cm/px\n` +
+          `旁向间距: ${latestMission.sideSpacingM.toFixed(1)} m | 航向间距: ${latestMission.forwardSpacingM.toFixed(1)} m\n` +
+          `投影视锥羽化带: ${(feather * 100).toFixed(0)}% (12 棱锥线框已叠加)`;
+      }
+
+      $('planMode').onchange = rebuild;
+      $('altSlider').oninput = rebuild;
+      $('sideSlider').oninput = rebuild;
+      $('hdgSlider').oninput = rebuild;
+      $('fthSlider').oninput = rebuild;
+      $('btnWpml').onclick = () => {
+        if (!latestMission) return;
+        downloadText('waylines.wpml', engine.exportWpml(latestMission).waylinesWpml);
+      };
+      $('btnKml').onclick = () => {
+        if (!latestMission) return;
+        downloadText('template.kml', engine.exportWpml(latestMission).templateKml);
+      };
+
+      rebuild();
+    }
+
+    // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return）────────
+    (async () => {
+      let viewer;
+      window.viewer = null; // debug hook for QA probes
+      try {
+        ({ viewer } = await DemoUtils.startup({
+          engine,
+          view: null, // 各示例自行 setView
+          imagery: 'tianditu',
+          title: "109 · 无人机航测航线（WPML）与 3D 视频投影",
+        }));
+      } catch (err) {
+        window.__DEMO_OK = false;
+        return; // 错误面板已由 DemoUtils 显示（无 WebGPU 环境属正常降级）
+      }
+      try {
+        window.viewer = viewer; // debug hook for QA probes
+        await demo(viewer);
+        DemoUtils.showCode(demo, "109 · 无人机航测航线（WPML）与 3D 视频投影 · 核心代码");
+        window.__DEMO_OK = true; // 初始化 + 特效挂载 + UI 绑定全部成功
+      } catch (err) {
+        window.__DEMO_OK = false;
+        DemoUtils.showError('示例逻辑执行失败', err);
+      }
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 104：WebGPU 3D 体渲染 VolumeRenderer - CesiumGPU</title>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:340px;max-width:400px;
+      padding:12px 14px;background:rgba(10,18,30,.84);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 12px rgba(0,0,0,.45);
+      font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 8px;color:#9fd0ff}
+    .cg-panel label{display:flex;align-items:center;gap:8px;margin:4px 0}
+    .cg-panel input[type=range]{flex:1}
+    .cg-panel select{flex:1;background:#12233a;color:#d8e8ff;border:1px solid rgba(120,180,255,.32);border-radius:4px;padding:3px 6px}
+    .cg-panel .val{min-width:44px;text-align:right;color:#8fc7ff;font-variant-numeric:tabular-nums}
+    .cg-panel fieldset{border:1px solid rgba(120,180,255,.2);border-radius:6px;margin:8px 0;padding:6px 10px}
+    .cg-panel legend{padding:0 6px;color:#8fc7ff}
+    .cg-scene-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:4px 0}
+    .cg-scene-btn{background:#12253e;color:#d8e8ff;border:1px solid rgba(120,180,255,.3);
+      border-radius:5px;padding:5px 8px;cursor:pointer;font:12px/1.3 system-ui,sans-serif;text-align:center}
+    .cg-scene-btn:hover{background:#1b385d}
+    .cg-scene-btn.active{background:#245a9e;border-color:#7cc0ff;color:#fff;font-weight:600}
+    .cg-subrow{display:flex;gap:10px;align-items:center;margin-top:4px;font-size:12px}
+    #cg-status{margin-top:8px;color:#9fe0b0;font-size:12px}
+  </style>
+</head>
+<body style="margin:0;background:#000">
+  <div id="cesiumContainer" style="position:absolute;inset:0"></div>
+  <div class="cg-panel">
+    <h1>104 WebGPU 3D 体渲染（VolumeRenderer）</h1>
+
+    <fieldset>
+      <legend>科学体场场景（一键切换）</legend>
+      <div class="cg-scene-grid">
+        <button class="cg-scene-btn active" data-scene="ocean">海洋温盐深 TSD</button>
+        <button class="cg-scene-btn" data-scene="radar">气象雷达回波</button>
+        <button class="cg-scene-btn" data-scene="plume">PM2.5 烟羽扩散</button>
+        <button class="cg-scene-btn" data-scene="cloud">体素云团散射</button>
+      </div>
+      <div class="cg-subrow" id="oceanFieldRow">
+        <span>海洋要素：</span>
+        <select id="oceanField">
+          <option value="temperature" selected>温度 Temperature (°C)</option>
+          <option value="salinity">盐度 Salinity (PSU)</option>
+          <option value="density">密度 Density (kg/m³)</option>
+        </select>
+      </div>
+    </fieldset>
+
+    <fieldset>
+      <legend>渲染模式与色带</legend>
+      <label>模式
+        <select id="renderMode">
+          <option value="raymarch" selected>光线步进 Raymarch</option>
+          <option value="isosurface">等值面 Isosurface</option>
+          <option value="slice">三向正交切片 Slice</option>
+          <option value="cloud">体素云散射 Cloud</option>
+        </select>
+      </label>
+      <label>色带
+        <select id="colorMap">
+          <option value="ocean" selected>ocean（海洋温跃层）</option>
+          <option value="radar">radar（雷达 dBZ）</option>
+          <option value="plume">plume（烟羽扩散）</option>
+          <option value="cloud">cloud（积云散射）</option>
+          <option value="viridis">viridis（感知均匀）</option>
+        </select>
+      </label>
+    </fieldset>
+
+    <fieldset>
+      <legend>光线步进与阈值参数</legend>
+      <label>阈值<input type="range" id="isoThreshold" min="0" max="0.95" step="0.01" value="0.22" /><span class="val" id="isoThresholdV">0.22</span></label>
+      <label>步数<input type="range" id="steps" min="32" max="192" step="8" value="96" /><span class="val" id="stepsV">96</span></label>
+      <label>浓度<input type="range" id="opacityScale" min="0.2" max="3.0" step="0.05" value="1.30" /><span class="val" id="opacityScaleV">1.30</span></label>
+    </fieldset>
+
+    <fieldset>
+      <legend>正交切片位置（Slice 模式实时生效）</legend>
+      <label>Slice X<input type="range" id="sliceX" min="0" max="1" step="0.01" value="0.50" /><span class="val" id="sliceXV">0.50</span></label>
+      <label>Slice Y<input type="range" id="sliceY" min="0" max="1" step="0.01" value="0.50" /><span class="val" id="sliceYV">0.50</span></label>
+      <label>Slice Z<input type="range" id="sliceZ" min="0" max="1" step="0.01" value="0.50" /><span class="val" id="sliceZV">0.50</span></label>
+    </fieldset>
+
+    <div id="cg-status">初始化中…</div>
+  </div>
+
+  <script src="./js/demo-utils.js"></script>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+    import {
+      VolumeRenderer as DirectVolumeRenderer,
+      generateOceanTsdVolume,
+      generateRadarEchoVolume,
+      generatePlumeVolume,
+      generateVoxelCloudVolume,
+    } from '/src/effect/VolumeRenderer.ts';
+
+    const VolumeRendererCtor = engine.VolumeRenderer ?? DirectVolumeRenderer;
+
+    const SCENES = {
+      ocean: {
+        label: '东海陆架 · 海洋温盐深 TSD',
+        bounds: {
+          minLon: 122.0, maxLon: 125.0,
+          minLat: 29.0,  maxLat: 31.5,
+          minHeight: 500, maxHeight: 55_000,
+        },
+        view: { lon: 123.5, lat: 26.9, height: 290_000, heading: 0, pitch: -0.58 },
+        colorMap: 'ocean',
+        mode: 'raymarch',
+        isoThreshold: 0.08,
+        opacityScale: 0.48,
+        build: (field) => generateOceanTsdVolume(48, 48, 32, field || 'temperature'),
+      },
+      radar: {
+        label: '华中对流单体 · 气象雷达回波 dBZ',
+        bounds: {
+          minLon: 113.5, maxLon: 115.5,
+          minLat: 29.8,  maxLat: 31.4,
+          minHeight: 500, maxHeight: 28_000,
+        },
+        view: { lon: 114.5, lat: 28.1, height: 220_000, heading: 0, pitch: -0.60 },
+        colorMap: 'radar',
+        mode: 'raymarch',
+        isoThreshold: 0.15,
+        opacityScale: 1.55,
+        build: () => generateRadarEchoVolume(48, 48, 32),
+      },
+      plume: {
+        label: '下风向扩散 · PM2.5 高斯烟羽',
+        bounds: {
+          minLon: 116.0, maxLon: 117.4,
+          minLat: 39.4,  maxLat: 40.5,
+          minHeight: 300, maxHeight: 20_000,
+        },
+        view: { lon: 116.7, lat: 38.2, height: 170_000, heading: 0, pitch: -0.58 },
+        colorMap: 'plume',
+        mode: 'raymarch',
+        isoThreshold: 0.10,
+        opacityScale: 1.65,
+        build: () => generatePlumeVolume(48, 48, 32, 55),
+      },
+      cloud: {
+        label: '南海近岸 · 多八度体素积云散射',
+        bounds: {
+          minLon: 109.5, maxLon: 111.5,
+          minLat: 18.0,  maxLat: 19.6,
+          minHeight: 1500, maxHeight: 24_000,
+        },
+        view: { lon: 110.5, lat: 16.4, height: 210_000, heading: 0, pitch: -0.58 },
+        colorMap: 'cloud',
+        mode: 'cloud',
+        isoThreshold: 0.14,
+        opacityScale: 1.40,
+        build: () => generateVoxelCloudVolume(48, 48, 32, 2026),
+      },
+    };
+
+    async function demo(viewer) {
+      const $ = (id) => document.getElementById(id);
+      const statusEl = $('cg-status');
+      let activeSceneKey = 'ocean';
+
+      const initPreset = SCENES.ocean;
+      const initData = initPreset.build('temperature');
+
+      const volume = new VolumeRendererCtor(viewer.context, {
+        bounds: initPreset.bounds,
+        data: initData,
+        mode: initPreset.mode,
+        colorMap: initPreset.colorMap,
+        steps: 96,
+        isoThreshold: initPreset.isoThreshold,
+        opacityScale: initPreset.opacityScale,
+        sliceX: 0.5,
+        sliceY: 0.5,
+        sliceZ: 0.5,
+      });
+      viewer.scene.effects.add(volume);
+      window.__volumeRenderer = volume;
+
+      function updateStatus() {
+        const d = volume.data;
+        const p = volume.params;
+        const minStr = Number.isFinite(d.minVal) ? d.minVal.toFixed(1) : '-';
+        const maxStr = Number.isFinite(d.maxVal) ? d.maxVal.toFixed(1) : '-';
+        statusEl.textContent =
+          `${SCENES[activeSceneKey].label} · ${d.nx}×${d.ny}×${d.nz} [${minStr}, ${maxStr}] · 模式=${volume.mode} · 步数=${p.steps}`;
+      }
+
+      function syncControlsFromVolume() {
+        const p = volume.params;
+        $('renderMode').value = volume.mode;
+        $('colorMap').value = volume.colorMap;
+        $('isoThreshold').value = p.isoThreshold.toFixed(2);
+        $('isoThresholdV').textContent = p.isoThreshold.toFixed(2);
+        $('steps').value = String(p.steps);
+        $('stepsV').textContent = String(p.steps);
+        $('opacityScale').value = p.opacityScale.toFixed(2);
+        $('opacityScaleV').textContent = p.opacityScale.toFixed(2);
+        $('oceanFieldRow').style.display = activeSceneKey === 'ocean' ? 'flex' : 'none';
+      }
+
+      function applyScene(key, fly = true) {
+        const preset = SCENES[key];
+        if (!preset) return;
+        activeSceneKey = key;
+        const subField = $('oceanField').value;
+        const data = preset.build(subField);
+
+        volume.setBounds(preset.bounds);
+        volume.setData(data);
+        volume.setColorMap(preset.colorMap);
+        volume.setMode(preset.mode);
+        volume.setParams({
+          isoThreshold: preset.isoThreshold,
+          opacityScale: preset.opacityScale,
+        });
+
+        document.querySelectorAll('.cg-scene-btn').forEach((btn) => {
+          btn.classList.toggle('active', btn.dataset.scene === key);
+        });
+
+        if (fly) {
+          const v = preset.view;
+          viewer.camera.setView({
+            destination: { lon: v.lon, lat: v.lat, height: v.height },
+            orientation: { heading: v.heading, pitch: v.pitch, roll: 0 },
+          });
+        }
+        syncControlsFromVolume();
+        updateStatus();
+      }
+
+      document.querySelectorAll('.cg-scene-btn').forEach((btn) => {
+        btn.addEventListener('click', () => applyScene(btn.dataset.scene, true));
+      });
+
+      $('oceanField').addEventListener('change', (e) => {
+        if (activeSceneKey !== 'ocean') return;
+        const data = SCENES.ocean.build(e.target.value);
+        volume.setData(data);
+        updateStatus();
+      });
+
+      $('renderMode').addEventListener('change', (e) => {
+        volume.setMode(e.target.value);
+        updateStatus();
+      });
+
+      $('colorMap').addEventListener('change', (e) => {
+        volume.setColorMap(e.target.value);
+        updateStatus();
+      });
+
+      const bindSlider = (id, vid, fmt, apply) => {
+        const el = $(id);
+        el.addEventListener('input', () => {
+          const val = parseFloat(el.value);
+          apply(val);
+          $(vid).textContent = fmt(val);
+          updateStatus();
+        });
+      };
+
+      bindSlider('isoThreshold', 'isoThresholdV', (v) => v.toFixed(2), (v) => volume.setParams({ isoThreshold: v }));
+      bindSlider('steps', 'stepsV', (v) => String(Math.round(v)), (v) => volume.setParams({ steps: v }));
+      bindSlider('opacityScale', 'opacityScaleV', (v) => v.toFixed(2), (v) => volume.setParams({ opacityScale: v }));
+      bindSlider('sliceX', 'sliceXV', (v) => v.toFixed(2), (v) => volume.setParams({ sliceX: v }));
+      bindSlider('sliceY', 'sliceYV', (v) => v.toFixed(2), (v) => volume.setParams({ sliceY: v }));
+      bindSlider('sliceZ', 'sliceZV', (v) => v.toFixed(2), (v) => volume.setParams({ sliceZ: v }));
+
+      // 初始对齐到东海视角
+      applyScene('ocean', true);
+    }
+
+    (async () => {
+      let viewer;
+      window.viewer = null;
+      try {
+        ({ viewer } = await DemoUtils.startup({
+          engine,
+          view: [123.5, 26.8, 320_000],
+          imagery: 'tianditu',
+          title: '104 · WebGPU 3D 体渲染 VolumeRenderer',
+        }));
+      } catch (err) {
+        window.__DEMO_OK = false;
+        return;
+      }
+      try {
+        window.viewer = viewer;
+        await demo(viewer);
+        DemoUtils.showCode(demo, '104 WebGPU 3D 体渲染 · 核心代码');
+        window.__DEMO_OK = true;
+      } catch (err) {
+        window.__DEMO_OK = false;
+        DemoUtils.showError('示例逻辑执行失败', err);
+      }
+    })();
+  </script>
+</body>
+</html>
