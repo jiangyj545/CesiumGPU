@@ -1353,6 +1353,20 @@ export interface SensorRecorderOptions {
   onFrame?: (record: FrameRecord, frame: SensorFrame) => void;
   /** 最大并发在飞帧数（有界流水线深度；缺省 2，最小 1；设为 1 时等价单帧串行但编码异步）。 */
   maxInFlight?: number;
+  /**
+   * 时钟模式（P2-15 v2 渲染确定性探针；缺省 'wall' = 历史行为逐位不变）。
+   * - 'wall'：tSim = performance.now()/1000 − tStartSim（墙钟差，逐帧 ms 级抖动，
+   *   两次独立运行位姿序列不同——v1 探针源 4 主导归因的根源）。
+   * - 'grid'：第 i 次采集 tSim = i/hz 精确网格（复用 stepIndex 作网格序号）。
+   *   两次独立运行（同 hz、无丢帧/失败帧）产出逐位相同的 tSim 序列 →
+   *   poseAt(i/hz) 逐位相同 → 隔离源 4（采集时刻抖动）。
+   *   注意：网格序号 = 实际执行采集的次序，丢帧/失败帧也消费网格槽并平移
+   *   后续网格点；确定性测量窗口内应保证 droppedMs=0。
+   * 90 页经 `__SENSOR_RECORD.start({clockMode})` 透传到 `recorder._opts`；
+   * Recorder 在每次位姿快照时刻读 `_opts`（与 hz/maxInFlight 同契约），故
+   * start() 现场改 `_opts.clockMode` 即起效，无需重建 Recorder。
+   */
+  clockMode?: 'wall' | 'grid';
 }
 
 /** 默认附件编码：rgb 用 dataURL，depth/seg 内联 base64（优先复用 Worker 预编码缓存）。 */
@@ -1482,6 +1496,20 @@ export class SensorRecorder {
     };
   }
 
+  /**
+   * 采集时刻 tSim（位姿快照回调内调用，任何 await 之前）。'wall'（缺省）原样
+   * 返回调用方传入的墙钟差；'grid' 时钟（P2-15 v2 确定性探针）忽略墙钟，
+   * tSim = stepIndex/hz 精确网格——两次独立运行（同 hz、无丢帧/失败帧）
+   * 产出逐位相同的 tSim 序列，隔离源 4（采集时刻墙钟抖动）。
+   * 读 `this._opts.clockMode` 在快照时刻（90 页 start() 改 _opts 即起效）。
+   */
+  private _snapTSim(wallFallbackS: number): number {
+    if ((this._opts.clockMode ?? 'wall') === 'grid') {
+      return this._stepIndex / this._opts.hz;
+    }
+    return wallFallbackS;
+  }
+
   /** 单次采样触发（定时器回调本体；fake-timer 单测可直接调用）。 */
   async _tick(): Promise<void> {
     if (!this._recording) return;
@@ -1519,16 +1547,18 @@ export class SensorRecorder {
 
       let frame: SensorFrame;
       if (typeof deferredCam.captureDeferred === 'function') {
-        // 位姿与 tSim 快照在进入 render 那一刻同步取（任何 await 之前）
+        // 位姿与 tSim 快照渲染前同步取（任何 await 之前）。'grid' 时钟：
+        // tSim = stepIndex/hz 精确网格（两次独立运行逐位一致，P2-15 v2 探针用）；
+        // 'wall'（缺省）保持原墙钟差表达式原位求值——历史行为逐位不变。
         frame = await deferredCam.captureDeferred(() => {
-          snappedTSim = performance.now() / 1000 - this._tStartSim;
+          snappedTSim = this._snapTSim(performance.now() / 1000 - this._tStartSim);
           snappedMock = this._opts.poseAt(snappedTSim);
           snappedStep = this._stepIndex++;
           return { pose: snappedMock.pose, tCaptureSim: snappedTSim };
         });
       } else {
-        // 兼容无 captureDeferred 的 mock SensorCam（单测）
-        snappedTSim = tTick0 / 1000 - this._tStartSim;
+        // 兼容无 captureDeferred 的 mock SensorCam（单测）；grid 时钟同样生效
+        snappedTSim = this._snapTSim(tTick0 / 1000 - this._tStartSim);
         snappedMock = this._opts.poseAt(snappedTSim);
         snappedStep = this._stepIndex++;
         frame = await this._cam.capture(snappedMock.pose, snappedTSim);

@@ -865,6 +865,9 @@
             recorder._opts.maxInFlight = Number(opts.maxInFlight);
             recorder.maxInFlight = Number(opts.maxInFlight);
           }
+          // P2-15 v2 确定性探针：'grid' 时钟透传（'wall' 缺省不透传 = 行为逐位不变）。
+          // Recorder 在每次位姿快照时刻读 _opts.clockMode/_opts.hz，start() 现场改即起效。
+          if (opts.clockMode != null) recorder._opts.clockMode = opts.clockMode;
           recorder._opts.hz = opts.hz ?? Number(document.getElementById('hzSel').value);
           document.getElementById('btnStart').disabled = true;
           document.getElementById('btnStop').disabled = false;
