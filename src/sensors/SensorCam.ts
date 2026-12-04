@@ -1578,8 +1578,11 @@ export class SensorRecorder {
       console.warn('[SensorRecorder] capture 失败，本帧丢弃:', err);
       this._ready.set(seq, null);
     } finally {
-      this._drainReady();
+      // 先归还在飞槽位再排空：即使消费方 onFrame 回调抛异常，槽位也不会泄漏
+      //（否则 maxInFlight 被永久占满 → 后续 tick 全部记 droppedMs；旧实现
+      // eb92a65 的 catch/finally 每帧自恢复，此处保持同一语义）
       this._inFlightCount -= 1;
+      this._drainReady();
     }
   }
 
@@ -1593,7 +1596,13 @@ export class SensorRecorder {
 
       this._frames.push(entry.record);
       const tOnFrame0 = performance.now();
-      this._opts.onFrame?.(entry.record, entry.frame);
+      try {
+        this._opts.onFrame?.(entry.record, entry.frame);
+      } catch (err) {
+        // 消费方回调异常不中断排空与录制：帧已入 _frames，仅记录并继续提交
+        // 后续 ready 帧（与旧实现 catch+warn 语义一致，且不产生未处理 rejection）
+        console.warn('[SensorRecorder] onFrame 回调异常（帧已保留）:', err);
+      }
       const onFrameMs = performance.now() - tOnFrame0;
       const totalMs = performance.now() - entry.tTick0;
 
