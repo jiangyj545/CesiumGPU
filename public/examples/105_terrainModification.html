@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 105：地形开挖 / 压平 / 土方填挖方与衍生因子 - CesiumGPU</title>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:340px;max-width:410px;
+      padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);
+      font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 8px;color:#9fd0ff}
+    .cg-panel label{display:flex;align-items:center;gap:8px;margin:4px 0}
+    .cg-panel input[type=range]{flex:1}
+    .cg-panel select{background:#12233a;color:#d8e8ff;border:1px solid rgba(120,180,255,.3);border-radius:4px;padding:2px 6px}
+    .cg-panel .val{min-width:56px;text-align:right;color:#8fc7ff;font-variant-numeric:tabular-nums}
+    .cg-panel .metrics{margin-top:8px;padding:8px;background:rgba(20,38,62,.65);border-radius:6px;font-size:12px;white-space:pre-line}
+  </style>
+</head>
+<body style="margin:0;background:#000">
+  <div id="cesiumContainer" style="position:absolute;inset:0"></div>
+  <div class="cg-panel">
+    <h1>105 地形开挖 · 压平 · 土方分析 · 衍生因子</h1>
+    <label>分析模式
+      <select id="modeSel">
+        <option value="excavate" selected>凹多边形地形开挖</option>
+        <option value="flatten">多边形地形压平（羽化过渡）</option>
+        <option value="cutfill">土方填挖方体积分析</option>
+        <option value="slope">坡度 Slope 因子图</option>
+        <option value="aspect">坡向 Aspect 因子图</option>
+        <option value="tri">地形崎岖率 TRI</option>
+        <option value="twi">地形湿润指数 TWI</option>
+        <option value="ridge">山脊线 / 山谷线提取</option>
+      </select>
+    </label>
+    <label>目标高程/挖深(m)<input type="range" id="heightSlider" min="20" max="420" step="5" value="180" /><span class="val" id="heightVal">180</span></label>
+    <label>地形夸张倍率<input type="range" id="exagSlider" min="0.5" max="4" step="0.1" value="1.5" /><span class="val" id="exagVal">1.5x</span></label>
+    <label><input type="checkbox" id="contourChk" checked /> 叠加等高线（Marching Squares）</label>
+    <div class="metrics" id="metrics">计算中…</div>
+  </div>
+  <script src="./js/demo-utils.js"></script>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+
+    function toEcef(lon, lat, h) {
+      const o = [0, 0, 0];
+      engine.ecefFromLonLatHeight(lon, lat, h, o);
+      return new engine.Cartesian3(o[0], o[1], o[2]);
+    }
+
+    // 离线合成双峰山地高程场（确保无外网地形服务时立即可视）
+    const BOUNDS = { west: 114.28, east: 114.34, south: 30.52, north: 30.58 };
+    function rawDem(lon, lat) {
+      const u = (lon - BOUNDS.west) / (BOUNDS.east - BOUNDS.west);
+      const v = (lat - BOUNDS.south) / (BOUNDS.north - BOUNDS.south);
+      const p1 = 360 * Math.exp(-((u - 0.35) ** 2 + (v - 0.55) ** 2) / 0.045);
+      const p2 = 290 * Math.exp(-((u - 0.72) ** 2 + (v - 0.38) ** 2) / 0.055);
+      const ridge = 75 * Math.sin(u * Math.PI * 2.5) * Math.cos(v * Math.PI * 2.0);
+      return Math.max(15, 80 + p1 + p2 + ridge);
+    }
+
+    // 凹 L 形工程开挖/压平区
+    const CONCAVE_POLY = [
+      [114.298, 30.538],
+      [114.324, 30.538],
+      [114.324, 30.550],
+      [114.310, 30.550],
+      [114.310, 30.562],
+      [114.298, 30.562],
+    ];
+
+    async function demo(viewer) {
+      viewer.camera.setView({
+        destination: { lon: 114.31, lat: 30.485, height: 6800 },
+        orientation: { heading: 0, pitch: -0.62, roll: 0 },
+      });
+
+      const $ = (id) => document.getElementById(id);
+      const flattenMgr = new engine.TerrainFlattenManager();
+
+      function rebuild() {
+        viewer.scene.entities.removeAll();
+        const mode = $('modeSel').value;
+        const targetH = Number($('heightSlider').value);
+        const exag = Number($('exagSlider').value);
+        $('heightVal').textContent = String(targetH);
+        $('exagVal').textContent = exag.toFixed(1) + 'x';
+
+        const dem = (lon, lat) => engine.applyTerrainExaggeration(rawDem(lon, lat), exag, 0);
+        const factors = engine.computeTerrainFactors(BOUNDS, 28, 28, dem);
+
+        // 1) 渲染山地因子网格点/瓦片色块
+        const stepLon = (BOUNDS.east - BOUNDS.west) / (factors.nx - 1);
+        const stepLat = (BOUNDS.north - BOUNDS.south) / (factors.ny - 1);
+
+        let extraText = '';
+        if (mode === 'flatten') {
+          flattenMgr.clear();
+          flattenMgr.addRegion({ id: 'pad', polygon: CONCAVE_POLY, targetHeight: targetH, featherMeters: 220 });
+          extraText = `压平目标高程: ${targetH} m\n羽化带宽度: 220 m`;
+        } else if (mode === 'excavate') {
+          const exc = engine.buildExcavationMesh(CONCAVE_POLY, targetH * 0.4, dem, { edgeSubdivisions: 2 });
+          extraText =
+            `凹多边形开挖深度: ${(targetH * 0.4).toFixed(0)} m\n` +
+            `侧壁三角数: ${exc.wallTriangleCount} | 底面三角数: ${exc.bottomTriangleCount}\n` +
+            `开挖面积: ${(exc.areaM2 / 1e4).toFixed(2)} 公顷 | 土方: ${(exc.volumeM3 / 1e4).toFixed(2)} 万m³`;
+        } else if (mode === 'cutfill') {
+          const cf = engine.computeCutFill(CONCAVE_POLY, targetH, dem, { gridN: 40 });
+          extraText =
+            `设计基准高程: ${targetH} m\n` +
+            `挖方: ${(cf.cutVolumeM3 / 1e4).toFixed(2)} 万m³ (${(cf.cutAreaM2 / 1e4).toFixed(1)} 公顷)\n` +
+            `填方: ${(cf.fillVolumeM3 / 1e4).toFixed(2)} 万m³ (${(cf.fillAreaM2 / 1e4).toFixed(1)} 公顷)\n` +
+            `净土方: ${(cf.netVolumeM3 / 1e4).toFixed(2)} 万m³`;
+        } else {
+          let maxSlope = 0, maxTri = 0, ridgeCnt = 0, valleyCnt = 0;
+          for (let i = 0; i < factors.slopeDeg.length; i++) {
+            if (factors.slopeDeg[i] > maxSlope) maxSlope = factors.slopeDeg[i];
+            if (factors.tri[i] > maxTri) maxTri = factors.tri[i];
+            if (factors.ridgeValleyMask[i] > 0) ridgeCnt++;
+            if (factors.ridgeValleyMask[i] < 0) valleyCnt++;
+          }
+          extraText =
+            `最大坡度: ${maxSlope.toFixed(1)}° | 最大 TRI: ${maxTri.toFixed(1)} m\n` +
+            `山脊格点: ${ridgeCnt} | 山谷格点: ${valleyCnt}`;
+        }
+
+        // 用折线网格展示地形着色曲面
+        for (let iy = 0; iy < factors.ny; iy += 2) {
+          const lat = BOUNDS.south + iy * stepLat;
+          const pts = [];
+          for (let ix = 0; ix < factors.nx; ix++) {
+            const lon = BOUNDS.west + ix * stepLon;
+            const h = mode === 'flatten'
+              ? flattenMgr.sampleModifiedHeight(lon, lat, dem)
+              : (mode === 'excavate' && engine.pointInPolygon2D(lon, lat, CONCAVE_POLY)
+                ? Math.max(0, dem(lon, lat) - targetH * 0.4)
+                : dem(lon, lat));
+            pts.push(toEcef(lon, lat, h));
+          }
+          const cIdx = iy * factors.nx + Math.floor(factors.nx / 2);
+          let col = new engine.Color(0.35, 0.78, 0.95, 0.85);
+          if (mode === 'slope') {
+            const t = Math.min(1, factors.slopeDeg[cIdx] / 45);
+            col = new engine.Color(0.2 + 0.8 * t, 0.85 - 0.65 * t, 0.25, 0.9);
+          } else if (mode === 'aspect') {
+            const a = (factors.aspectDeg[cIdx] + 360) % 360;
+            col = new engine.Color(0.5 + 0.5 * Math.cos(a * Math.PI / 180), 0.5 + 0.5 * Math.sin(a * Math.PI / 180), 0.65, 0.9);
+          } else if (mode === 'tri') {
+            const t = Math.min(1, factors.tri[cIdx] / 35);
+            col = new engine.Color(0.95, 0.85 - 0.6 * t, 0.2, 0.9);
+          } else if (mode === 'twi') {
+            const t = Math.max(0, Math.min(1, (factors.twi[cIdx] - 4) / 8));
+            col = new engine.Color(0.15, 0.45 + 0.45 * t, 0.95, 0.9);
+          } else if (mode === 'ridge') {
+            col = factors.ridgeValleyMask[cIdx] > 0
+              ? new engine.Color(1.0, 0.35, 0.2, 0.95)
+              : (factors.ridgeValleyMask[cIdx] < 0
+                ? new engine.Color(0.2, 0.65, 1.0, 0.95)
+                : new engine.Color(0.45, 0.55, 0.6, 0.6));
+          }
+          viewer.scene.entities.add({ polyline: { positions: pts, width: 2, color: col } });
+        }
+
+        // 凹多边形轮廓高亮 + 坑底半透明填充提示
+        const polyPts = [...CONCAVE_POLY, CONCAVE_POLY[0]].map(([lon, lat]) =>
+          toEcef(lon, lat, dem(lon, lat) + 18),
+        );
+        viewer.scene.entities.add({
+          polygon: {
+            hierarchy: { positions: CONCAVE_POLY.map(([lon, lat]) => toEcef(lon, lat, 35)) },
+            height: 35 / 6378137,
+            color: new engine.Color(1.0, 0.55, 0.15, 0.42),
+          },
+        });
+        viewer.scene.entities.add({
+          polyline: { positions: polyPts, width: 4.0, color: new engine.Color(1.0, 0.85, 0.18, 1.0) },
+        });
+
+        // 等高线叠加
+        if ($('contourChk').checked) {
+          const contours = engine.extractContours(factors.heights, factors.nx, factors.ny, BOUNDS, 60);
+          for (const lv of contours) {
+            for (const line of lv.polylines) {
+              if (line.length < 2) continue;
+              const pts = line.map(([lon, lat]) => toEcef(lon, lat, lv.elevation + 6));
+              viewer.scene.entities.add({
+                polyline: { positions: pts, width: 1.5, color: new engine.Color(1.0, 0.95, 0.7, 0.75) },
+              });
+            }
+          }
+          extraText += `\n等高线层数: ${contours.length} (间距 60 m)`;
+        }
+
+        $('metrics').textContent = extraText;
+      }
+
+      $('modeSel').onchange = rebuild;
+      $('heightSlider').oninput = rebuild;
+      $('exagSlider').oninput = rebuild;
+      $('contourChk').onchange = rebuild;
+      rebuild();
+    }
+
+    // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return）────────
+    (async () => {
+      let viewer;
+      window.viewer = null; // debug hook for QA probes
+      try {
+        ({ viewer } = await DemoUtils.startup({
+          engine,
+          view: null, // 各示例自行 setView
+          imagery: 'tianditu',
+          title: "105 · 地形开挖 / 压平 / 土方 / 衍生因子",
+        }));
+      } catch (err) {
+        window.__DEMO_OK = false;
+        return; // 错误面板已由 DemoUtils 显示（无 WebGPU 环境属正常降级）
+      }
+      try {
+        window.viewer = viewer; // debug hook for QA probes
+        await demo(viewer);
+        DemoUtils.showCode(demo, "105 · 地形开挖 / 压平 / 土方 / 衍生因子 · 核心代码");
+        window.__DEMO_OK = true; // 初始化 + 特效挂载 + UI 绑定全部成功
+      } catch (err) {
+        window.__DEMO_OK = false;
+        DemoUtils.showError('示例逻辑执行失败', err);
+      }
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 112：WebGPU CFD 实时绕流与确定性工程物理仿真 - CesiumGPU</title>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:340px;max-width:410px;
+      padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);
+      font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 8px;color:#9fd0ff}
+    .cg-panel label{display:flex;align-items:center;gap:8px;margin:4px 0}
+    .cg-panel input[type=range]{flex:1}
+    .cg-panel select{background:#12233a;color:#d8e8ff;border:1px solid rgba(120,180,255,.3);border-radius:4px;padding:2px 6px}
+    .cg-panel .val{min-width:50px;text-align:right;color:#8fc7ff;font-variant-numeric:tabular-nums}
+    .cg-panel button{width:100%;margin-top:6px;padding:6px;border-radius:5px;border:1px solid rgba(120,190,255,.4);background:rgba(40,100,180,.35);color:#e6f2ff;cursor:pointer}
+    .cg-panel .metrics{margin-top:8px;padding:8px;background:rgba(20,38,62,.65);border-radius:6px;font-size:12px;white-space:pre-line}
+  </style>
+</head>
+<body style="margin:0;background:#000">
+  <div id="cesiumContainer" style="position:absolute;inset:0"></div>
+  <div class="cg-panel">
+    <h1>112 WebGPU CFD 流体绕流 · 确定性物理仿真</h1>
+    <label>仿真场景
+      <select id="simMode">
+        <option value="cfd" selected>WebGPU/LBM 城市建筑绕流 CFD</option>
+        <option value="collapse">建筑预破碎与局部坍塌</option>
+        <option value="landslide">山地滑坡滚石与防护拦截</option>
+        <option value="bridge">桥梁移动荷载与结构振动</option>
+      </select>
+    </label>
+    <label>入口风速/冲量<input type="range" id="paramSlider" min="0.02" max="0.14" step="0.01" value="0.09" /><span class="val" id="paramVal">0.09</span></label>
+    <button id="btnReset">重置当前仿真</button>
+    <div class="metrics" id="metrics">仿真准备中…</div>
+  </div>
+  <script src="./js/demo-utils.js"></script>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+
+    const ORIGIN = { lon: 114.31, lat: 30.55 };
+    function enuToEcef(xM, yM, zM) {
+      const mPerDegLat = 6371008.8 * Math.PI / 180;
+      const mPerDegLon = mPerDegLat * Math.cos(ORIGIN.lat * Math.PI / 180);
+      const o = [0, 0, 0];
+      engine.ecefFromLonLatHeight(ORIGIN.lon + xM / mPerDegLon, ORIGIN.lat + yM / mPerDegLat, zM, o);
+      return new engine.Cartesian3(o[0], o[1], o[2]);
+    }
+
+    async function demo(viewer) {
+      viewer.camera.setView({
+        destination: { lon: ORIGIN.lon, lat: ORIGIN.lat - 0.0022, height: 180 },
+        orientation: { heading: 0, pitch: -0.58, roll: 0 },
+      });
+
+      const $ = (id) => document.getElementById(id);
+      let mode = 'cfd';
+      let cfd = null;
+      let world = null;
+      let bridge = null;
+
+      function initScenario() {
+        viewer.scene.entities.removeAll();
+        if (cfd) {
+          viewer.scene.effects.remove(cfd);
+          cfd.destroy();
+          cfd = null;
+        }
+        mode = $('simMode').value;
+        const pVal = Number($('paramSlider').value);
+        $('paramVal').textContent = pVal.toFixed(2);
+
+        if (mode === 'cfd') {
+          cfd = new engine.CfdWindField(viewer.context, {
+            nx: 64,
+            ny: 36,
+            tau: 0.65,
+            inletUx: pVal,
+            opacity: 0.55,
+            speedScale: 9.0,
+          });
+          cfd.cpuSolver.addBoxObstacle(18, 12, 26, 24);
+          viewer.scene.effects.add(cfd);
+        } else if (mode === 'collapse') {
+          world = engine.createBuildingCollapseScenario({ floors: 5, colsX: 3, colsY: 3, blastImpulse: pVal * 150 });
+        } else if (mode === 'landslide') {
+          world = engine.createLandslideScenario({ rockCount: 28, barrierX: 48, barrierHeightM: 7 });
+        } else {
+          bridge = new engine.BridgeLoadSolver({ spanLengthM: 120, nodeCount: 31 });
+          bridge.addVehicle({ id: 'heavy-1', positionM: 0, speedMs: 18, massKg: 55000 });
+          bridge.addVehicle({ id: 'heavy-2', positionM: -35, speedMs: 18, massKg: 42000 });
+        }
+      }
+
+      $('simMode').onchange = initScenario;
+      $('paramSlider').oninput = initScenario;
+      $('btnReset').onclick = initScenario;
+      initScenario();
+
+      setInterval(() => {
+        if (mode === 'cfd' && cfd) {
+          cfd.cpuSolver.step(2);
+          const m = cfd.cpuSolver.computeMacroscopic();
+          $('metrics').textContent =
+            `LBM D2Q9 实时步进: #${cfd.cpuSolver.stepCount} (${m.nx}×${m.ny})\n` +
+            `总质量守恒读数: ${m.totalMass.toFixed(2)} | 峰值流速: ${m.maxSpeed.toFixed(4)} lu\n` +
+            `障碍物建筑区已激活半步固壁反弹，背风尾流实时演化中`;
+        } else if ((mode === 'collapse' || mode === 'landslide') && world) {
+          world.step(0.03);
+          viewer.scene.entities.removeAll();
+          for (const b of world.bodies) {
+            viewer.scene.entities.add({
+              position: enuToEcef(b.x, b.y, b.z),
+              point: {
+                pixelSize: Math.max(6, b.radius * 7),
+                color: b.tag === 'intercepted'
+                  ? new engine.Color(0.25, 1.0, 0.55, 1)
+                  : new engine.Color(1.0, 0.65, 0.25, 1),
+              },
+            });
+          }
+          const st = world.getStats();
+          $('metrics').textContent =
+            `仿真时间: ${st.timeSec.toFixed(2)} s | 刚体数: ${st.bodyCount}\n` +
+            `运动中: ${st.activeCount} | 已落定休眠: ${st.sleepingCount}\n` +
+            `总动能: ${(st.totalKineticEnergyJ / 1000).toFixed(1)} kJ | 最大速度: ${st.maxSpeedMs.toFixed(1)} m/s`;
+        } else if (mode === 'bridge' && bridge) {
+          const defl = bridge.step(0.04);
+          if (bridge.vehicles.every((v) => v.positionM > bridge.spanLengthM + 20)) {
+            bridge.vehicles[0].positionM = 0;
+            bridge.vehicles[1].positionM = -35;
+          }
+          viewer.scene.entities.removeAll();
+          const pts = [];
+          for (let i = 0; i < defl.length; i++) {
+            const x = (i / (defl.length - 1)) * bridge.spanLengthM - bridge.spanLengthM * 0.5;
+            pts.push(enuToEcef(x, 0, 20 + defl[i] * 80)); // 视觉放大 80x 便于观察挠度曲线
+          }
+          viewer.scene.entities.add({
+            polyline: { positions: pts, width: 4, color: new engine.Color(0.35, 0.9, 1.0, 1.0) },
+          });
+          $('metrics').textContent =
+            `跨径: ${bridge.spanLengthM} m | 仿真时间: ${bridge.timeSec.toFixed(2)} s\n` +
+            `当前跨中实测挠度: ${(bridge.midspanDeflectionM * 1000).toFixed(2)} mm (显示放大 80×)\n` +
+            `车1位置: ${bridge.vehicles[0].positionM.toFixed(1)} m`;
+        }
+      }, 45);
+    }
+
+    // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return）────────
+    (async () => {
+      let viewer;
+      window.viewer = null; // debug hook for QA probes
+      try {
+        ({ viewer } = await DemoUtils.startup({
+          engine,
+          view: null, // 各示例自行 setView
+          imagery: 'tianditu',
+          title: "112 · WebGPU CFD 绕流与工程物理仿真",
+        }));
+      } catch (err) {
+        window.__DEMO_OK = false;
+        return; // 错误面板已由 DemoUtils 显示（无 WebGPU 环境属正常降级）
+      }
+      try {
+        window.viewer = viewer; // debug hook for QA probes
+        await demo(viewer);
+        DemoUtils.showCode(demo, "112 · WebGPU CFD 绕流与工程物理仿真 · 核心代码");
+        window.__DEMO_OK = true; // 初始化 + 特效挂载 + UI 绑定全部成功
+      } catch (err) {
+        window.__DEMO_OK = false;
+        DemoUtils.showError('示例逻辑执行失败', err);
+      }
+    })();
+  </script>
+</body>
+</html>

@@ -441,3 +441,361 @@ export {
   LIGHTING_SHADER_SHADOW_HDR,
   injectShadowCore,
 } from './shaders/LightingShader';
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 对标补齐包（2026-12-04）：以下模块均为原生 TypeScript + WebGPU/WGSL 独立实现
+// ═══════════════════════════════════════════════════════════════════════════
+
+// P0-1 WebGPU 3D 体渲染统一底座（光线步进 / 等值面 / 切片 / 体素云）
+export {
+  VolumeRenderer,
+  buildTransferFunctionRGBA,
+  packVolumeToR8,
+  buildVolumeBoxModelMatrix,
+  sampleVolumeTrilinear,
+  generateOceanTsdVolume,
+  generateRadarEchoVolume,
+  generatePlumeVolume,
+  generateVoxelCloudVolume,
+} from './effect/VolumeRenderer';
+export type {
+  VolumeRenderMode,
+  VolumeBounds,
+  VolumeData3D,
+  VolumeColorMapName,
+  VolumeParams,
+  VolumeRendererOptions,
+} from './effect/VolumeRenderer';
+export { VOLUME_SHADER, VOLUME_UBO_SIZE, VOLUME_UBO_OFFSETS } from './shaders/VolumeShader';
+
+// P0-2a 地形开挖 / 压平 / 土方填挖方 / 地形衍生因子 / 等高线 / 地形夸张
+export {
+  pointInPolygon2D,
+  distanceToPolygonEdgeMeters,
+  computePolygonBounds,
+  triangulatePolygon2D,
+  computePolygonAreaM2,
+  buildExcavationMesh,
+  TerrainFlattenManager,
+  computeCutFill,
+  computeTerrainFactors,
+  extractContours,
+  applyTerrainExaggeration,
+} from './analysis/TerrainModification';
+export type {
+  LonLatCoord,
+  TerrainBoundsDeg,
+  TerrainHeightSamplerFn,
+  ExcavationMeshResult,
+  ExcavationOptions,
+  TerrainFlattenRegion,
+  FlattenedSurfaceMesh,
+  CutFillOptions,
+  CutFillResult,
+  TerrainFactorsResult,
+  ContourLevel,
+} from './analysis/TerrainModification';
+
+// P0-2b 3D Tiles 压平 / 倾斜模型单体化分类高亮 / 3D 编辑 Gizmo
+export {
+  TilesetFlattenModifier,
+  TilesetClassificationManager,
+  TILESET_FLATTEN_WGSL_SNIPPET,
+} from './tileset/TilesetModifier';
+export type {
+  TilesetFlattenRegion,
+  FlattenApplyResult,
+  ClassificationVolume,
+  ClassificationMesh,
+  ClassificationSelectionListener,
+} from './tileset/TilesetModifier';
+export { TransformGizmo, buildGizmoAxes, pickGizmoAxis } from './handler/TransformGizmo';
+export type {
+  GizmoMode,
+  GizmoAxis,
+  GizmoAxesBasis,
+  GizmoTransformState,
+} from './handler/TransformGizmo';
+
+// P0-3 局部光源 / SSAO / LUT 颜色分级 / 传感器成像后期 / 自动曝光
+export {
+  PointLight,
+  SpotLight,
+  RectAreaLight,
+  HemisphereLight,
+  LocalLightManager,
+  LocalLightKind,
+  MAX_LOCAL_LIGHTS,
+  FLOATS_PER_LOCAL_LIGHT,
+  LOCAL_LIGHT_HEADER_FLOATS,
+  LOCAL_LIGHT_UBO_FLOATS,
+  LOCAL_LIGHT_UBO_BYTES,
+  computeDistanceAttenuation,
+  evaluateLocalLighting,
+  LOCAL_LIGHT_WGSL_MODULE,
+} from './scene/LocalLight';
+export type { RgbColor, LocalLight } from './scene/LocalLight';
+export {
+  generateSsaoKernel,
+  generateSsaoNoise,
+  computeAutoExposure,
+  buildColorGradingLut,
+  SensorPostEffect,
+  SSAO_WGSL,
+  SENSOR_POST_WGSL,
+} from './postprocessing/ScreenSpaceEffects';
+export type {
+  PostFilterPreset,
+  AutoExposureOptions,
+  SensorPostEffectOptions,
+} from './postprocessing/ScreenSpaceEffects';
+
+// P1-1 全套态势军标标绘（15 类）+ 编辑 / 变换 / GeoJSON 往返
+export {
+  MilitaryPlotManager,
+  generatePlotGeometry,
+  transformControlPoints,
+  PLOT_MIN_POINTS,
+  ALL_PLOT_TYPES,
+} from './handler/MilitaryPlot';
+export type {
+  LonLat as PlotLonLat,
+  MilitaryPlotType,
+  PlotGeometry,
+  PlotGeometryOptions,
+  PlotTransformOptions,
+  MilitaryPlotItem,
+  MilitaryPlotGeoJsonFeature,
+  MilitaryPlotGeoJsonCollection,
+} from './handler/MilitaryPlot';
+
+// P1-3a 城市规划空间分析（方位角 / 三角量测 / 通视 / 控高 / 日照 / 开敞度）
+export {
+  computeBearing,
+  computeTriangleMeasure,
+  computeLineOfSight,
+  computeHeightRestriction,
+  computeSunshineAnalysis,
+  computeOpenness,
+} from './analysis/UrbanAnalysis';
+export type {
+  GeoPoint3D,
+  BearingResult,
+  TriangleMeasureResult,
+  LineOfSightSample,
+  LineOfSightResult,
+  BuildingFootprintRecord,
+  HeightRestrictionViolation,
+  HeightRestrictionResult,
+  SunshineOptions,
+  SunshinePointResult,
+  OpennessOptions,
+  OpennessResult,
+} from './analysis/UrbanAnalysis';
+
+// P1-2 无人机航测航线规划（正射 / 五向倾斜 / 多架次分块）+ 大疆 WPML 导出
+export {
+  DRONE_CAMERA_PRESETS,
+  computeFootprintAndSpacing,
+  planOrthoWayline,
+  planObliqueWayline,
+  planPartitionedWayline,
+  exportWpml,
+} from './analysis/DroneWaylinePlanner';
+export type {
+  DroneCameraSpec,
+  FootprintSpacingResult,
+  WaylinePoint,
+  WaylineMission,
+  WaylineLonLat,
+  OrthoWaylineOptions,
+  ObliqueWaylineOptions,
+  PartitionedWaylineOptions,
+  WpmlExportOptions,
+  WpmlExportResult,
+} from './analysis/DroneWaylinePlanner';
+
+// P1-2 真·3D 羽化视频投影融合（Projective Texturing）
+export {
+  buildProjectorBasis,
+  buildProjectiveViewProj,
+  projectWorldPointToVideoUv,
+  buildFrustumWireframePositions,
+  VideoProjectionEffect,
+  VIDEO_PROJECTION_WGSL,
+} from './media/VideoProjection';
+export type {
+  VideoProjectorPose,
+  VideoUvProjectionResult,
+  ProjectorBasis,
+  VideoProjectionEffectOptions,
+} from './media/VideoProjection';
+
+// P1-3b OGC WMS/WMTS 影像提供器 + 国内底图坐标纠偏（WGS84⇄GCJ-02⇄BD-09）
+export {
+  WmsImageryProvider,
+  WmtsImageryProvider,
+  buildWmsTileUrl,
+  buildWmtsTileUrl,
+  wmtsFormatExtension,
+  ChinaBasemapPresets,
+  isInChinaBBox,
+  wgs84ToGcj02,
+  gcj02ToWgs84,
+  gcj02ToBd09,
+  bd09ToGcj02,
+  wgs84ToBd09,
+  bd09ToWgs84,
+  lonToMercatorX,
+  latToMercatorY,
+} from './imagery/WmsWmtsProvider';
+export type {
+  WmsTileUrlOptions,
+  WmsImageryProviderOptions,
+  WmtsTileUrlOptions,
+  WmtsImageryProviderOptions,
+} from './imagery/WmsWmtsProvider';
+
+// P1-3b 全球离散格网 DGGS（Geohash / OLC / HexGrid / S2）+ 海量点聚合
+export {
+  GEOHASH_BASE32,
+  OLC_ALPHABET,
+  encodeGeohash,
+  decodeGeohash,
+  geohashPolygon,
+  geohashNeighbors,
+  encodeOlc,
+  decodeOlc,
+  olcPolygon,
+  hexRadiusMeters,
+  lonLatToHexCell,
+  hexCellToPolygon,
+  hexNeighbors,
+  lonLatToS2Cell,
+  s2CellToPolygon,
+  aggregatePointsToDggs,
+} from './dataSource/DggsGrid';
+export type {
+  DggsSystem,
+  GeoBBox,
+  GeohashDecoded,
+  OlcDecoded,
+  S2CellInfo,
+  DggsAggregatePoint,
+  DggsAggregateCell,
+} from './dataSource/DggsGrid';
+
+// P1-3b 二进制 Protobuf Mapbox Vector Tile (MVT v2.1) 零依赖解码器
+export { decodeMvt, mvtTileToLonLat } from './dataSource/MvtDecoder';
+export type {
+  MvtGeomType,
+  MvtGeoJsonFeature,
+  MvtLayerResult,
+  MvtTileResult,
+} from './dataSource/MvtDecoder';
+
+// P1-3c 地理大数据空间分析（KDE / IDW / Delaunay / Voronoi / 屏幕网格 / Spiderfy）+ 河道 FlowMap
+export {
+  METERS_PER_DEG_LAT,
+  sampleHeatRamp,
+  computeKdeGrid,
+  computeIdwGrid,
+  buildLiftedSurfaceMesh,
+  computeDelaunay,
+  computeVoronoi,
+  findNearestSite,
+  computeScreenGridAggregate,
+  computeSpiderfyOffsets,
+  generateRiverFlowField,
+} from './analysis/SpatialDataViz';
+export type {
+  GeoBounds,
+  WeightedGeoPoint,
+  ScalarSample,
+  ScalarGrid,
+  KdeGridResult,
+  IdwGridResult,
+  ColorRampFn,
+  LiftedSurfaceOptions,
+  LiftedSurfaceMesh,
+  DelaunayResult,
+  VoronoiCell,
+  VoronoiResult,
+  ScreenPixelPoint,
+  ScreenGridCell,
+  ScreenGridResult,
+  SpiderfyOffset,
+  RiverFlowFieldOptions,
+  RiverVelocitySample,
+  RiverFlowField,
+} from './analysis/SpatialDataViz';
+
+// P2-1 WebGPU Compute LBM 格子玻尔兹曼实时 CFD + 确定性刚体工程物理
+export { LBM_D2Q9_STEP_WGSL, CFD_SLICE_RENDER_WGSL } from './shaders/LbmComputeShader';
+export { LbmCpuSolver, CfdWindField } from './effect/CfdWindField';
+export type { LbmSolverOptions, LbmMacroscopicField, CfdWindFieldOptions } from './effect/CfdWindField';
+export {
+  RigidBodyWorld,
+  createBuildingCollapseScenario,
+  createLandslideScenario,
+  BridgeLoadSolver,
+} from './physics/RigidBodyWorld';
+export type {
+  RigidBody,
+  RigidBodyShape,
+  PhysicsWorldStats,
+  LocalTerrainFn,
+  RigidBodyWorldOptions,
+  BuildingCollapseOptions,
+  LandslideOptions,
+  BridgeVehicle,
+  BridgeLoadOptions,
+} from './physics/RigidBodyWorld';
+
+// P2-2 多模式相机（第一人称 / FPV 穿越机 / 等轴测 / 双击飞达）
+export {
+  FirstPersonController,
+  FpvDroneController,
+  computeIsometricPose,
+  computeDoubleClickFlyTarget,
+  ISOMETRIC_PITCH_DEG,
+} from './scene/CameraModes';
+export type {
+  GeoCameraPose,
+  FirstPersonInput,
+  FirstPersonOptions,
+  FpvDroneInput,
+  FpvDroneOptions,
+} from './scene/CameraModes';
+
+// P2-2 三维演示漫游制作引擎（Step + Action 编排 + 工程包导入导出）
+export {
+  PresentationEngine,
+  PRESENTATION_SCHEMA_VERSION,
+  migratePresentationProject,
+} from './scene/PresentationEngine';
+export type {
+  PresentationActionType,
+  PresentationAction,
+  PresentationStep,
+  PresentationProject,
+  PresentationTickResult,
+} from './scene/PresentationEngine';
+
+// P2-2 可复用 GIS UI 控件套件（图层树 / 视角立方体 / 右键菜单 / 时间轴 / 地理气泡 / 区域截图）
+export {
+  LayerTreeWidget,
+  ViewCubeWidget,
+  ContextMenuWidget,
+  TimelineWidget,
+  GeoPopupWidget,
+  RegionCaptureWidget,
+  captureCanvasRegion,
+  VIEW_CUBE_PRESETS,
+} from './ui/Widgets';
+export type {
+  LayerTreeNode,
+  ViewCubePreset,
+  ContextMenuItem,
+  CaptureRect,
+} from './ui/Widgets';

@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 108：全套态势军标标绘与城市规划空间分析 - CesiumGPU</title>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:340px;max-width:410px;
+      padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);
+      font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 8px;color:#9fd0ff}
+    .cg-panel label{display:flex;align-items:center;gap:8px;margin:4px 0}
+    .cg-panel input[type=range]{flex:1}
+    .cg-panel select{background:#12233a;color:#d8e8ff;border:1px solid rgba(120,180,255,.3);border-radius:4px;padding:2px 6px}
+    .cg-panel .val{min-width:48px;text-align:right;color:#8fc7ff;font-variant-numeric:tabular-nums}
+    .cg-panel button{width:100%;margin-top:6px;padding:6px;border-radius:5px;border:1px solid rgba(120,190,255,.4);background:rgba(40,100,180,.35);color:#e6f2ff;cursor:pointer}
+    .cg-panel .metrics{margin-top:8px;padding:8px;background:rgba(20,38,62,.65);border-radius:6px;font-size:12px;white-space:pre-line}
+  </style>
+</head>
+<body style="margin:0;background:#000">
+  <div id="cesiumContainer" style="position:absolute;inset:0"></div>
+  <div class="cg-panel">
+    <h1>108 态势军标标绘 · 通视 / 控高 / 日照 / 开敞度</h1>
+    <label>态势标绘类型
+      <select id="plotSel">
+        <option value="attack_arrow" selected>进攻箭头</option>
+        <option value="pincer_arrow">钳击双箭头</option>
+        <option value="swallowtail_arrow">燕尾箭头</option>
+        <option value="straight_arrow">直线箭头</option>
+        <option value="curve_arrow">曲线箭头</option>
+        <option value="right_angle_arrow">直角箭头</option>
+        <option value="staging_area">集结地</option>
+        <option value="sector">扇形作用区</option>
+        <option value="bow">弓形弧面</option>
+        <option value="round_rectangle">圆角矩形</option>
+        <option value="regular_polygon">正多边形</option>
+        <option value="flag_rectangle">矩形旗标</option>
+        <option value="flag_triangle">三角旗标</option>
+        <option value="flag_curve">曲边旗标</option>
+        <option value="bezier_curve">平滑贝塞尔曲线</option>
+      </select>
+    </label>
+    <label>标绘旋转(°)<input type="range" id="rotSlider" min="0" max="360" step="5" value="0" /><span class="val" id="rotVal">0°</span></label>
+    <label>控高上限(m)<input type="range" id="limSlider" min="40" max="160" step="5" value="95" /><span class="val" id="limVal">95</span></label>
+    <button id="btnGeoJson">导出标绘 GeoJSON</button>
+    <div class="metrics" id="metrics">计算中…</div>
+  </div>
+  <script src="./js/demo-utils.js"></script>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+
+    function toEcef(lon, lat, h) {
+      const o = [0, 0, 0];
+      engine.ecefFromLonLatHeight(lon, lat, h, o);
+      return new engine.Cartesian3(o[0], o[1], o[2]);
+    }
+
+    const BASE_CTRL = [
+      [114.296, 30.538],
+      [114.306, 30.538],
+      [114.298, 30.549],
+      [114.308, 30.549],
+    ];
+    const BUILDINGS = [
+      { id: 'T1', lon: 114.312, lat: 30.541, baseHeight: 0, topHeight: 135 },
+      { id: 'T2', lon: 114.315, lat: 30.541, baseHeight: 0, topHeight: 82 },
+      { id: 'T3', lon: 114.318, lat: 30.541, baseHeight: 0, topHeight: 112 },
+      { id: 'T4', lon: 114.315, lat: 30.544, baseHeight: 0, topHeight: 68 },
+    ];
+
+    async function demo(viewer) {
+      viewer.camera.setView({
+        destination: { lon: 114.308, lat: 30.528, height: 2400 },
+        orientation: { heading: 0, pitch: -0.78, roll: 0 },
+      });
+
+      const mgr = new engine.MilitaryPlotManager();
+      const $ = (id) => document.getElementById(id);
+      const bldgPrims = [];
+
+      function rebuild() {
+        viewer.scene.entities.removeAll();
+        while (bldgPrims.length) {
+          const p = bldgPrims.pop();
+          viewer.scene.primitives.remove(p);
+          p.destroy();
+        }
+        const plotType = $('plotSel').value;
+        const rot = Number($('rotSlider').value);
+        const limitH = Number($('limSlider').value);
+        $('rotVal').textContent = rot + '°';
+        $('limVal').textContent = String(limitH);
+
+        const transformed = engine.transformControlPoints(BASE_CTRL, { rotateDeg: rot });
+        mgr.addPlot({ id: 'active-plot', type: plotType, controlPoints: transformed });
+        const geom = mgr.getGeometry('active-plot');
+        const plotPositions = geom.coordinates.map(([lo, la]) => toEcef(lo, la, 30));
+        if (geom.kind === 'polygon' && geom.coordinates.length >= 4) {
+          viewer.scene.entities.add({
+            polygon: {
+              hierarchy: { positions: plotPositions.slice(0, -1) },
+              height: 30 / 6378137,
+              color: new engine.Color(1.0, 0.28, 0.22, 0.62),
+            },
+          });
+        }
+        viewer.scene.entities.add({
+          polyline: { positions: plotPositions, width: 3.5, color: new engine.Color(1.0, 0.88, 0.25, 1.0) },
+        });
+
+        // 控高分析可视化（真 3D 拉伸建筑：红=超限，绿=合规）
+        const hr = engine.computeHeightRestriction(BUILDINGS, limitH);
+        const violIds = new Set(hr.violations.map((v) => v.id));
+        for (const b of BUILDINGS) {
+          const d = 0.00085;
+          const origin = [0, 0, 0];
+          engine.ecefFromLonLatHeight(b.lon, b.lat, 0, origin);
+          const geo = engine.ExtrudedGeometry.create({
+            ring: [
+              { lon: b.lon - d, lat: b.lat - d },
+              { lon: b.lon + d, lat: b.lat - d },
+              { lon: b.lon + d, lat: b.lat + d },
+              { lon: b.lon - d, lat: b.lat + d },
+            ],
+            heightM: b.topHeight,
+            baseHeightM: 0,
+            flattened: true,
+            origin,
+          });
+          const prim = new engine.Primitive(viewer.context, {
+            vertices: geo.vertices,
+            indices: geo.indices,
+            color: violIds.has(b.id)
+              ? new engine.Color(1.0, 0.22, 0.2, 1.0)
+              : new engine.Color(0.22, 0.88, 0.52, 1.0),
+            origin,
+          });
+          viewer.scene.addPrimitive(prim);
+          bldgPrims.push(prim);
+        }
+
+        // 两点通视 + 方位角 + 三角量测 + 日照 + 开敞度
+        const obs = { lon: 114.310, lat: 30.539, height: 65 };
+        const tgt = { lon: 114.320, lat: 30.545, height: 40 };
+        const los = engine.computeLineOfSight(
+          obs,
+          tgt,
+          (lon) => 15 + 95 * Math.exp(-(((lon - 114.315) / 0.0012) ** 2)),
+          { samples: 48 },
+        );
+        for (const [a, b] of los.visibleSegments) {
+          viewer.scene.entities.add({
+            polyline: {
+              positions: [toEcef(a.lon, a.lat, a.height), toEcef(b.lon, b.lat, b.height)],
+              width: 3,
+              color: new engine.Color(0.2, 1.0, 0.45, 1),
+            },
+          });
+        }
+        for (const [a, b] of los.occludedSegments) {
+          viewer.scene.entities.add({
+            polyline: {
+              positions: [toEcef(a.lon, a.lat, a.height), toEcef(b.lon, b.lat, b.height)],
+              width: 3,
+              color: new engine.Color(1.0, 0.25, 0.25, 1),
+            },
+          });
+        }
+
+        const brg = engine.computeBearing([obs.lon, obs.lat], [tgt.lon, tgt.lat]);
+        const tri = engine.computeTriangleMeasure(obs, tgt);
+        const [sun] = engine.computeSunshineAnalysis([obs], new Date(Date.UTC(2026, 5, 21)));
+        const opn = engine.computeOpenness(obs, (_o, ray) => ray[2] < 0.22);
+
+        $('metrics').textContent =
+          `标绘顶点数: ${geom.coordinates.length} (${geom.kind})\n` +
+          `方位角: ${brg.azimuthDeg.toFixed(1)}° (${brg.quadrant}) | 斜距: ${tri.slopeDistanceM.toFixed(1)} m\n` +
+          `通视结果: ${los.visible ? '通视' : '被遮挡 @ ' + los.firstObstruction.distanceM.toFixed(0) + ' m'}\n` +
+          `控高检查: 超限 ${hr.violations.length}/${hr.totalChecked} 栋 (限高 ${limitH} m)\n` +
+          `夏至日照: ${sun.sunlitHours.toFixed(1)} h (${(sun.sunlitRatio * 100).toFixed(0)}%) | 天空开敞度 SVF: ${(opn.svf * 100).toFixed(1)}%`;
+      }
+
+      $('plotSel').onchange = rebuild;
+      $('rotSlider').oninput = rebuild;
+      $('limSlider').oninput = rebuild;
+      $('btnGeoJson').onclick = () => {
+        const blob = new Blob([JSON.stringify(mgr.exportGeoJson(), null, 2)], { type: 'application/json' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'military-plots.geojson';
+        a.click();
+      };
+      rebuild();
+    }
+
+    // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return）────────
+    (async () => {
+      let viewer;
+      window.viewer = null; // debug hook for QA probes
+      try {
+        ({ viewer } = await DemoUtils.startup({
+          engine,
+          view: null, // 各示例自行 setView
+          imagery: 'tianditu',
+          title: "108 · 态势军标标绘与城市空间分析",
+        }));
+      } catch (err) {
+        window.__DEMO_OK = false;
+        return; // 错误面板已由 DemoUtils 显示（无 WebGPU 环境属正常降级）
+      }
+      try {
+        window.viewer = viewer; // debug hook for QA probes
+        await demo(viewer);
+        DemoUtils.showCode(demo, "108 · 态势军标标绘与城市空间分析 · 核心代码");
+        window.__DEMO_OK = true; // 初始化 + 特效挂载 + UI 绑定全部成功
+      } catch (err) {
+        window.__DEMO_OK = false;
+        DemoUtils.showError('示例逻辑执行失败', err);
+      }
+    })();
+  </script>
+</body>
+</html>

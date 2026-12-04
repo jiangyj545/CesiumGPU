@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 110：全球离散格网 DGGS / 二进制 MVT 矢量瓦片与 OGC 标准 - CesiumGPU</title>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:340px;max-width:410px;
+      padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);
+      font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 8px;color:#9fd0ff}
+    .cg-panel label{display:flex;align-items:center;gap:8px;margin:4px 0}
+    .cg-panel input[type=range]{flex:1}
+    .cg-panel select{background:#12233a;color:#d8e8ff;border:1px solid rgba(120,180,255,.3);border-radius:4px;padding:2px 6px}
+    .cg-panel .val{min-width:46px;text-align:right;color:#8fc7ff;font-variant-numeric:tabular-nums}
+    .cg-panel .metrics{margin-top:8px;padding:8px;background:rgba(20,38,62,.65);border-radius:6px;font-size:12px;white-space:pre-line}
+  </style>
+</head>
+<body style="margin:0;background:#000">
+  <div id="cesiumContainer" style="position:absolute;inset:0"></div>
+  <div class="cg-panel">
+    <h1>110 DGGS 离散格网 · MVT 矢量瓦片 · OGC/坐标纠偏</h1>
+    <label>离散格网体系
+      <select id="dggsSel">
+        <option value="hex" selected>HexGrid（H3 风格六边形）</option>
+        <option value="geohash">Geohash 网格</option>
+        <option value="s2">S2 球面立方体四叉树</option>
+        <option value="olc">OLC Plus Codes 网格</option>
+      </select>
+    </label>
+    <label>格网分辨率<input type="range" id="resSlider" min="4" max="8" step="1" value="6" /><span class="val" id="resVal">6</span></label>
+    <div class="metrics" id="metrics">聚合计算中…</div>
+  </div>
+  <script src="./js/demo-utils.js"></script>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+
+    function toEcef(lon, lat, h) {
+      const o = [0, 0, 0];
+      engine.ecefFromLonLatHeight(lon, lat, h, o);
+      return new engine.Cartesian3(o[0], o[1], o[2]);
+    }
+
+    // 离线生成 3000 个围绕长江中游城市群的高斯分布事件点
+    const POINTS = [];
+    let seed = 20261204;
+    const rand = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
+    const centers = [[114.30, 30.58], [114.42, 30.52], [114.18, 30.63]];
+    for (let i = 0; i < 3000; i++) {
+      const c = centers[i % centers.length];
+      const u = (rand() + rand() - 1) * 0.14;
+      const v = (rand() + rand() - 1) * 0.10;
+      POINTS.push({ lon: c[0] + u, lat: c[1] + v, value: 1 + rand() * 9 });
+    }
+
+    async function demo(viewer) {
+      viewer.camera.setView({
+        destination: { lon: 114.30, lat: 30.36, height: 34000 },
+        orientation: { heading: 0, pitch: -0.78, roll: 0 },
+      });
+
+      const $ = (id) => document.getElementById(id);
+      const cellPrims = [];
+
+      function rebuild() {
+        viewer.scene.entities.removeAll();
+        while (cellPrims.length) {
+          const p = cellPrims.pop();
+          viewer.scene.primitives.remove(p);
+          p.destroy();
+        }
+        const sys = $('dggsSel').value;
+        let res = Number($('resSlider').value);
+        if (sys === 's2') res += 4;
+        if (sys === 'olc') res = 6;
+        $('resVal').textContent = String(res);
+
+        const t0 = performance.now();
+        const cells = engine.aggregatePointsToDggs(POINTS, sys, res);
+        const dtMs = performance.now() - t0;
+        const maxCount = Math.max(1, ...cells.map((c) => c.count));
+
+        for (const c of cells) {
+          const norm = c.count / maxCount;
+          const ring = c.polygon.slice(0, -1).map(([lon, lat]) => ({ lon, lat }));
+          if (ring.length < 3) continue;
+          const cLon = ring.reduce((s, p) => s + p.lon, 0) / ring.length;
+          const cLat = ring.reduce((s, p) => s + p.lat, 0) / ring.length;
+          const origin = [0, 0, 0];
+          engine.ecefFromLonLatHeight(cLon, cLat, 0, origin);
+          const geo = engine.ExtrudedGeometry.create({
+            ring,
+            heightM: 180 + norm * 2600,
+            baseHeightM: 0,
+            flattened: true,
+            origin,
+          });
+          const prim = new engine.Primitive(viewer.context, {
+            vertices: geo.vertices,
+            indices: geo.indices,
+            color: new engine.Color(0.15 + 0.85 * norm, 0.85 - 0.55 * norm, 1.0 - 0.8 * norm, 1.0),
+            origin,
+          });
+          viewer.scene.addPrimitive(prim);
+          cellPrims.push(prim);
+        }
+
+        // 展示 WGS84 -> GCJ-02 -> BD-09 实时纠偏与 WMS URL 生成
+        const gcj = engine.wgs84ToGcj02(114.305, 30.593);
+        const bd = engine.wgs84ToBd09(114.305, 30.593);
+        const sampleWms = engine.buildWmsTileUrl(new engine.TileKey(10, 837, 420), {
+          baseUrl: 'https://demo.geoserver.org/wms',
+          layers: 'topp:states',
+          version: '1.3.0',
+          crs: 'EPSG:3857',
+          format: 'image/png',
+        });
+
+        $('metrics').textContent =
+          `格网系统: ${sys.toUpperCase()} (L${res}) | 聚合 3000 点 → ${cells.length} 单元 (${dtMs.toFixed(1)} ms)\n` +
+          `武汉纠偏示例 WGS84(114.305,30.593) → GCJ02(${gcj[0].toFixed(4)},${gcj[1].toFixed(4)}) → BD09(${bd[0].toFixed(4)},${bd[1].toFixed(4)})\n` +
+          `OGC WMS 示例长度: ${sampleWms.length} chars (含标准 BBOX/CRS)`;
+      }
+
+      $('dggsSel').onchange = rebuild;
+      $('resSlider').oninput = rebuild;
+      rebuild();
+    }
+
+    // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return）────────
+    (async () => {
+      let viewer;
+      window.viewer = null; // debug hook for QA probes
+      try {
+        ({ viewer } = await DemoUtils.startup({
+          engine,
+          view: null, // 各示例自行 setView
+          imagery: 'tianditu',
+          title: "110 · DGGS 离散格网与 MVT/OGC 标准",
+        }));
+      } catch (err) {
+        window.__DEMO_OK = false;
+        return; // 错误面板已由 DemoUtils 显示（无 WebGPU 环境属正常降级）
+      }
+      try {
+        window.viewer = viewer; // debug hook for QA probes
+        await demo(viewer);
+        DemoUtils.showCode(demo, "110 · DGGS 离散格网与 MVT/OGC 标准 · 核心代码");
+        window.__DEMO_OK = true; // 初始化 + 特效挂载 + UI 绑定全部成功
+      } catch (err) {
+        window.__DEMO_OK = false;
+        DemoUtils.showError('示例逻辑执行失败', err);
+      }
+    })();
+  </script>
+</body>
+</html>
