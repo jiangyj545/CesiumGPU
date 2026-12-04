@@ -625,7 +625,7 @@
 
       let episode = null;
       let recording = false;
-      let pendingSse = null;        // 当前 tick 的 SSE 真值帧（poseAt 捕获、onFrame 消费）
+      const pendingSseQueue = [];   // 流水线并发安全：poseAt 入队、onFrame 按序出队
       let watchHandle = null;       // 收窗看门狗
       let watchT0 = 0;
       let durationCapS = 0;         // 录制窗口上限（0 = 不限，仅等 __POSE_DONE）
@@ -665,8 +665,12 @@
       const segCv = document.getElementById('prevSeg');
       const statusEl = document.getElementById('status');
       const DEPTH_DISPLAY_MAX = 400;   // 伪彩量程（米）
+      let lastPreviewMs = 0;           // 预览 UI 节流（不跳录制数据，仅限 DOM 重绘 ≤5Hz）
 
       function renderPreview(record, frame) {
+        const now = performance.now();
+        if (now - lastPreviewMs < 200) return;
+        lastPreviewMs = now;
         document.getElementById('prevRgb').src = frame.rgb;
         // 深度伪彩（降采样到画布尺寸，预览用）
         const dctx = depthCv.getContext('2d');
@@ -682,15 +686,24 @@
           }
         }
         dctx.putImageData(dimg, 0, 0);
-        // 分割（先按原分辨率画临时 canvas，再等比缩进预览格）
-        const tmp = document.createElement('canvas');
-        tmp.width = frame.width; tmp.height = frame.height;
-        const simg = tmp.getContext('2d').createImageData(frame.width, frame.height);
-        simg.data.set(frame.seg);
-        tmp.getContext('2d').putImageData(simg, 0, 0);
+        // 分割预览（直接降采样到预览画布，避免每帧分配全分辨率临时 canvas）
         const sctx = segCv.getContext('2d');
-        sctx.clearRect(0, 0, segCv.width, segCv.height);
-        sctx.drawImage(tmp, 0, 0, segCv.width, segCv.height);
+        const simg = sctx.createImageData(segCv.width, segCv.height);
+        for (let y = 0; y < segCv.height; y++) {
+          const sy = Math.floor((y / segCv.height) * frame.height);
+          const sRow = sy * frame.width;
+          const dRow = y * segCv.width;
+          for (let x = 0; x < segCv.width; x++) {
+            const sx = Math.floor((x / segCv.width) * frame.width);
+            const si = (sRow + sx) * 4;
+            const di = (dRow + x) * 4;
+            simg.data[di] = frame.seg[si];
+            simg.data[di + 1] = frame.seg[si + 1];
+            simg.data[di + 2] = frame.seg[si + 2];
+            simg.data[di + 3] = frame.seg[si + 3];
+          }
+        }
+        sctx.putImageData(simg, 0, 0);
         // 状态文字
         const m = frame.meta;
         const nowPose = (POSE_SSE ? poseAtSse : poseAt)(record.sim_time_s).pose;
@@ -708,13 +721,14 @@
         episodeId: POSE_SSE && URL_SEED ? `ep-${URL_SEED}` : `ep-${Date.now()}`,
         seed: URL_SEED ? BigInt(URL_SEED) : 42n,
         poseAt: (t) => {
-          // 包装位姿源：捕获当帧 SSE 真值，供 onFrame 回填（_inFlight 保证 tick 互斥）
+          // 包装位姿源：捕获当帧 SSE 真值按序入队，供 onFrame 保序消费
           const m = POSE_SSE ? poseAtSse(t) : poseAt(t);
-          pendingSse = m.sseFrame ?? null;
+          pendingSseQueue.push(m.sseFrame ?? null);
           return m;
         },
         onFrame: (record, frame) => {
-          if (POSE_SSE && pendingSse) patchWithSse(record, pendingSse);
+          const curSse = pendingSseQueue.length > 0 ? pendingSseQueue.shift() : null;
+          if (POSE_SSE && curSse) patchWithSse(record, curSse);
           else if (!POSE_SSE) {
             // mock 航线模式：无 SSE 真值，回填 validator 约束缺省（电池满/晴空
             // GNSS），与 patchWithSse 的常量一致——否则 battery.v=0 / hdop=0
@@ -722,7 +736,6 @@
             record.action.battery = { v: 22.2, a: 8.5, soc: 1 };
             record.environment.gnss = { sv_visible: 18, hdop: 0.9, nlos_masked: [], noise_std_m: 1.5 };
           }
-          pendingSse = null;
           // 回放消费约定（91 页 drawQuad / demo-episode 同构）：32×32 降采样
           // 内联数组与 uri 并存，深度伪彩/分割色块可离线重放
           const G = 32, dw = frame.width, dh = frame.height;
@@ -834,10 +847,16 @@
           if (recording) return;
           recording = true;
           episode = null;
+          finalizing = null;
+          pendingSseQueue.length = 0;
           durationCapS = Number(opts.durationS ?? 0) || 0;
           if (opts.seed != null && String(opts.seed) !== '') {
             recorder._opts.seed = BigInt(opts.seed);
             recorder._opts.episodeId = `ep-${opts.seed}`;
+          }
+          if (opts.maxInFlight != null) {
+            recorder._opts.maxInFlight = Number(opts.maxInFlight);
+            recorder.maxInFlight = Number(opts.maxInFlight);
           }
           recorder._opts.hz = opts.hz ?? Number(document.getElementById('hzSel').value);
           document.getElementById('btnStart').disabled = true;
