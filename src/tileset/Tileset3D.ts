@@ -44,13 +44,19 @@ import {
 } from './TilesetContentLoader';
 import type { TileNode, TileUrlDecorator } from './TilesetContentLoader';
 import { TilesetTileCache } from './TilesetTileCache';
-import type { TileCacheEntry } from './TilesetTileCache';
-import { loadTileContent } from './TilesetPrimitive';
-import type { BuiltTileContent, TileContentLoader } from './TilesetPrimitive';
+import type { TileCacheEntry, TileCacheEntryExtras } from './TilesetTileCache';
+import { loadTileContent, applyVertexProcessorToInterleaved } from './TilesetPrimitive';
+import type {
+  BuiltTileContent,
+  TileContentLoader,
+  TilesetVertexProcessor,
+} from './TilesetPrimitive';
 import {
   Cesium3DTileFeature,
   tilesetPickRegistry,
 } from './Cesium3DTileFeature';
+import { TilesetFlattenModifier } from './TilesetModifier';
+import type { TilesetFlattenRegion } from './TilesetModifier';
 
 /** 失败瓦片的重试窗口（限流 429 不是"瓦片不存在"，窗口过后可重试）。 */
 const FAILED_RETRY_MS = 30_000;
@@ -58,6 +64,8 @@ const FAILED_RETRY_MS = 30_000;
 const MAX_SELECTED_TILES = 256;
 /** 祖先 content 请求的排序加成（比叶子先入队）。 */
 const ANCESTOR_PRIORITY = 1e6;
+/** 压平重算每帧时间预算（毫秒）；超出部分留到后续 update 分片处理。 */
+const FLATTEN_FRAME_BUDGET_MS = 6;
 
 export interface Tileset3DOptions {
   /** tileset.json URL（相对页面基址解析）。 */
@@ -76,6 +84,12 @@ export interface Tileset3DOptions {
   urlDecorator?: TileUrlDecorator;
   /** 附加到 tileset.json 与 content 请求的 HTTP 头（P1-F 认证）。 */
   headers?: Record<string, string>;
+  /**
+   * 顶点处理钩子（压平 / 自定义改写）：组装时对新瓦片、`setFlattenRegions`
+   * 对已驻留瓦片均会调用。返回新数组 = 替换位置分量（法线 / UV 不动）；
+   * 返回 null = 不处理。可选，不传时与历史行为一致。
+   */
+  vertexProcessor?: TilesetVertexProcessor | null;
   /**
    * 测试缝：替换 content 加载（集成测试注入假 Primitive，不触网）。
    * 生产代码勿传。
@@ -163,6 +177,20 @@ export class Tileset3D {
   /** 视锥 6 平面复用缓冲（24 floats）。 */
   private readonly _frustumPlanes = new Float32Array(24);
 
+  // ── 顶点处理 / 压平 / 单体高亮 ─────────────────────────────────────────
+  private _vertexProcessor: TilesetVertexProcessor | null;
+  /** 内置压平器：regions 由 setFlattenRegions 管理，在 _recomputeEntry 里施加。 */
+  private readonly _flatten = new TilesetFlattenModifier();
+  private _flattenActive = false;
+  /** 待重算压平的驻留瓦片 key 队列（setFlattenRegions / clearFlattenRegions 填入）。 */
+  private readonly _flattenPending = new Set<string>();
+  private readonly _flattenOrder: string[] = [];
+  /** 压平统计（QA 探针 / 面板）。 */
+  private _appliedTileCount = 0;
+  private _appliedVertexCount = 0;
+  /** 瓦片加载完成回调（TilesetClassificationManager.attach 订阅）。 */
+  private readonly _tileLoadedListeners = new Set<(entry: TileCacheEntry) => void>();
+
   constructor(options: Tileset3DOptions) {
     this._url                = options.url;
     this._scene              = options.scene;
@@ -173,10 +201,111 @@ export class Tileset3D {
     this._headers            = options.headers;
     this._loadContent        = options._contentLoader ?? loadTileContent;
     this._cache              = new TilesetTileCache({ capacity: options.cacheCapacity ?? 64 });
+    this._vertexProcessor    = options.vertexProcessor ?? null;
   }
 
   /** 根节点（ready 前为 null）。 */
   get root(): TileNode | null { return this._root; }
+
+  /** 当前顶点处理钩子（null = 未设置）。 */
+  get vertexProcessor(): TilesetVertexProcessor | null { return this._vertexProcessor; }
+
+  /** 压平统计：已施加压平的驻留瓦片数（clear 后归零）。 */
+  get appliedTileCount(): number { return this._appliedTileCount; }
+
+  /** 压平统计：本次压平修改的顶点总数。 */
+  get appliedVertexCount(): number { return this._appliedVertexCount; }
+
+  /** 待重算压平的驻留瓦片数（分片未处理完时 > 0）。 */
+  get flattenPendingCount(): number { return this._flattenPending.size; }
+
+  /** 遍历驻留瓦片（不刷新 LRU recency）。 */
+  forEachCachedTile(cb: (entry: TileCacheEntry) => void): void {
+    this._cache.forEach(cb);
+  }
+
+  /**
+   * 订阅瓦片加载完成事件（Primitive 已注册、缓存条目已插入后同步触发）。
+   * 返回取消订阅函数。
+   */
+  onTileLoaded(listener: (entry: TileCacheEntry) => void): () => void {
+    this._tileLoadedListeners.add(listener);
+    return () => { this._tileLoadedListeners.delete(listener); };
+  }
+
+  /**
+   * 替换顶点处理钩子。传 null 撤销自定义处理器（内置压平仍按当前压平区生效）。
+   * 已驻留瓦片会从 `sourceVertices` 重算（分片，每帧 ≤ FLATTEN_FRAME_BUDGET_MS）。
+   */
+  setVertexProcessor(fn: TilesetVertexProcessor | null): void {
+    this._vertexProcessor = fn;
+    this._queueAllResidentForRecompute();
+    this._requestRenderIfNeeded();
+  }
+
+  /**
+   * 设置压平区（整体替换）。对已驻留瓦片分片重算压平（不重新下载），
+   * 新加载瓦片自动套用当前压平区 + 处理器。
+   */
+  setFlattenRegions(regions: TilesetFlattenRegion[]): void {
+    this._flatten.clear();
+    for (const r of regions) this._flatten.addRegion(r);
+    // 只有存在「激活」区域才真正重算；全部 enabled:false 等价于清除。
+    this._flattenActive = regions.some((r) => r.enabled !== false);
+    this._queueAllResidentForRecompute();
+    this._requestRenderIfNeeded();
+  }
+
+  /** 清除压平区并分片恢复全部驻留瓦片的原始顶点。 */
+  clearFlattenRegions(): void {
+    this._flatten.clear();
+    this._flattenActive = false;
+    this._queueAllResidentForRecompute();
+    this._requestRenderIfNeeded();
+  }
+
+  /**
+   * requestRenderMode 宿主：顶点写回只改 GPU buffer，不产生其它脏源，须显式
+   * 请求重绘，否则屏幕要等下一次无关脏事件才刷新（独立检查 A-3）。
+   * 非 requestRenderMode 下 Scene 每帧都渲染，此调用是无副作用的 no-op。
+   */
+  private _requestRenderIfNeeded(): void {
+    (this._scene as Scene & { requestRender?: () => void }).requestRender?.();
+  }
+
+  /**
+   * 抽样校验驻留瓦片「最近一次上传的顶点」与 `sourceVertices` 逐位一致（QA 探针）。
+   * 跨瓦片 / 跨 Primitive 累计抽满 `sample` 个浮点数；队列未排空时返回 false。
+   * 每个带顶点快照的条目至少抽 1 个浮点（预算在条目间均分），避免只扫到缓存
+   * 迭代顺序最前的未修改瓦片而漏掉真正被压平过的条目（独立检查 A-1）。
+   */
+  verifyRestored(sample: number = 64): boolean {
+    if (this._flattenPending.size > 0) return false;
+    const entries: TileCacheEntry[] = [];
+    this._cache.forEach((entry) => {
+      if (entry.sourceVertices && entry.currentVertices) entries.push(entry);
+    });
+    if (entries.length === 0) return false;
+    const perEntry = Math.max(1, Math.floor(sample / entries.length));
+    let checked = 0;
+    for (const entry of entries) {
+      const sources = entry.sourceVertices as Float32Array[];
+      const currents = entry.currentVertices as Float32Array[];
+      let entryChecked = 0;
+      for (let p = 0; p < currents.length && entryChecked < perEntry; p++) {
+        const cur = currents[p];
+        const src = sources[p];
+        if (!cur || !src || cur.length !== src.length) return false;
+        const step = Math.max(1, Math.floor(cur.length / perEntry));
+        for (let k = 0; k < cur.length && entryChecked < perEntry; k += step) {
+          if (!Object.is(cur[k], src[k])) return false;
+          entryChecked++;
+          checked++;
+        }
+      }
+    }
+    return checked > 0;
+  }
 
   /** 就绪即 tileset.json 已取回并解析成树。幂等（重复调用同 Promise）。 */
   ready(): Promise<void> {
@@ -208,6 +337,7 @@ export class Tileset3D {
     this._selectTiles(camera, viewportHeight);
     this._launchRequests();
     this._buildRenderSet();
+    this._pumpFlattenRecompute();
   }
 
   /** 销毁：卸载全部 Primitive/纹理，清空调度状态；在途请求完成后自弃。 */
@@ -343,8 +473,12 @@ export class Tileset3D {
     const context = (this._scene as unknown as { _context: Context })._context;
 
     const task = (async () => {
-      const built = await this._loadContent(context, content, node.transform,
-        this._headers ? { init: { headers: this._headers } } : undefined);
+      const built = await this._loadContent(
+        context, content, node.transform,
+        this._headers ? { init: { headers: this._headers } } : undefined,
+        this._vertexProcessor ?? undefined,
+        node
+      );
       if (this._destroyed) {
         this._disposeBuilt(built); // 在途期间被销毁：直接释放，不上屏
         return;
@@ -355,7 +489,9 @@ export class Tileset3D {
         if (primitive.translucent) this._scene.addTransparentPrimitive(primitive);
         else this._scene.addPrimitive(primitive);
       }
-      this._cache.insert(key, node, built.primitives, this._frame);
+      // 顶点快照 / 当前顶点 / 材质原色随条目入缓存（测试缝假 loader 不返回 → 用当前顶点兜底）
+      const entryExtras = this._buildEntryExtras(built);
+      this._cache.insert(key, node, built.primitives, this._frame, entryExtras);
       // P1-E：向拾取注册表登记 primitive → feature（批次级或 tile 级降级）
       if (built.batch && built.batch.count > 0) {
         const feature = new Cesium3DTileFeature(this, undefined, built.batch.table);
@@ -372,6 +508,16 @@ export class Tileset3D {
         for (const primitive of built.primitives) {
           tilesetPickRegistry.registerTilePrimitive(primitive, tileFeature);
         }
+      }
+      // 新加载瓦片套用当前压平区（若有）：已在 _loadContent 阶段经 vertexProcessor
+      // 施加自定义处理；压平在入缓存后分片重算，保证「新瓦片自动压平」。
+      if (this._flattenActive) {
+        const entry = this._cache.get(key);
+        if (entry) this._queueEntryForRecompute(entry);
+      }
+      const loadedEntry = this._cache.peek(key);
+      if (loadedEntry) {
+        for (const listener of this._tileLoadedListeners) listener(loadedEntry);
       }
     })();
 
@@ -440,6 +586,133 @@ export class Tileset3D {
 
   private _isNodeLoaded(node: TileNode): boolean {
     return node.content !== null && this._cache.has(node.content.resolvedUrl);
+  }
+
+  // ── 顶点处理 / 压平重算 ───────────────────────────────────────────────────
+
+  /**
+   * 组装缓存条目附加字段：sourceVertices 来自 loader 返回（真 loader 必带）；
+   * 测试缝假 loader 不返回时整体省略（条目不带快照 → 永不进入重算队列，零回归）。
+   */
+  private _buildEntryExtras(built: BuiltTileContent): TileCacheEntryExtras {
+    if (!built.sourceVertices || built.sourceVertices.length === 0) {
+      return { baseColors: built.baseColors };
+    }
+    const sourceVertices: Float32Array[] = [];
+    const currentVertices: Float32Array[] = [];
+    built.primitives.forEach((_prim, i) => {
+      const src = built.sourceVertices?.[i] ?? null;
+      const cur = built.currentVertices?.[i] ?? src;
+      sourceVertices.push(src ?? new Float32Array(0));
+      currentVertices.push(cur ?? new Float32Array(0));
+    });
+    return {
+      sourceVertices,
+      currentVertices,
+      baseColors: built.baseColors,
+    };
+  }
+
+  /** 把全部驻留瓦片排入重算队列，并清零本轮统计。 */
+  private _queueAllResidentForRecompute(): void {
+    this._appliedTileCount = 0;
+    this._appliedVertexCount = 0;
+    this._cache.forEach((entry) => this._queueEntryForRecompute(entry));
+  }
+
+  private _queueEntryForRecompute(entry: TileCacheEntry): void {
+    // 无顶点快照的条目（测试缝假 Primitive）无法重算，直接跳过。
+    if (!entry.sourceVertices || entry.sourceVertices.length === 0) return;
+    if (this._flattenPending.has(entry.key)) return;
+    this._flattenPending.add(entry.key);
+    this._flattenOrder.push(entry.key);
+  }
+
+  /**
+   * 分片重算：每帧最多 FLATTEN_FRAME_BUDGET_MS 毫秒，剩余留到下帧。
+   * 对每个待处理瓦片：原始顶点 → [自定义处理器] → [内置压平] → updateVertices。
+   */
+  private _pumpFlattenRecompute(): void {
+    if (this._flattenPending.size === 0) return;
+    const start = performance.now();
+    while (this._flattenOrder.length > 0) {
+      const key = this._flattenOrder[0];
+      const entry = this._cache.peek(key);
+      // 已被驱逐的 key 直接丢弃
+      if (!entry) {
+        this._flattenOrder.shift();
+        this._flattenPending.delete(key);
+        continue;
+      }
+      const modified = this._recomputeEntry(entry);
+      this._flattenOrder.shift();
+      this._flattenPending.delete(key);
+      // 只统计真正有顶点被压平改动的瓦片（区域外瓦片 modified=0 不计入）
+      if (this._flattenActive && modified > 0) {
+        this._appliedTileCount++;
+        this._appliedVertexCount += modified;
+      }
+      if (performance.now() - start > FLATTEN_FRAME_BUDGET_MS) break;
+    }
+    // 本帧有顶点写回 → requestRenderMode 宿主需要重绘才能上屏（A-3）
+    this._requestRenderIfNeeded();
+  }
+
+  /** 单瓦片重算：原始交错顶点 → 处理器 → 压平 → 写回 GPU。返回被压平修改的顶点数。 */
+  private _recomputeEntry(entry: TileCacheEntry): number {
+    const sources = entry.sourceVertices;
+    if (!sources) return 0;
+    let modifiedTotal = 0;
+    for (let i = 0; i < entry.primitives.length; i++) {
+      const prim = entry.primitives[i];
+      const src = sources[i];
+      if (!src || src.length === 0) continue;
+      let next: Float32Array<ArrayBuffer> | null = null;
+
+      // ① 自定义处理器（传入紧密 pos3 数组，返回新数组即替换位置分量）
+      const processor = this._vertexProcessor;
+      if (processor) {
+        const processed = applyVertexProcessorToInterleaved(src, processor, prim.modelMatrix, entry.tile);
+        if (processed !== null) next = processed;
+      }
+
+      // ② 内置压平：局部 → 世界(归一化 ECEF) → 经纬高判定 → 逆变换回局部。
+      //    始终基于原始 src 求压平（压平是绝对的、与处理器产物无关），再把被压平
+      //    改动的顶点位置覆盖到处理器产物上（法线 / UV 逐位保留）。
+      if (this._flattenActive) {
+        const packed = new Float32Array(src.length / 8 * 3);
+        for (let v = 0; v * 8 < src.length; v++) {
+          packed[v * 3]     = src[v * 8];
+          packed[v * 3 + 1] = src[v * 8 + 1];
+          packed[v * 3 + 2] = src[v * 8 + 2];
+        }
+        const flat = this._flatten.flattenLocalPositions(packed, prim.modelMatrix);
+        if (flat.modifiedVertexCount > 0) {
+          const base = next ?? src;
+          const merged = new Float32Array(base);
+          for (let v = 0; v < flat.totalVertexCount; v++) {
+            const s = v * 8;
+            const p = v * 3;
+            if (
+              flat.positions[p] !== src[s] ||
+              flat.positions[p + 1] !== src[s + 1] ||
+              flat.positions[p + 2] !== src[s + 2]
+            ) {
+              merged[s]     = flat.positions[p];
+              merged[s + 1] = flat.positions[p + 1];
+              merged[s + 2] = flat.positions[p + 2];
+            }
+          }
+          next = merged;
+          modifiedTotal += flat.modifiedVertexCount;
+        }
+      }
+
+      const finalData: Float32Array<ArrayBuffer> = next ?? new Float32Array(src);
+      prim.updateVertices(finalData);
+      if (entry.currentVertices) entry.currentVertices[i] = finalData;
+    }
+    return modifiedTotal;
   }
 
   // ── 延迟销毁 ──────────────────────────────────────────────────────────────

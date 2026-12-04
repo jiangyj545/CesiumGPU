@@ -21,6 +21,16 @@
 import type { Primitive } from '../scene/Primitive';
 import type { TileNode } from './TilesetContentLoader';
 
+/** 一条 tile 内容缓存记录的附加元数据（顶点快照与材质原色）。 */
+export interface TileCacheEntryExtras {
+  /** 各 Primitive 原始交错顶点备份（8 float/顶点，与 primitives 同序）；用于压平恢复。 */
+  sourceVertices?: Float32Array[];
+  /** 最近一次提交到 GPU 的交错顶点（与 primitives 同序）；未修改时与 sourceVertices 同引用。 */
+  currentVertices?: Float32Array[];
+  /** 各 Primitive 构造时的材质基础色 [r,g,b,a]（与 primitives 同序）；用于单体高亮还原。 */
+  baseColors?: Array<[number, number, number, number]>;
+}
+
 /** 一条 tile 内容缓存记录。 */
 export interface TileCacheEntry {
   /** content resolvedUrl。 */
@@ -30,6 +40,12 @@ export interface TileCacheEntry {
   primitives: Primitive[];
   /** 最近一次 get/insert 时的帧号（LRU recency）。 */
   lastFrame: number;
+  /** 各 Primitive 原始交错顶点备份（8 float/顶点，与 primitives 同序）。 */
+  sourceVertices?: Float32Array[];
+  /** 最近一次提交到 GPU 的交错顶点（与 primitives 同序）。 */
+  currentVertices?: Float32Array[];
+  /** 各 Primitive 构造时的材质基础色 [r,g,b,a]（与 primitives 同序）。 */
+  baseColors?: Array<[number, number, number, number]>;
 }
 
 export interface TilesetTileCacheOptions {
@@ -83,6 +99,11 @@ export class TilesetTileCache {
     return this._entries.has(key);
   }
 
+  /** 只读读取记录，不刷新 LRU recency；不存在返回 null。 */
+  peek(key: string): TileCacheEntry | null {
+    return this._entries.get(key) ?? null;
+  }
+
   /** 取记录并刷新 LRU recency；不存在返回 null。 */
   get(key: string): TileCacheEntry | null {
     const entry = this._entries.get(key);
@@ -97,7 +118,13 @@ export class TilesetTileCache {
    * 插入/刷新记录。容量超出时驱逐最旧条目（墓碑挂起，下一帧销毁）。
    * 若 key 在墓碑中尚未销毁则复活（见文件头「两段式」说明）。
    */
-  insert(key: string, tile: TileNode, primitives: Primitive[], frame: number): void {
+  insert(
+    key: string,
+    tile: TileNode,
+    primitives: Primitive[],
+    frame: number,
+    extras?: TileCacheEntryExtras
+  ): void {
     // 抖动复活：墓碑里还没销毁的条目直接搬回驻留区
     const buried = this._graveyard.get(key);
     if (buried) {
@@ -117,7 +144,11 @@ export class TilesetTileCache {
       return;
     }
 
-    this._entries.set(key, { key, tile, primitives, lastFrame: frame });
+    const entry: TileCacheEntry = { key, tile, primitives, lastFrame: frame };
+    if (extras?.sourceVertices) entry.sourceVertices = extras.sourceVertices;
+    if (extras?.currentVertices) entry.currentVertices = extras.currentVertices;
+    if (extras?.baseColors) entry.baseColors = extras.baseColors;
+    this._entries.set(key, entry);
     this._evictOverflow(frame);
   }
 
