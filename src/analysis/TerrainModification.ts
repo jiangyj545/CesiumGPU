@@ -133,10 +133,22 @@ const DEG2RAD = Math.PI / 180;
 const RAD2DEG = 180 / Math.PI;
 const MEAN_RADIUS_M = Measure.MEAN_RADIUS;
 
+/**
+ * 已清洗环的缓存（按**入参数组对象**的身份）：`pointInPolygon2D` /
+ * `distanceToPolygonEdgeMeters` 每次调用都过一遍 `sanitizeRing`，而逐顶点套用
+ * 地形高度修改器时同一个多边形会被判定成千上万次——缓存把重复的逐点校验与
+ * 小数组分配（每个顶点一组 `[lon, lat]`）省掉。只缓存清洗结果，返回的是同一个
+ * 数组对象（调用方只读）；入参数组之后请勿原地修改，否则拿到的是旧结果。
+ * 校验失败的入参不缓存（每次照旧抛错）。
+ */
+const sanitizedRingCache = new WeakMap<readonly LonLatCoord[], LonLatCoord[]>();
+
 function sanitizeRing(polygon: readonly LonLatCoord[]): LonLatCoord[] {
   if (!Array.isArray(polygon)) {
     throw new Error('TerrainModification: polygon must be an array of [lon, lat] points');
   }
+  const cached = sanitizedRingCache.get(polygon);
+  if (cached !== undefined) return cached;
   const clean: LonLatCoord[] = [];
   for (const pt of polygon) {
     if (!pt || !Number.isFinite(pt[0]) || !Number.isFinite(pt[1])) {
@@ -154,6 +166,7 @@ function sanitizeRing(polygon: readonly LonLatCoord[]): LonLatCoord[] {
       clean.pop();
     }
   }
+  sanitizedRingCache.set(polygon, clean);
   return clean;
 }
 
@@ -565,6 +578,18 @@ export function buildExcavationMesh(
 export class TerrainFlattenManager {
   private readonly _regions = new Map<string, TerrainFlattenRegion>();
 
+  /**
+   * 区域表成员变化计数（`addRegion` / `removeRegion` / `clear` 各 +1；只改参数的
+   * `setTargetHeight` / `setEnabled` 不计）。供按区域缓存派生数据的使用方（如
+   * `terrain/TerrainHeightModifier` 的包围盒预筛表）判断缓存是否过期。
+   */
+  private _version = 0;
+
+  /** 区域表成员变化计数（见 `_version`），只读。 */
+  get version(): number {
+    return this._version;
+  }
+
   addRegion(region: TerrainFlattenRegion): void {
     if (!region || !region.id) {
       throw new Error('TerrainFlattenManager: region.id is required');
@@ -587,10 +612,13 @@ export class TerrainFlattenManager {
       featherMeters: feather,
       enabled: region.enabled ?? true,
     });
+    this._version++;
   }
 
   removeRegion(id: string): boolean {
-    return this._regions.delete(id);
+    const removed = this._regions.delete(id);
+    if (removed) this._version++;
+    return removed;
   }
 
   setTargetHeight(id: string, targetHeight: number): boolean {
@@ -615,6 +643,7 @@ export class TerrainFlattenManager {
   }
 
   clear(): void {
+    if (this._regions.size > 0) this._version++;
     this._regions.clear();
   }
 
