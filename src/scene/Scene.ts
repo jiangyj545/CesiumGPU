@@ -26,6 +26,8 @@ import { RenderTexture } from '../renderer/RenderTexture';
 import { CAMERA_UBO_SIZE, writeCameraUniforms } from '../renderer/CameraUniforms';
 import { ShadowMap } from '../shadow/ShadowMap';
 import type { CloudShadowReceiverBinding, AerialReceiverBinding } from './passes/LightingPass';
+import { LocalLightManager, LOCAL_LIGHT_UBO_BYTES, LOCAL_LIGHT_UBO_FLOATS } from './LocalLight';
+import { SsaoPass, createDefaultSsaoSettings, type SsaoSettings } from './passes/SsaoPass';
 
 /**
  * Scene - Orchestrates all rendering passes.
@@ -113,6 +115,34 @@ export class Scene {
   aerialPerspective: { strength: number; distM: number } = { strength: 0.6, distM: 25000 };
 
   /**
+   * 局部光源管理器（点 / 聚光 / 矩形面 + 半球光；惰性创建，访问不碰 GPU）。
+   * 配合 {@link localLightingEnabled} 使用：开启后 render 每帧 `packUniformBuffer`
+   * 上传（脏时）并以组 3 binding 8 喂 LightingPass。
+   *
+   * 单位约定：光源 position / range / width / height 一律为**归一化 ECEF**
+   * （米 ÷ `Camera.EARTH_SCALE` = 6378137，与引擎世界空间一致；
+   * `Cartesian3.fromDegreesNormalized(lon, lat, heightM)` 即得）。
+   */
+  get localLights(): LocalLightManager {
+    if (!this._localLights) this._localLights = new LocalLightManager();
+    return this._localLights;
+  }
+
+  /**
+   * 局部光照总开关（默认 false = 零回归：不建 buffer、不换管线变体、着色器逐字节不变）。
+   * `true` 时惰性创建 `LOCAL_LIGHT_UBO_BYTES` 的 uniform buffer，打包结果与上次上传
+   * 不同（脏）才 writeBuffer。
+   */
+  localLightingEnabled = false;
+
+  /**
+   * SSAO（屏幕空间环境光遮蔽）配置。`enabled` 默认 false（零回归：不建 pass、LightingPass
+   * 走原变体）；`radius` / `bias` 为米，`intensity` 0–4，`preview` = 光照 pass 直接输出
+   * AO 灰度。AO 只乘环境光项（方向光 ambient + 半球光），不衰减太阳直射。
+   */
+  readonly ssao: SsaoSettings = createDefaultSsaoSettings();
+
+  /**
    * Toggles per-primitive frustum culling (G-Buffer opaque loop, transparent
    * loop and the pick view). On by default; disable for debugging.
    */
@@ -183,6 +213,16 @@ export class Scene {
   private _lastDynamicTime = -1;
   /** P2-5：Viewer RenderScheduler 挂接的 requestRender 钩子。 */
   private _requestRenderHook: (() => void) | null = null;
+
+  /** 局部光源管理器（{@link localLights} 惰性创建；默认关闭的页面永不创建）。 */
+  private _localLights: LocalLightManager | null = null;
+  /** 局部光 UBO（localLightingEnabled 首次为 true 时创建，size = LOCAL_LIGHT_UBO_BYTES）。 */
+  private _localLightBuffer: GPUBuffer | null = null;
+  /** 打包复用缓冲与上次上传快照（逐浮点比对判脏，关闭时不分配）。 */
+  private _localLightPack: Float32Array<ArrayBuffer> | null = null;
+  private _localLightUploaded: Float32Array<ArrayBuffer> | null = null;
+  /** SSAO pass（scene.ssao.enabled 首次为 true 时创建；默认关闭不分配任何资源）。 */
+  private _ssaoPass: SsaoPass | null = null;
 
   private _prepared = false;
   private _initPromise: Promise<void> | null = null;
@@ -406,6 +446,8 @@ export class Scene {
     this.effects.resize(width, height);
     // P2：仅在后处理已被创建时转发（未启用不分配任何资源）
     this._postProcess?.resize(width, height);
+    // SSAO 同理：RT 跟随 drawingBuffer，下一帧 execute 重建
+    this._ssaoPass?.resize(width, height);
     this.camera.setAspectRatio(width / height);
   }
 
@@ -479,6 +521,10 @@ export class Scene {
       this.aerialPerspective.distM,
     );
 
+    // ── 局部光照挂点：开关开 → 惰性建 UBO、脏时上传、喂 LightingPass（组 3
+    // binding 8）；关 → 摘除（null === null 早退，零开销）──────────────────
+    this._syncLocalLighting();
+
     // ── Pass loop: gbuffer → lighting → overlay → transparent ─────────────
     const swapChainView = ctx.getCurrentTextureView();
     const time = performance.now() / 1000;
@@ -539,6 +585,9 @@ export class Scene {
 
     for (const pass of this._renderPasses) {
       pass.updateCamera?.(this.camera);
+      // SSAO 挂点：GBuffer 写完法线 / 世界坐标之后、Lighting 读它们之前执行（关 → 一次
+      // 布尔判断早退，零回归）。
+      if (pass === this._gbufferPass) this._executeSsao(encoder, target, time);
       pass.execute(encoder, target, time);
     }
 
@@ -567,6 +616,12 @@ export class Scene {
     this.shadow.destroy();
     this._pickPass?.destroy();
     this._pickPass = null;
+    this._ssaoPass?.destroy();
+    this._ssaoPass = null;
+    this._localLightBuffer?.destroy();
+    this._localLightBuffer = null;
+    this._localLightPack = null;
+    this._localLightUploaded = null;
     this._postProcess?.destroy();
     this._postProcess = null;
     this._sceneColorRT?.destroy();
@@ -633,6 +688,70 @@ export class Scene {
     });
 
     this._context.writeBuffer(this._cameraUniformBuffer, 0, data);
+  }
+
+  /**
+   * 局部光照每帧同步：`localLightingEnabled` 为 true 时惰性建 UBO，打包
+   * `localLights.packUniformBuffer()` 并与上次上传逐浮点比对，不同才 writeBuffer，
+   * 再把 buffer 喂 LightingPass；false 时喂 null 摘除（同一引用早退，零开销）。
+   */
+  private _syncLocalLighting(): void {
+    const lighting = this._lightingPass;
+    if (!lighting) return;
+    if (!this.localLightingEnabled) {
+      lighting.setLocalLights(null);
+      return;
+    }
+    if (!this._localLightBuffer) {
+      this._localLightBuffer = this._context.device.createBuffer({
+        label: 'Scene.LocalLightUBO',
+        size:  LOCAL_LIGHT_UBO_BYTES,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
+    }
+    const mgr = this._localLights;
+    if (!mgr) {
+      // 开关开了但从未访问过 localLights：没有光可打包，绑定一个全零 UBO（count = 0、
+      // 半球光关）→ 着色器累加恒 0，画面与原变体一致。
+      lighting.setLocalLights(this._localLightBuffer);
+      return;
+    }
+    const pack = this._localLightPack ?? new Float32Array(LOCAL_LIGHT_UBO_FLOATS);
+    this._localLightPack = pack;
+    const packed = mgr.packUniformBuffer(pack); // 返回的就是 pack 本身
+    const uploaded = this._localLightUploaded;
+    let dirty = uploaded === null;
+    if (uploaded) {
+      for (let i = 0; i < LOCAL_LIGHT_UBO_FLOATS && !dirty; i++) {
+        if (uploaded[i] !== packed[i]) dirty = true;
+      }
+    }
+    if (dirty) {
+      this._context.writeBuffer(this._localLightBuffer, 0, pack);
+      this._localLightUploaded ??= new Float32Array(LOCAL_LIGHT_UBO_FLOATS);
+      this._localLightUploaded.set(packed);
+    }
+    lighting.setLocalLights(this._localLightBuffer);
+  }
+
+  /**
+   * SSAO 每帧同步：`ssao.enabled` 为 true 时惰性建 SsaoPass，同步参数与相机后在
+   * GBuffer 之后、Lighting 之前执行，并把 AO 绑定喂 LightingPass；false 时喂 null
+   * 摘除（同一引用早退，零开销）。
+   */
+  private _executeSsao(encoder: GPUCommandEncoder, target: GPUTextureView, time: number): void {
+    const lighting = this._lightingPass;
+    const gbuffer = this._gbufferPass;
+    if (!lighting || !gbuffer) return;
+    if (!this.ssao.enabled) {
+      lighting.setSsaoSource(null);
+      return;
+    }
+    if (!this._ssaoPass) this._ssaoPass = new SsaoPass(this._context, gbuffer);
+    this._ssaoPass.setOptions(this.ssao);
+    this._ssaoPass.updateCamera(this.camera);
+    this._ssaoPass.execute(encoder, target, time);
+    lighting.setSsaoSource(this._ssaoPass.binding);
   }
 
   // ── Accessors for subsystems (GPU picking, debugging) ──────────────────────

@@ -5,10 +5,12 @@ import { Camera } from '../Camera';
 import type { IPass } from './IPass';
 import { CAMERA_UBO_SIZE, writeCameraUniforms } from '../../renderer/CameraUniforms';
 import {
+  LIGHTING_GROUP3_BINDINGS,
   selectLightingShader,
 } from '../../shaders/LightingShader';
 import { AERIAL_PARAMS_UBO_BYTES } from '../../shaders/AtmosphereSkyShader';
 import type { ShadowReceiverBinding } from '../../shadow/ShadowMap';
+import { LOCAL_LIGHT_UBO_BYTES } from '../LocalLight';
 
 /** Maximum directional lights supported in the WGSL shader. */
 const MAX_LIGHTS = 8;
@@ -41,6 +43,19 @@ export interface AerialReceiverBinding {
   atmosphereParamsBuffer: GPUBuffer;
   /** 归一化 ECEF 太阳方向（AerialParams.sunDir 写入源）。 */
   sunDir: number[];
+}
+
+/**
+ * SSAO AO 纹理绑定（生产方 SsaoPass.binding 的结构契约）：view = AO 纹理
+ * （rgba8unorm：R = AO，G = 预览标志），sampler = 线性 clamp 采样器。AO 纹理随
+ * 画布尺寸重建 → view 身份变化；本 pass 按 view / sampler 资源身份做重建判定
+ * （生产方每帧可返回新包装对象，资源未变时不重建管线）。
+ */
+export interface SsaoReceiverBinding {
+  /** AO 纹理视图（SsaoPass.binding.view）。 */
+  view: GPUTextureView;
+  /** 线性过滤 clamp-to-edge 采样器。 */
+  sampler: GPUSampler;
 }
 
 /**
@@ -109,6 +124,28 @@ export class LightingPass implements IPass {
   private _aerialUBO: GPUBuffer;
   /** skyView LUT 线性 clamp 采样器（本 pass 所有，T6 契约 b2）。 */
   private _aerialSampler: GPUSampler;
+
+  /**
+   * 局部光源 UBO（Scene.localLights 的 LocalLightManager.packUniformBuffer 上传产物，
+   * 归一化 ECEF 单位）。null = 无局部光变体（原 16 变体逐字节不变，零回归）。
+   */
+  private _localLightBuffer: GPUBuffer | null = null;
+  private _localLightActive = false;
+
+  /** SSAO AO 纹理源（SsaoPass.binding）。null = 无 SSAO 变体（零回归）。 */
+  private _ssaoSource: SsaoReceiverBinding | null = null;
+  private _ssaoActive = false;
+
+  /**
+   * 组 2 占位（高级路径专用）：高级变体（局部光 / SSAO）声明了 `@group(3)`，而 CSSM
+   * 阴影未开时组 2 没有 BGL——显式管线布局里必须有一组占住索引 2，否则 group 3 落到
+   * 索引 2 → 管线创建验证失败、整帧作废（云影 / AP 的既有路径不在此修，零回归）。
+   * 空 BGL + 空 bind group，着色器不声明组 2 的任何 binding。
+   */
+  private _placeholderShadowBGL: GPUBindGroupLayout | null = null;
+  private _placeholderShadowBindGroup: GPUBindGroup | null = null;
+  /** 当前管线是否带占位组 2（execute 据此补 setBindGroup(2)）。 */
+  private _placeholderShadowBound = false;
 
   constructor(context: Context, gbufferPass: GBufferPass, outputFormat: GPUTextureFormat) {
     this._context      = context;
@@ -211,6 +248,39 @@ export class LightingPass implements IPass {
   }
 
   /**
+   * 接入 / 摘除局部光源 UBO（Scene.render 每帧传 `scene.localLightingEnabled` 对应的
+   * buffer；同一引用零开销早退）。非空 → 管线切到含 `@group(3) @binding(8)` 的高级
+   * 变体并把它并入组 3；null → 回到原变体（零回归）。
+   * @param buffer `LocalLightManager.packUniformBuffer()` 的上传目标，size ≥ LOCAL_LIGHT_UBO_BYTES
+   */
+  setLocalLights(buffer: GPUBuffer | null): void {
+    if (buffer === this._localLightBuffer) return;
+    this._localLightBuffer = buffer;
+    this._localLightActive = buffer !== null;
+    this._pipeline = null;
+    this.prepare();
+  }
+
+  /**
+   * 接入 / 摘除 SSAO AO 纹理（Scene.render 每帧传 `SsaoPass.binding`）。
+   * 工厂每帧返回新包装对象 → 除引用同一性外再按 view / sampler 资源身份判定
+   * （资源未变时仅换壳不重建管线）。资源就绪 → 管线切到含 binding 9/10 的高级变体；
+   * null → 原 16 变体（零回归）。
+   */
+  setSsaoSource(source: SsaoReceiverBinding | null): void {
+    const prev = this._ssaoSource;
+    if (source === prev) return;
+    if (prev && source && prev.view === source.view && prev.sampler === source.sampler) {
+      this._ssaoSource = source; // 资源身份未变 → 仅换壳
+      return;
+    }
+    this._ssaoSource = source;
+    this._ssaoActive = source !== null && !!source.view && !!source.sampler;
+    this._pipeline = null;
+    this.prepare();
+  }
+
+  /**
    * Track A：AerialParams UBO 每帧写（strength/distM 由 Scene.aerialPerspective
    * 驱动，sunDir 取当前源的归一化 ECEF）。未接 AP 时 no-op（零开销）。
    */
@@ -242,8 +312,16 @@ export class LightingPass implements IPass {
     const aerial = this._aerialSource;
     const aerialReady = this._aerialActive &&
       aerial !== null && !!aerial.view && !!aerial.atmosphereParamsBuffer;
+    // 高级光照（局部光 / SSAO）：任一就绪 → selectLightingShader 第 5 参按激活集合
+    // 选高级变体（惰性构建）；都未就绪 → 传 false 走原 16 变体（逐字节零回归）。
+    const localBuffer = this._localLightBuffer;
+    const localReady = this._localLightActive && localBuffer !== null;
+    const ssao = this._ssaoSource;
+    const ssaoReady = this._ssaoActive && ssao !== null && !!ssao.view && !!ssao.sampler;
+    const advancedActive = localReady || ssaoReady;
     const shaderCode = selectLightingShader(
-      this._hdr, shadowReady, cloudReady, aerialReady);
+      this._hdr, shadowReady, cloudReady, aerialReady,
+      advancedActive ? { localLights: localReady, ssao: ssaoReady } : false);
 
     const shader = device.createShaderModule({
       code: shaderCode,
@@ -291,20 +369,37 @@ export class LightingPass implements IPass {
     // CreatePipelineLayout 即炸（2026-09-29 真机）——二者共享组 3。
     let bindGroupLayout3: GPUBindGroupLayout | null = null;
     {
+      const G3 = LIGHTING_GROUP3_BINDINGS;
       const entries: GPUBindGroupLayoutEntry[] = [];
       if (cloudReady && cloud) {
         entries.push(
-          { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-          { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-          { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+          { binding: G3.cloudUbo, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+          { binding: G3.cloudTex, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+          { binding: G3.cloudSampler, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
         );
       }
       if (aerialReady && aerial) {
         entries.push(
-          { binding: 4, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform', minBindingSize: 32 } },
-          { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-          { binding: 6, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-          { binding: 7, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform', minBindingSize: 64 } },
+          { binding: G3.aerialUbo, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform', minBindingSize: 32 } },
+          { binding: G3.aerialTex, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+          { binding: G3.aerialSampler, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+          { binding: G3.aerialAtmoUbo, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform', minBindingSize: 64 } },
+        );
+      }
+      // 高级光照：局部光 UBO（binding 8）与 SSAO 纹理 / 采样器（binding 9/10）——与云影 /
+      // AP 共用组 3，entries 按「激活并集」构建，着色器声明（injectLocalLightCore /
+      // injectSsaoCore）与之一一对应。
+      if (localReady && localBuffer) {
+        entries.push({
+          binding: G3.localLightsUbo,
+          visibility: GPUShaderStage.FRAGMENT,
+          buffer: { type: 'uniform', minBindingSize: LOCAL_LIGHT_UBO_BYTES },
+        });
+      }
+      if (ssaoReady && ssao) {
+        entries.push(
+          { binding: G3.ssaoTex, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+          { binding: G3.ssaoSampler, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
         );
       }
       if (entries.length > 0) {
@@ -318,6 +413,28 @@ export class LightingPass implements IPass {
     const bindGroupLayouts = [bindGroupLayout0, bindGroupLayout1];
     if (bindGroupLayout2) bindGroupLayouts.push(bindGroupLayout2);
     if (bindGroupLayout3) bindGroupLayouts.push(bindGroupLayout3);
+
+    // 高级路径的组 2 占位：着色器声明了 group 3 而 CSSM 阴影未开 → 显式布局里插一组
+    // 空 BGL 占住索引 2（否则 group 3 落到索引 2，管线创建即炸）。只在高级变体激活
+    // 时启用——云影 / AP 的既有无阴影路径保持原样（零回归）。
+    this._placeholderShadowBound = false;
+    if (!bindGroupLayout2 && bindGroupLayout3 && advancedActive) {
+      if (!this._placeholderShadowBGL) {
+        this._placeholderShadowBGL = device.createBindGroupLayout({
+          label: 'Lighting.BGL2Placeholder',
+          entries: [],
+        });
+      }
+      if (!this._placeholderShadowBindGroup) {
+        this._placeholderShadowBindGroup = device.createBindGroup({
+          label:  'Lighting.BG2Placeholder',
+          layout: this._placeholderShadowBGL,
+          entries: [],
+        });
+      }
+      bindGroupLayouts.splice(2, 0, this._placeholderShadowBGL);
+      this._placeholderShadowBound = true;
+    }
 
     this._pipeline = device.createRenderPipeline({
       label:  'LightingPipeline',
@@ -373,25 +490,34 @@ export class LightingPass implements IPass {
       });
     }
 
-    // Group 3: 云影 + AP 扩展组（云影 binding 0-2 / AP binding 4-7，按与
-    // BGL3 完全相同的 ready 组装配；本 pass 自有 UBO/采样器，云/天空资源为
-    // 外部身份）。
+    // Group 3: 云影 + AP + 局部光 + SSAO 扩展组（binding 与 BGL3 的 ready 并集完全
+    // 相同的顺序装配；本 pass 自有 UBO/采样器，云 / 天空 / 局部光 / AO 资源为外部身份）。
     this._extBindGroup = null;
     if (bindGroupLayout3) {
+      const G3 = LIGHTING_GROUP3_BINDINGS;
       const bgEntries: GPUBindGroupEntry[] = [];
       if (cloudReady && cloud) {
         bgEntries.push(
-          { binding: 0, resource: { buffer: cloud.ubo } },
-          { binding: 1, resource: cloud.view },
-          { binding: 2, resource: cloud.sampler },
+          { binding: G3.cloudUbo, resource: { buffer: cloud.ubo } },
+          { binding: G3.cloudTex, resource: cloud.view },
+          { binding: G3.cloudSampler, resource: cloud.sampler },
         );
       }
       if (aerialReady && aerial) {
         bgEntries.push(
-          { binding: 4, resource: { buffer: this._aerialUBO } },
-          { binding: 5, resource: aerial.view },
-          { binding: 6, resource: this._aerialSampler },
-          { binding: 7, resource: { buffer: aerial.atmosphereParamsBuffer } },
+          { binding: G3.aerialUbo, resource: { buffer: this._aerialUBO } },
+          { binding: G3.aerialTex, resource: aerial.view },
+          { binding: G3.aerialSampler, resource: this._aerialSampler },
+          { binding: G3.aerialAtmoUbo, resource: { buffer: aerial.atmosphereParamsBuffer } },
+        );
+      }
+      if (localReady && localBuffer) {
+        bgEntries.push({ binding: G3.localLightsUbo, resource: { buffer: localBuffer } });
+      }
+      if (ssaoReady && ssao) {
+        bgEntries.push(
+          { binding: G3.ssaoTex, resource: ssao.view },
+          { binding: G3.ssaoSampler, resource: ssao.sampler },
         );
       }
       if (bgEntries.length > 0) {
@@ -483,6 +609,12 @@ export class LightingPass implements IPass {
       console.warn('LightingPass.execute: not prepared yet');
       return;
     }
+    // 高级变体（局部光 / SSAO）声明了 group 3：组 3 bind group 缺失 = prepare 的 ready
+    // 并集与着色器不一致（内部不变量），显式跳过本帧并报警，不让整帧被级联作废。
+    if ((this._localLightActive || this._ssaoActive) && !this._extBindGroup) {
+      console.warn('LightingPass.execute: advanced lighting variant active without group 3 bind group — frame skipped');
+      return;
+    }
 
     const pass = encoder.beginRenderPass({
       label: 'Lighting Pass',
@@ -500,12 +632,15 @@ export class LightingPass implements IPass {
     pass.setPipeline(this._pipeline);
     pass.setBindGroup(0, this._cameraBindGroup);
     pass.setBindGroup(1, this._gbufferBindGroup);
-    // A1 CSSM：阴影激活时补组 2（管线布局已含 BGL2）。
+    // A1 CSSM：阴影激活时补组 2（管线布局已含 BGL2）。高级路径阴影未开时补空占位组 2
+    //（管线布局里它占住索引 2，group 3 才落在 3）；默认关闭路径不绑（零回归）。
     if (this._shadowActive && this._shadowBindGroup) {
       pass.setBindGroup(2, this._shadowBindGroup);
+    } else if (this._placeholderShadowBound && this._placeholderShadowBindGroup) {
+      pass.setBindGroup(2, this._placeholderShadowBindGroup);
     }
-    // 组 3 扩展组：云影（binding 0-2）与/或 AP（binding 4-7）合体 bind group
-    //（变体按 prepare 的同一 ready 组合选择，含云影/AP 任一段即有本组）。
+    // 组 3 扩展组：云影（binding 0-2）与/或 AP（binding 4-7）与/或局部光（8）/ SSAO
+    //（9-10）合体 bind group（变体按 prepare 的同一 ready 并集选择，含任一段即有本组）。
     if (this._extBindGroup) {
       pass.setBindGroup(3, this._extBindGroup);
     }
