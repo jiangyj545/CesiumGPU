@@ -733,9 +733,11 @@ export type {
 } from './analysis/SpatialDataViz';
 
 // P2-1 WebGPU Compute LBM 格子玻尔兹曼实时 CFD + 确定性刚体工程物理
-export { LBM_D2Q9_STEP_WGSL, CFD_SLICE_RENDER_WGSL } from './shaders/LbmComputeShader';
+export { LBM_D2Q9_STEP_WGSL, CFD_SLICE_RENDER_WGSL, CFD_GEO_SLICE_WGSL, cfdMacroStride, cfdMacroBytesPerRow } from './shaders/LbmComputeShader';
 export { LbmCpuSolver, CfdWindField } from './effect/CfdWindField';
-export type { LbmSolverOptions, LbmMacroscopicField, CfdWindFieldOptions } from './effect/CfdWindField';
+export type { LbmSolverOptions, LbmMacroscopicField, CfdWindFieldOptions, CfdGeoBounds, CfdObstacleBox } from './effect/CfdWindField';
+export { CfdGeoSlice } from './effect/CfdGeoSlice';
+export type { CfdGeoSliceOptions } from './effect/CfdGeoSlice';
 export {
   RigidBodyWorld,
   createBuildingCollapseScenario,
