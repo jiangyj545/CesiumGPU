@@ -1,4 +1,5 @@
-import { LBM_D2Q9_STEP_WGSL, CFD_SLICE_RENDER_WGSL } from '../shaders/LbmComputeShader';
+import { LBM_D2Q9_STEP_WGSL, CFD_SLICE_RENDER_WGSL, cfdMacroStride, cfdMacroBytesPerRow } from '../shaders/LbmComputeShader';
+import { CfdGeoSlice, type CfdGeoSliceOptions } from '../effect/CfdGeoSlice';
 import type { IPass } from '../scene/passes/IPass';
 import type { TargetFormatAware } from '../effect/EffectManager';
 import type { Context } from '../renderer/Context';
@@ -11,6 +12,22 @@ const W = [
   1 / 36, 1 / 36, 1 / 36, 1 / 36,
 ] as const;
 const OPP = [0, 3, 4, 1, 2, 7, 8, 5, 6] as const;
+
+/** 贴地切片的经纬度矩形（度）。 */
+export interface CfdGeoBounds {
+  west: number;
+  south: number;
+  east: number;
+  north: number;
+}
+
+/** 矩形障碍物（格子索引闭区间，格子坐标 x 向东 / y 向北）。 */
+export interface CfdObstacleBox {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
 
 export interface LbmSolverOptions {
   nx?: number;
@@ -115,6 +132,37 @@ export class LbmCpuSolver {
           this._fA[base + q] = W[q];
           this._fB[base + q] = W[q];
         }
+      }
+    }
+  }
+
+  /**
+   * 批量替换全部障碍物：`solidMask` 先清零、再取 `boxes` 的并集（闭区间，
+   * 越界钳到网格内，与 `addBoxObstacle` 同一规则）；固壁格分布函数置为静止
+   * 平衡 W[q]，流体格不动——**不**重置流场，调用方（`CfdWindField.setObstacles`）
+   * 决定是否 `reset()` 并重传 GPU。空数组 = 清空全部障碍物。
+   */
+  setObstacles(boxes: readonly CfdObstacleBox[]): void {
+    this.solidMask.fill(0);
+    for (const b of boxes) this._markBox(b.x0, b.y0, b.x1, b.y1);
+    for (let i = 0; i < this.solidMask.length; i++) {
+      if (!this.solidMask[i]) continue;
+      const base = i * 9;
+      for (let q = 0; q < 9; q++) {
+        this._fA[base + q] = W[q];
+        this._fB[base + q] = W[q];
+      }
+    }
+  }
+
+  private _markBox(x0: number, y0: number, x1: number, y1: number): void {
+    const minX = Math.max(0, Math.min(this.nx - 1, Math.floor(Math.min(x0, x1))));
+    const maxX = Math.max(0, Math.min(this.nx - 1, Math.floor(Math.max(x0, x1))));
+    const minY = Math.max(0, Math.min(this.ny - 1, Math.floor(Math.min(y0, y1))));
+    const maxY = Math.max(0, Math.min(this.ny - 1, Math.floor(Math.max(y0, y1))));
+    for (let y = minY; y <= maxY; y++) {
+      for (let x = minX; x <= maxX; x++) {
+        this.solidMask[y * this.nx + x] = 1;
       }
     }
   }
@@ -259,6 +307,48 @@ export class LbmCpuSolver {
   getDistributionBuffer(): Float32Array<ArrayBuffer> {
     return this._fA;
   }
+
+  /**
+   * 按 GPU `_bufMacro` 的行距布局打包宏观场（每格 vec4 = 密度, ux, uy, 固壁标记），
+   * 公式与 `LBM_D2Q9_STEP_WGSL` 一致（safeRho = max(0.2, ρ)、速度钳 ±0.25）——
+   * CPU 参考与 compute 输出同布局，供首帧上传 / 单测对账。行尾按 stride 填 0。
+   */
+  packMacroscopic(out?: Float32Array<ArrayBuffer>): Float32Array<ArrayBuffer> {
+    const nx = this.nx;
+    const ny = this.ny;
+    const stride = cfdMacroStride(nx);
+    const dst = out ?? new Float32Array(stride * ny * 4);
+    const f = this._fA;
+    for (let y = 0; y < ny; y++) {
+      for (let x = 0; x < nx; x++) {
+        const i = y * nx + x;
+        const o = (y * stride + x) * 4;
+        if (this.solidMask[i]) {
+          dst[o] = 1;
+          dst[o + 1] = 0;
+          dst[o + 2] = 0;
+          dst[o + 3] = 1;
+          continue;
+        }
+        const base = i * 9;
+        let rho = 0;
+        let mx = 0;
+        let my = 0;
+        for (let q = 0; q < 9; q++) {
+          const fq = f[base + q];
+          rho += fq;
+          mx += EX[q] * fq;
+          my += EY[q] * fq;
+        }
+        const safeRho = Math.max(0.2, rho);
+        dst[o] = safeRho;
+        dst[o + 1] = Math.max(-0.25, Math.min(0.25, mx / safeRho));
+        dst[o + 2] = Math.max(-0.25, Math.min(0.25, my / safeRho));
+        dst[o + 3] = 0;
+      }
+    }
+    return dst;
+  }
 }
 
 export interface CfdWindFieldOptions extends LbmSolverOptions {
@@ -268,6 +358,12 @@ export interface CfdWindFieldOptions extends LbmSolverOptions {
   opacity?: number;
   /** 速度色带缩放倍率。Default: 8 */
   speedScale?: number;
+  /**
+   * 是否绘制全屏切片（旧路径）。Default: true。置 false 时每帧只跑 compute
+   * （宏观场写 `_bufMacro`），由 `CfdGeoSlice` 贴地显示——`show=false` 会让
+   * EffectManager 整体跳过 execute、compute 也停，所以不能用它来关全屏。
+   */
+  fullscreenSlice?: boolean;
 }
 
 /**
@@ -276,6 +372,9 @@ export interface CfdWindFieldOptions extends LbmSolverOptions {
 export class CfdWindField implements IPass, TargetFormatAware {
   readonly label = 'CfdWindField';
   show = true;
+
+  /** 是否绘制全屏切片（见 {@link CfdWindFieldOptions.fullscreenSlice}）。 */
+  fullscreenSlice: boolean;
 
   readonly cpuSolver: LbmCpuSolver;
   substepsPerFrame: number;
@@ -306,6 +405,7 @@ export class CfdWindField implements IPass, TargetFormatAware {
     this.substepsPerFrame = Math.max(1, Math.min(16, Math.floor(options?.substepsPerFrame ?? 4)));
     this.opacity = options?.opacity ?? 0.55;
     this.speedScale = options?.speedScale ?? 8.0;
+    this.fullscreenSlice = options?.fullscreenSlice ?? true;
   }
 
   setTargetFormat(format: GPUTextureFormat): void {
@@ -314,10 +414,73 @@ export class CfdWindField implements IPass, TargetFormatAware {
     this._renderPipeline = null;
   }
 
+  /** `_bufMacro` 行距（每行多少个 vec4；行尾填充不读）。 */
+  get macroStride(): number {
+    return cfdMacroStride(this.cpuSolver.nx);
+  }
+
+  /** `_bufMacro` 一行的字节数（= 256 对齐后的 `bytesPerRow`）。 */
+  get macroBytesPerRow(): number {
+    return cfdMacroBytesPerRow(this.cpuSolver.nx);
+  }
+
+  /** 宏观场 storage buffer（`COPY_SRC`，`CfdGeoSlice` 拷纹理的源）；无 GPU 时 null。 */
+  get macroBuffer(): GPUBuffer | null {
+    return this._bufMacro;
+  }
+
+  /**
+   * 批量替换障碍物：solidMask 先清零再取 `boxes` 并集 → 重置分布函数 →
+   * 立即重传 `_bufSolid` / `_bufF0` / `_bufF1`（GPU 尚未 prepare 时下次 prepare
+   * 自然读到新状态）。ping-pong 归零。
+   */
+  setObstacles(boxes: readonly CfdObstacleBox[]): void {
+    this.cpuSolver.setObstacles(boxes);
+    this.cpuSolver.reset();
+    this._ping = 0;
+    const device = this._context?.device;
+    if (!device) return;
+    if (this._bufSolid) {
+      device.queue.writeBuffer(this._bufSolid, 0, new Uint32Array(this.cpuSolver.solidMask));
+    }
+    const dist = this.cpuSolver.getDistributionBuffer();
+    if (this._bufF0) device.queue.writeBuffer(this._bufF0, 0, dist);
+    if (this._bufF1) device.queue.writeBuffer(this._bufF1, 0, dist);
+  }
+
+  /**
+   * 把 `_bufMacro` 拷进 `texture`（须 rgba32float、尺寸 [nx, ny, 1]——纹素 16 B 与
+   * vec4<f32> 同布局，`copyBufferToTexture` 不做格式转换）：同一 encoder 内排在
+   * compute 之后即读到本帧结果。返回 false = 无 GPU 源（未拷）。
+   */
+  copyMacroToTexture(encoder: GPUCommandEncoder, texture: GPUTexture): boolean {
+    const buf = this._bufMacro;
+    if (!buf) return false;
+    encoder.copyBufferToTexture(
+      { buffer: buf, bytesPerRow: this.macroBytesPerRow, rowsPerImage: this.cpuSolver.ny },
+      { texture },
+      [this.cpuSolver.nx, this.cpuSolver.ny, 1],
+    );
+    return true;
+  }
+
+  /** 工厂：以本风场为源创建贴地切片（不自动 `effects.add`，调用方按序挂载）。 */
+  createGeoSlice(bounds: CfdGeoBounds, heightM: number, options?: CfdGeoSliceOptions): CfdGeoSlice {
+    return new CfdGeoSlice(this._context, {
+      source: this,
+      bounds,
+      heightM,
+      speedScale: this.speedScale,
+      opacity: this.opacity,
+      ...options,
+    });
+  }
+
   prepare(): void {
     if (!this._context?.device) return;
     const device = this._context.device;
     const total = this.cpuSolver.nx * this.cpuSolver.ny;
+    const stride = this.macroStride;
 
     if (!this._bufF0) {
       const fBytes = total * 9 * 4;
@@ -336,10 +499,12 @@ export class CfdWindField implements IPass, TargetFormatAware {
         size: total * 4,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
       });
+      // 行距布局（stride × ny 个 vec4）：copyBufferToTexture 的源须 COPY_SRC，
+      // bytesPerRow = stride × 16 恒 256 对齐。
       this._bufMacro = device.createBuffer({
         label: 'CfdWindField.Macro',
-        size: total * 16,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        size: stride * this.cpuSolver.ny * 16,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
       });
       this._bufComputeUbo = device.createBuffer({
         label: 'CfdWindField.ComputeUBO',
@@ -348,7 +513,7 @@ export class CfdWindField implements IPass, TargetFormatAware {
       });
       this._bufRenderUbo = device.createBuffer({
         label: 'CfdWindField.RenderUBO',
-        size: 16,
+        size: 32,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
       });
 
@@ -356,6 +521,7 @@ export class CfdWindField implements IPass, TargetFormatAware {
       device.queue.writeBuffer(this._bufF1, 0, this.cpuSolver.getDistributionBuffer());
       const solidU32 = new Uint32Array(this.cpuSolver.solidMask);
       device.queue.writeBuffer(this._bufSolid, 0, solidU32);
+      device.queue.writeBuffer(this._bufMacro, 0, this.cpuSolver.packMacroscopic());
     }
 
     if (!this._computePipeline && this._bufF0 && this._bufF1 && this._bufSolid && this._bufMacro && this._bufComputeUbo) {
@@ -433,8 +599,8 @@ export class CfdWindField implements IPass, TargetFormatAware {
 
   execute(encoder: GPUCommandEncoder, target: GPUTextureView, _time: number): void {
     if (!this.show || !this._context?.device) return;
-    if (!this._computePipeline || !this._renderPipeline) this.prepare();
-    if (!this._computePipeline || !this._renderPipeline || !this._computeBg0 || !this._computeBg1 || !this._renderBg) {
+    if (!this._computePipeline) this.prepare();
+    if (!this._computePipeline || !this._computeBg0 || !this._computeBg1 || !this._bufComputeUbo) {
       return;
     }
 
@@ -446,10 +612,10 @@ export class CfdWindField implements IPass, TargetFormatAware {
       this.cpuSolver.inletUx,
       this.cpuSolver.inletUy,
       this.cpuSolver.periodic ? 1 : 0,
-      0,
+      this.macroStride,
       0,
     ]);
-    device.queue.writeBuffer(this._bufComputeUbo!, 0, csUbo);
+    device.queue.writeBuffer(this._bufComputeUbo, 0, csUbo);
 
     const wgX = Math.ceil(this.cpuSolver.nx / 8);
     const wgY = Math.ceil(this.cpuSolver.ny / 8);
@@ -462,8 +628,17 @@ export class CfdWindField implements IPass, TargetFormatAware {
       this._ping = 1 - this._ping;
     }
 
-    const rsUbo = new Float32Array([this.cpuSolver.nx, this.cpuSolver.ny, this.speedScale, this.opacity]);
-    device.queue.writeBuffer(this._bufRenderUbo!, 0, rsUbo);
+    // 贴地模式：只跑 compute，宏观场由 CfdGeoSlice 拷纹理后显示
+    if (!this.fullscreenSlice) return;
+
+    if (!this._renderPipeline || !this._renderBg || !this._bufRenderUbo) this.prepare();
+    if (!this._renderPipeline || !this._renderBg || !this._bufRenderUbo) return;
+
+    const rsUbo = new Float32Array([
+      this.cpuSolver.nx, this.cpuSolver.ny, this.speedScale, this.opacity,
+      this.macroStride, 0, 0, 0,
+    ]);
+    device.queue.writeBuffer(this._bufRenderUbo, 0, rsUbo);
 
     const rpass = encoder.beginRenderPass({
       label: this.label,

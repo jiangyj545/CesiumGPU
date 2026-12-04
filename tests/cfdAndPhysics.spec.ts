@@ -102,4 +102,43 @@ describe('CfdWindField (LBM) & RigidBodyWorld', () => {
     for (let i = 0; i < 80; i++) bridge.step(0.1);
     expect(Math.abs(bridge.midspanDeflectionM)).toBeLessThan(Math.abs(minDeflection) * 0.25);
   });
+
+  it('setObstacles 批量替换 solidMask 为矩形并集，reset 后总质量回到初值（< 0.5%）', () => {
+    const solver = new LbmCpuSolver({ nx: 32, ny: 20, tau: 0.6, inletUx: 0.1 });
+    solver.addBoxObstacle(2, 2, 5, 5);
+    solver.step(80);
+    const massInit = 32 * 20; // 构造时每格 ρ = 1
+    solver.setObstacles([
+      { x0: 10, y0: 8, x1: 14, y1: 12 },
+      { x0: 20, y0: 3, x1: 22, y1: 16 },
+    ]);
+    solver.reset();
+    const mass = (() => {
+      let s = 0;
+      const f = solver.getDistributionBuffer();
+      for (let i = 0; i < f.length; i++) s += f[i];
+      return s;
+    })();
+    expect(Math.abs(mass - massInit) / massInit).toBeLessThan(0.005);
+    expect(solver.stepCount).toBe(0);
+    for (let y = 0; y < 20; y++) {
+      for (let x = 0; x < 32; x++) {
+        const inA = x >= 10 && x <= 14 && y >= 8 && y <= 12;
+        const inB = x >= 20 && x <= 22 && y >= 3 && y <= 16;
+        expect(solver.solidMask[y * 32 + x]).toBe(inA || inB ? 1 : 0);
+      }
+    }
+    // 再跑 60 步仍数值有限（新固壁不产生 NaN）
+    solver.step(60);
+    const field = solver.computeMacroscopic();
+    expect(Number.isFinite(field.totalMass)).toBe(true);
+    expect(Number.isFinite(field.maxSpeed)).toBe(true);
+
+    // CfdWindField 包装：无 GPU 也不抛，CPU 侧 mask 同步
+    const cfd = new CfdWindField(null, { nx: 32, ny: 20 });
+    cfd.setObstacles([{ x0: 1, y0: 1, x1: 3, y1: 3 }]);
+    expect(cfd.cpuSolver.solidMask[1 * 32 + 1]).toBe(1);
+    expect(cfd.cpuSolver.solidMask[0]).toBe(0);
+    expect(() => cfd.destroy()).not.toThrow();
+  });
 });

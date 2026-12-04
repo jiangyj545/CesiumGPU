@@ -31,6 +31,8 @@
       </select>
     </label>
     <label>入口风速/冲量<input type="range" id="paramSlider" min="0.02" max="0.14" step="0.01" value="0.09" /><span class="val" id="paramVal">0.09</span></label>
+    <label>切片离地高度<input type="range" id="sliceHeight" min="0" max="300" step="1" value="0" /><span class="val" id="sliceHeightVal">0 m</span></label>
+    <label><input type="checkbox" id="chkFullscreen" /> 全屏切片（旧路径，关闭 = 贴地）</label>
     <button id="btnReset">重置当前仿真</button>
     <div class="metrics" id="metrics">仿真准备中…</div>
   </div>
@@ -39,6 +41,19 @@
     import * as engine from '/src/index.ts';
 
     const ORIGIN = { lon: 114.31, lat: 30.55 };
+    // CFD 贴地切片的经纬度矩形：相机在南侧 180 m 高、朝北俯视 33°，矩形从相机
+    // 正前方铺到约 600 m 外、东西各约 400 m（30.55°N 处 1° 经度 ≈ 95.9 km、1° 纬度 ≈ 110.9 km）。
+    const CFD_BOUNDS = {
+      west: ORIGIN.lon - 0.0042, south: ORIGIN.lat - 0.0020,
+      east: ORIGIN.lon + 0.0042, north: ORIGIN.lat + 0.0034,
+    };
+    // 两栋楼：批量接口 setObstacles 一次设完（格子闭区间，x 向东 / y 向北）。
+    // A 在左中（约 300–470 m 外）、B 在右下（约 190–330 m 外），都在 180 m 高、
+    // 俯视 33° 相机的视野内；风自西向东，尾流在楼的右侧。
+    const CFD_OBSTACLES = [
+      { x0: 26, y0: 16, x1: 32, y1: 26 },
+      { x0: 36, y0: 10, x1: 41, y1: 18 },
+    ];
     function enuToEcef(xM, yM, zM) {
       const mPerDegLat = 6371008.8 * Math.PI / 180;
       const mPerDegLon = mPerDegLat * Math.cos(ORIGIN.lat * Math.PI / 180);
@@ -56,16 +71,50 @@
       const $ = (id) => document.getElementById(id);
       let mode = 'cfd';
       let cfd = null;
+      let geoSlice = null;
       let world = null;
       let bridge = null;
+      // QA 探针：CFD 模式下 geoSlice 非 null（贴地）或 null（全屏旧路径）；其它模式全 null
+      window.__cfd = { wind: null, geoSlice: null, fullscreen: false };
 
-      function initScenario() {
-        viewer.scene.entities.removeAll();
+      function disposeCfd() {
+        if (geoSlice) {
+          viewer.scene.effects.remove(geoSlice);
+          geoSlice.destroy();
+          geoSlice = null;
+        }
         if (cfd) {
           viewer.scene.effects.remove(cfd);
           cfd.destroy();
           cfd = null;
         }
+        window.__cfd = { wind: null, geoSlice: null, fullscreen: false };
+      }
+
+      // 「全屏切片」复选框：开 = 旧 CfdWindField 全屏路径（不建贴地切片）；关 = 贴地
+      function applySliceMode() {
+        if (!cfd) return;
+        const fullscreen = $('chkFullscreen').checked;
+        if (fullscreen) {
+          if (geoSlice) {
+            viewer.scene.effects.remove(geoSlice);
+            geoSlice.destroy();
+            geoSlice = null;
+          }
+          cfd.fullscreenSlice = true;
+        } else {
+          cfd.fullscreenSlice = false; // 只跑 compute，宏观场由贴地切片显示
+          if (!geoSlice) {
+            geoSlice = cfd.createGeoSlice(CFD_BOUNDS, Number($('sliceHeight').value));
+            viewer.scene.effects.add(geoSlice); // 必须排在 wind 之后（同 encoder 内拷贝在 compute 之后）
+          }
+        }
+        window.__cfd = { wind: cfd, geoSlice, fullscreen };
+      }
+
+      function initScenario() {
+        disposeCfd();
+        viewer.scene.entities.removeAll();
         mode = $('simMode').value;
         const pVal = Number($('paramSlider').value);
         $('paramVal').textContent = pVal.toFixed(2);
@@ -78,9 +127,11 @@
             inletUx: pVal,
             opacity: 0.55,
             speedScale: 9.0,
+            fullscreenSlice: $('chkFullscreen').checked,
           });
-          cfd.cpuSolver.addBoxObstacle(18, 12, 26, 24);
+          cfd.setObstacles(CFD_OBSTACLES);
           viewer.scene.effects.add(cfd);
+          applySliceMode();
         } else if (mode === 'collapse') {
           world = engine.createBuildingCollapseScenario({ floors: 5, colsX: 3, colsY: 3, blastImpulse: pVal * 150 });
         } else if (mode === 'landslide') {
@@ -95,16 +146,26 @@
       $('simMode').onchange = initScenario;
       $('paramSlider').oninput = initScenario;
       $('btnReset').onclick = initScenario;
+      $('chkFullscreen').onchange = applySliceMode;
+      $('sliceHeight').oninput = () => {
+        const h = Number($('sliceHeight').value);
+        $('sliceHeightVal').textContent = `${h.toFixed(0)} m`;
+        if (geoSlice) geoSlice.setHeightM(h);
+      };
       initScenario();
 
       setInterval(() => {
         if (mode === 'cfd' && cfd) {
           cfd.cpuSolver.step(2);
           const m = cfd.cpuSolver.computeMacroscopic();
+          const sliceLine = geoSlice
+            ? `贴地切片: ${geoSlice.nx}×${geoSlice.ny} 格 · 离地 ${geoSlice.heightM.toFixed(0)} m · [${geoSlice.bounds.west.toFixed(4)}°E, ${geoSlice.bounds.south.toFixed(4)}°N]`
+            : '全屏切片（旧路径）';
           $('metrics').textContent =
             `LBM D2Q9 实时步进: #${cfd.cpuSolver.stepCount} (${m.nx}×${m.ny})\n` +
             `总质量守恒读数: ${m.totalMass.toFixed(2)} | 峰值流速: ${m.maxSpeed.toFixed(4)} lu\n` +
-            `障碍物建筑区已激活半步固壁反弹，背风尾流实时演化中`;
+            `障碍物 ${CFD_OBSTACLES.length} 处（setObstacles 批量）· 背风尾流实时演化中\n` +
+            sliceLine;
         } else if ((mode === 'collapse' || mode === 'landslide') && world) {
           world.step(0.03);
           viewer.scene.entities.removeAll();
