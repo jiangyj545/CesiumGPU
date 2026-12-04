@@ -411,11 +411,12 @@ export type {
 export { TilesetTileCache } from './tileset/TilesetTileCache';
 export type {
   TileCacheEntry,
+  TileCacheEntryExtras,
   TilesetTileCacheOptions,
   TilesetTileCacheStats,
 } from './tileset/TilesetTileCache';
-export { loadTileContent, buildTilePrimitives } from './tileset/TilesetPrimitive';
-export type { BuiltTileContent, TileContentLoader } from './tileset/TilesetPrimitive';
+export { loadTileContent, buildTilePrimitives, applyVertexProcessorToInterleaved } from './tileset/TilesetPrimitive';
+export type { BuiltTileContent, TileContentLoader, TilesetVertexProcessor } from './tileset/TilesetPrimitive';
 export {
   extractGlb,
   computeGlbOffset,
@@ -501,6 +502,7 @@ export {
   TilesetFlattenModifier,
   TilesetClassificationManager,
   TILESET_FLATTEN_WGSL_SNIPPET,
+  invertMatrix4Float64,
 } from './tileset/TilesetModifier';
 export type {
   TilesetFlattenRegion,

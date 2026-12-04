@@ -38,7 +38,7 @@ import {
   buildTileInstanceIds,
   tilesetPickRegistry,
 } from './Cesium3DTileFeature';
-import type { TileContent } from './TilesetContentLoader';
+import type { TileContent, TileNode } from './TilesetContentLoader';
 
 /** 一个 tile content 的组装产物。 */
 export interface BuiltTileContent {
@@ -51,6 +51,21 @@ export interface BuiltTileContent {
    * `tilesetPickRegistry` 注册 primitive → feature 映射。
    */
   batch: TileBatchInfo | null;
+  /**
+   * 各 Primitive 原始交错顶点备份（8 float/顶点，与 primitives 同序）。
+   * 调度层压平恢复（`clearFlattenRegions`）与单体高亮都用它做「改前基准」。
+   */
+  sourceVertices?: Float32Array[];
+  /**
+   * 各 Primitive 最近一次上传至 GPU 的交错顶点（与 primitives 同序）；
+   * 未修改时与 `sourceVertices` 同引用。
+   */
+  currentVertices?: Float32Array[];
+  /**
+   * 各 Primitive 构造时的材质基础色 [r,g,b,a]（与 primitives 同序）。
+   * 单体高亮撤销时用它把 Primitive.color 还原。
+   */
+  baseColors?: Array<[number, number, number, number]>;
 }
 
 /** b3dm 批次挑拣元数据（BuiltTileContent.batch）。 */
@@ -63,14 +78,77 @@ export interface TileBatchInfo {
   table: ExpandedBatchTable | null;
 }
 
+/**
+ * 顶点处理钩子（Tileset3D 组装与运行时重算时调用）。
+ * 接收紧密局部坐标 `positions`（3 float/顶点），返回新位置数组时替换位置分量
+ * （法线 / UV 不动）；返回 `null` 表示不处理。
+ */
+export type TilesetVertexProcessor = (
+  positions: Float32Array,
+  info: { worldMatrix: Matrix4; tile: TileNode | undefined }
+) => Float32Array | null;
+
 /** content 加载器签名（Tileset3D 集成测试经此注入假装配）。 */
 export type TileContentLoader = (
   context: Context,
   content: TileContent,
   tileTransform: Matrix4,
   /** 网络选项（P1-F 认证 headers 等，透传给 fetch）。 */
-  fetchOptions?: { init?: RequestInit }
+  fetchOptions?: { init?: RequestInit },
+  /** 顶点处理钩子（压平/自定义处理）；可选，测试缝不传不受影响。 */
+  vertexProcessor?: TilesetVertexProcessor | null,
+  /** 所在瓦片节点（透传给 vertexProcessor 的 `info.tile`）。 */
+  tile?: TileNode
 ) => Promise<BuiltTileContent>;
+
+/**
+ * 把 `TilesetVertexProcessor` 作用到 8-float 交错顶点缓冲（pos3 + normal3 + uv2）：
+ * 仅替换位置分量（0..2），法线（3..5）与 UV（6..7）逐位保留。
+ * 返回 `null` 表示处理器跳过该 Primitive。
+ */
+export function applyVertexProcessorToInterleaved(
+  source: Float32Array,
+  processor: TilesetVertexProcessor,
+  worldMatrix: Matrix4,
+  tile: TileNode | undefined
+): Float32Array<ArrayBuffer> | null {
+  const vertexCount = Math.floor(source.length / 8);
+  const positions = new Float32Array(vertexCount * 3);
+  for (let i = 0; i < vertexCount; i++) {
+    const s = i * 8;
+    const p = i * 3;
+    positions[p]     = source[s];
+    positions[p + 1] = source[s + 1];
+    positions[p + 2] = source[s + 2];
+  }
+
+  const next = processor(positions, { worldMatrix, tile });
+  if (next === null || next === undefined) return null;
+
+  const out: Float32Array<ArrayBuffer> = new Float32Array(source);
+  if (next.length === vertexCount * 3) {
+    for (let i = 0; i < vertexCount; i++) {
+      const s = i * 8;
+      const p = i * 3;
+      out[s]     = next[p];
+      out[s + 1] = next[p + 1];
+      out[s + 2] = next[p + 2];
+    }
+    return out;
+  }
+  if (next.length === source.length) {
+    for (let i = 0; i < vertexCount; i++) {
+      const s = i * 8;
+      out[s]     = next[s];
+      out[s + 1] = next[s + 1];
+      out[s + 2] = next[s + 2];
+    }
+    return out;
+  }
+  throw new Error(
+    `TilesetVertexProcessor: 返回数组长度 ${next.length} 不合法（期望 ${vertexCount * 3} 或 ${source.length}）`
+  );
+}
 
 /**
  * data: URI → ArrayBuffer（3DTiles 1.1 内嵌 content）。支持 `;base64` 与
@@ -100,7 +178,9 @@ export const loadTileContent: TileContentLoader = async (
   context: Context,
   content: TileContent,
   tileTransform: Matrix4,
-  fetchOptions?: { init?: RequestInit }
+  fetchOptions?: { init?: RequestInit },
+  vertexProcessor?: TilesetVertexProcessor | null,
+  tile?: TileNode
 ): Promise<BuiltTileContent> => {
   const buffer = content.resolvedUrl.startsWith('data:')
     ? decodeDataUri(content.resolvedUrl)
@@ -120,7 +200,7 @@ export const loadTileContent: TileContentLoader = async (
   }
 
   const parsed = await GltfLoader.parseGlbBuffer(glbBuffer);
-  return buildTilePrimitives(context, parsed, tileTransform, rtc, batch);
+  return buildTilePrimitives(context, parsed, tileTransform, rtc, batch, vertexProcessor, tile);
 };
 
 /**
@@ -149,20 +229,45 @@ export async function buildTilePrimitives(
   parsed: ParsedGltfModel,
   tileTransform: Matrix4,
   rtc: RtcCenter | null,
-  batch: TileBatchInfo | null = null
+  batch: TileBatchInfo | null = null,
+  vertexProcessor: TilesetVertexProcessor | null = null,
+  tile?: TileNode
 ): Promise<BuiltTileContent> {
   const yUpFix = Matrix4.fromRotationX(Math.PI / 2);
 
   const primitives: Primitive[] = [];
   const textures: GPUTexture[] = [];
+  const sourceVertices: Float32Array[] = [];
+  const currentVertices: Float32Array[] = [];
+  const baseColors: Array<[number, number, number, number]> = [];
 
   for (const meshPrim of parsed.primitives) {
     const mat  = meshPrim.material;
     const rgba = mat.baseColorFactor;
+    const worldMatrix = computeWorldMatrix(tileTransform, yUpFix, rtc, meshPrim);
+
+    // 备份原始交错顶点与材质基础色（供运行时压平 / 恢复与单体高亮撤销）
+    const source = new Float32Array(meshPrim.vertices);
+    sourceVertices.push(source);
+    baseColors.push([rgba[0], rgba[1], rgba[2], rgba[3]]);
+
+    let vertsForGpu: Float32Array = meshPrim.vertices;
+    if (vertexProcessor) {
+      const processed = applyVertexProcessorToInterleaved(
+        source,
+        vertexProcessor,
+        worldMatrix,
+        tile
+      );
+      if (processed !== null) {
+        vertsForGpu = processed;
+      }
+    }
+    currentVertices.push(vertsForGpu === meshPrim.vertices ? source : vertsForGpu);
 
     const translucent = mat.alphaMode === 'BLEND' || rgba[3] < 1.0;
     const primitive = new Primitive(context, {
-      vertices:    meshPrim.vertices,
+      vertices:    vertsForGpu,
       indices:     meshPrim.indices,
       color:       new Color(rgba[0], rgba[1], rgba[2], rgba[3]),
       translucent,
@@ -174,7 +279,7 @@ export async function buildTilePrimitives(
           : undefined,
     });
 
-    primitive.modelMatrix = computeWorldMatrix(tileTransform, yUpFix, rtc, meshPrim);
+    primitive.modelMatrix = worldMatrix;
 
     // 纹理：PNG/JPEG（ImageBitmap 直传）或 KHR_texture_basisu（KTX2 转码）
     const texture = await uploadBaseColorTexture(context, primitive, mat);
@@ -182,7 +287,7 @@ export async function buildTilePrimitives(
 
     primitives.push(primitive);
   }
-  return { primitives, textures, batch };
+  return { primitives, textures, batch, sourceVertices, currentVertices, baseColors };
 }
 
 /**

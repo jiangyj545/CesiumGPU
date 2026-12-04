@@ -21,13 +21,13 @@
   <div id="cesiumContainer" style="position:absolute;inset:0"></div>
   <div class="cg-panel">
     <h1>106 3D Tiles 压平 · 单体化高亮 · XYZ Gizmo</h1>
-    <label><input type="checkbox" id="flatChk" checked /> 启用多边形压平区</label>
+    <label><input type="checkbox" id="flatChk" /> 启用多边形压平区（真实 Tileset3D 顶点改写）</label>
     <label>压平高程(m)<input type="range" id="flatH" min="0" max="140" step="2" value="18" /><span class="val" id="flatHV">18</span></label>
     <label>单体高亮分区
       <select id="zoneSel">
-        <option value="zone-a" selected>A 区·科创总部楼 (120m)</option>
-        <option value="zone-b">B 区·商业综合体 (85m)</option>
-        <option value="zone-c">C 区·滨江住宅群 (65m)</option>
+        <option value="zone-a">A 区·光谷核心商圈</option>
+        <option value="zone-b" selected>B 区·科创总部楼</option>
+        <option value="zone-c">C 区·滨江住宅群</option>
       </select>
     </label>
     <label>Gizmo 模式
@@ -50,141 +50,130 @@
       return new engine.Cartesian3(o[0], o[1], o[2]);
     }
 
+    // sample-city（武汉光谷，4×5 块 800 m 瓦片）范围：SW (114.4057, 30.5070) ~ NE (114.4390, 30.5431)。
+    // 三个分区各占一个小矩形（≈220 m × 220 m），全部落在数据覆盖内。
     const ZONES = [
-      { id: 'zone-a', name: 'A 区·科创总部楼', lon: 114.300, lat: 30.542, h: 120, color: [0.25, 0.85, 1.0, 0.78] },
-      { id: 'zone-b', name: 'B 区·商业综合体', lon: 114.303, lat: 30.542, h: 85, color: [1.0, 0.68, 0.22, 0.78] },
-      { id: 'zone-c', name: 'C 区·滨江住宅群', lon: 114.306, lat: 30.542, h: 65, color: [0.4, 0.95, 0.55, 0.78] },
+      { id: 'zone-a', name: 'A 区·光谷核心商圈', lon: 114.4140, lat: 30.5180, h: 60, color: [0.25, 0.85, 1.0, 0.78] },
+      { id: 'zone-b', name: 'B 区·科创总部楼',   lon: 114.4224, lat: 30.5250, h: 60, color: [1.0, 0.68, 0.22, 0.78] },
+      { id: 'zone-c', name: 'C 区·滨江住宅群',   lon: 114.4300, lat: 30.5320, h: 60, color: [0.4, 0.95, 0.55, 0.78] },
+    ];
+    const ZONE_HALF = 0.0011; // ≈ 110 m 半宽（经度方向在 30.5°N ≈ 106 m）
+    // 压平多边形 = 三个分区所在的小矩形（覆盖 B 区及其周边街区）
+    const FLAT_POLY = [
+      [114.4190, 30.5215],
+      [114.4260, 30.5215],
+      [114.4260, 30.5285],
+      [114.4190, 30.5285],
     ];
 
+    function zoneRing(z, half = ZONE_HALF) {
+      return [
+        [z.lon - half, z.lat - half],
+        [z.lon + half, z.lat - half],
+        [z.lon + half, z.lat + half],
+        [z.lon - half, z.lat + half],
+      ];
+    }
+
     async function demo(viewer) {
+      const $ = (id) => document.getElementById(id);
+      // 相机：中心南侧 ~920 m 俯视（pitch −0.62 rad ≈ −35.5°）
       viewer.camera.setView({
-        destination: { lon: 114.303, lat: 30.533, height: 920 },
+        destination: { lon: 114.4224, lat: 30.516, height: 920 },
         orientation: { heading: 0, pitch: -0.62, roll: 0 },
       });
 
+      // ── 1. 真实 Tileset3D（sample-city b3dm，武汉光谷）────────────────
+      const tileset = new engine.Tileset3D({
+        url: '/data/tilesets/sample-city/tileset.json',
+        scene: viewer.scene,
+        maximumSseError: 16,
+        cacheCapacity: 64,
+      });
+      await tileset.ready();
+
+      // ── 2. 压平：走 Tileset3D 内置压平区（局部米制 → 世界归一化 ECEF → 经纬高判定 → f64 逆回局部）──
+      //    setFlattenRegions 对已驻留瓦片分片重算（每帧 ≤ 6 ms，不重新下载），新瓦片自动套用。
+      //    这里另挂一个 vertexProcessor 仅做「调用计数」探针，演示钩子签名（返回 null = 不改顶点）。
       const flatten = new engine.TilesetFlattenModifier();
+      let processorCalls = 0;
+      tileset.setVertexProcessor((_positions, _info) => {
+        processorCalls++;
+        return null;
+      });
+
+      // ── 3. 单体化分类：attach 到真实 tileset（命中瓦片整体着分区色）────────
       const clsMgr = new engine.TilesetClassificationManager();
       for (const z of ZONES) {
-        const d = 0.0011;
         clsMgr.addVolume({
           id: z.id,
           name: z.name,
-          polygon: [
-            [z.lon - d, z.lat - d],
-            [z.lon + d, z.lat - d],
-            [z.lon + d, z.lat + d],
-            [z.lon - d, z.lat + d],
-          ],
+          polygon: zoneRing(z),
           minHeight: 0,
           maxHeight: z.h,
           color: z.color,
         });
       }
+      clsMgr.attach(tileset);
 
-      const $ = (id) => document.getElementById(id);
-      const buildingPrims = [];
+      // ── 4. Gizmo 与压平框（实体折线，走原有可视化通道）────────────────
+      const gizmoEntities = [];
+      let gizmoOrigin = toEcef(ZONES[1].lon, ZONES[1].lat, 60);
+      const axisCols = {
+        x: new engine.Color(1, 0.22, 0.22, 1),
+        y: new engine.Color(0.22, 1, 0.35, 1),
+        z: new engine.Color(0.25, 0.55, 1, 1),
+      };
 
-      function addExtrudedBlock(ringLonLat, heightM, color) {
-        const cLon = ringLonLat.reduce((s, p) => s + p.lon, 0) / ringLonLat.length;
-        const cLat = ringLonLat.reduce((s, p) => s + p.lat, 0) / ringLonLat.length;
-        const origin = [0, 0, 0];
-        engine.ecefFromLonLatHeight(cLon, cLat, 0, origin);
-        const geo = engine.ExtrudedGeometry.create({
-          ring: ringLonLat,
-          heightM: Math.max(4, heightM),
-          baseHeightM: 0,
-          flattened: true,
-          origin,
-        });
-        const prim = new engine.Primitive(viewer.context, {
-          vertices: geo.vertices,
-          indices: geo.indices,
-          color,
-          origin,
-        });
-        viewer.scene.addPrimitive(prim);
-        buildingPrims.push(prim);
+      function clearGizmo() {
+        for (const e of gizmoEntities) e.show = false;
+        gizmoEntities.length = 0;
       }
 
-      function rebuild() {
-        viewer.scene.entities.removeAll();
-        while (buildingPrims.length) {
-          const p = buildingPrims.pop();
-          viewer.scene.primitives.remove(p);
-          p.destroy();
+      function drawGizmo(zoneId, mode, txM) {
+        clearGizmo();
+        const z = ZONES.find((it) => it.id === zoneId) || ZONES[0];
+        const dLonShift = txM / (6371008.8 * Math.PI / 180 * Math.cos(z.lat * Math.PI / 180));
+        gizmoOrigin = toEcef(z.lon + dLonShift, z.lat, 60 + 20);
+        const gizmo = new engine.TransformGizmo(gizmoOrigin, 130);
+        gizmo.mode = mode;
+        const axes = gizmo.getAxes();
+        for (const ax of ['x', 'y', 'z']) {
+          const pts = mode === 'rotate' ? axes.rings[ax] : axes.lines[ax];
+          gizmoEntities.push(viewer.scene.entities.add({
+            polyline: { positions: pts, width: 3.5, color: axisCols[ax] },
+          }));
         }
+      }
+
+      const flatFrame = viewer.scene.entities.add({
+        show: false,
+        polyline: {
+          positions: [...FLAT_POLY, FLAT_POLY[0]].map(([lo, la]) => toEcef(lo, la, 60 + 4)),
+          width: 3.5,
+          color: new engine.Color(1.0, 0.85, 0.15, 1.0),
+        },
+      });
+
+      function rebuild() {
         const flatOn = $('flatChk').checked;
         const flatH = Number($('flatH').value);
         const selId = $('zoneSel').value;
         const mode = $('gizmoMode').value;
         const txM = Number($('txSlider').value);
-
         $('flatHV').textContent = String(flatH);
         $('txV').textContent = String(txM);
 
+        // 压平区：勾选时设置（整体替换，已驻留瓦片分片重算、不重新下载）
+        if (flatOn) {
+          tileset.setFlattenRegions([{ id: 'center-flat', polygon: FLAT_POLY, targetHeight: flatH }]);
+        } else {
+          tileset.clearFlattenRegions();
+        }
+        flatFrame.show = flatOn;
+
         clsMgr.select(selId);
-        const flatPoly = [
-          [114.3016, 30.5405],
-          [114.3046, 30.5405],
-          [114.3046, 30.5435],
-          [114.3016, 30.5435],
-        ];
-        flatten.clear();
-        flatten.addRegion({ id: 'center-flat', polygon: flatPoly, targetHeight: flatH, enabled: flatOn });
-
-        // 压平区域黄框
-        viewer.scene.entities.add({
-          polyline: {
-            positions: [...flatPoly, flatPoly[0]].map(([lo, la]) => toEcef(lo, la, flatH + 4)),
-            width: 3.5,
-            color: new engine.Color(1.0, 0.85, 0.15, 1.0),
-          },
-        });
-
-        const dLonShift = txM / (6371008.8 * Math.PI / 180 * Math.cos(30.542 * Math.PI / 180));
-        let selCenter = toEcef(114.303, 30.542, 80);
-
-        for (const z of ZONES) {
-          const isSel = z.id === selId;
-          const shift = isSel ? dLonShift : 0;
-          const lon = z.lon + shift;
-          const isFlattened = flatOn && z.id === 'zone-b';
-          const h = isFlattened ? flatH : z.h;
-          const d = 0.0009;
-
-          addExtrudedBlock(
-            [
-              { lon: lon - d, lat: z.lat - d },
-              { lon: lon + d, lat: z.lat - d },
-              { lon: lon + d, lat: z.lat + d },
-              { lon: lon - d, lat: z.lat + d },
-            ],
-            h,
-            isSel
-              ? new engine.Color(1.0, 0.35, 0.25, 1.0)
-              : new engine.Color(z.color[0], z.color[1], z.color[2], 1.0),
-          );
-          if (isSel) selCenter = toEcef(lon, z.lat, h + 15);
-        }
-
-        // 渲染选中建筑顶部的 XYZ Gizmo 三轴或旋转圆环
-        const gizmo = new engine.TransformGizmo(selCenter, 130);
-        gizmo.mode = mode;
-        const axes = gizmo.getAxes();
-        const axisCols = {
-          x: new engine.Color(1, 0.22, 0.22, 1),
-          y: new engine.Color(0.22, 1, 0.35, 1),
-          z: new engine.Color(0.25, 0.55, 1, 1),
-        };
-        for (const ax of ['x', 'y', 'z']) {
-          const pts = mode === 'rotate' ? axes.rings[ax] : axes.lines[ax];
-          viewer.scene.entities.add({ polyline: { positions: pts, width: 3.5, color: axisCols[ax] } });
-        }
-
-        $('metrics').textContent =
-          `当前高亮单体: ${clsMgr.selected.name}\n` +
-          `B区压平状态: ${flatOn ? '已压平至 ' + flatH + ' m' : '已恢复原始高度 85 m'}\n` +
-          `Gizmo 模式: ${mode} | X 轴平移: ${txM} m`;
+        drawGizmo(selId, mode, txM);
       }
 
       $('flatChk').onchange = rebuild;
@@ -192,6 +181,55 @@
       $('zoneSel').onchange = rebuild;
       $('gizmoMode').onchange = rebuild;
       $('txSlider').oninput = rebuild;
+
+      // ── 5. 每帧调度 + 面板 ──────────────────────────────────────────────
+      let lastPanel = 0;
+      viewer.preRender = () => {
+        tileset.update(viewer.camera, viewer.canvas.height);
+        const now = performance.now();
+        if (now - lastPanel > 250) {
+          lastPanel = now;
+          const s = tileset.stats;
+          $('metrics').textContent =
+            `瓦片: selected ${s.selected} · cached ${s.cached} · drawn ${s.drawn} · failed ${s.failed}\n` +
+            `当前高亮单体: ${clsMgr.selected ? clsMgr.selected.name : '-'} · 命中瓦片 ${clsMgr.lastMatchedTileKeys.length}\n` +
+            `压平: ${$('flatChk').checked ? '→ ' + $('flatH').value + ' m' : '已恢复原始高度'} · 已施加瓦片 ${tileset.appliedTileCount} · 改动顶点 ${tileset.appliedVertexCount} · 待处理 ${tileset.flattenPendingCount}\n` +
+            `Gizmo 模式: ${$('gizmoMode').value} | X 轴平移: ${$('txSlider').value} m`;
+        }
+      };
+
+      // ── 6. QA 探针 ─────────────────────────────────────────────────────
+      window.__tileset = tileset;
+      window.__cls = clsMgr;
+      window.__flatten = {
+        modifier: flatten,
+        get processorCalls() { return processorCalls; },
+        get appliedTiles() { return tileset.appliedTileCount; },
+        get appliedVertices() { return tileset.appliedVertexCount; },
+        get pending() { return tileset.flattenPendingCount; },
+        get restoreCheck() { return tileset.verifyRestored(64); },
+        /** 用 B 区中心点做一次单体拾取（驱动 lastMatchedTileKeys 更新）。 */
+        pickZoneCenter(id) {
+          const z = ZONES.find((it) => it.id === id) || ZONES[0];
+          return clsMgr.pickByEcef(toEcef(z.lon, z.lat, 30));
+        },
+      };
+
+      // 首帧：先等瓦片上屏再套压平/高亮（drawn > 0，20 s 超时抛错）
+      rebuild();
+      const t0 = Date.now();
+      await new Promise((resolveProbe) => {
+        const timer = setInterval(() => {
+          if (tileset.stats.drawn > 0 || Date.now() - t0 > 20000) {
+            clearInterval(timer);
+            resolveProbe();
+          }
+        }, 300);
+      });
+      if (tileset.stats.drawn === 0) {
+        throw new Error('tileset 已就绪但 20s 内无瓦片上屏（drawn=0）');
+      }
+      // 瓦片就位后再跑一次，保证单体高亮覆盖到此刻已驻留的全部瓦片
       rebuild();
     }
 
@@ -214,7 +252,7 @@
         window.viewer = viewer; // debug hook for QA probes
         await demo(viewer);
         DemoUtils.showCode(demo, "106 · 3D Tiles 压平 / 单体高亮 / Gizmo · 核心代码");
-        window.__DEMO_OK = true; // 初始化 + 特效挂载 + UI 绑定全部成功
+        window.__DEMO_OK = true; // 初始化 + tileset 就绪 + 瓦片上屏 + UI 绑定全部成功
       } catch (err) {
         window.__DEMO_OK = false;
         DemoUtils.showError('示例逻辑执行失败', err);

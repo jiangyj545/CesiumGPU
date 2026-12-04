@@ -152,9 +152,11 @@ export class Primitive {
     radius: 0,
   };
 
-  // Base-colour texture (1×1 white if none supplied)
+  // Base-colour texture (1×1 solid color if none supplied)
   private _texture:  GPUTexture;
   private _sampler:  GPUSampler;
+  /** true = 仍使用构造时的 1×1 默认纯色纹理；调 setTexture 后置 false。 */
+  private _usesDefaultColorTexture = true;
 
   constructor(context: Context, options: PrimitiveOptions) {
     this._context    = context;
@@ -322,9 +324,29 @@ export class Primitive {
     return this._worldBoundingSphere;
   }
 
+  get color(): Color { return this._color; }
+
   set color(c: Color) {
     this._color = c;
     this._updateMaterialUBO();
+    // 不透明管线（GBufferShader.fs_main）从 baseColorTexture 采样颜色、不读材质 UBO 的
+    // baseColor；无贴图图元（如 3DTiles 白模）仍用构造时的 1×1 默认纯色纹理，
+    // 故同步刷新该 texel 才能真正改色。透明/unlit 管线读 UBO，不触碰（零额外 GPU 流量）。
+    if (!this._translucent && this._usesDefaultColorTexture) {
+      const clampByte = (v: number) => Math.max(0, Math.min(255, Math.round(v * 255)));
+      const texel: Uint8Array<ArrayBuffer> = new Uint8Array([
+        clampByte(c.red),
+        clampByte(c.green),
+        clampByte(c.blue),
+        255,
+      ]);
+      this._context.device.queue.writeTexture(
+        { texture: this._texture },
+        texel,
+        { bytesPerRow: 4 },
+        { width: 1, height: 1 }
+      );
+    }
   }
 
   set alpha(a: number) {
@@ -350,6 +372,7 @@ export class Primitive {
    */
   setTexture(texture: GPUTexture, sampler?: GPUSampler): void {
     this._texture = texture;
+    this._usesDefaultColorTexture = false;
     if (sampler) this._sampler = sampler;
     // Rebuild the bind group immediately so the new texture takes effect
     if (this._opaquePipeline) {
