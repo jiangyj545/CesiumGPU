@@ -50,6 +50,7 @@
     <label>滤镜强度<input type="range" id="intSlider" min="0" max="1" step="0.05" value="0.85" /><span class="val" id="intVal">0.85</span></label>
     <label>曝光倍率<input type="range" id="expSlider" min="0.4" max="2.5" step="0.05" value="1.0" /><span class="val" id="expVal">1.00</span></label>
     <label>扫描/暗角<input type="range" id="vigSlider" min="0" max="1" step="0.05" value="0.65" /><span class="val" id="vigVal">0.65</span></label>
+    <label><input type="checkbox" id="readSceneChk" /> 成像滤镜读场景颜色（需后处理）</label>
     <label><input type="checkbox" id="autoExpChk" /> 启用动态自动曝光模拟</label>
     <div class="metrics" id="metrics">初始化中…</div>
   </div>
@@ -190,6 +191,8 @@
         vignette: 0.65,
       });
       viewer.scene.effects.add(postFx);
+      window.__postFx = postFx;
+      const initialPostProcessEnabled = viewer.scene.postProcess.enabled;
 
       const kernel = engine.generateSsaoKernel(engine.SSAO_KERNEL_SAMPLES ?? 32);
       const $ = (id) => document.getElementById(id);
@@ -207,6 +210,15 @@
         ssao.radius = Number($('ssaoR').value);
         ssao.intensity = Number($('ssaoI').value);
         ssao.preview = $('ssaoPrev').checked;
+
+        const readScene = $('readSceneChk').checked;
+        if (readScene) {
+          viewer.scene.postProcess.enabled = true;
+          postFx.bindSceneColor(() => viewer.scene.sceneColorHistory);
+        } else {
+          postFx.bindSceneColor(null);
+          viewer.scene.postProcess.enabled = initialPostProcessEnabled;
+        }
 
         postFx.preset = $('presetSel').value;
         postFx.intensity = Number($('intSlider').value);
@@ -228,10 +240,10 @@
           `局部光照: ${viewer.scene.localLightingEnabled ? '开' : '关'}\n` +
           `SSAO: ${ssao.enabled ? `开 r=${ssao.radius.toFixed(1)} m ×${ssao.intensity.toFixed(2)}` : '关'}` +
           `${ssao.preview ? '（预览）' : ''} | 半球核 ${kernel.length / 4} 样本\n` +
-          `当前滤镜: ${postFx.preset} | 曝光: ${postFx.exposure.toFixed(2)} EV`;
+          `当前滤镜: ${postFx.preset} | 读场景色: ${readScene ? '开' : '关'} | 曝光: ${postFx.exposure.toFixed(2)} EV`;
       }
 
-      for (const id of ['llChk', 'ssaoChk', 'ssaoPrev', 'presetSel']) $(id).onchange = syncUi;
+      for (const id of ['llChk', 'ssaoChk', 'ssaoPrev', 'presetSel', 'readSceneChk']) $(id).onchange = syncUi;
       for (const id of ['ptInt', 'ptRange', 'ptHue', 'spInt', 'hemiInt', 'ssaoR', 'ssaoI',
         'intSlider', 'expSlider', 'vigSlider']) $(id).oninput = syncUi;
       syncUi();

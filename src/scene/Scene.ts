@@ -555,24 +555,16 @@ export class Scene {
       // LightingShader 双路径同步：HDR 直通 vs 旧 Reinhard+gamma
       this._lightingPass.setHdrOutput(true);
 
-      // ── B1 场景颜色历史（折射数据源）────────────────────────────────
-      // 在 effects.execute 之前入队 copy：特效（OceanFFTWater）采样到的是
-      // 本帧无特效的底层场景色。ensure 同步 resize；未开启 postProcess 时
-      // _sceneColorHistory 恒 null，特效侧折射自动降级为不混色。
+      // ── B1 场景颜色历史（折射 / 传感器滤镜数据源）───────────────────
+      // 此处只创建并同步尺寸；真正的 RT → history 拷贝在 _renderPasses 全部
+      // 结束后、effects.execute 之前入队（见下方 frame copy），确保采样到的
+      // 是本帧「无特效的底层场景色」且避免跨帧反馈环。未开启 postProcess
+      // 时 _sceneColorHistory 恒 null，特效侧自动降级为不混色 / 旧 overlay。
       if (!this._sceneColorHistory) {
         this._sceneColorHistory = new RenderTexture(
           ctx.device, this._sceneColorFormat, 'Scene.SceneColorHistory', GPUTextureUsage.COPY_DST);
       }
       this._sceneColorHistory.ensure(this._width, this._height);
-      const histSrc = this._sceneColorRT.texture;
-      const histDst = this._sceneColorHistory.texture;
-      if (histSrc && histDst) {
-        encoder.copyTextureToTexture(
-          { texture: histSrc },
-          { texture: histDst },
-          [this._width, this._height, 1],
-        );
-      }
     } else {
       this._lightingPass.setHdrOutput(false);
     }
@@ -589,6 +581,19 @@ export class Scene {
       // 布尔判断早退，零回归）。
       if (pass === this._gbufferPass) this._executeSsao(encoder, target, time);
       pass.execute(encoder, target, time);
+    }
+
+    // 本帧所有渲染 pass 结束后、特效执行前，把干净的场景色拷入 history
+    if (this.postProcess.enabled && this._sceneColorRT && this._sceneColorHistory) {
+      const histSrc = this._sceneColorRT.texture;
+      const histDst = this._sceneColorHistory.texture;
+      if (histSrc && histDst) {
+        encoder.copyTextureToTexture(
+          { texture: histSrc },
+          { texture: histDst },
+          [this._width, this._height, 1],
+        );
+      }
     }
 
     // ── Effects (additive / emissive overlays, drawn last) ────────────────
