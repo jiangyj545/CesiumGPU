@@ -1104,3 +1104,14 @@ export { NODATA_CLASS, reclassify, weightedOverlay, classify, euclideanDistanceT
 export type { ReclassRule, OverlayLayer, OverlayResult } from './analysis/WeightedOverlay';
 export { VERTEX_STRIDE, buildGroundQuadMesh, buildGroundTextureMesh } from './analysis/RasterGroundMesh';
 export type { GroundQuadMesh, GroundQuadMeshOptions, GroundTextureMesh, GroundTextureMeshOptions } from './analysis/RasterGroundMesh';
+
+// 沙尘暴 / FXAA / 电弧球
+export { SandstormEffect, SANDSTORM_UNIFORM_BYTES, SANDSTORM_WGSL, sandstormAlphaAt } from './effect/SandstormEffect';
+export type { SandstormEffectOptions } from './effect/SandstormEffect';
+export { FxaaPass, FXAA_UNIFORM_BYTES, FXAA_WGSL } from './postprocessing/FxaaPass';
+export type { FxaaPassOptions } from './postprocessing/FxaaPass';
+export {
+  ElecSphereEffect, ELEC_FLOATS_PER_VERTEX, ELEC_VERTEX_BYTES, ELEC_UNIFORM_BYTES,
+  ELEC_SPHERE_WGSL, makeLcg, randomSpherePoint, slerpUnit, buildElecArcs,
+} from './effect/ElecSphereEffect';
+export type { ElecSphereEffectOptions } from './effect/ElecSphereEffect';

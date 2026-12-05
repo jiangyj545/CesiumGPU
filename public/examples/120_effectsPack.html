@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 120：效果小件（沙尘暴 · FXAA · 电弧球 · 月光） - CesiumGPU</title>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:380px;max-width:460px;
+      padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);
+      font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 8px;color:#9fd0ff}
+    .cg-panel label{display:flex;align-items:center;gap:8px;margin:4px 0}
+    .cg-panel input[type=range]{flex:1;min-width:0}
+    .cg-panel select{background:#12233a;color:#d8e8ff;border:1px solid rgba(120,180,255,.3);border-radius:4px;padding:2px 6px}
+    .cg-panel .val{min-width:64px;text-align:right;color:#8fc7ff;font-variant-numeric:tabular-nums}
+    .cg-panel .metrics{margin-top:8px;padding:8px;background:rgba(20,38,62,.65);border-radius:6px;font-size:12px;white-space:pre-line}
+    .cg-panel .status{margin-top:6px;font-size:11px;color:#8fa8c8;white-space:pre-line}
+    .cg-panel .hidden{display:none}
+    .cg-panel button{background:#1b3556;color:#d8e8ff;border:1px solid rgba(120,180,255,.35);border-radius:4px;padding:3px 10px;cursor:pointer;margin-right:6px}
+    .cg-panel button:hover{background:#24466f}
+    .cg-panel .legend{display:flex;flex-wrap:wrap;gap:4px 12px;margin-top:4px;font-size:11px;color:#b8cce6}
+  </style>
+</head>
+<body style="margin:0;background:#000">
+  <div id="cesiumContainer" style="position:absolute;inset:0"></div>
+  <div class="cg-panel">
+    <h1>120 效果小件</h1>
+    <label>模式
+      <select id="modeSel">
+        <option value="sandstorm" selected>沙尘暴（全屏叠加）</option>
+        <option value="fxaa">FXAA（静态测试图）</option>
+        <option value="elec">电弧球</option>
+        <option value="moon">月光</option>
+      </select>
+    </label>
+
+    <div id="secSandstorm">
+      <label>强度<input type="range" id="ssIntensity" min="0" max="1" step="0.01" value="0.6" /><span class="val" id="ssIntensityVal">0.60</span></label>
+      <label>风向(°)<input type="range" id="ssWind" min="0" max="360" step="1" value="35" /><span class="val" id="ssWindVal">35</span></label>
+      <label>密度<input type="range" id="ssDensity" min="0" max="1" step="0.01" value="0.55" /><span class="val" id="ssDensityVal">0.55</span></label>
+      <label>地平线(uv.y)<input type="range" id="ssHorizon" min="0.1" max="0.9" step="0.01" value="0.42" /><span class="val" id="ssHorizonVal">0.42</span></label>
+      <div class="legend"><span><i style="background:#c79452"></i>棕黄沙尘</span><span><i style="background:#e0b878"></i>风向斜纹</span></div>
+    </div>
+
+    <div id="secFxaa" class="hidden">
+      <label><input type="checkbox" id="fxEnabled" checked /> FXAA 开启（关 = 原图直出，对比边缘锯齿）</label>
+      <label>子像素混合<input type="range" id="fxSubpix" min="0" max="1" step="0.01" value="0.75" /><span class="val" id="fxSubpixVal">0.75</span></label>
+      <label>边缘阈值<input type="range" id="fxContrast" min="0.01" max="0.3" step="0.005" value="0.06" /><span class="val" id="fxContrastVal">0.060</span></label>
+      <div class="legend"><span>输入：程序生成棋盘格 + 斜线 + 细线（rgba8，writeTexture）</span></div>
+    </div>
+
+    <div id="secElec" class="hidden">
+      <label>弧条数<input type="range" id="elArcs" min="8" max="160" step="8" value="48" /><span class="val" id="elArcsVal">48</span></label>
+      <label>每弧段数<input type="range" id="elSegs" min="8" max="64" step="8" value="24" /><span class="val" id="elSegsVal">24</span></label>
+      <label>抖动(m)<input type="range" id="elJitter" min="0" max="6000" step="100" value="1800" /><span class="val" id="elJitterVal">1800</span></label>
+      <label>球半径(km)<input type="range" id="elRadius" min="10" max="120" step="5" value="75" /><span class="val" id="elRadiusVal">75</span></label>
+      <div class="legend"><span><i style="background:#7fd9ff"></i>电弧（line-list 1px）</span></div>
+    </div>
+
+    <div id="secMoon" class="hidden">
+      <label>时刻(h)<input type="range" id="moHour" min="0" max="24" step="0.25" value="23" /><span class="val" id="moHourVal">23.00</span></label>
+      <label>年日(day)<input type="range" id="moDay" min="1" max="365" step="1" value="300" /><span class="val" id="moDayVal">300</span></label>
+      <label><input type="checkbox" id="moNight" checked /> 太阳调暗（夜间）</label>
+      <div class="legend"><span><i style="background:#99b3ff"></i>月光冷蓝 (0.6,0.7,1.0)</span></div>
+    </div>
+
+    <div class="metrics" id="metrics">初始化…</div>
+    <div class="status" id="status">加载中…</div>
+  </div>
+  <script src="./js/demo-utils.js"></script>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+    import { SandstormEffect } from '/src/effect/SandstormEffect.ts';
+    import { FxaaPass } from '/src/postprocessing/FxaaPass.ts';
+    import { ElecSphereEffect, EARTH_SCALE_M } from '/src/effect/ElecSphereEffect.ts';
+    import { moonDirectionECEF, elevationDeg, daylightFactor } from '/src/celestial/CelestialClock.ts';
+
+    /** 观测点：武汉（30.54°N, 114.30°E）。 */
+    const SITE = { lat: 30.54, lon: 114.30 };
+    /** 电弧球球心：武汉地表上方 ~200 km（归一化 ECEF，模长 ≈ 1.03）。 */
+    const ELEC_CENTER_LONLAT = [114.30, 30.54];
+    const ELEC_CENTER_HEIGHT_M = 200000;
+    /** 月光方向光（第二盏）参数：颜色冷蓝、强度 0.35、环境光 0.08。 */
+    const MOON_LIGHT = { color: [0.6, 0.7, 1.0], intensity: 0.35, ambientIntensity: 0.08 };
+    /** 夜间把太阳那盏调到的亮度。 */
+    const SUN_DIM = { intensity: 0.15, ambientIntensity: 0.05 };
+    const SUN_DAY = { intensity: 1.2, ambientIntensity: 0.08 }; // Scene 默认值（恢复用）
+    /** FXAA 测试图尺寸（与画布无关——它是独立输入纹理）。 */
+    const FX_W = 512;
+    const FX_H = 512;
+
+    /**
+     * 程序生成 FXAA 测试图（rgba8）：左半 8 px 棋盘格 + 右半斜线（1 px 宽，~17°）
+     * + 中间一条 1 px 竖线 + 一条 1 px 水平线。这些高频边缘在无 AA 下锯齿明显。
+     */
+    function buildFxaaTestImage() {
+      const px = new Uint8Array(new ArrayBuffer(FX_W * FX_H * 4));
+      const put = (x, y, r, g, b) => {
+        const i = (y * FX_W + x) * 4;
+        px[i] = r; px[i + 1] = g; px[i + 2] = b; px[i + 3] = 255;
+      };
+      for (let y = 0; y < FX_H; y++) {
+        for (let x = 0; x < FX_W; x++) {
+          let v;
+          if (x < FX_W / 2) {
+            // 8 px 棋盘格（黑 / 白）
+            v = ((x >> 3) + (y >> 3)) & 1 ? 255 : 0;
+          } else {
+            // 斜线：沿 y ≈ 0.3·x 方向的 1 px 亮线，周期 12 px
+            const d = ((y - Math.floor(x * 0.3)) % 12 + 12) % 12;
+            v = d === 0 ? 255 : 24;
+          }
+          put(x, y, v, v, v);
+        }
+      }
+      // 十字细线（红色，1 px）
+      for (let y = 0; y < FX_H; y++) put(FX_W >> 1, y, 220, 40, 40);
+      for (let x = 0; x < FX_W; x++) put(x, FX_H >> 1, 40, 200, 220);
+      return px;
+    }
+
+    async function demo(viewer) {
+      const $ = (id) => document.getElementById(id);
+      const scene = viewer.scene;
+      const device = viewer.context.device;
+      viewer.camera.setView({
+        destination: { lon: SITE.lon, lat: SITE.lat - 0.9, height: 260000 },
+        orientation: { heading: 0, pitch: -0.55, roll: 0 },
+      });
+
+      // ── 1. 四种效果全部建好，切模式只切 show ──
+      const storm = new SandstormEffect(viewer.context, { intensity: 0.6, windDirDeg: 35, density: 0.55 });
+      scene.effects.add(storm);
+
+      const fxaa = new FxaaPass(viewer.context, { subpixMix: 0.75 });
+      const fxTex = device.createTexture({
+        label: 'FxaaTestImage', size: [FX_W, FX_H, 1], format: 'rgba8unorm',
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      });
+      const fxBytesPerRow = Math.ceil(FX_W * 4 / 256) * 256; // writeTexture 行距须 256 B 倍数
+      const fxRow = new Uint8Array(new ArrayBuffer(fxBytesPerRow * FX_H));
+      const fxPixels = buildFxaaTestImage();
+      for (let y = 0; y < FX_H; y++) {
+        fxRow.set(fxPixels.subarray(y * FX_W * 4, (y + 1) * FX_W * 4), y * fxBytesPerRow);
+      }
+      device.queue.writeTexture({ texture: fxTex }, fxRow, { bytesPerRow: fxBytesPerRow, rowsPerImage: FX_H }, [FX_W, FX_H, 1]);
+      const fxView = fxTex.createView({ label: 'FxaaTestImage.View' });
+      fxaa.setSource(fxView, [FX_W, FX_H]);
+      scene.effects.add(fxaa);
+
+      const center = [0, 0, 0];
+      engine.ecefFromLonLatHeight(ELEC_CENTER_LONLAT[0], ELEC_CENTER_LONLAT[1], ELEC_CENTER_HEIGHT_M, center);
+      const elec = new ElecSphereEffect(viewer.context, {
+        arcs: 48, segments: 24, seed: 7, radius: 77e3 / EARTH_SCALE_M, center,
+        jitterM: 1800, freq: 2.2, color: [0.5, 0.85, 1.0], opacity: 0.9,
+      });
+      scene.effects.add(elec);
+
+      // ── 2. 月光：第二盏方向光（光指向 = 月亮方向取反）────────────────────
+      const moonLight = new engine.DirectionalLight({
+        direction: [-1, 0, 0], color: MOON_LIGHT.color,
+        intensity: MOON_LIGHT.intensity, ambientIntensity: MOON_LIGHT.ambientIntensity,
+      });
+      scene.lights.push(moonLight); // 上限 8 盏（LightingPass.MAX_LIGHTS）
+      const sunLight = scene.lights[0];
+
+      function applyMoon() {
+        const day = Number($('moDay').value);
+        const hour = Number($('moHour').value);
+        const night = $('moNight').checked;
+        const m = moonDirectionECEF(day, hour, SITE.lat, SITE.lon);
+        moonLight.direction = [-m[0], -m[1], -m[2]];
+        const moonElev = elevationDeg(m, SITE.lat, SITE.lon);
+        const daylight = daylightFactor(m, SITE.lat, SITE.lon);
+        if (night) {
+          sunLight.intensity = SUN_DIM.intensity;
+          sunLight.ambientIntensity = SUN_DIM.ambientIntensity;
+        } else {
+          sunLight.intensity = SUN_DAY.intensity;
+          sunLight.ambientIntensity = SUN_DAY.ambientIntensity;
+        }
+        window.__moon = {
+          day, hour, night, moonDir: m, moonElevationDeg: moonElev, daylightFactorMoon: daylight,
+          lights: scene.lights.length, moonLight, sunLight, apply: applyMoon,
+        };
+        setMetrics('moon',
+          `月亮方向(ECEF): (${m[0].toFixed(4)}, ${m[1].toFixed(4)}, ${m[2].toFixed(4)})\n` +
+          `月亮仰角: ${moonElev.toFixed(2)}°（${moonElev > 0 ? '地平线上' : '地平线下'}）· 年日 ${day} · 时刻 ${hour.toFixed(2)} h\n` +
+          `太阳灯 intensity ${sunLight.intensity} / ambient ${sunLight.ambientIntensity} · 月光灯 intensity ${moonLight.intensity} / ambient ${moonLight.ambientIntensity}\n` +
+          `场景灯数 ${scene.lights.length} / 8 · 月光方向 = 月亮方向取反（光指向）`);
+      }
+
+      // ── 3. 模式切换 / 滑杆 ──
+      const state = { mode: 'sandstorm' };
+      const metricsText = { sandstorm: '', fxaa: '', elec: '', moon: '' };
+      function setMetrics(mode, text) {
+        metricsText[mode] = text;
+        if (state.mode === mode) $('metrics').textContent = text;
+      }
+      function applyMode() {
+        const mode = $('modeSel').value;
+        state.mode = mode;
+        storm.show = mode === 'sandstorm';
+        fxaa.show = mode === 'fxaa';
+        elec.show = mode === 'elec';
+        // 月光模式：灯常驻（push 过一次），只切 UI；非月光模式恢复太阳默认、月光灯 intensity 0
+        if (mode === 'moon') {
+          moonLight.intensity = MOON_LIGHT.intensity;
+          moonLight.ambientIntensity = MOON_LIGHT.ambientIntensity;
+          applyMoon();
+        } else {
+          moonLight.intensity = 0;
+          moonLight.ambientIntensity = 0;
+          sunLight.intensity = SUN_DAY.intensity;
+          sunLight.ambientIntensity = SUN_DAY.ambientIntensity;
+        }
+        for (const id of ['secSandstorm', 'secFxaa', 'secElec', 'secMoon']) {
+          $(id).classList.toggle('hidden', id !== 'sec' + mode.charAt(0).toUpperCase() + mode.slice(1));
+        }
+        $('metrics').textContent = metricsText[mode] || '(无指标)';
+      }
+      function applySandstorm() {
+        storm.intensity = Number($('ssIntensity').value);
+        storm.windDirDeg = Number($('ssWind').value);
+        storm.density = Number($('ssDensity').value);
+        storm.horizonY = Number($('ssHorizon').value);
+      }
+      function updateSandstormMetrics() {
+        const t = performance.now() / 1000;
+        const aH = sandstormAlphaAtRef(0.5, storm.horizonY, t);
+        const aL = sandstormAlphaAtRef(0.5, 0.95, t);
+        window.__sandstorm = {
+          intensity: storm.intensity, windDirDeg: storm.windDirDeg, density: storm.density, horizonY: storm.horizonY,
+          color: storm.color, show: storm.show, alphaAtHorizon: aH, alphaNearBottom: aL, effect: storm,
+        };
+        setMetrics('sandstorm',
+          `强度 ${storm.intensity.toFixed(2)} · 风向 ${storm.windDirDeg}° · 密度 ${storm.density.toFixed(2)} · 地平线 uv.y ${storm.horizonY.toFixed(2)}\n` +
+          `颜色 rgb(${storm.color.map((c) => c.toFixed(2)).join(', ')})\n` +
+          `alpha 参考：地平线 ${aH.toFixed(3)} · 屏底 ${aL.toFixed(3)}（远处浓、近处淡）\n` +
+          `四层：棕黄色调 + 密度脉动 + 风向斜纹 + 能见度衰减（全屏 fragment，无纹理）`);
+      }
+      /** CPU 参考（与 SandstormEffect.sandstormAlphaAt 同公式；页面内重写避免再 import）。 */
+      function sandstormAlphaAtRef(uvx, uvy, t) {
+        const dens = storm.density, inten = storm.intensity, hz = storm.horizonY;
+        const rad = storm.windDirDeg * Math.PI / 180;
+        const wx = Math.cos(rad), wy = Math.sin(rad);
+        const pulse = 0.8 + 0.14 * Math.sin(t * 4.4) + 0.06 * Math.sin(t * 1.45 + 1.3);
+        const along = uvx * wx + uvy * wy;
+        const fract = (x) => x - Math.floor(x);
+        const ss = (e0, e1, x) => { const k = Math.min(1, Math.max(0, (x - e0) / (e1 - e0))); return k * k * (3 - 2 * k); };
+        const s1 = ss(0, 0.35, fract(along * 9 - t * 0.55)) * ss(1, 0.65, fract(along * 9 - t * 0.55));
+        const s2 = ss(0, 0.5, fract(along * 23 - t * 1.1 + 0.37)) * ss(1, 0.5, fract(along * 23 - t * 1.1 + 0.37));
+        const haze = ss(0.45, 0, Math.abs(uvy - hz));
+        let a = dens * pulse * (0.22 + 0.55 * haze);
+        a = a * (0.72 + 0.28 * 0.5);
+        a = a + (s1 * 0.1 + s2 * 0.06) * dens * pulse;
+        return Math.min(0.96, Math.max(0, a)) * inten;
+      }
+      function applyFxaa() {
+        const on = $('fxEnabled').checked;
+        fxaa.subpixMix = Number($('fxSubpix').value);
+        fxaa.contrastThreshold = Number($('fxContrast').value);
+        // 关 = 原图直出：把 subpixMix 压到 0（仍走同一条管线，只做边缘检测不混合）→ 对比锯齿
+        fxaa.subpixMix = on ? fxaa.subpixMix : 0;
+        window.__fxaa = {
+          enabled: on, subpixMix: fxaa.subpixMix, contrastThreshold: fxaa.contrastThreshold,
+          texelScale: fxaa.texelScale, sourceView: fxaa.sourceView, size: [FX_W, FX_H], effect: fxaa,
+          pattern: { checkerPx: 8, diagonalSlope: 0.3, diagonalPeriodPx: 12, crosshair: true },
+        };
+        setMetrics('fxaa',
+          `输入: ${FX_W}×${FX_H} rgba8 程序生成图（左半 8 px 棋盘 / 右半 1 px 斜线 / 红青十字线）\n` +
+          `FXAA: ${on ? '开' : '关（原图直出）'} · 子像素混合 ${fxaa.subpixMix.toFixed(2)} · 边缘阈值 ${fxaa.contrastThreshold.toFixed(3)}\n` +
+          `算法: FXAA 3.11 简化 — N/S/E/W luma 边缘检测 → 四角求边方向 → 沿边两端加权混合\n` +
+          `对比: 勾选框切换后看棋盘格边缘与斜线锯齿（全屏放大显示）`);
+      }
+      function applyElec() {
+        const arcs = Number($('elArcs').value);
+        const segs = Number($('elSegs').value);
+        if (arcs !== elec.arcs) elec.setArcs(arcs);
+        if (segs !== elec.segments) elec.setSegments(segs);
+        elec.jitterM = Number($('elJitter').value);
+        elec.radius = (Number($('elRadius').value) * 1000) / EARTH_SCALE_M;
+        window.__elec = {
+          arcs: elec.arcs, segments: elec.segments, jitterM: elec.jitterM,
+          radiusKm: elec.radius * EARTH_SCALE_M / 1000, vertexCount: elec.vertexCount,
+          seed: elec.seed, center: elec.center, color: elec.color, effect: elec,
+        };
+        setMetrics('elec',
+          `弧 ${elec.arcs} 条 × ${elec.segments} 段 → 顶点 ${elec.vertexCount}（line-list ${elec.vertexCount / 2} 线段）\n` +
+          `球半径 ${window.__elec.radiusKm.toFixed(1)} km · 球心离地 ${ELEC_CENTER_HEIGHT_M / 1000} km · 抖动 ${elec.jitterM} m · 种子 ${elec.seed}\n` +
+          `颜色 rgb(${elec.color.map((c) => c.toFixed(2)).join(', ')}) · 顶点着色器 sin(time·freq + phase + arcId) 沿法向偏移\n` +
+          `WebGPU line-list 线宽固定 1 px`);
+      }
+
+      const syncLabel = (id, fmt) => {
+        $(id + 'Val').textContent = fmt ? fmt(Number($(id).value)) : $(id).value;
+      };
+      const bind = (id, fn, fmt) => {
+        $(id).oninput = () => { syncLabel(id, fmt); fn(); };
+      };
+      $('modeSel').onchange = applyMode;
+      bind('ssIntensity', () => { applySandstorm(); updateSandstormMetrics(); }, (v) => v.toFixed(2));
+      bind('ssWind', () => { applySandstorm(); updateSandstormMetrics(); }, (v) => v.toFixed(0));
+      bind('ssDensity', () => { applySandstorm(); updateSandstormMetrics(); }, (v) => v.toFixed(2));
+      bind('ssHorizon', () => { applySandstorm(); updateSandstormMetrics(); }, (v) => v.toFixed(2));
+      $('fxEnabled').onchange = applyFxaa;
+      bind('fxSubpix', applyFxaa, (v) => v.toFixed(2));
+      bind('fxContrast', applyFxaa, (v) => v.toFixed(3));
+      bind('elArcs', applyElec, (v) => v.toFixed(0));
+      bind('elSegs', applyElec, (v) => v.toFixed(0));
+      bind('elJitter', applyElec, (v) => v.toFixed(0));
+      bind('elRadius', applyElec, (v) => v.toFixed(0));
+      bind('moHour', applyMoon, (v) => v.toFixed(2));
+      bind('moDay', applyMoon, (v) => v.toFixed(0));
+      $('moNight').onchange = applyMoon;
+
+      // ── 4. 初始状态 ──
+      applySandstorm();
+      updateSandstormMetrics();
+      applyFxaa();
+      applyElec();
+      applyMoon();
+      applyMode();
+      // 沙尘暴 alpha 随时间脉动 → 每 500 ms 刷新一次指标
+      const statusTick = setInterval(() => {
+        if (state.mode === 'sandstorm') updateSandstormMetrics();
+        $('status').textContent =
+          `模式 ${state.mode} · 特效挂载 ${scene.effects.list.length} 个（show: ${scene.effects.list.filter((e) => e.show).length}）` +
+          ` · 场景灯 ${scene.lights.length} 盏`;
+      }, 500);
+      window.__effects120 = { storm, fxaa, elec, moonLight, sunLight, state, stop: () => clearInterval(statusTick), applyMode };
+    }
+
+    // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return）────────
+    (async () => {
+      let viewer;
+      window.viewer = null; // debug hook for QA probes
+      try {
+        ({ viewer } = await DemoUtils.startup({
+          engine,
+          view: null, // 本页自行 setView
+          imagery: 'tianditu',
+          title: '120 · 效果小件',
+        }));
+      } catch (err) {
+        window.__DEMO_OK = false;
+        return; // 错误面板已由 DemoUtils 显示（无 WebGPU 环境属正常降级）
+      }
+      try {
+        window.viewer = viewer; // debug hook for QA probes
+        await demo(viewer);
+        DemoUtils.showCode(demo, '120 · 效果小件 · 核心代码');
+        window.__DEMO_OK = true; // 初始化 + 四效果挂载 + UI 绑定全部成功
+      } catch (err) {
+        window.__DEMO_OK = false;
+        DemoUtils.showError('示例逻辑执行失败', err);
+      }
+    })();
+  </script>
+</body>
+</html>
