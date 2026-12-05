@@ -87,6 +87,7 @@ window.EXAMPLES_CONFIG = {
         { name: '无人机航测规划（WPML）与视频投影', fileName: '109_droneWaylineAndVideoProj.html' },
         { name: '缓冲区/可视域/天际线（纯前端引擎实现）', fileName: '115_bufferViewshedSkyline.html' },
         { name: '卫星轨道/星下点推演与过境预报', fileName: '116_satelliteOrbit.html' },
+        { name: '水文 D8/山脊山谷/GNSS 位移预警/加权叠加', fileName: '119_hydroGnssOverlay.html' },
       ],
     },
     {

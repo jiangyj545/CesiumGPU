@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 119：水文 D8 / 山脊山谷 / GNSS 位移预警 / 加权叠加 - CesiumGPU</title>
+  <script src="./js/demo-utils.js"></script>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:360px;max-width:440px;
+      padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);
+      font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 8px;color:#9fd0ff}
+    .cg-panel h2{font-size:13px;margin:10px 0 4px;color:#7fb8ff;font-weight:600}
+    .cg-panel label{display:flex;align-items:center;gap:8px;margin:4px 0}
+    .cg-panel input[type=range]{flex:1}
+    .cg-panel select{background:#12233a;color:#d8e8ff;border:1px solid rgba(120,180,255,.3);border-radius:4px;padding:2px 6px}
+    .cg-panel .val{min-width:56px;text-align:right;color:#8fc7ff;font-variant-numeric:tabular-nums}
+    .cg-panel .metrics{margin-top:8px;padding:8px;background:rgba(20,38,62,.65);border-radius:6px;font-size:12px;white-space:pre-line}
+    .cg-panel .status{margin-top:6px;font-size:11px;color:#8fa8c8;white-space:pre-line}
+    .cg-panel .legend{display:flex;flex-wrap:wrap;gap:4px 12px;margin-top:4px;font-size:11px;color:#b8cce6}
+    .cg-panel .legend i{display:inline-block;width:22px;height:3px;vertical-align:middle;margin:0 5px 0 10px;border-radius:2px}
+  </style>
+</head>
+<body style="margin:0;background:#000">
+  <div id="cesiumContainer" style="position:absolute;inset:0"></div>
+  <div class="cg-panel">
+    <h1>119 水文 D8 · 山脊山谷 · GNSS 位移预警 · 加权叠加</h1>
+    <label>分析模式
+      <select id="modeSel">
+        <option value="hydro" selected>水文（填洼→D8→汇流→河流/集水区）</option>
+        <option value="ridgevalley">山脊 / 山谷矢量线</option>
+        <option value="gnss">GNSS 位移预警 + 三级影响区</option>
+        <option value="overlay">加权叠加适宜性</option>
+      </select>
+    </label>
+    <label>DEM 分辨率<select id="resSel"><option value="96">96 × 96</option><option value="160" selected>160 × 160</option><option value="256">256 × 256</option></select></label>
+    <section id="secHydro">
+      <label>河流阈值(km²)<input type="range" id="streamTh" min="0.01" max="0.3" step="0.01" value="0.08" /><span class="val" id="streamThVal">0.08</span></label>
+      <label><input type="checkbox" id="watershedChk" checked /> 显示集水区（主出口上游）</label>
+      <label><input type="checkbox" id="bankChk" /> 河岸判据（两岸高于河床才算河道；合成地形无谷底时为 0 条）</label>
+      <div class="legend"><span><i style="background:#35a0ff"></i>河流矢量线</span><span><i style="background:#ffb347"></i>集水区</span></div>
+    </section>
+    <section id="secRv">
+      <label>子流域粒度(km²)<input type="range" id="rvTh" min="0.005" max="0.1" step="0.005" value="0.02" /><span class="val" id="rvThVal">0.02</span></label>
+      <div class="legend"><span><i style="background:#ff4d40"></i>山脊线</span><span><i style="background:#35a0ff"></i>山谷线（过河岸判据）</span><span><i style="background:#ffffff"></i>子流域边界</span></div>
+    </section>
+    <section id="secGnss">
+      <label>观测天数<input type="range" id="gnssDays" min="30" max="180" step="10" value="90" /><span class="val" id="gnssDaysVal">90</span></label>
+      <div class="legend"><span><i style="background:#35e0a0"></i>stable</span><span><i style="background:#ffe14d"></i>watch</span><span><i style="background:#ff9a3c"></i>warning</span><span><i style="background:#ff4d40"></i>critical</span><span><i style="background:#ffffff"></i>三级影响区</span></div>
+    </section>
+    <section id="secOverlay">
+      <label>坡度权重<input type="range" id="wSlope" min="0" max="1" step="0.05" value="0.4" /><span class="val" id="wSlopeVal">0.40</span></label>
+      <label>距河权重<input type="range" id="wRiver" min="0" max="1" step="0.05" value="0.3" /><span class="val" id="wRiverVal">0.30</span></label>
+      <label>高程权重<input type="range" id="wElev" min="0" max="1" step="0.05" value="0.3" /><span class="val" id="wElevVal">0.30</span></label>
+      <div class="legend"><span><i style="background:#1a9641"></i>高</span><span><i style="background:#a6d96a"></i>较高</span><span><i style="background:#ffffbf"></i>中</span><span><i style="background:#fdae61"></i>较低</span><span><i style="background:#d7191c"></i>低</span></div>
+    </section>
+    <div class="metrics" id="metrics">初始化中…</div>
+    <div class="status" id="status"></div>
+  </div>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+    import {
+      fillDepressions, computeFlowDirectionD8OnFilled, computeFlowAccumulation, computeWatershed,
+      streamCells, extractStreams, computeSlope, traceMainStem, cellToLonLat,
+    } from '/src/analysis/HydroAnalysis.ts';
+    import { extractRidgeLines, extractValleyLines, labelSubBasins, traceBasinBoundaries } from '/src/analysis/RidgeValley.ts';
+    import { assessNetwork, buildInfluenceZones, simulateDisplacementSeries, RISK_LEVELS } from '/src/analysis/GnssDisplacement.ts';
+    import { weightedOverlay, reclassify, classify, euclideanDistanceTransform } from '/src/analysis/WeightedOverlay.ts';
+    import { buildGroundQuadMesh } from '/src/analysis/RasterGroundMesh.ts';
+
+    // 分析区：大范围 0.03°（≈ 3 km）含双峰 → 多个子流域，山脊可描；小范围是单流域山脊为 0
+    const BOUNDS = { west: 114.290, south: 30.525, east: 114.320, north: 30.555 };
+    const M_PER_DEG_LAT = 111000;
+    const M_PER_DEG_LON = 111000 * Math.cos(30.54 * Math.PI / 180);
+    const ANALYZE_LEVEL = 12;
+
+    const RISK_COLOR = { stable: [0.2, 0.88, 0.63, 0.95], watch: [1.0, 0.88, 0.3, 0.95], warning: [1.0, 0.6, 0.24, 0.95], critical: [1.0, 0.3, 0.25, 0.95] };
+    const SUIT_PALETTE = new Uint8Array(new ArrayBuffer(5 * 4)); // 低→高 5 级（rgba8）
+    [[215, 25, 28], [253, 174, 97], [255, 255, 191], [166, 217, 106], [26, 150, 65]].forEach((c, i) => { SUIT_PALETTE[i * 4] = c[0]; SUIT_PALETTE[i * 4 + 1] = c[1]; SUIT_PALETTE[i * 4 + 2] = c[2]; SUIT_PALETTE[i * 4 + 3] = 255; });
+
+    // ── GNSS 监测网：6 站，确定性模拟位移（1 critical、1 warning、1 watch、3 stable）──
+    const GNSS_SPECS = [
+      { id: 'GN-01', lon: 114.299, lat: 30.540, vE: 0.3, vN: 0.1, aE: 0.001, ampE: 0.6, noiseMm: 0.15 },
+      { id: 'GN-02', lon: 114.304, lat: 30.538, vE: 0.6, vN: -0.2, aE: 0.004, ampE: 0.8, noiseMm: 0.2 },
+      { id: 'GN-03', lon: 114.309, lat: 30.541, vE: 1.6, vN: 0.4, aE: 0.012, ampE: 0.9, noiseMm: 0.25 },  // watch
+      { id: 'GN-04', lon: 114.312, lat: 30.536, vE: 3.6, vN: 1.1, aE: 0.035, ampE: 1.2, noiseMm: 0.3 },  // warning
+      { id: 'GN-05', lon: 114.315, lat: 30.532, vE: 0.4, vN: -0.3, aE: 0.002, ampE: 0.5, noiseMm: 0.15 },
+      { id: 'GN-06', lon: 114.306, lat: 30.530, vE: 9.2, vN: 2.4, aE: 0.19, ampE: 1.5, noiseMm: 0.4 },   // critical
+    ];
+
+    async function demo(viewer) {
+      const $ = (id) => document.getElementById(id);
+      viewer.camera.setView({
+        // 正俯视 7 km 于分析区略偏西北（114.3033, 30.540）：四角全在屏内且避开左上面板：四角 + 6 站（含 critical GN-06）+ 三级影响圈全部在屏内
+        //（南侧重机位会把南侧 ~30% 分析区与 critical 站挤出屏外——2026-12-05 独立检查实证）。
+        // 标签用 disableDepthTestDistance: Infinity（俯视时标签 quad 右侧地面高于锚点深度会被逐像素遮挡，见下）。
+        destination: { lon: 114.3033, lat: 30.540, height: 7000 },
+        orientation: { heading: 0, pitch: -1.5707963, roll: 0 },
+      });
+
+      // ── 真实地形层（接法同 105/115 页）──
+      const provider = new engine.SyntheticTerrainProvider({ heightFunction: engine.syntheticMountainDem, maximumLevel: ANALYZE_LEVEL });
+      viewer.globe.setTerrainProvider(provider);
+      const terrain = viewer.globe.terrainLayer;
+      await terrain.ensureRegion(BOUNDS, ANALYZE_LEVEL);
+      const heightAt = (lon, lat) => terrain.sampleHeight(lon, lat);
+
+      // ── DEM 栅格（直接用 analytic 函数，不用地形层采样以保证 D8 输入平滑）──
+      let N = 160;
+      let grid, dem, dir, acc, filled;
+      function buildRaster() {
+        N = Number($('resSel').value);
+        const cell = ((BOUNDS.east - BOUNDS.west) * M_PER_DEG_LON) / N;
+        grid = { nx: N, ny: N, cellSizeM: cell, bounds: BOUNDS };
+        dem = new Float32Array(N * N);
+        for (let iy = 0; iy < N; iy++) {
+          for (let ix = 0; ix < N; ix++) {
+            dem[iy * N + ix] = engine.syntheticMountainDem(BOUNDS.west + ((ix + 0.5) / N) * (BOUNDS.east - BOUNDS.west), BOUNDS.south + ((iy + 0.5) / N) * (BOUNDS.north - BOUNDS.south));
+          }
+        }
+        const t0 = performance.now();
+        filled = fillDepressions(dem, N, N);
+        dir = computeFlowDirectionD8OnFilled(filled.filled, N, N, cell);
+        acc = computeFlowAccumulation(dir, N, N);
+        return performance.now() - t0;
+      }
+      const hydroMs = buildRaster();
+
+      // ── 图层：每模式一组实体/图元，切模式只切显隐 ──
+      const layers = { hydro: { ents: [], prims: [] }, rv: { ents: [], prims: [] }, gnss: { ents: [], prims: [] }, overlay: { ents: [], prims: [] } };
+      const addLine = (L, pts, color, width) => {
+        const e = viewer.scene.entities.add({ polyline: { positions: pts.map(([lon, lat, h]) => toEcef(lon, lat, h)), width, color: new engine.Color(...color) } });
+        L.ents.push(e);
+        return e;
+      };
+      function toEcef(lon, lat, hM) {
+        const o = [0, 0, 0];
+        engine.ecefFromLonLatHeight(lon, lat, hM, o);
+        return new engine.Cartesian3(o[0], o[1], o[2]);
+      }
+      function clearLayer(L) {
+        for (const e of L.ents) viewer.scene.entities.remove(e);
+        for (const p of L.prims) viewer.scene.primitives.remove(p);
+        L.ents.length = 0;
+        L.prims.length = 0;
+      }
+
+      // ── 模式：水文（集水区/适宜性等「贴地分类着色」统一走 classRaster → 调色板不透明网格）──
+      // 集水区/适宜性等「贴地分类着色」统一走：classRaster(0..4 或 255) → SUIT_PALETTE 不透明网格
+      /** 贴地分类着色：每个类别一个半透明纯色网格（透明着色器不采样纹理，只读 material.baseColor）。
+       *  buildGroundQuadMesh 出绝对顶点 → 直接走 addTransparentPrimitive。 */
+      function addClassGround(L, classRaster, palette, liftM) {
+        const prims = [];
+        for (let c = 0; c < 5; c++) {
+          if (!classRaster.some((v) => v === c)) continue;
+          const m = buildGroundQuadMesh(classRaster, grid, (v) => v === c, heightAt, { liftM });
+          const p = c * 4;
+          const prim = new engine.Primitive(viewer.context, {
+            vertices: m.vertices, indices: m.indices,
+            color: new engine.Color(palette[p] / 255, palette[p + 1] / 255, palette[p + 2] / 255, 1),
+            translucent: true, unlit: true, alpha: 0.5, groundDepthBias: true,
+          });
+          viewer.scene.addTransparentPrimitive(prim);
+          L.prims.push(prim);
+          prims.push(prim);
+        }
+        return prims;
+      }
+      const ORANGE_PALETTE = new Uint8Array(new ArrayBuffer(20)); ORANGE_PALETTE.set([255, 179, 71], 4);
+
+      function buildHydro() {
+        const L = layers.hydro;
+        clearLayer(L);
+        const th = Number($('streamTh').value);
+        const useBank = $('bankChk').checked;
+        const lines = useBank ? extractStreams(acc, grid, th, { minLenCells: 2, dir, dem }) : extractStreams(acc, grid, th, { minLenCells: 2 });
+        for (const line of lines) addLine(L, line.map(([lon, lat]) => [lon, lat, heightAt(lon, lat) + 3]), [0.2, 0.63, 1.0, 0.95], 2.5);
+        let wsCells = 0;
+        if ($('watershedChk').checked) {
+          let outlet = -1, best = -1;
+          for (let i = 0; i < dir.length; i++) if (dir[i] === 0 && acc[i] > best) { best = acc[i]; outlet = i; }
+          const ws = computeWatershed(dir, N, N, outlet);
+          for (let i = 0; i < ws.length; i++) wsCells += ws[i];
+          const cls = Uint8Array.from({ length: N * N }, (_, i) => (ws[i] ? 1 : 255));
+          addClassGround(L, cls, ORANGE_PALETTE, 1.5);
+        }
+        return { lines: lines.length, wsCells, th, useBank };
+      }
+
+      // ── 模式：山脊 / 山谷 ──
+      function buildRv() {
+        const L = layers.rv;
+        clearLayer(L);
+        const th = Number($('rvTh').value);
+        const ridges = extractRidgeLines(dem, N, N, grid.cellSizeM, { bounds: BOUNDS, minLenCells: 3, prominenceM: 5, minCatchmentKm2: th });
+        const valleys = extractValleyLines(dem, N, N, grid.cellSizeM, { bounds: BOUNDS, minLenCells: 3, thresholdKm2: Math.max(0.005, th / 4) });
+        for (const r of ridges) addLine(L, r.map(([lon, lat]) => [lon, lat, heightAt(lon, lat) + 4]), [1.0, 0.3, 0.25, 0.95], 3);
+        for (const v of valleys) addLine(L, v.map(([lon, lat]) => [lon, lat, heightAt(lon, lat) + 3]), [0.2, 0.63, 1.0, 0.95], 3);
+        let boundaries = 0;
+        try {
+          const sub = labelSubBasins(dem, dir, acc, N, N, grid.cellSizeM, th);
+          const chains = traceBasinBoundaries(sub.basin, dem, N, N);
+          for (const ch of chains) {
+            const pts = [];
+            for (let k = 0; k < ch.coords.length; k += 2) {
+              const lon = BOUNDS.west + (ch.coords[k] / N) * (BOUNDS.east - BOUNDS.west);
+              const lat = BOUNDS.south + (ch.coords[k + 1] / N) * (BOUNDS.north - BOUNDS.south);
+              pts.push([lon, lat, heightAt(lon, lat) + 2.5]);
+            }
+            addLine(L, pts, [1, 1, 1, 0.8], 1.5);
+            boundaries++;
+          }
+          return { ridges: ridges.length, ridgePts: ridges.reduce((s, l) => s + l.length, 0), valleys: valleys.length, valleyPts: valleys.reduce((s, l) => s + l.length, 0), boundaries, subBasins: sub.basinCount, th };
+        } catch (err) {
+          console.warn('119 子流域边界失败', err);
+          return { ridges: ridges.length, ridgePts: ridges.reduce((s, l) => s + l.length, 0), valleys: valleys.length, valleyPts: valleys.reduce((s, l) => s + l.length, 0), boundaries: 0, subBasins: -1, th };
+        }
+      }
+
+      // ── 模式：GNSS ──
+      function buildGnss() {
+        const L = layers.gnss;
+        clearLayer(L);
+        const days = Number($('gnssDays').value);
+        const stations = GNSS_SPECS.map((s, i) => ({
+          id: s.id, lon: s.lon, lat: s.lat,
+          history: simulateDisplacementSeries(s, 0, days, 1),
+        }));
+        const net = assessNetwork(stations);
+        for (const a of net.stations) {
+          const c = RISK_COLOR[a.risk];
+          const h = heightAt(a.station.lon, a.station.lat);
+          // 站点：彩色点 + 编号 + 风险等级标签。【引擎行为】标签 quad 横跨 ~175 px，每像素按 GBuffer 深度
+          // 与锚点（站顶 +12 m）深度比较，俯视时右侧 ~1/3 处的地面已高于锚点深度 → 整段被 discard，
+          // 文字只剩前几字符（2026-12-05 实证，与高度/pitch 无关只与地面起伏有关）。本页是分析地图，
+          // 标签必须可读 → disableDepthTestDistance: Infinity（Cesium 同名语义，永不被地形遮挡）。
+          const e = viewer.scene.entities.add({
+            position: toEcef(a.station.lon, a.station.lat, h + 12),
+            point: { pixelSize: 12, color: new engine.Color(c[0], c[1], c[2], 1) },
+            label: {
+              text: `${a.station.id} ${a.risk}`, pixelOffset: [0, -18], font: '12px system-ui',
+              fillColor: new engine.Color(c[0], c[1], c[2], 1), disableDepthTestDistance: Number.POSITIVE_INFINITY,
+            },
+          });
+          L.ents.push(e);
+          // 三级影响区（100/300/600 m）同心圈线 + critical/warning 站填面
+          const zones = buildInfluenceZones(a.station, 100, [1, 3, 6], 64);
+          for (const z of zones) {
+            const ring = z.polygon.outer;
+            addLine(L, ring.map(([lon, lat]) => [lon, lat, heightAt(lon, lat) + 2]), [c[0], c[1], c[2], 0.85 - z.level * 0.25], z.level === 0 ? 3 : 1.5);
+          }
+          if (a.risk === 'critical' || a.risk === 'warning') {
+            const zone0 = zones[0].polygon.outer;
+            // 【引擎契约】实体 polygon 颜色读 polygon.color（缺省 CYAN），不读 material；
+            // 不带 heightReference 时 PolygonGeometry 把顶点放回半径 1+height 的球面（真椭球 30.5° 处
+            // |p|≈0.99914 → 悬空 5.5 km），必须 clampToGround + sampleHeight 贴地（115/121 页同写法）。
+            const poly = viewer.scene.entities.add({
+              polygon: {
+                hierarchy: { positions: zone0.map(([lon, lat]) => toEcef(lon, lat, 0)) },
+                color: new engine.Color(c[0], c[1], c[2], 0.35),
+                heightReference: 'clampToGround', sampleHeight: heightAt,
+              },
+            });
+            L.ents.push(poly);
+          }
+        }
+        return { net, days };
+      }
+
+      // ── 模式：加权叠加 ──
+      function buildOverlay() {
+        const L = layers.overlay;
+        clearLayer(L);
+        const wS = Number($('wSlope').value), wR = Number($('wRiver').value), wE = Number($('wElev').value);
+        const slope = computeSlope(filled.filled, N, N, grid.cellSizeM);
+        // 距河距离：河流格（阈值 0.08）→ 欧氏距离变换（米）
+        const riverMask = streamCells(acc, grid, 0.08, { minLenCells: 1 });
+        const dist = euclideanDistanceTransform(riverMask, N, N, grid.cellSizeM);
+        // 高程归一化到 [0,1]（按本栅格 min/max）
+        let hMin = Infinity, hMax = -Infinity;
+        for (const v of filled.filled) { if (Number.isFinite(v)) { hMin = Math.min(hMin, v); hMax = Math.max(hMax, v); } }
+        const slopeScore = Float32Array.from({ length: N * N }, (_, i) => 1 - Math.min(1, slope.tanBeta[i] / 1.0));       // 平坦高分
+        const riverScore = Float32Array.from({ length: N * N }, (_, i) => 1 - Math.min(1, dist[i] / 800));                // 近河高分
+        const elevScore = Float32Array.from({ length: N * N }, (_, i) => 1 - (filled.filled[i] - hMin) / Math.max(1e-6, hMax - hMin)); // 低高程高分
+        const result = weightedOverlay([
+          { raster: slopeScore, weight: wS }, { raster: riverScore, weight: wR }, { raster: elevScore, weight: wE },
+        ], N, N);
+        const cls = classify(result.normalized, [0.2, 0.4, 0.6, 0.8]);
+        addClassGround(L, cls, SUIT_PALETTE, 1.5);
+        const counts = [0, 0, 0, 0, 0];
+        for (const c of cls) if (c < 5) counts[c]++;
+        return { counts, weights: { wS, wR, wE }, valid: result.validCount };
+      }
+
+      // ── 切换与面板 ──
+      let last = {};
+      function rebuild() {
+        const mode = $('modeSel').value;
+        for (const [k, L] of Object.entries(layers)) {
+          for (const e of L.ents) e.show = k === mode;
+          for (const p of L.prims) p.show = k === mode;
+        }
+        const t0 = performance.now();
+        if (mode === 'hydro') last.hydro = buildHydro();
+        else if (mode === 'ridgevalley') last.rv = buildRv();
+        else if (mode === 'gnss') last.gnss = buildGnss();
+        else last.overlay = buildOverlay();
+        const ms = performance.now() - t0;
+        for (const id of ['secHydro', 'secRv', 'secGnss', 'secOverlay']) $(id).style.display = 'none';
+        const secMap = { hydro: 'secHydro', ridgevalley: 'secRv', gnss: 'secGnss', overlay: 'secOverlay' };
+        $(secMap[mode]).style.display = '';
+        let text = `栅格 ${N}×${N}（格距 ${grid.cellSizeM.toFixed(1)} m）· D8/汇流 ${hydroMs.toFixed(0)} ms · 本模式 ${ms.toFixed(0)} ms\n`;
+        if (mode === 'hydro') {
+          const o = last.hydro;
+          text += `河流矢量线 ${o.lines} 条（阈值 ${o.th} km²${o.useBank ? '，河岸判据' : ''}）· 集水区 ${o.wsCells} 格（${(o.wsCells * grid.cellSizeM * grid.cellSizeM / 1e6).toFixed(3)} km²）` +
+            (o.lines === 0 ? '\n提示：合成地形坡面光滑无真正谷底，河岸判据下无河道——关掉判据或用真实 DEM' : '');
+        } else if (mode === 'ridgevalley') {
+          const o = last.rv;
+          text += `山脊线 ${o.ridges} 条 / ${o.ridgePts} 点 · 山谷线 ${o.valleys} 条 / ${o.valleyPts} 点（过河岸判据）\n子流域 ${o.subBasins} 个 · 边界 ${o.boundaries} 条（粒度 ${o.th} km²）\n注：合成地形坡面光滑，无真正谷底时山谷线为 0 属数据原因`;
+        } else if (mode === 'gnss') {
+          const o = last.gnss;
+          const rows = o.net.stations.map((s) => `${s.station.id.padEnd(5)} ${s.risk.padEnd(8)} v=${s.velocity.horizontal.toFixed(2)} mm/d  a=${s.acceleration.horizontal.toFixed(3)} mm/d²  Σ=${s.cumulative.horizontal.toFixed(1)} mm`).join('\n');
+          text += `观测网 ${o.net.stations.length} 站 · ${o.days} 天 · 全网等级 ${o.net.networkLevel}\n${rows}`;
+        } else {
+          const o = last.overlay;
+          text += `适宜性分级（低→高）: ${o.counts.join(' / ')} 格 · 有效 ${o.valid}\n权重 坡度 ${o.weights.wS.toFixed(2)} / 距河 ${o.weights.wR.toFixed(2)} / 高程 ${o.weights.wE.toFixed(2)}`;
+        }
+        $('metrics').textContent = text;
+        for (const [id, vId] of [['streamTh', 'streamThVal'], ['rvTh', 'rvThVal'], ['gnssDays', 'gnssDaysVal'], ['wSlope', 'wSlopeVal'], ['wRiver', 'wRiverVal'], ['wElev', 'wElevVal']]) {
+          $(vId).textContent = Number($(id).value).toFixed(2);
+        }
+        $('status').textContent = `真实 TerrainLayer：缓存 ${terrain.stats.cachedTiles ?? '-'} 块 · 当前模式 ${mode}`;
+      }
+
+      $('modeSel').onchange = rebuild;
+      $('resSel').onchange = () => { buildRaster(); rebuild(); };
+      for (const id of ['streamTh', 'rvTh', 'gnssDays', 'wSlope', 'wRiver', 'wElev', 'watershedChk', 'bankChk']) $(id).oninput = rebuild;
+      rebuild();
+
+      // ── 探针 ──
+      window.__hydro = { get grid() { return grid; }, get dir() { return dir; }, get acc() { return acc; }, get filled() { return filled; }, get dem() { return dem; }, get last() { return last.hydro; } };
+      window.__rv = { get last() { return last.rv; }, extractRidgeLines: (opts) => extractRidgeLines(dem, N, N, grid.cellSizeM, { bounds: BOUNDS, minLenCells: 3, prominenceM: 5, minCatchmentKm2: 0.02, ...opts }) };
+      window.__gnss = { get last() { return last.gnss; }, specs: GNSS_SPECS, assess: () => assessNetwork(GNSS_SPECS.map((s) => ({ id: s.id, lon: s.lon, lat: s.lat, history: simulateDisplacementSeries(s, 0, 90, 1) }))) };
+      window.__wo = { get last() { return last.overlay; } };
+      window.__analysis119 = { terrain, provider, layers, heightAt, rebuild, setMode: (m) => { $('modeSel').value = m; rebuild(); } };
+    }
+
+    // ── 标准启动模板 ──
+    (async () => {
+      let viewer;
+      window.viewer = null;
+      try {
+        ({ viewer } = await DemoUtils.startup({ engine, view: null, imagery: 'tianditu', title: '119 · 水文 D8 / 山脊山谷 / GNSS 位移预警 / 加权叠加' }));
+      } catch (err) { window.__DEMO_OK = false; return; }
+      try {
+        window.viewer = viewer;
+        await demo(viewer);
+        DemoUtils.showCode(demo, '119 · 水文 D8 / 山脊山谷 / GNSS / 加权叠加 · 核心代码');
+        window.__DEMO_OK = true;
+      } catch (err) { window.__DEMO_OK = false; DemoUtils.showError('示例逻辑执行失败', err); }
+    })();
+  </script>
+</body>
+</html>
