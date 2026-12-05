@@ -138,7 +138,6 @@ export { XyzImageryProvider } from './imagery/XyzImageryProvider';
 export type { XyzImageryProviderOptions } from './imagery/XyzImageryProvider';
 export { ImageryLayer } from './imagery/ImageryLayer';
 export type {
-  ImageryLayerCompleteness,
   ImageryLayerOptions,
   ImageryLayerStats,
   ResolvedTileTexture,
@@ -1057,3 +1056,51 @@ export type {
   LonLat as WidgetLonLat, LonLatHeight, OrientationRad, GeodeticPose, CameraPose,
   ScaleBarSpec, LocationBarState, HawkEyeMode, TourState, EnuFrame as WidgetEnuFrame,
 } from './ui/WidgetsExt';
+
+// 水文 D8 / 山脊山谷 / GNSS 位移预警 / 加权叠加 / 栅格贴地网格
+export {
+  D8_DX, D8_DY, D8_OPP,
+  fillDepressions,
+  computeFlowDirectionD8OnFilled,
+  computeFlowDirectionD8,
+  flowTopologicalOrder,
+  computeFlowAccumulation,
+  computeFlowLength,
+  computeWatershed,
+  traceMainStem,
+  computeSlope,
+  computeTopographicWetnessIndex,
+  vectorizeMask,
+  cellToLonLat,
+  lonLatToCell,
+  chainsToLonLat,
+  streamCells,
+  extractStreams,
+} from './analysis/HydroAnalysis';
+export type { RasterGrid, FillDepressionsOptions, FillResult, FlowLength, SlopeResult, VectorizeOptions, StreamOptions } from './analysis/HydroAnalysis';
+export {
+  labelSubBasins,
+  traceBasinBoundaries,
+  extractRidgeLines,
+  extractValleyLines,
+} from './analysis/RidgeValley';
+export type { RidgeLinesOptions, ValleyLinesOptions, SubBasinResult, BasinBoundaryChain } from './analysis/RidgeValley';
+export {
+  RISK_LEVELS,
+  DEFAULT_RISK_THRESHOLDS,
+  computeVelocity,
+  computeAcceleration,
+  cumulativeDisplacement,
+  classifyRisk,
+  buildInfluenceZones,
+  assessNetwork,
+  simulateDisplacementSeries,
+} from './analysis/GnssDisplacement';
+export type {
+  GnssSample, GnssStation, RiskLevel, RiskThresholds, Vector3Mm, InfluenceZone,
+  StationAssessment, NetworkAssessment, DisplacementSimSpec,
+} from './analysis/GnssDisplacement';
+export { NODATA_CLASS, reclassify, weightedOverlay, classify, euclideanDistanceTransform } from './analysis/WeightedOverlay';
+export type { ReclassRule, OverlayLayer, OverlayResult } from './analysis/WeightedOverlay';
+export { VERTEX_STRIDE, buildGroundQuadMesh, buildGroundTextureMesh } from './analysis/RasterGroundMesh';
+export type { GroundQuadMesh, GroundQuadMeshOptions, GroundTextureMesh, GroundTextureMeshOptions } from './analysis/RasterGroundMesh';
