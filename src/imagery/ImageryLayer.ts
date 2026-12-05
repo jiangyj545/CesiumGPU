@@ -77,6 +77,60 @@ export class ImageryLayer {
     };
   }
 
+  /**
+   * 选中集合的完成度（P2-18）：每块选中瓦片以自身纹理出图（`own`）、用祖先纹理
+   * 凑数（`fallback`）还是无纹理可用（`missing`），加上会改变画面的在途工作计数，
+   * 以及汇总判据 `settled`。字段语义见 {@link ImageryLayerCompleteness}。
+   *
+   * 用途是「完成门」：数据采集 / 回归对拍等到 `settled === true` 再开录，而不是等
+   * 「安静」——失败瓦片的 30 s 冷却窗口里没有任何请求发出，静默判据会把还没到位的
+   * 瓦片集合误判为加载完成，两次运行凑数的像素不同即留下非确定的纹理差。
+   */
+  get completeness(): ImageryLayerCompleteness {
+    let own = 0;
+    let fallback = 0;
+    let missing = 0;
+    let fallbackLevels = 0;
+    for (const entry of this._selected) {
+      if (this._cache.has(entry.tile.key)) {
+        own++;
+        continue;
+      }
+      const levels = this._fallbackLevels(entry.tile);
+      if (levels === 0) {
+        missing++;
+      } else {
+        fallback++;
+        fallbackLevels += levels;
+      }
+    }
+    let drapePending = 0;
+    for (const key of this._drapeRequests.keys()) {
+      if (!this._cache.has(key) && !this._placeholderTiles.has(key)) drapePending++;
+    }
+    const inFlight = this._inflight.size;
+    const pendingUploads = this._uploadQueue.length;
+    // 冷却窗口内的失败数：`_failed` 的条目只在再次被请求时才惰性过期，直接取 size
+    // 会把早已过期的也算进来（瓦片离开视野后再不被请求，条目就一直在）。
+    let failed = 0;
+    const nowMs = performance.now();
+    for (const failedAt of this._failed.values()) {
+      if (nowMs - failedAt <= FAILED_TILE_RETRY_MS) failed++;
+    }
+    return {
+      selected:        this._selected.length,
+      own,
+      fallback,
+      missing,
+      fallbackLevels,
+      inFlight,
+      pendingUploads,
+      failed,
+      drapePending,
+      settled: fallback === 0 && missing === 0 && inFlight === 0 && pendingUploads === 0 && drapePending === 0,
+    };
+  }
+
   /** The LRU texture pool backing this layer (exposed for debugging). */
   get textureCache(): TileTextureCache {
     return this._cache;
@@ -520,6 +574,22 @@ export class ImageryLayer {
   }
 
   /**
+   * 回退链层数：自身纹理缺失的 `tile` 到最近一块有纹理的祖先相差几级；
+   * 0 = 回退链上没有任何纹理（与 {@link resolveTexture} 的祖先游走范围一致）。
+   * 只查 `has()`，不刷新 LRU——供只读的 {@link completeness} 使用。
+   */
+  private _fallbackLevels(tile: TileKey): number {
+    let ancestor = tile.parent();
+    let levels   = 1;
+    while (ancestor !== null && levels <= Math.max(MAX_FALLBACK_LEVELS, tile.level - ImageryLayer.ROOT_LEVEL)) {
+      if (this._cache.has(ancestor.key)) return levels;
+      ancestor = ancestor.parent();
+      levels++;
+    }
+    return 0;
+  }
+
+  /**
    * 占位图落地记账（影像源返回 {@link PLACEHOLDER_TILE}）：这块瓦片不再请求；
    * 它的父瓦片记进 `_noDataBeyond`，选层从此不再细分该父块——画面用父块纹理，
    * 即「保留最后一层真实影像」。不上传、不进缓存、不计失败（占位是数据事实，
@@ -790,6 +860,49 @@ export interface ImageryLayerStats {
   placeholderTiles: number;
   /** LRU texture pool counters. */
   cache: TileTextureCacheStats;
+}
+
+/**
+ * 选中集合的完成度快照（P2-18 渲染确定性：瓦片加载信号）。回答的是「此刻这一帧
+ * 的影像是不是最终态」——选中的每块瓦片以什么纹理出图，以及还有没有会改变画面的
+ * 在途工作。只读：用 `TileTextureCache.has()` 判定驻留，不刷新 LRU 时间戳
+ * （`resolveTexture` 走 `get()` 是为了让选中瓦片保持驻留，两者刻意不同）。
+ */
+export interface ImageryLayerCompleteness {
+  /** 最近一次 {@link ImageryLayer.update} 的选中瓦片数（= `stats.selectedTiles`）。 */
+  selected: number;
+  /** 以自身纹理出图的选中瓦片数。 */
+  own: number;
+  /**
+   * 自身纹理未驻留、正用祖先纹理上采样「凑数」的选中瓦片数。成因：请求在途、
+   * 位图排队待上传，或请求失败处于冷却窗口（{@link ImageryLayer} 的
+   * `FAILED_TILE_RETRY_MS`，30 s 内不重试——这段时间没有任何网络请求发出）。
+   */
+  fallback: number;
+  /** 自身与回退链上全部祖先都没有纹理的选中瓦片数（露底球 / 清空后的空洞）。 */
+  missing: number;
+  /** fallback 瓦片到其凑数祖先的层级差总和（越大画面越糊；0 = 没有回退）。 */
+  fallbackLevels: number;
+  /** 在途请求数（= `stats.inFlightRequests`）。 */
+  inFlight: number;
+  /** 已取回、排队等 GPU 上传的位图数（= `stats.pendingUploads`）。 */
+  pendingUploads: number;
+  /**
+   * 冷却窗口内的失败瓦片数。这些瓦片在窗口内不发请求，所以「没有新请求」不等于
+   * 「加载完成」；被选中的失败瓦片计入 `fallback`/`missing`。与 `stats.failedTiles`
+   * 的区别：这里只数仍在窗口内的（过期条目惰性清理前不计）。
+   */
+  failed: number;
+  /** 地形多纹理披覆想要的、尚未驻留也未被占位哨兵终结的子瓦片请求数。 */
+  drapePending: number;
+  /**
+   * 「完成」：选中集合每块都以自身纹理出图（`fallback === 0 && missing === 0`），
+   * 且没有任何会改变画面的在途工作（在途请求 / 待上传位图 / 披覆子瓦片请求）。
+   * 空选中集（隐藏层、销毁后）平凡为 true。已知例外：顶行「整张黑」瓦片
+   * （`_prepareTopRowTile` 返回 null）不进缓存也不记失败，会被反复请求，
+   * 含这类瓦片的视野 `settled` 永不成立。
+   */
+  settled: boolean;
 }
 
 export interface ImageryLayerOptions {

@@ -138,6 +138,7 @@ export { XyzImageryProvider } from './imagery/XyzImageryProvider';
 export type { XyzImageryProviderOptions } from './imagery/XyzImageryProvider';
 export { ImageryLayer } from './imagery/ImageryLayer';
 export type {
+  ImageryLayerCompleteness,
   ImageryLayerOptions,
   ImageryLayerStats,
   ResolvedTileTexture,

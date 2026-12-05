@@ -220,4 +220,34 @@ describe('SensorRecorder clockMode grid 时钟（P2-15 v2）', () => {
       expect(f.align.t_capture_ns).toBe(Math.round(seen[i] * 1e9));
     });
   });
+
+  it("status().tSim（P2-18）：grid 下 = 下一帧网格时间 stepIndex/hz；wall 下恒为 null", async () => {
+    // 90 页录制期间用 status().tSim 把主视角对齐到采集网格位姿：它必须是「即将采集
+    // 的下一帧」的 tSim（而不是墙钟），且逐帧按 1/hz 推进。
+    const { cam } = makeDeferredCam();
+    const { timers } = makeFakeTimers();
+    const rec = new SensorRecorder(cam, {
+      hz: 5, scenarioId: 's', episodeId: 'e', poseAt: poseMock, timers, clockMode: 'grid',
+    });
+    expect(rec.status().tSim).toBe(0);            // 未开始：下一帧 = 第 0 槽
+    rec.start();
+    expect(rec.status().tSim).toBe(0);
+    await tickOf(rec);                            // 消费第 0 槽
+    expect(rec.status().tSim).toBe(1 / 5);
+    await tickOf(rec);
+    expect(rec.status().tSim).toBe(2 / 5);
+    expect(rec.status().nFrames).toBe(2);
+    await rec.stop();
+
+    const wallCam = makeDeferredCam().cam;
+    const wall = new SensorRecorder(wallCam, {
+      hz: 5, scenarioId: 's', episodeId: 'e', poseAt: poseMock, timers: makeFakeTimers().timers,
+    });
+    wall.start();
+    expect(wall.status().tSim).toBeNull();        // wall：不适用，恒为 null（不掺墙钟）
+    await tickOf(wall);
+    expect(wall.status().tSim).toBeNull();
+    expect(wall.status().nFrames).toBe(1);
+    await wall.stop();
+  });
 });
