@@ -1040,3 +1040,19 @@ export type {
   RothermelRateInput, FireSpreadCAOptions, FireCellState, FireStats,
   FireMeshBounds, FireGridSource, FireMeshOptions, FireMesh,
 } from './analysis/FireSpreadCA';
+
+// ── 第四轮能力缺口（2026-12-05）────────────────────────────────────────────
+// Widgets 扩展：罗盘 / 刻度条罗盘 / 比例尺 / 位置栏 / 缩放控制器 / 加载遮罩 / 提示 / 卷帘 / 鹰眼 / 导览录制
+export {
+  CompassWidget, CompassBarWidget, ScaleBarWidget, LocationBarWidget, ZoomControllerWidget,
+  LoadingMaskWidget, TooltipWidget, LayerSwipeWidget, HawkEyeWidget, TourRecorderWidget,
+  COMPASS16, headingToCompass16, formatScaleBar, groundResolutionM, formatLonLat, formatHeight,
+  mouseToNdc, mouseToLonLat, interpolateCameraPath, serializeTour, parseTour,
+  cameraPoseOf, orientationOf, normalizeHeadingDeg, normalizeLon,
+  geodeticEastNorthUp, orthoProject, viewFootprint, niceGridStepDeg,
+} from './ui/WidgetsExt';
+export { ecefToLonLatHeight as ecefToLonLatHeightGeodetic } from './ui/WidgetsExt';
+export type {
+  LonLat as WidgetLonLat, LonLatHeight, OrientationRad, GeodeticPose, CameraPose,
+  ScaleBarSpec, LocationBarState, HawkEyeMode, TourState, EnuFrame as WidgetEnuFrame,
+} from './ui/WidgetsExt';

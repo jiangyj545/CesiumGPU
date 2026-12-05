@@ -99,6 +99,7 @@ window.EXAMPLES_CONFIG = {
         { name: '场景时间与昼夜', fileName: '75_sceneTime.html' },
         { name: '低空指挥大屏', fileName: '97_dashboard.html' },
         { name: '演示漫游工作台与 GIS 控件套件', fileName: '113_presentationStudioAndWidgets.html' },
+        { name: 'Widgets 扩展：罗盘/比例尺/卷帘/鹰眼/导览录制', fileName: '118_widgetsExt.html' },
       ],
     },
     {
