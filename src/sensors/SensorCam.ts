@@ -1484,6 +1484,13 @@ export class SensorRecorder {
     inFlight: number;
     queueDepth: number;
     timing: SensorTimingReport;
+    /**
+     * 'grid' 时钟下「下一帧」的网格时间 stepIndex/hz（P2-18：页面在录制期间把主视角
+     * 对齐到采集网格位姿，而不是继续按墙钟巡航——两者位姿不同会让影像四叉树的
+     * 选择集在两个视锥间逐帧交错，开录头几帧新瓦片来不及到位）；'wall' 时为 null。
+     * additive 字段：既有消费者不受影响。
+     */
+    tSim: number | null;
   } {
     return {
       recording: this._recording,
@@ -1493,6 +1500,7 @@ export class SensorRecorder {
       inFlight: this._inFlightCount,
       queueDepth: this._ready.size,
       timing: this._timing.snapshot(),
+      tSim: (this._opts.clockMode ?? 'wall') === 'grid' ? this._stepIndex / this._opts.hz : null,
     };
   }
 

@@ -602,8 +602,11 @@
       // → 1、其余（globe/瓦片）→ 3=ground。
       //【背景】伴飞盒经 instanceIds 路径进 pick（非 instance fallback 分支
       // 引擎缺陷不显影——见上方定界注记）。
+      // 传感器纵向视场角（°）。单独成常量：下方 P2-18 的「主视角视锥对齐」要用同一
+      // 个值，两处写死数字容易改了一处漏一处。
+      const SENSOR_FOVY_DEG = 45;
       const sensorCam = new SensorCam(viewer.scene, {
-        fovYDeg: 45,
+        fovYDeg: SENSOR_FOVY_DEG,
         width: viewer.context.drawingBufferWidth,
         height: viewer.context.drawingBufferHeight,
         nearM: 1,
@@ -791,18 +794,56 @@
       // 窗口）期间跟随让路——否则 setView 用"此刻最新"SSE 位姿打进 capture
       // 渲染窗口，深度帧混入 0-200ms 更新的位姿（8m/s 下 0.2-1.6m，正是
       // verify-depth / lidar-bvh-verify 的 ~1m 残差主源）。
-      setInterval(() => {
-        if (recorder.inFlight) return;             // capture 窗口互斥
-        const { pose } = POSE_SSE
-          ? poseAtSse(performance.now() / 1000)   // SSE：消费最新帧
-          : poseAt((performance.now() / 1000) % (TOTAL_LEN / SPEED_MS));
+      //
+      // P2-18（仅 grid 时钟模式生效；'wall' 缺省路径逐位不变）：W4 的「同一
+      // 视锥」此前只做到了位置 / 朝向一致——capture 把相机视场角设成传感器参数
+      // （纵向 fovYDeg°）并在 finally 完整还原，主循环视锥始终比采集视锥窄；
+      // 位姿时钟也不同（跟随按墙钟巡航、采集按网格）。后果：影像四叉树的选择集
+      // 在两个视锥间逐帧交错，开录头几帧的新瓦片来不及到位、拿祖先纹理凑数，
+      // 两次采集的 RGB 是否一致取决于时序（P2-18 受控实验：等到瓦片完成后开录
+      // 仍只有 0/10 ~ 8/10）。修复三件事：
+      //   1) grid 模式下跟随把主相机的视场角 / 宽高比对齐到传感器参数；
+      //   2) 录制期间跟随用采集的网格位姿（recorder.status().tSim），不再按墙钟；
+      //   3) 开录前「预飞」：先把主相机放到航线起点、等该视锥的影像瓦片完成
+      //      （ImageryLayer.completeness.settled）再开始采集；预飞期间跟随让路，
+      //      status().running 保持 true（farm / 探针轮询契约不误判为已结束）。
+      const sensorFrustum = () => {
+        const w = viewer.context.drawingBufferWidth;
+        const h = viewer.context.drawingBufferHeight;
+        return { w, h, fov: engine.Camera.fovFromVerticalFov(engine.CesiumMath.toRadians(SENSOR_FOVY_DEG), w / h) };
+      };
+      const alignCameraToSensorFrustum = () => {
+        const cam = viewer.camera;
+        const { w, h, fov } = sensorFrustum();
+        // 幂等：值没变就不设——每 200ms 重设会把投影矩阵标脏，主循环会撞上
+        // 「位置 / 近远裁剪面尚未重建」的中间态（实测选层退化到 16 块根瓦片一帧）
+        if (Math.abs((cam.frustum.aspectRatio ?? NaN) - w / h) > 1e-12) cam.setAspectRatio(w / h);
+        if (Math.abs((cam.frustum.fov ?? NaN) - fov) > 1e-12) cam.frustum.fov = fov;
+      };
+      const gridClock = () => recorder._opts.clockMode === 'grid';
+      const poseToView = (pose) => viewer.camera.setView({
         // 米制 ECEF（真椭球——城市顶点/SSE pos_ecef 同约定；setView 的
         // {lon,lat,height} 分支自 febba8d 起贴 Globe 压扁世界，会让跟随
         // 视锥偏离城市 ~11km，见 SensorCam.sensorCamEcefDestination）。
-        viewer.camera.setView({
-          destination: engine.Cartesian3.fromDegrees(pose.lonDeg, pose.latDeg, pose.heightM),
-          orientation: { heading: pose.headingRad, pitch: pose.pitchRad, roll: pose.rollRad },
-        });
+        destination: engine.Cartesian3.fromDegrees(pose.lonDeg, pose.latDeg, pose.heightM),
+        orientation: { heading: pose.headingRad, pitch: pose.pitchRad, roll: pose.rollRad },
+      });
+      let preparing = false;   // 首帧前「预飞」期间为 true
+      let prepHandle = null;   // 预飞定时器句柄：stop() 要能取消预飞（见 __SENSOR_RECORD.stop）
+      setInterval(() => {
+        if (recorder.inFlight || preparing) return;   // capture 窗口互斥 / 预飞期间让路
+        const st = recorder.status();
+        const useGridPose = gridClock() && !POSE_SSE && st.recording && Number.isFinite(st.tSim);
+        // grid 录制期间：跟随 = 采集的网格位姿（与 capture 同钟）；
+        // 其余保持原行为（SSE 消费最新帧 / mock 按墙钟巡航）。
+        const { pose } = useGridPose
+          ? poseAt(st.tSim)
+          : POSE_SSE
+            ? poseAtSse(performance.now() / 1000)
+            : poseAt((performance.now() / 1000) % (TOTAL_LEN / SPEED_MS));
+        // 先放位置再对齐视锥（反过来会有一帧「位置空 + 近远裁剪面 0」的中间态）
+        poseToView(pose);
+        if (gridClock()) alignCameraToSensorFrustum();
       }, 200);
 
       // ── 收窗：停采样 →（SSE 真值已在 onFrame 逐帧回填）→ 存 episode → UI 复位 ──
@@ -844,11 +885,49 @@
         return finalizing;
       }
 
+      // ── P2-18 瓦片加载完成度信号（只读，经 status().tiles 透出）──
+      // imagery = 当前出图影像层的 completeness：选中瓦片里多少以自身纹理出图 /
+      // 多少在用祖先纹理凑数 / 多少无纹理，加在途计数与汇总判据 settled；
+      // terrain = 地形层的在途 / 失败数。采集与回归对拍应等 settled 而不是等
+      // 「安静」：失败瓦片的 30s 冷却窗口里没有任何请求发出，静默判据会把还没
+      // 到位的瓦片集合误判成加载完成（P2-15 残余纹理差的来源）。
+      function tileLoadState() {
+        try {
+          const globe = viewer.globe;
+          const layer = globe.layers.renderLayer;
+          const terrain = globe.terrainLayer;
+          const ts = terrain ? terrain.stats : null;
+          const imagery = layer ? layer.completeness : null;
+          const terrainInFlight = ts ? ts.inFlightRequests : 0;
+          // 「可以开录」= 选中瓦片全部到位且无在途工作，且没有冷却窗口内的失败瓦片：
+          // 冷却中的瓦片 30s 内不重试，开录后它进入视野就会一直拿祖先纹理凑数。
+          return {
+            imagery,
+            terrain: ts
+              ? {
+                  selectedTiles: ts.selectedTiles,
+                  renderTiles: ts.renderTiles,
+                  inFlightRequests: ts.inFlightRequests,
+                  failedTiles: ts.failedTiles,
+                  cachedMeshes: ts.cachedMeshes,
+                }
+              : null,
+            settled: imagery !== null && imagery.settled && imagery.failed === 0 && terrainInFlight === 0,
+          };
+        } catch (e) {
+          // 不吞错：以结构化结果透出，探针 / farm 据此判定，而不是拿到 undefined
+          return { error: String((e && e.message) || e), settled: false };
+        }
+      }
+
       // ── 4) 冻结约定：window.__SENSOR_RECORD = {start, stop, status} ──
       // start(opts:{hz, durationS?, seed?})：
       //   pose=sse —— 录制窗口跟随仿真（__POSE_DONE 或 durationS 上限即自动收窗）；
       //   mock    —— 仅当显式传 durationS 才自动收窗（不传时手动模式行为不变）。
       // status() 额外提供 running（farm 轮询契约）与 done（仿真完成标志）。
+      // P2-18：grid 时钟 + mock 航线下 start() 先「预飞」——status().running 在预飞期间
+      // 即为 true、recorder 尚未开录；stop() 可取消预飞。预飞准备失败（放相机 / 取图层
+      // 抛错）时回滚标志位与按钮后**向外抛错**，调用方需接异常（startReady:false 可关）。
       window.__SENSOR_RECORD = {
         start(opts = {}) {
           if (recording) return;
@@ -874,20 +953,71 @@
           document.getElementById('btnDownload').disabled = true;
           statusEl.textContent =
             `录制中（${recorder._opts.hz}Hz${POSE_SSE ? `，SSE ${SIM_URL}` : ''}）…`;
-          recorder.start();
-          watchT0 = performance.now();
-          watchHandle = setInterval(() => {
-            const elapsedS = (performance.now() - watchT0) / 1000;
-            const hitDone = POSE_SSE && window.__POSE_DONE === true;
-            const hitCap = durationCapS > 0 && elapsedS >= durationCapS;
-            if (hitDone || hitCap) {
-              clearInterval(watchHandle);
-              watchHandle = null;
-              void beginFinalize();
+          const beginRecording = () => {
+            recorder.start();
+            watchT0 = performance.now();
+            watchHandle = setInterval(() => {
+              const elapsedS = (performance.now() - watchT0) / 1000;
+              const hitDone = POSE_SSE && window.__POSE_DONE === true;
+              const hitCap = durationCapS > 0 && elapsedS >= durationCapS;
+              if (hitDone || hitCap) {
+                clearInterval(watchHandle);
+                watchHandle = null;
+                void beginFinalize();
+              }
+            }, 100);
+          };
+          // P2-18 ③（仅 grid 时钟 + mock 航线）：开录前「预飞」——把主相机对齐到
+          // 传感器视锥并放到航线起点（tSim = 0 的位姿），等该视锥的影像瓦片全部
+          // 完成（ImageryLayer.completeness.settled，至少观察 500ms；上限 120s 后
+          // 照常开录）再开始采集。不预飞时，相机停在上方巡航跟随的墙钟相位处，
+          // 起点视野的瓦片要等首帧渲染时才请求 → 首帧拿祖先纹理凑数，两次采集
+          // 是否凑数各看时序。opts.startReady === false 可关闭（回到原行为）。
+          if (gridClock() && !POSE_SSE && opts.startReady !== false) {
+            // 先做可能抛错的准备（放相机 / 对齐视锥 / 取图层），失败则回滚标志位与按钮，
+            // 不让页面停在「running 永远 true、再点开始变空操作」的状态。
+            // 注意 poseAt 返回的是包装对象 {pose, targetEnu, …}，这里要取 .pose。
+            let layer;
+            try {
+              poseToView(poseAt(0).pose);        // 先放位置，再对齐视锥（同上）
+              alignCameraToSensorFrustum();
+              layer = viewer.globe.layers.renderLayer;
+            } catch (err) {
+              // 回滚后重抛：不吞错——探针 / farm 经 CDP 调 start() 能直接看到异常，
+              // 而不是只拿到 running:false + 0 帧去猜（页面按钮路径只是控制台报错）
+              recording = false;
+              statusEl.textContent += `\n预飞准备失败：${(err && err.message) || err}`;
+              document.getElementById('btnStart').disabled = false;
+              document.getElementById('btnStop').disabled = true;
+              throw err;
             }
-          }, 100);
+            preparing = true;
+            statusEl.textContent += '\n首帧前预飞航线起点（等影像瓦片完成）…';
+            const tPrep = performance.now();
+            prepHandle = setInterval(() => {
+              if (!recording || !preparing) return;   // stop() 已取消预飞
+              const elapsed = performance.now() - tPrep;
+              const c = layer ? layer.completeness : null;
+              // settled 且没有冷却窗口内的失败瓦片（否则它开录后进入视野会凑数 30s）
+              if ((c && c.settled && c.failed === 0 && elapsed >= 500) || elapsed >= 120000) {
+                clearInterval(prepHandle);
+                prepHandle = null;
+                preparing = false;
+                beginRecording();
+              }
+            }, 50);
+            return;
+          }
+          beginRecording();
         },
         async stop() {
+          // P2-18：取消进行中的预飞——否则预飞定时器会在 stop() 之后自行 beginRecording，
+          // 而 beginFinalize 以旧 Promise 去重，之后的 stop 全成空操作（录制停不掉）。
+          if (prepHandle !== null) {
+            clearInterval(prepHandle);
+            prepHandle = null;
+          }
+          preparing = false;
           if (watchHandle !== null) {
             clearInterval(watchHandle);
             watchHandle = null;
@@ -908,7 +1038,9 @@
         },
         status() {
           const st = recorder.status();
-          return { ...st, running: recording && st.recording, done: window.__POSE_DONE === true };
+          // tiles：P2-18 瓦片加载完成度（additive，既有字段不变）；
+          // running 在「首帧前预飞」期间保持 true（否则 farm / 探针会误判为已结束）
+          return { ...st, running: (recording && st.recording) || preparing, done: window.__POSE_DONE === true, tiles: tileLoadState() };
         },
         // 分块取帧辅助（真实三通道帧单 episode 可达数百 MB，超出 CDP 单消息
         // 64MB 上限；farm 检测到本方法即分块拉取。mock-page 无此方法走旧契约。）
