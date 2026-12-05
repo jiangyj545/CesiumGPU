@@ -969,3 +969,38 @@ export type {
   SkylineObserver, SkylineProfile, SkylineResult, SkylineOptions,
   SkylineComparison, SkylineOverlayStyle, SkylineOverlay,
 } from './analysis/SkylineAnalysis';
+
+// 卫星轨道 / 星下点推演（P0）：原创开普勒 + J2，无第三方依赖
+export {
+  EARTH_MU_KM3_S2,
+  EARTH_RADIUS_KM,
+  EARTH_J2,
+  J2000_UNIX_MS,
+  j2000SecFromMs,
+  msFromJ2000Sec,
+  julianDateFromMs,
+  julianDateFromJ2000Sec,
+  gmstRad,
+  meanMotionRadPerSec,
+  orbitalPeriodSec,
+  solveKeplerEquation,
+  j2SecularRates,
+  secularElements,
+  propagateKepler,
+  eciToEcef,
+  ecefKmFromLonLatHeight,
+  ecefToLonLatHeight,
+  sunDirectionEci,
+  computeSunlit,
+  sampleSatellite,
+  groundTrack,
+  lookAngles,
+  nextPasses,
+  tleChecksum,
+  tleLineChecksumValid,
+  tleToElements,
+} from './analysis/SatelliteOrbit';
+export type {
+  Vec3Km, OrbitalElements, EciState, LlaSample, GroundTrack, SatellitePass,
+  LookAngles, TleElements, SatelliteSample, PropagateOptions,
+} from './analysis/SatelliteOrbit';
