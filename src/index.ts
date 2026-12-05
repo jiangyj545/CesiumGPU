@@ -138,6 +138,7 @@ export { XyzImageryProvider } from './imagery/XyzImageryProvider';
 export type { XyzImageryProviderOptions } from './imagery/XyzImageryProvider';
 export { ImageryLayer } from './imagery/ImageryLayer';
 export type {
+  ImageryLayerCompleteness,
   ImageryLayerOptions,
   ImageryLayerStats,
   ResolvedTileTexture,
@@ -1115,3 +1116,29 @@ export {
   ELEC_SPHERE_WGSL, makeLcg, randomSpherePoint, slerpUnit, buildElecArcs,
 } from './effect/ElecSphereEffect';
 export type { ElecSphereEffectOptions } from './effect/ElecSphereEffect';
+
+// 植被交叉面片（RTC + 风摆动）/ verlet 布料 / 社会力人群疏散
+export {
+  DEFAULT_VEG_PALETTE,
+  poissonDiskPoints,
+  placeVegetation,
+  buildCrossQuads,
+  enuToEcefNormalized,
+  WindSwayPass,
+  WIND_SWAY_UNIFORM_BYTES,
+  WIND_SWAY_WGSL,
+  VEG_FLOATS_PER_VERTEX,
+  VEG_VERTEX_BYTES,
+  VEG_VERTICES_PER_PLANT,
+  VEG_INDICES_PER_PLANT,
+} from './effect/VegetationPlacement';
+export type {
+  VegetationBounds, VegetationPlant, PlaceVegetationOptions, VegSpecies,
+  BuildCrossQuadsOptions, CrossQuadsMesh, WindSwayOptions, DepthTextureSource,
+} from './effect/VegetationPlacement';
+export { ClothSim, buildClothMesh, CLOTH_FLOATS_PER_VERTEX } from './effect/ClothSim';
+export type { ClothPose, ClothSimOptions, ClothMeshOptions, ClothMesh } from './effect/ClothSim';
+export { CrowdEvacuation, createAgents } from './analysis/CrowdEvacuation';
+export type {
+  CrowdAgent, CrowdExit, CrowdObstacle, CrowdBounds, CrowdAgentSeed, CrowdOptions, CrowdStats,
+} from './analysis/CrowdEvacuation';

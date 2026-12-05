@@ -1,0 +1,525 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 121：植被风摆 · 布料旗帜 · 人群撤离 - CesiumGPU</title>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:380px;max-width:460px;
+      padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);
+      font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 8px;color:#9fd0ff}
+    .cg-panel label{display:flex;align-items:center;gap:8px;margin:4px 0}
+    .cg-panel input[type=range]{flex:1;min-width:0}
+    .cg-panel select{background:#12233a;color:#d8e8ff;border:1px solid rgba(120,180,255,.3);border-radius:4px;padding:2px 6px}
+    .cg-panel .val{min-width:56px;text-align:right;color:#8fc7ff;font-variant-numeric:tabular-nums}
+    .cg-panel .metrics{margin-top:8px;padding:8px;background:rgba(20,38,62,.65);border-radius:6px;font-size:12px;white-space:pre-line}
+    .cg-panel .status{margin-top:6px;font-size:11px;color:#8fa8c8;white-space:pre-line}
+    .cg-panel .hidden{display:none}
+    .cg-panel canvas{display:block;width:100%;height:auto;margin-top:6px;background:#08101c;border:1px solid rgba(120,180,255,.2);border-radius:4px}
+    .cg-panel .legend{display:flex;flex-wrap:wrap;gap:4px 12px;margin-top:4px;font-size:11px;color:#b8cce6}
+    .cg-panel .legend i{display:inline-block;width:14px;height:14px;margin-right:4px;vertical-align:middle;border-radius:2px}
+    .cg-panel button{background:#1d3a5c;color:#d8e8ff;border:1px solid rgba(120,180,255,.35);border-radius:4px;padding:3px 10px;margin:4px 6px 0 0;cursor:pointer}
+    .cg-panel button:hover{background:#27507c}
+  </style>
+</head>
+<body style="margin:0;background:#000">
+  <div id="cesiumContainer" style="position:absolute;inset:0"></div>
+  <div class="cg-panel">
+    <h1>121 植被风摆 · 布料旗帜 · 人群撤离</h1>
+    <label>模式
+      <select id="modeSel">
+        <option value="vegetation" selected>植被（交叉面片 + GPU 风摆）</option>
+        <option value="cloth">布料（6×4 m 旗帜 verlet）</option>
+        <option value="crowd">人群（300 人社会力撤离）</option>
+      </select>
+    </label>
+
+    <div id="secVeg">
+      <label>植被数量
+        <select id="vegCount">
+          <option value="1000">1,000</option>
+          <option value="10000">10,000</option>
+          <option value="50000" selected>50,000</option>
+          <option value="100000">100,000</option>
+        </select>
+      </label>
+      <label>风强<input type="range" id="vegWind" min="0" max="3" step="0.05" value="1" /><span class="val" id="vegWindVal">1.00</span></label>
+      <label>风向(°)<input type="range" id="vegDir" min="0" max="359" step="1" value="135" /><span class="val" id="vegDirVal">135</span></label>
+      <label><input type="checkbox" id="vegDepthChk" checked /> 深度遮挡（山脊后剔除）</label>
+      <div class="legend"><span><i style="background:#1a5a2c"></i>乔木</span><span><i style="background:#5a9a3c"></i>灌木</span><span><i style="background:#b8b846"></i>草</span><span><i style="background:#555"></i>道路（排除区）</span></div>
+    </div>
+
+    <div id="secCloth" class="hidden">
+      <label>风力(m/s²)<input type="range" id="clothWind" min="0" max="20" step="0.5" value="8" /><span class="val" id="clothWindVal">8.0</span></label>
+      <label>风向(°)<input type="range" id="clothDir" min="0" max="359" step="1" value="150" /><span class="val" id="clothDirVal">150</span></label>
+      <label>阻尼<input type="range" id="clothDamp" min="0" max="0.2" step="0.005" value="0.015" /><span class="val" id="clothDampVal">0.015</span></label>
+      <label><input type="checkbox" id="clothPlayingChk" checked /> 模拟运行</label>
+      <button id="clothResetBtn">重置（垂直静止）</button>
+      <div class="legend"><span><i style="background:#c8202c"></i>旗帜 6×4 m（24×16 质点，0.25 m）</span><span><i style="background:#aab4c0"></i>12 m 旗杆 + 6 m 横臂</span></div>
+    </div>
+
+    <div id="secCrowd" class="hidden">
+      <label><input type="checkbox" id="crowdPlayingChk" checked /> 模拟运行</label>
+      <label>模拟倍速<input type="range" id="crowdSpeed" min="1" max="8" step="1" value="2" /><span class="val" id="crowdSpeedVal">×2</span></label>
+      <button id="crowdResetBtn">重置人群</button>
+      <canvas id="crowdChart" width="400" height="267"></canvas>
+      <div class="legend"><span><i style="background:#35e0ff"></i>去西出口</span><span><i style="background:#ffa63a"></i>去东出口</span><span><i style="background:#3fff73"></i>出口</span><span><i style="background:#777"></i>障碍</span></div>
+    </div>
+
+    <div class="metrics" id="metrics">计算中…</div>
+    <div class="status" id="status">地形加载中…</div>
+  </div>
+  <script src="./js/demo-utils.js"></script>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+    import { placeVegetation, buildCrossQuads, WindSwayPass, enuBasis, enuToEcefNormalized } from '/src/effect/VegetationPlacement.ts';
+    import { ClothSim, buildClothMesh } from '/src/effect/ClothSim.ts';
+    import { CrowdEvacuation } from '/src/analysis/CrowdEvacuation.ts';
+    import { PointBatchGeometry } from '/src/geometry/PointBatchGeometry.ts';
+
+    const DEG = Math.PI / 180;
+    const ANALYZE_LEVEL = 14;                                   // 合成 DEM 预载层级（与渲染最高级一致 → 贴地不漂）
+    const M_PER_DEG_LAT = 111132.95;
+    /** 三模式共用一片合成山地（西峰 114.302/30.558 南坡）：预载范围覆盖植被区 / 旗杆 / 广场。 */
+    const ALL_BOUNDS = { west: 114.282, east: 114.318, south: 30.512, north: 30.560 };
+    // ── 植被：西峰南坡 2.7 × 2.2 km，一条斜穿的道路作排除区 ──
+    const VEG_BOUNDS = { west: 114.286, east: 114.314, south: 30.538, north: 30.558 };
+    const VEG_ROAD = [[114.286, 30.5465], [114.314, 30.5485], [114.314, 30.5495], [114.286, 30.5475]];
+    const VEG_MAX = 100000;
+    const VEG_CENTER = { lon: 114.300, lat: 30.548 };
+    // ── 布料：12 m 旗杆 + 6 m 横臂，6×4 m 旗帜 24×16 质点 ──
+    const POLE = { lon: 114.3120, lat: 30.5200, heightM: 12, armM: 6 };
+    const CLOTH = { nx: 24, ny: 16, spacingM: 0.25 };
+    // ── 人群：120×80 m 广场、2 个出口（东西）、3 个障碍 ──
+    const PLAZA = { lon: 114.2900, lat: 30.5200 };
+    const PLAZA_BOUNDS = { minX: -60, minY: -40, maxX: 60, maxY: 40 };
+    const EXITS = [{ x: -59, y: 0, r: 3 }, { x: 59, y: 0, r: 3 }];
+    const OBSTACLES = [{ x: -20, y: 10, hx: 8, hy: 6 }, { x: 15, y: -12, hx: 10, hy: 5 }, { x: 5, y: 18, hx: 6, hy: 6 }];
+    const CROWD_N = 300;
+    // 旗杆机位：自杆南偏东 30°。【引擎规则】camera near = 椭球高×0.1（合成地形处 ≈ 50 m），
+    // 目标距离必须 > 它，否则旗帜/旗杆整段被近平面裁掉（40 m 时画面空白，2026-12-05 真机实证）。
+    const CLOTH_VIEW_DIST_M = 85;
+    const CROWD_VIEW = { backM: 180, heightM: 220 };            // 广场机位：中心正南 180 m、离地 220 m
+    const DEBOUNCE_MS = 120;
+
+    function toUnit(lon, lat, hM = 0) {
+      const o = [0, 0, 0];
+      engine.ecefFromLonLatHeight(lon, lat, hM, o);
+      return new engine.Cartesian3(o[0], o[1], o[2]);
+    }
+    /** 局部 ENU（米，相对 center）→ 归一化 ECEF Cartesian3。 */
+    function localToCartesian(frame, e, n, u) {
+      const p = enuToEcefNormalized(frame.lonDeg, frame.latDeg, e, n, u);
+      return new engine.Cartesian3(p[0], p[1], p[2]);
+    }
+    /** 程序化旗帜贴图（128×96 rgba8）：红底 + 白边 + 左上金色五角星。 */
+    function flagRgba8(w, h) {
+      const px = new Uint8Array(w * h * 4);
+      const starCx = 0.28 * w, starCy = 0.40 * h, starR = 0.22 * h;
+      const inStar = (x, y) => {
+        const ang = Math.atan2(y - starCy, x - starCx) + Math.PI / 2;
+        const r = Math.hypot(x - starCx, y - starCy);
+        // 五角星极坐标：r(θ) = R·cos(π/5) / cos(((θ·5/2π) mod 1) − 0.5)·2π/5)，尖端 1.236R、凹点 R
+        let frac = ((ang / (Math.PI * 2)) * 5) % 1;
+        if (frac < 0) frac += 1;
+        const seg = Math.cos(Math.PI / 5) / Math.cos((frac - 0.5) * (2 * Math.PI / 5));
+        return r <= starR * seg;
+      };
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const o = (y * w + x) * 4;
+          const border = Math.min(x, y, w - 1 - x, h - 1 - y) < 5;
+          let r = 200, g = 28, b = 36;
+          if (border) { r = 245; g = 245; b = 245; }
+          else if (inStar(x, y)) { r = 255; g = 204; b = 51; }
+          // 布纹：沿 x 的细密明暗（模拟经线）
+          const weave = 1 - 0.08 * (x % 4 === 0 ? 1 : 0);
+          px[o] = Math.round(r * weave); px[o + 1] = Math.round(g * weave); px[o + 2] = Math.round(b * weave); px[o + 3] = 255;
+        }
+      }
+      return px;
+    }
+
+    async function demo(viewer) {
+      const $ = (id) => document.getElementById(id);
+      const device = viewer.context.device;
+      const state = { mode: 'vegetation', playing: true, simTime: 0, acc: 0, frames: 0, fpsWindowStart: performance.now(), fps: 0, frameMs: 0, lastFrameMs: 0 };
+
+      // ── 1. 合成地形（三模式共用）：预载后 heightAt 不依赖流送时序 ──
+      const demFn = engine.syntheticMountainDem;
+      viewer.globe.setTerrainProvider(new engine.SyntheticTerrainProvider({ heightFunction: demFn, maximumLevel: ANALYZE_LEVEL }));
+      const terrain = viewer.globe.terrainLayer;
+      try {
+        await terrain.ensureRegion(ALL_BOUNDS, ANALYZE_LEVEL);
+      } catch (err) {
+        console.warn('[121] 地形预载部分失败（合成源应即时返回）', err);
+      }
+      /** 地面高程（米）：地形层已载瓦片的插值高程；未载（0）退回解析 DEM。 */
+      const heightAt = (lon, lat) => {
+        const h = terrain.sampleHeight(lon, lat);
+        return h > 0 ? h : demFn(lon, lat);
+      };
+      const newLayer = (name) => ({ name, entities: [], prims: [] });
+      const layers = { vegetation: newLayer('vegetation'), cloth: newLayer('cloth'), crowd: newLayer('crowd') };
+      const metricsText = { vegetation: '', cloth: '', crowd: '' };
+      function setLayerVisible(L, v) {
+        for (const e of L.entities) e.show = v;
+        for (const p of L.prims) p.show = v;
+      }
+      function addEntity(L, options) {
+        const e = viewer.scene.entities.add(options);
+        L.entities.push(e);
+        return e;
+      }
+      function setMetrics(mode, text) {
+        metricsText[mode] = text;
+        if (state.mode === mode) $('metrics').textContent = text;
+      }
+      /** 贴地折线 / 空间折线。 */
+      function addPolyline(L, positions, color, width) {
+        if (positions.length < 2) return null;
+        return addEntity(L, { polyline: { positions, width, color } });
+      }
+      function addGroundPolyline(L, ring, color, width, closed = false) {
+        if (ring.length < 2) return null;
+        const pts = ring.map(([lon, lat]) => toUnit(lon, lat));
+        if (closed) pts.push(pts[0]);
+        return addEntity(L, { polyline: { positions: pts, width, color, heightReference: 'clampToGround', sampleHeight: heightAt } });
+      }
+      function addGroundPolygon(L, ring, color) {
+        addEntity(L, { polygon: { hierarchy: { positions: ring.map(([lon, lat]) => toUnit(lon, lat)) }, color, heightReference: 'clampToGround', sampleHeight: heightAt } });
+      }
+
+      // ── 2. 植被：10 万株预生成（LCG），绘制数量滑杆只改 drawIndexed 数 ──
+      const tVeg0 = performance.now();
+      const plants = placeVegetation({ bounds: VEG_BOUNDS, count: VEG_MAX, seed: 7, clusterRadiusM: 60, exclusionPolys: [VEG_ROAD] });
+      const tVeg1 = performance.now();
+      const vegMesh = buildCrossQuads(plants, heightAt, { heightM: 6, widthM: 5, seed: 11 });
+      const tVeg2 = performance.now();
+      const vegPlaceMs = tVeg1 - tVeg0, vegBuildMs = tVeg2 - tVeg1;
+      const sway = new WindSwayPass(viewer.context, vegMesh, { rootAlpha: 0.95, tipAlpha: 0.3, sideSoftness: 0.35 });
+      sway.setDepthSource(viewer.scene.gbufferPass);            // Effect 协议无深度附件：读 GBuffer 深度做手工遮挡
+      viewer.scene.effects.add(sway);
+      // 道路（排除区）贴地灰面
+      addGroundPolygon(layers.vegetation, VEG_ROAD, new engine.Color(0.35, 0.35, 0.35, 0.6));
+      let shownPlants = Number($('vegCount').value);
+      sway.setPlantCount(shownPlants);
+      function applyVegUi() {
+        shownPlants = Number($('vegCount').value);
+        sway.setPlantCount(shownPlants);
+        sway.windStrength = Number($('vegWind').value);
+        sway.setWindAzimuth(VEG_CENTER.lon, VEG_CENTER.lat, Number($('vegDir').value));
+        sway.depthTest = $('vegDepthChk').checked;
+        $('vegWindVal').textContent = sway.windStrength.toFixed(2);
+        $('vegDirVal').textContent = String(Number($('vegDir').value));
+        setMetrics('vegetation',
+          `绘制: ${shownPlants.toLocaleString()} / ${VEG_MAX.toLocaleString()} 株 · 顶点 ${(shownPlants * 8).toLocaleString()} · 索引 ${(shownPlants * 12).toLocaleString()}\n` +
+          `实例: 8 顶点 / 12 索引 / 株 · VBO ${(vegMesh.vertices.byteLength / 1048576).toFixed(1)} MB · IBO ${(vegMesh.indices.byteLength / 1048576).toFixed(1)} MB\n` +
+          `布点: 簇心泊松 60 m + 簇内高斯 σ 27 m · 背景 15% · 道路排除区 · 种子 7\n` +
+          `布点 ${vegPlaceMs.toFixed(0)} ms · 建几何 ${vegBuildMs.toFixed(0)} ms · 风强 ${sway.windStrength.toFixed(2)} · 风向 ${$('vegDir').value}°\n` +
+          `范围: ${VEG_BOUNDS.west}–${VEG_BOUNDS.east}°E × ${VEG_BOUNDS.south}–${VEG_BOUNDS.north}°N · 深度遮挡 ${sway.depthTest ? '开（GBuffer 深度手工比对）' : '关'}`);
+      }
+      $('vegCount').onchange = applyVegUi;
+      $('vegWind').oninput = applyVegUi;
+      $('vegDir').oninput = applyVegUi;
+      $('vegDepthChk').onchange = applyVegUi;
+      applyVegUi();
+
+      // ── 3. 布料：旗杆顶挂 6×4 m 旗帜（顶行钉住），每帧 step → updateVertices ──
+      const poleFrame = enuBasis(POLE.lon, POLE.lat);
+      const poleGround = heightAt(POLE.lon, POLE.lat);
+      const pivot = enuToEcefNormalized(POLE.lon, POLE.lat, 0, 0, poleGround + POLE.heightM);
+      const pivotOrigin = [pivot[0], pivot[1], pivot[2]];
+      const cloth = new ClothSim({ nx: CLOTH.nx, ny: CLOTH.ny, spacingM: CLOTH.spacingM, damping: Number($('clothDamp').value) });
+      const clothPaddingM = 2.5;                               // 包围球余量：风吹出静止包络不被视锥误剔除
+      let clothMesh = buildClothMesh(cloth.positions, cloth.nx, cloth.ny, poleFrame, { paddingM: clothPaddingM });
+      // 不透明 Primitive + origin（RTC 精确路径，亚毫米）：绝对 f32 顶点在 |p|≈1 处量化 0.2–0.4 m，对 0.25 m 质点距是灾难
+      const clothPrim = new engine.Primitive(viewer.context, {
+        vertices: clothMesh.vertices, indices: clothMesh.indices, origin: pivotOrigin,
+        color: engine.Color.WHITE,
+      });
+      const flagTex = device.createTexture({
+        label: 'flag121.texture', size: { width: 128, height: 96 }, format: 'rgba8unorm',
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      });
+      device.queue.writeTexture({ texture: flagTex }, flagRgba8(128, 96), { bytesPerRow: 128 * 4 }, { width: 128, height: 96 });
+      const flagSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
+      clothPrim.setTexture(flagTex, flagSampler);
+      viewer.scene.addPrimitive(clothPrim);
+      layers.cloth.prims.push(clothPrim);
+      // 旗杆（地面 → 杆顶）+ 横臂（±armM/2）
+      addPolyline(layers.cloth, [localToCartesian(poleFrame, 0, 0, poleGround), localToCartesian(poleFrame, 0, 0, poleGround + POLE.heightM)], new engine.Color(0.67, 0.71, 0.75, 1.0), 3);
+      addPolyline(layers.cloth, [localToCartesian(poleFrame, -POLE.armM / 2, 0, poleGround + POLE.heightM), localToCartesian(poleFrame, POLE.armM / 2, 0, poleGround + POLE.heightM)], new engine.Color(0.67, 0.71, 0.75, 1.0), 2);
+      const clothWind = { strength: Number($('clothWind').value), azimuthDeg: Number($('clothDir').value), dir: [0, 1, 0] };
+      function updateClothVertices() {
+        clothMesh = buildClothMesh(cloth.positions, cloth.nx, cloth.ny, poleFrame, { paddingM: clothPaddingM });
+        clothPrim.updateVertices(clothMesh.vertices);
+      }
+      function updateClothMetrics() {
+        const p = cloth.positions;
+        let yMax = -Infinity, zMin = Infinity;
+        for (let k = 0; k < p.length; k += 3) { if (p[k + 1] > yMax) yMax = p[k + 1]; if (p[k + 2] < zMin) zMin = p[k + 2]; }
+        setMetrics('cloth',
+          `质点 ${cloth.particleCount}（${cloth.nx}×${cloth.ny} × ${cloth.spacingM} m）· 约束 ${cloth.constraintCount}（结构 ${cloth.structuralCount} / 剪切 ${cloth.shearCount} / 弯曲 ${cloth.bendCount}）\n` +
+          `模拟 ${cloth.time.toFixed(1)} s · 最大速率 ${cloth.maxSpeed().toFixed(2)} m/s · 动能 ${cloth.kineticEnergy().toFixed(1)} J\n` +
+          `北向最大鼓出 ${yMax.toFixed(2)} m · 最低点 ${zMin.toFixed(2)} m（杆顶 = 0）· 顶行钉住 ${cloth.nx} 点\n` +
+          `风 ${clothWind.strength.toFixed(1)} m/s² @ ${clothWind.azimuthDeg}°（阵风 0.5 + 0.5·sin）· 阻尼 ${cloth.damping.toFixed(3)} · ${state.playing ? '运行中' : '已暂停'}\n` +
+          `每帧: step(1/60) → buildClothMesh → Primitive.updateVertices（${clothMesh.vertexCount} 顶点 / ${clothMesh.indexCount} 索引，双面）`);
+      }
+      function applyClothUi() {
+        clothWind.strength = Number($('clothWind').value);
+        clothWind.azimuthDeg = Number($('clothDir').value);
+        const a = clothWind.azimuthDeg * DEG;
+        clothWind.dir = [Math.sin(a), Math.cos(a), 0];      // 局部 ENU：x 东、y 北
+        cloth.damping = Number($('clothDamp').value);
+        $('clothWindVal').textContent = clothWind.strength.toFixed(1);
+        $('clothDirVal').textContent = String(clothWind.azimuthDeg);
+        $('clothDampVal').textContent = cloth.damping.toFixed(3);
+        updateClothMetrics();
+      }
+      for (const id of ['clothWind', 'clothDir', 'clothDamp']) $(id).oninput = applyClothUi;
+      $('clothPlayingChk').onchange = () => { state.playing = $('clothPlayingChk').checked; $('crowdPlayingChk').checked = state.playing; };
+      $('clothResetBtn').onclick = () => { cloth.reset(); state.simTime = 0; updateClothVertices(); updateClothMetrics(); };
+      applyClothUi();
+
+      // ── 4. 人群：广场 300 人（网格 + 抖动，LCG）、2 出口、3 障碍；PointBatchGeometry 单 draw call ──
+      const plazaFrame = enuBasis(PLAZA.lon, PLAZA.lat);
+      const mPerDegLonPlaza = 111319.49 * Math.cos(PLAZA.lat * DEG);
+      const toLonLat = (x, y) => [PLAZA.lon + x / mPerDegLonPlaza, PLAZA.lat + y / M_PER_DEG_LAT];
+      const plazaGround = heightAt(PLAZA.lon, PLAZA.lat);
+      const crowd = new CrowdEvacuation({ agents: { count: CROWD_N, seed: 3, speed: 1.4 }, exits: EXITS, obstacles: OBSTACLES, bounds: PLAZA_BOUNDS });
+      const plazaOrigin = (() => { const p = enuToEcefNormalized(PLAZA.lon, PLAZA.lat, 0, 0, plazaGround); return [p[0], p[1], p[2]]; })();
+      // 广场地面（半透明灰）+ 围栏（出口处留口）+ 出口绿面 + 障碍 3 m 真楼（ExtrudedGeometry，origin 精确路径）
+      addGroundPolygon(layers.crowd, [toLonLat(-60, -40), toLonLat(60, -40), toLonLat(60, 40), toLonLat(-60, 40)], new engine.Color(0.55, 0.58, 0.62, 0.28));
+      const fenceColor = new engine.Color(0.85, 0.9, 1.0, 0.9);
+      const GAP = 3.5;
+      addGroundPolyline(layers.crowd, [toLonLat(-60, -40), toLonLat(60, -40)], fenceColor, 2);
+      addGroundPolyline(layers.crowd, [toLonLat(-60, 40), toLonLat(60, 40)], fenceColor, 2);
+      addGroundPolyline(layers.crowd, [toLonLat(-60, -40), toLonLat(-60, -GAP)], fenceColor, 2);
+      addGroundPolyline(layers.crowd, [toLonLat(-60, GAP), toLonLat(-60, 40)], fenceColor, 2);
+      addGroundPolyline(layers.crowd, [toLonLat(60, -40), toLonLat(60, -GAP)], fenceColor, 2);
+      addGroundPolyline(layers.crowd, [toLonLat(60, GAP), toLonLat(60, 40)], fenceColor, 2);
+      const exitColor = new engine.Color(0.25, 1.0, 0.45, 0.55);
+      for (const e of EXITS) {
+        addGroundPolygon(layers.crowd, [toLonLat(e.x - 1.5, e.y - e.r), toLonLat(e.x + 1.5, e.y - e.r), toLonLat(e.x + 1.5, e.y + e.r), toLonLat(e.x - 1.5, e.y + e.r)], exitColor);
+      }
+      for (const o of OBSTACLES) {
+        const g = heightAt(...toLonLat(o.x, o.y));
+        const geo = engine.ExtrudedGeometry.create({
+          ring: [toLonLat(o.x - o.hx, o.y - o.hy), toLonLat(o.x + o.hx, o.y - o.hy), toLonLat(o.x + o.hx, o.y + o.hy), toLonLat(o.x - o.hx, o.y + o.hy)]
+            .map(([lon, lat]) => ({ lon, lat })),
+          heightM: 3, baseHeightM: g, flattened: true, origin: plazaOrigin,
+        });
+        const prim = new engine.Primitive(viewer.context, { vertices: geo.vertices, indices: geo.indices, color: new engine.Color(0.47, 0.49, 0.52, 1.0), origin: plazaOrigin });
+        viewer.scene.addPrimitive(prim);
+        layers.crowd.prims.push(prim);
+      }
+      const crowdBatch = new PointBatchGeometry(viewer.context, { capacity: CROWD_N, refDistM: 260, minPx: 3, maxPx: 14, opacity: 0.95 });
+      const crowdPositions = new Float64Array(CROWD_N * 3);
+      const crowdColors = new Float32Array(CROWD_N * 4);
+      const crowdP = crowd.agentPositions();
+      const nearestExit = (x, y) => (Math.hypot(x - EXITS[0].x, y - EXITS[0].y) <= Math.hypot(x - EXITS[1].x, y - EXITS[1].y) ? 0 : 1);
+      for (let i = 0; i < CROWD_N; i++) {
+        const ex = nearestExit(crowdP[i * 2], crowdP[i * 2 + 1]);
+        crowdColors[i * 4] = ex === 0 ? 0.2 : 1.0;
+        crowdColors[i * 4 + 1] = ex === 0 ? 0.88 : 0.65;
+        crowdColors[i * 4 + 2] = ex === 0 ? 1.0 : 0.23;
+        crowdColors[i * 4 + 3] = 1;
+      }
+      /** 质点 → 归一化 ECEF（已撤离 → 地心，PointBatch 的地平线剔除会把它丢掉）。 */
+      const writeCrowdPosition = (i, x, y) => {
+        if (crowd.agents[i].evacuated) { crowdPositions[i * 3] = 0; crowdPositions[i * 3 + 1] = 0; crowdPositions[i * 3 + 2] = 0; return; }
+        const w = enuToEcefNormalized(PLAZA.lon, PLAZA.lat, x, y, plazaGround + 1.0);
+        crowdPositions[i * 3] = w[0]; crowdPositions[i * 3 + 1] = w[1]; crowdPositions[i * 3 + 2] = w[2];
+      };
+      for (let i = 0; i < CROWD_N; i++) writeCrowdPosition(i, crowdP[i * 2], crowdP[i * 2 + 1]);
+      crowdBatch.addPoints(crowdPositions, crowdColors, 7);   // 先登记 300 点，之后每帧只 updatePositions
+      viewer.scene.effects.add(crowdBatch);
+      let crowdSpeed = Number($('crowdSpeed').value);
+      function updateCrowdPositions() {
+        const p = crowd.agentPositions(crowdP);
+        for (let i = 0; i < CROWD_N; i++) writeCrowdPosition(i, p[i * 2], p[i * 2 + 1]);
+        crowdBatch.updatePositions(crowdPositions, 0);
+      }
+      function updateCrowdMetrics() {
+        const s = crowd.stats();
+        setMetrics('crowd',
+          `已撤离 ${s.evacuatedCount} / ${CROWD_N} · 剩余 ${s.remaining}` + (s.timeToClear !== null ? ` · 耗时 ${s.timeToClear.toFixed(1)} s` : ` · 已模拟 ${s.time.toFixed(1)} s`) +
+          (crowd.cleared ? '\n✓ 全部撤离完成' : '') +
+          `\n最大速率 ${s.maxSpeed.toFixed(2)} m/s（上限 ${crowd.maxSpeed}）· 步长 ${crowd.dt} s · 倍速 ×${crowdSpeed}\n` +
+          `社会力: 目标(最近出口) + 人-人排斥 k=${crowd.kAgent} + 障碍 k=${crowd.kObstacle} + 边界 k=${crowd.kWall} · 松弛 ${crowd.relaxTime} s\n` +
+          `广场 120×80 m · 出口 2（r=3 m）· 障碍 3 · 300 人 1.4 m/s · 网格 + 抖动（LCG 种子 3）· 单 draw call`);
+        drawCrowdChart();
+      }
+      function drawCrowdChart() {
+        const cv = $('crowdChart');
+        const ctx = cv.getContext('2d');
+        const W = cv.width, H = cv.height, pad = 14;
+        const sx = (W - 2 * pad) / 120, sy = (H - 2 * pad) / 80;
+        const X = (x) => pad + (x + 60) * sx, Y = (y) => H - pad - (y + 40) * sy;
+        ctx.clearRect(0, 0, W, H);
+        ctx.fillStyle = 'rgba(8,16,28,0.96)';
+        ctx.fillRect(0, 0, W, H);
+        ctx.strokeStyle = 'rgba(120,180,255,0.5)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(X(-60), Y(40), 120 * sx, 80 * sy);
+        ctx.fillStyle = 'rgba(60,255,120,0.55)';
+        for (const e of EXITS) ctx.fillRect(X(e.x - 1.5), Y(e.y + e.r), 3 * sx, 2 * e.r * sy);
+        ctx.fillStyle = '#777';
+        for (const o of OBSTACLES) ctx.fillRect(X(o.x - o.hx), Y(o.y + o.hy), 2 * o.hx * sx, 2 * o.hy * sy);
+        for (let i = 0; i < CROWD_N; i++) {
+          const a = crowd.agents[i];
+          if (a.evacuated) continue;
+          ctx.fillStyle = crowdColors[i * 4] < 0.5 ? '#35e0ff' : '#ffa63a';
+          ctx.beginPath();
+          ctx.arc(X(a.x), Y(a.y), 2.2, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.fillStyle = '#8fa8c8';
+        ctx.font = '10px system-ui, sans-serif';
+        ctx.fillText(`t = ${crowd.time.toFixed(1)} s · 剩余 ${crowd.remaining}`, pad, H - 3);
+      }
+      $('crowdSpeed').oninput = () => { crowdSpeed = Number($('crowdSpeed').value); $('crowdSpeedVal').textContent = '×' + crowdSpeed; updateCrowdMetrics(); };
+      $('crowdPlayingChk').onchange = () => { state.playing = $('crowdPlayingChk').checked; $('clothPlayingChk').checked = state.playing; };
+      $('crowdResetBtn').onclick = () => { crowd.reset(); state.acc = 0; updateCrowdPositions(); updateCrowdMetrics(); };
+      updateCrowdMetrics();
+
+      // ── 5. 模式切换（相机 / 显隐 / 模拟时钟）──
+      const clothAz = 150 * DEG;                                // 旗杆机位：自杆南偏东 30°
+      const VIEWS = {
+        // 近景斜视（离地 ~260 m、距中心 ~350 m）：树高 0.9–7.7 m 在此距离可辨且风摆动可见
+        //（2.4 km 远机位下植株仅 0.3–2.7 px、摆幅 0.25 px，肉眼不可辨——2026-12-05 独立检查实证）
+        vegetation: {
+          destination: { lon: VEG_CENTER.lon, lat: VEG_CENTER.lat - 320 / M_PER_DEG_LAT, height: heightAt(VEG_CENTER.lon, VEG_CENTER.lat) + 260 },
+          orientation: { heading: 0, pitch: -0.62, roll: 0 },
+        },
+        cloth: {
+          destination: {
+            lon: POLE.lon + (CLOTH_VIEW_DIST_M * Math.sin(clothAz)) / mPerDegLonPlaza,
+            lat: POLE.lat + (CLOTH_VIEW_DIST_M * Math.cos(clothAz)) / M_PER_DEG_LAT,
+            height: heightAt(POLE.lon, POLE.lat) + 22,
+          },
+          orientation: { heading: clothAz + Math.PI, pitch: -0.22, roll: 0 },
+        },
+        crowd: {
+          destination: { lon: PLAZA.lon, lat: PLAZA.lat - CROWD_VIEW.backM / M_PER_DEG_LAT, height: heightAt(PLAZA.lon, PLAZA.lat) + CROWD_VIEW.heightM },
+          orientation: { heading: 0, pitch: -0.88, roll: 0 },
+        },
+      };
+      function applyMode() {
+        state.mode = $('modeSel').value;
+        for (const [name, L] of Object.entries(layers)) setLayerVisible(L, name === state.mode);
+        $('secVeg').classList.toggle('hidden', state.mode !== 'vegetation');
+        $('secCloth').classList.toggle('hidden', state.mode !== 'cloth');
+        $('secCrowd').classList.toggle('hidden', state.mode !== 'crowd');
+        sway.show = state.mode === 'vegetation';
+        crowdBatch.show = state.mode === 'crowd';
+        state.acc = 0;
+        viewer.camera.setView(VIEWS[state.mode]);
+        $('metrics').textContent = metricsText[state.mode];
+        if (state.mode === 'crowd') drawCrowdChart();
+      }
+      $('modeSel').onchange = applyMode;
+      applyMode();
+
+      // ── 6. 帧循环：固定 1/60 步长累加器（最多 3 子步 / 帧）+ FPS ──
+      const STEP = 1 / 60;
+      let lastMs = performance.now();
+      let lastCrowdMetricsMs = 0;
+      viewer.preRender = () => {
+        const now = performance.now();
+        const dt = Math.min(0.1, (now - lastMs) / 1000);
+        lastMs = now;
+        state.frames++;
+        state.frameMs = state.frameMs * 0.9 + (now - (state.lastFrameMs || now)) * 0.1;
+        state.lastFrameMs = now;
+        if (now - state.fpsWindowStart >= 500) {
+          state.fps = (state.frames * 1000) / (now - state.fpsWindowStart);
+          state.frames = 0;
+          state.fpsWindowStart = now;
+          const s = terrain.stats;
+          $('status').textContent = `FPS ${state.fps.toFixed(0)} · 帧 ${state.frameMs.toFixed(1)} ms · 当前模式 ${state.mode}\n真实 TerrainLayer：缓存 ${s.cachedMeshes} 块 / 渲染 ${s.renderTiles} 块 · 预载 z${ANALYZE_LEVEL}`;
+        }
+        if (state.mode === 'cloth' && state.playing) {
+          state.acc += dt;
+          let n = 0;
+          while (state.acc >= STEP && n < 3) {
+            state.acc -= STEP;
+            state.simTime += STEP;
+            cloth.applyWind(clothWind.dir, clothWind.strength, state.simTime);
+            cloth.step(STEP);
+            n++;
+          }
+          if (n > 0) { updateClothVertices(); updateClothMetrics(); }
+        } else if (state.mode === 'crowd' && state.playing && !crowd.cleared) {
+          state.acc += dt * crowdSpeed;
+          let n = 0;
+          while (state.acc >= crowd.dt && n < 16) {
+            state.acc -= crowd.dt;
+            crowd.step();
+            n++;
+          }
+          if (n > 0) {
+            updateCrowdPositions();
+            if (now - lastCrowdMetricsMs > 100) { lastCrowdMetricsMs = now; updateCrowdMetrics(); }
+          }
+        }
+      };
+
+      // QA 探针
+      window.__veg = {
+        plants, mesh: vegMesh, pass: sway, bounds: VEG_BOUNDS, road: VEG_ROAD, heightAt,
+        setCount: (n) => { $('vegCount').value = String(n); applyVegUi(); },
+        setWind: (strength, azimuthDeg) => { $('vegWind').value = String(strength); $('vegDir').value = String(azimuthDeg); applyVegUi(); },
+        setDepthTest: (on) => { $('vegDepthChk').checked = !!on; applyVegUi(); },
+        get shown() { return shownPlants; },
+      };
+      window.__cloth = {
+        sim: cloth, prim: clothPrim, frame: poleFrame, pivot: pivotOrigin, poleGround,
+        get mesh() { return clothMesh; },
+        step: (n = 1, dt = STEP) => { for (let i = 0; i < n; i++) { state.simTime += dt; cloth.applyWind(clothWind.dir, clothWind.strength, state.simTime); cloth.step(dt); } updateClothVertices(); updateClothMetrics(); },
+        reset: () => $('clothResetBtn').onclick(),
+        setWind: (strength, azimuthDeg) => { $('clothWind').value = String(strength); $('clothDir').value = String(azimuthDeg); applyClothUi(); },
+        setPlaying: (p) => { state.playing = !!p; $('clothPlayingChk').checked = !!p; $('crowdPlayingChk').checked = !!p; },
+        wind: clothWind, state,
+      };
+      window.__crowd = {
+        sim: crowd, batch: crowdBatch, plaza: PLAZA, bounds: PLAZA_BOUNDS, exits: EXITS, obstacles: OBSTACLES, ground: plazaGround,
+        step: (n = 1) => { for (let i = 0; i < n; i++) crowd.step(); updateCrowdPositions(); updateCrowdMetrics(); },
+        reset: () => $('crowdResetBtn').onclick(),
+        setPlaying: (p) => { state.playing = !!p; $('crowdPlayingChk').checked = !!p; $('clothPlayingChk').checked = !!p; },
+        setSpeed: (v) => { $('crowdSpeed').value = String(v); $('crowdSpeed').oninput(); },
+        stats: () => crowd.stats(), state,
+      };
+    }
+
+    // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return）────────
+    (async () => {
+      let viewer;
+      window.viewer = null; // debug hook for QA probes
+      try {
+        ({ viewer } = await DemoUtils.startup({
+          engine,
+          view: null, // 各示例自行 setView
+          imagery: 'tianditu',
+          title: '121 · 植被风摆 / 布料旗帜 / 人群撤离',
+        }));
+      } catch (err) {
+        window.__DEMO_OK = false;
+        return; // 错误面板已由 DemoUtils 显示（无 WebGPU 环境属正常降级）
+      }
+      try {
+        window.viewer = viewer; // debug hook for QA probes
+        await demo(viewer);
+        DemoUtils.showCode(demo, '121 · 植被风摆 / 布料旗帜 / 人群撤离 · 核心代码');
+        window.__DEMO_OK = true; // 初始化 + 地形挂载 + 三模式对象 + UI 绑定全部成功
+      } catch (err) {
+        window.__DEMO_OK = false;
+        DemoUtils.showError('示例逻辑执行失败', err);
+      }
+    })();
+  </script>
+</body>
+</html>
