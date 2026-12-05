@@ -1004,3 +1004,39 @@ export type {
   Vec3Km, OrbitalElements, EciState, LlaSample, GroundTrack, SatellitePass,
   LookAngles, TleElements, SatelliteSample, PropagateOptions,
 } from './analysis/SatelliteOrbit';
+
+// 百万级 GPU 散点（quad instancing）/ 结构熵光晕描边 / 林火蔓延 CA（P1）
+export {
+  PointBatchGeometry,
+  packPointColor,
+  unpackPointColor,
+  pointSizePx,
+  POINT_BATCH_WGSL,
+  POINT_BATCH_INSTANCE_BYTES,
+  POINT_BATCH_UNIFORM_BYTES,
+} from './geometry/PointBatchGeometry';
+export type { PointBatchOptions } from './geometry/PointBatchGeometry';
+export {
+  OutlineHaloPass,
+  computeStructureEntropy,
+  normalOctantBin,
+  shannonEntropyBits,
+  OUTLINE_HALO_WGSL,
+  OUTLINE_HALO_UNIFORM_BYTES,
+} from './postprocessing/OutlineHaloPass';
+export type { OutlineHaloOptions, GBufferTextureSource, GBufferViews } from './postprocessing/OutlineHaloPass';
+export {
+  FireSpreadCA,
+  rothermelSpreadRate,
+  createFireMesh,
+  firePaletteRgba8,
+  firePaletteSlot,
+  FIRE_PALETTE,
+  FIRE_INTACT,
+  FIRE_BURNING,
+  FIRE_BURNED,
+} from './analysis/FireSpreadCA';
+export type {
+  RothermelRateInput, FireSpreadCAOptions, FireCellState, FireStats,
+  FireMeshBounds, FireGridSource, FireMeshOptions, FireMesh,
+} from './analysis/FireSpreadCA';
