@@ -876,3 +876,74 @@ export type {
   SyntheticDemFunction,
   SyntheticTerrainProviderOptions,
 } from './terrain/SyntheticTerrainProvider';
+
+// ── 第三轮能力缺口（2026-12-05）────────────────────────────────────────────
+// OSGB 直读：OSG 二进制（.osgb）读写 + 几何组装 + 目录约定调度（P0）
+export {
+  OsgbTileset,
+  resolveOsgbTileUrl,
+} from './loader/OsgbTilesetProvider';
+export type { OsgbFetch, OsgbTilesetOptions, OsgbTilesetStats, OsgbTileNode } from './loader/OsgbTilesetProvider';
+export {
+  OSGB_MAGIC,
+  OSGB_STREAM_VERSION,
+  OSGB_DATA_VARIANCE,
+  OSGB_PRIMITIVE_MODE,
+  OSGB_RANGE_MODE,
+  OSGB_CENTER_MODE,
+  OsgbError,
+  registerOsgbClass,
+  isOsgbClassRegistered,
+  osgbIsA,
+  writeOsgbObject,
+  readOsgbObject,
+  readNodePath,
+  writeNodePath,
+} from './loader/OsgbBinary';
+export type {
+  OsgbVec2, OsgbVec3, OsgbVec4, OsgbQuat, OsgbPlane, OsgbNumericArray,
+  OsgbSphere, OsgbImageData, OsgbObject, OsgbProperty, OsgbUserValue, OsgbValue,
+  OsgbPropertyType, OsgbPropertySpec, OsgbClassSchema, WriteOsgbOptions,
+} from './loader/OsgbBinary';
+export {
+  parseOsgb,
+  extractOsgbScene,
+  extractGeometry,
+  computeSmoothNormals,
+  computeOsgbMeshBounds,
+  osgbToNormalized,
+  buildPrimitiveFromOsgb,
+  loadOsgbTexture,
+  defaultOsgbTextureLoader,
+  osgbChildren,
+  osgbTraverse,
+  osgbFindAll,
+  osgbFindFirst,
+  osgbGet,
+  osgbGetNumber,
+  osgbGetString,
+  osgbGetVec3,
+  osgbGetObject,
+  osgbGetList,
+} from './loader/OsgbData';
+export type {
+  OsgbNode, OsgbGeometryData, OsgbMaterial, OsgbTextureRef, OsgbMeshEntry,
+  OsgbLodInfo, OsgbScene, OsgbBoundsMeters, OsgbTextureLoader, BuildPrimitiveOptions,
+} from './loader/OsgbData';
+export {
+  osgbObject,
+  createGeometryObject,
+  createGeode,
+  createMatrixTransform,
+  createGroup,
+  createMaterial,
+  createTexture2D,
+  createStateSet,
+  createPagedLOD,
+  enuToEcefMatrix,
+  createSampleOsgbTileset,
+} from './loader/OsgbWriter';
+export type {
+  OsgbGeometryInput, OsgbMaterialInput, OsgbImageInput, OsgbPagedLodInput,
+  SampleOsgbOptions, SampleTexture, SampleOsgbTileset,
+} from './loader/OsgbWriter';
