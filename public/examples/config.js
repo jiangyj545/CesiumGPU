@@ -85,6 +85,7 @@ window.EXAMPLES_CONFIG = {
         { name: '水深/淹没模拟', fileName: '92_floodSim.html' },
         { name: '地形开挖/压平/土方/衍生因子', fileName: '105_terrainModification.html' },
         { name: '无人机航测规划（WPML）与视频投影', fileName: '109_droneWaylineAndVideoProj.html' },
+        { name: '缓冲区/可视域/天际线（纯前端引擎实现）', fileName: '115_bufferViewshedSkyline.html' },
       ],
     },
     {

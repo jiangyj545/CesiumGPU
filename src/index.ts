@@ -947,3 +947,25 @@ export type {
   OsgbGeometryInput, OsgbMaterialInput, OsgbImageInput, OsgbPagedLodInput,
   SampleOsgbOptions, SampleTexture, SampleOsgbTileset,
 } from './loader/OsgbWriter';
+
+// 缓冲区 / 可视域 / 天际线空间分析（P0 + P1）
+export {
+  bufferPoint,
+  bufferLine,
+  bufferPolygon,
+  unionBuffered,
+  dissolveBuffers,
+  ringAreaM2,
+  simplifyRing,
+} from './analysis/BufferAnalysis';
+export type { LonLat as BufferLonLat, BufferPolygon, BufferOptions, BufferLineOptions, BufferRingInput } from './analysis/BufferAnalysis';
+export { computeViewshed, buildViewshedMesh } from './analysis/ViewshedAnalysis';
+export type {
+  ViewshedObserver, ViewshedOptions, ViewshedGrid, ViewshedResult,
+  ViewshedMeshPart, ViewshedMesh,
+} from './analysis/ViewshedAnalysis';
+export { computeSkyline, compareSkyline, makeFlatSkyline, buildSkylineOverlay } from './analysis/SkylineAnalysis';
+export type {
+  SkylineObserver, SkylineProfile, SkylineResult, SkylineOptions,
+  SkylineComparison, SkylineOverlayStyle, SkylineOverlay,
+} from './analysis/SkylineAnalysis';
