@@ -1,0 +1,595 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 115：缓冲区 · 可视域 · 天际线（真实 TerrainLayer） - CesiumGPU</title>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:360px;max-width:440px;
+      padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);
+      font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 8px;color:#9fd0ff}
+    .cg-panel label{display:flex;align-items:center;gap:8px;margin:4px 0}
+    .cg-panel input[type=range]{flex:1;min-width:0}
+    .cg-panel select{background:#12233a;color:#d8e8ff;border:1px solid rgba(120,180,255,.3);border-radius:4px;padding:2px 6px}
+    .cg-panel .val{min-width:56px;text-align:right;color:#8fc7ff;font-variant-numeric:tabular-nums}
+    .cg-panel .metrics{margin-top:8px;padding:8px;background:rgba(20,38,62,.65);border-radius:6px;font-size:12px;white-space:pre-line}
+    .cg-panel .status{margin-top:6px;font-size:11px;color:#8fa8c8;white-space:pre-line}
+    .cg-panel .hidden{display:none}
+    .cg-panel canvas{display:block;width:100%;height:auto;margin-top:6px;background:#08101c;border:1px solid rgba(120,180,255,.2);border-radius:4px}
+    .cg-panel .legend{display:flex;flex-wrap:wrap;gap:4px 12px;margin-top:4px;font-size:11px;color:#b8cce6}
+    .cg-panel .legend i{display:inline-block;width:18px;height:3px;margin-right:4px;vertical-align:middle;border-radius:2px}
+  </style>
+</head>
+<body style="margin:0;background:#000">
+  <div id="cesiumContainer" style="position:absolute;inset:0"></div>
+  <div class="cg-panel">
+    <h1>115 缓冲区 · 可视域 · 天际线</h1>
+    <label>分析模式
+      <select id="modeSel">
+        <option value="buffer" selected>缓冲区（点 / 线 / 面 + 融合）</option>
+        <option value="viewshed">可视域（地形遮挡 + 视场裁剪）</option>
+        <option value="skyline">天际线（方位角剖面 + 控高对比）</option>
+      </select>
+    </label>
+
+    <div id="secBuffer">
+      <label>要素类型
+        <select id="bufKind">
+          <option value="point" selected>点</option>
+          <option value="line">线</option>
+          <option value="polygon">面</option>
+        </select>
+      </label>
+      <label><span id="bufDistLabel">缓冲半径(m)</span><input type="range" id="bufDist" min="50" max="800" step="10" value="300" /><span class="val" id="bufDistVal">300</span></label>
+      <label id="bufCapRow" class="hidden">线端头
+        <select id="bufCap"><option value="round" selected>圆头</option><option value="flat">平头</option></select>
+      </label>
+      <label><input type="checkbox" id="bufUnionChk" /> 叠加三要素融合结果（dissolve）</label>
+      <div class="legend"><span><i style="background:#35e0ff"></i>当前要素缓冲区</span><span><i style="background:#ffffff"></i>原始要素</span><span><i style="background:#ffa63a"></i>融合结果</span></div>
+    </div>
+
+    <div id="secViewshed" class="hidden">
+      <label>观察点离地(m)<input type="range" id="vsHeight" min="10" max="300" step="10" value="60" /><span class="val" id="vsHeightVal">60</span></label>
+      <label>分析半径(m)<input type="range" id="vsRadius" min="500" max="3000" step="100" value="2000" /><span class="val" id="vsRadiusVal">2000</span></label>
+      <label>水平视场(°)<input type="range" id="vsHFov" min="30" max="360" step="10" value="360" /><span class="val" id="vsHFovVal">360</span></label>
+      <label>视轴方位(°)<input type="range" id="vsAz" min="0" max="359" step="1" value="0" /><span class="val" id="vsAzVal">0</span></label>
+      <label>垂直视场(°)<input type="range" id="vsVFov" min="10" max="180" step="5" value="180" /><span class="val" id="vsVFovVal">180</span></label>
+      <label>格距(m)<input type="range" id="vsCell" min="10" max="60" step="5" value="25" /><span class="val" id="vsCellVal">25</span></label>
+      <div class="legend"><span><i style="background:#3fff73"></i>可见</span><span><i style="background:#ff4d40"></i>不可见</span><span><i style="background:#ffe14d"></i>观察点</span></div>
+    </div>
+
+    <div id="secSkyline" class="hidden">
+      <label>观察点离地(m)<input type="range" id="skHeight" min="10" max="300" step="10" value="60" /><span class="val" id="skHeightVal">60</span></label>
+      <label>射线长度(m)<input type="range" id="skRay" min="1000" max="4000" step="100" value="3000" /><span class="val" id="skRayVal">3000</span></label>
+      <label>方位步长(°)<input type="range" id="skStep" min="0.5" max="5" step="0.5" value="1" /><span class="val" id="skStepVal">1</span></label>
+      <label>控高限制角(°)<input type="range" id="skLimit" min="0" max="30" step="1" value="10" /><span class="val" id="skLimitVal">10</span></label>
+      <label><input type="checkbox" id="skBuildChk" /> 加入两栋拟建高楼（180 m / 120 m）</label>
+      <canvas id="skyChart" width="400" height="150"></canvas>
+      <div class="legend"><span><i style="background:#35e0ff"></i>现状天际线</span><span><i style="background:#ff4d40"></i>拟建后超出</span><span><i style="background:#ffa63a"></i>控高限制角</span></div>
+    </div>
+
+    <div class="metrics" id="metrics">计算中…</div>
+    <div class="status" id="status">地形加载中…</div>
+  </div>
+  <script src="./js/demo-utils.js"></script>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+    import { bufferPoint, bufferLine, bufferPolygon, dissolveBuffers, ringAreaM2 } from '/src/analysis/BufferAnalysis.ts';
+    import { computeViewshed, buildViewshedMesh } from '/src/analysis/ViewshedAnalysis.ts';
+    import { computeSkyline, compareSkyline, makeFlatSkyline, buildSkylineOverlay } from '/src/analysis/SkylineAnalysis.ts';
+
+    const ANALYZE_LEVEL = 14;                                   // 分析区定点预载层级（65×65 顶点下格距 ~35 m）
+    /** 分析区（度）：约 8.6 km × 8.5 km，覆盖最大 3 km 可视域半径与 4 km 天际线射线。 */
+    const BOUNDS = { west: 114.264, east: 114.352, south: 30.492, north: 30.568 };
+    /**
+     * 观察点经纬度：两峰西南侧的谷地（地面约 634 m）。西峰在北偏西 3.2 km（顶约 1015 m）、
+     * 东峰在东偏北 2.6 km（顶约 870 m）——向北看山，现状天际线最大仰角约 9.7°。
+     */
+    const OBS_LL = [114.308, 30.530];
+    const M_PER_DEG = 6371008.8 * Math.PI / 180;
+    const M_PER_DEG_LON = M_PER_DEG * Math.cos(30.54 * Math.PI / 180);
+    // 缓冲三要素
+    const BUF_POINT = [114.316, 30.548];
+    const BUF_LINE = [[114.300, 30.538], [114.309, 30.545], [114.318, 30.547], [114.328, 30.542]];
+    const BUF_POLYGON = (() => {
+      const c = [114.318, 30.548];
+      const r = 0.0042;                                         // ≈ 467 m
+      const k = 1 / Math.cos(30.548 * Math.PI / 180);
+      const pts = [];
+      for (let i = 0; i < 6; i++) {
+        const a = (i * Math.PI) / 3 + 0.25;
+        pts.push([c[0] + r * k * Math.cos(a), c[1] + r * Math.sin(a)]);
+      }
+      return pts;
+    })();
+    /** 每种要素的距离滑杆范围与缺省：[min, max, 缺省, 标签]。 */
+    const BUF_DIST = { point: [50, 800, 300, '缓冲半径(m)'], line: [50, 400, 150, '缓冲半径(m)'], polygon: [-300, 500, 150, '缓冲距离(m，负 = 内缩)'] };
+    // 拟建高楼（天际线控高对比用）：60 m × 60 m 占地，高度为离地高。A 在观察点正北 300 m（180 m，
+    // 会冒出山脊天际线），B 在东偏北约 60° 方向 450 m（120 m，低于该方向山脊）。
+    const BUILDINGS = [
+      { id: 'A', lon: 114.3080, lat: 30.5327, halfM: 30, heightM: 180, top: 0, ground: 0 },
+      { id: 'B', lon: 114.3126, lat: 30.5320, halfM: 30, heightM: 120, top: 0, ground: 0 },
+    ];
+    const VS_PITCH_DEG = -15;                                   // 垂直视场 < 180° 时的视轴俯仰
+    const DEBOUNCE_MS = 120;                                    // 滑杆节流
+
+    function toUnit(lon, lat, hM = 0) {
+      const o = [0, 0, 0];
+      engine.ecefFromLonLatHeight(lon, lat, hM, o);
+      return new engine.Cartesian3(o[0], o[1], o[2]);
+    }
+
+    /** RTC 相对顶点（交错 [pos3, nrm3, uv2]）→ 绝对归一化 ECEF 顶点：只给位置分量加回中心。 */
+    function toAbsoluteVertices(rel, origin) {
+      const abs = new Float32Array(rel.length);
+      for (let o = 0; o < rel.length; o += 8) {
+        abs[o] = rel[o] + origin[0];
+        abs[o + 1] = rel[o + 1] + origin[1];
+        abs[o + 2] = rel[o + 2] + origin[2];
+        for (let k = 3; k < 8; k++) abs[o + k] = rel[o + k];
+      }
+      return abs;
+    }
+
+    async function demo(viewer) {
+      const $ = (id) => document.getElementById(id);
+      viewer.camera.setView({
+        destination: { lon: 114.310, lat: 30.496, height: 7000 },
+        orientation: { heading: 0, pitch: -0.72, roll: 0 },
+      });
+
+      // ── 1. 真实地形层：离线合成 DEM（接线同 105 页）──
+      const provider = new engine.SyntheticTerrainProvider({ heightFunction: engine.syntheticMountainDem, maximumLevel: ANALYZE_LEVEL });
+      viewer.globe.setTerrainProvider(provider);
+      const terrain = viewer.globe.terrainLayer;
+      await terrain.ensureRegion(BOUNDS, ANALYZE_LEVEL);
+      const heightAt = (lon, lat) => terrain.sampleHeight(lon, lat);
+      for (const b of BUILDINGS) {
+        b.ground = heightAt(b.lon, b.lat);
+        b.top = b.ground + b.heightM;
+      }
+      /** 拟建楼顶面高程：占地内取 max(地形, 楼顶)。 */
+      const heightWithBuildings = (lon, lat) => {
+        const h = heightAt(lon, lat);
+        let top = null;
+        for (const b of BUILDINGS) {
+          if (Math.abs((lon - b.lon) * M_PER_DEG_LON) <= b.halfM && Math.abs((lat - b.lat) * M_PER_DEG) <= b.halfM) {
+            top = top === null ? b.top : Math.max(top, b.top);
+          }
+        }
+        return top === null ? h : Math.max(h, top);
+      };
+
+      // ── 2. 图层管理：三种模式各一组实体 / 图元，切模式只切显隐 ──
+      const newLayer = (name) => ({ name, entities: [], prims: [] });
+      const layers = { buffer: newLayer('buffer'), viewshed: newLayer('viewshed'), skyline: newLayer('skyline') };
+      const metricsText = { buffer: '', viewshed: '', skyline: '' };
+      const state = { mode: 'buffer' };
+
+      function clearLayer(L) {
+        for (const e of L.entities) viewer.scene.entities.remove(e);
+        L.entities.length = 0;
+        for (const p of L.prims) viewer.scene.primitives.remove(p);   // remove() 会销毁图元
+        L.prims.length = 0;
+      }
+      function setLayerVisible(L, v) {
+        for (const e of L.entities) e.show = v;
+        for (const p of L.prims) p.show = v;
+      }
+      function addEntity(L, options) {
+        const e = viewer.scene.entities.add(options);
+        L.entities.push(e);
+        return e;
+      }
+      /** 贴地面（带洞）：环顶点取椭球面，几何贴地时逐点落到地形并按起伏细分内部。 */
+      function addGroundPolygon(L, part, color) {
+        const hierarchy = { positions: part.outer.map(([lon, lat]) => toUnit(lon, lat)) };
+        if (part.holes.length > 0) hierarchy.holes = part.holes.map((h) => ({ positions: h.map(([lon, lat]) => toUnit(lon, lat)) }));
+        addEntity(L, { polygon: { hierarchy, color, heightReference: 'clampToGround', sampleHeight: heightAt } });
+      }
+      /** 贴地折线（引擎沿线自动加密贴地）。 */
+      function addGroundPolyline(L, ring, color, width, closed = true) {
+        if (ring.length < 2) return;
+        const pts = ring.map(([lon, lat]) => toUnit(lon, lat));
+        if (closed) pts.push(pts[0]);
+        addEntity(L, { polyline: { positions: pts, width, color, heightReference: 'clampToGround', sampleHeight: heightAt } });
+      }
+      /** 空间折线（显式三维点，不贴地）。 */
+      function addLine3D(L, positions, color, width) {
+        if (positions.length < 2) return;
+        addEntity(L, { polyline: { positions, width, color } });
+      }
+      function addObserverMarker(L, observer) {
+        const top = toUnit(observer.lon, observer.lat, observer.heightM);
+        addEntity(L, { position: top, point: { pixelSize: 10, color: new engine.Color(1.0, 0.9, 0.3, 1.0) } });
+        addLine3D(L, [toUnit(observer.lon, observer.lat, observer.heightM - 400), top], new engine.Color(1.0, 0.9, 0.3, 0.8), 2);
+      }
+      function setMetrics(mode, text) {
+        metricsText[mode] = text;
+        if (state.mode === mode) $('metrics').textContent = text;
+      }
+
+      // ── 3. 缓冲区 ──
+      const bufDist = { point: BUF_DIST.point[2], line: BUF_DIST.line[2], polygon: BUF_DIST.polygon[2] };
+      const fmtHa = (m2) => (m2 / 1e4).toFixed(2) + ' 公顷';
+      function syncBufferControls() {
+        const kind = $('bufKind').value;
+        const [lo, hi, , label] = BUF_DIST[kind];
+        $('bufDist').min = String(lo);
+        $('bufDist').max = String(hi);
+        $('bufDist').value = String(bufDist[kind]);
+        $('bufDistVal').textContent = String(bufDist[kind]);
+        $('bufDistLabel').textContent = label;
+        $('bufCapRow').classList.toggle('hidden', kind !== 'line');
+      }
+      function rebuildBuffer() {
+        const L = layers.buffer;
+        clearLayer(L);
+        const kind = $('bufKind').value;
+        const t0 = performance.now();
+        const results = {
+          point: bufferPoint(BUF_POINT, bufDist.point),
+          line: bufferLine(BUF_LINE, bufDist.line, { cap: $('bufCap').value }),
+          polygon: bufferPolygon(BUF_POLYGON, bufDist.polygon),
+        };
+        results.dissolved = dissolveBuffers([results.point, results.line, results.polygon]);
+        const ms = performance.now() - t0;
+        const wantUnion = $('bufUnionChk').checked;
+        const cyan = new engine.Color(0.25, 0.9, 1.0, 0.38);
+        const cyanLine = new engine.Color(0.25, 0.9, 1.0, 0.95);
+        const faint = new engine.Color(0.25, 0.9, 1.0, 0.45);
+        const white = new engine.Color(1.0, 1.0, 1.0, 0.95);
+        // 非当前要素：淡轮廓；当前要素：填充 + 轮廓 + 原始要素
+        for (const k of ['point', 'line', 'polygon']) {
+          const parts = results[k].parts ?? [results[k]];
+          const isActive = k === kind;
+          for (const part of parts) {
+            if (isActive) addGroundPolygon(L, part, cyan);
+            for (const h of part.holes) addGroundPolyline(L, h, isActive ? cyanLine : faint, isActive ? 3 : 1.5);
+            addGroundPolyline(L, part.outer, isActive ? cyanLine : faint, isActive ? 3 : 1.5);
+          }
+        }
+        if (kind === 'point') {
+          addEntity(L, { position: toUnit(BUF_POINT[0], BUF_POINT[1], heightAt(BUF_POINT[0], BUF_POINT[1]) + 3), point: { pixelSize: 9, color: white } });
+        } else if (kind === 'line') {
+          addGroundPolyline(L, BUF_LINE, white, 3, false);
+        } else {
+          addGroundPolyline(L, BUF_POLYGON, white, 3);
+        }
+        // 融合结果
+        const orange = new engine.Color(1.0, 0.65, 0.23, 0.4);
+        const orangeLine = new engine.Color(1.0, 0.65, 0.23, 1.0);
+        let unionArea = 0;
+        if (wantUnion) {
+          for (const part of results.dissolved) {
+            addGroundPolygon(L, part, orange);
+            addGroundPolyline(L, part.outer, orangeLine, 3.5);
+            for (const h of part.holes) addGroundPolyline(L, h, orangeLine, 2.5);
+            unionArea += part.areaM2;
+          }
+        } else {
+          unionArea = results.dissolved.reduce((s, p) => s + p.areaM2, 0);
+        }
+        const active = results[kind];
+        const partsN = active.parts ? active.parts.length : 1;
+        const lineInfo = kind === 'line' ? ` · 端头 ${$('bufCap').value === 'flat' ? '平头' : '圆头'}` : '';
+        setMetrics('buffer',
+          `要素: ${{ point: '点', line: '线', polygon: '面' }[kind]} · 距离 ${bufDist[kind]} m${lineInfo}\n` +
+          `缓冲面积: ${fmtHa(active.areaM2)} · 部件 ${partsN} · 洞 ${active.holes.length} · 外环 ${active.outer.length} 顶点\n` +
+          (kind === 'polygon' ? `原多边形面积: ${fmtHa(ringAreaM2(BUF_POLYGON))} · ${bufDist.polygon >= 0 ? '外扩' : '内缩'} ${Math.abs(bufDist.polygon)} m\n` : '') +
+          `三要素融合（dissolve）: ${results.dissolved.length} 个部件 / ${fmtHa(unionArea)}${wantUnion ? '（已叠加橙色）' : '（勾选后叠加）'}\n` +
+          `计算 ${ms.toFixed(0)} ms · 栅格 5 m 格距（局部 ENU 切平面 + 距离场）`);
+        window.__buf = { ...results, kind, dist: bufDist[kind], rebuild: rebuildBuffer, features: { point: BUF_POINT, line: BUF_LINE, polygon: BUF_POLYGON } };
+      }
+
+      // ── 4. 可视域 ──
+      function rebuildViewshed() {
+        const L = layers.viewshed;
+        clearLayer(L);
+        const ground = heightAt(OBS_LL[0], OBS_LL[1]);
+        const observer = { lon: OBS_LL[0], lat: OBS_LL[1], heightM: ground + Number($('vsHeight').value) };
+        const radiusM = Number($('vsRadius').value);
+        const hFov = Number($('vsHFov').value);
+        const vFov = Number($('vsVFov').value);
+        const cell = Number($('vsCell').value);
+        const t0 = performance.now();
+        const result = computeViewshed({
+          observer, radiusM, cellSizeM: cell, heightAt,
+          horizontalFovDeg: hFov < 360 ? hFov : undefined,
+          azimuthDeg: Number($('vsAz').value),
+          verticalFovDeg: vFov < 180 ? vFov : undefined,
+          pitchDeg: VS_PITCH_DEG,
+        });
+        const mesh = buildViewshedMesh(result, new engine.Color(0.25, 1.0, 0.45, 0.5), new engine.Color(1.0, 0.3, 0.25, 0.42), { liftM: 2 });
+        const ms = performance.now() - t0;
+        for (const part of [mesh.visible, mesh.hidden]) {
+          if (!part) continue;
+          // 【引擎契约】透明管线（TransparentShader）不分派 origin RTC 标志，顶点一律按世界坐标解释：
+          // 带 origin 的相对顶点（幅度 ~1e-3）会落到地心附近 → 0 像素。这里在页面侧把相对顶点加回
+          // 中心变成绝对归一化 ECEF（f32 量化 ≈ 0.4 m，对贴地网格可接受），不传 origin。
+          const prim = new engine.Primitive(viewer.context, {
+            vertices: toAbsoluteVertices(part.vertices, mesh.origin), indices: part.indices, color: part.color,
+            translucent: true, unlit: true, alpha: part.color.alpha,
+            groundDepthBias: true,                        // 贴地表网格：深度朝相机偏置，不被地形面吃掉
+          });
+          viewer.scene.addTransparentPrimitive(prim);              // 半透明必须走透明通道
+          L.prims.push(prim);
+        }
+        // 分析范围圈 + 视场边界线
+        const ring = [];
+        for (let i = 0; i < 96; i++) {
+          const a = (i * 2 * Math.PI) / 96;
+          ring.push([observer.lon + (radiusM * Math.sin(a)) / M_PER_DEG_LON, observer.lat + (radiusM * Math.cos(a)) / M_PER_DEG]);
+        }
+        addGroundPolyline(L, ring, new engine.Color(1.0, 0.9, 0.3, 0.8), 2);
+        if (hFov < 360) {
+          const az0 = Number($('vsAz').value) * Math.PI / 180;
+          const half = (hFov * Math.PI) / 360;
+          for (const s of [-1, 1]) {
+            const a = az0 + s * half;
+            addGroundPolyline(L, [[observer.lon, observer.lat], [observer.lon + (radiusM * Math.sin(a)) / M_PER_DEG_LON, observer.lat + (radiusM * Math.cos(a)) / M_PER_DEG]], new engine.Color(1.0, 0.9, 0.3, 0.9), 2, false);
+          }
+        }
+        addObserverMarker(L, observer);
+        setMetrics('viewshed',
+          `可见比例: ${(result.visibleRatio * 100).toFixed(1)}%（${result.visibleCount} / ${result.domainCount} 格）\n` +
+          `观察点: ${observer.lon.toFixed(4)}°E ${observer.lat.toFixed(4)}°N · 地面 ${ground.toFixed(0)} m + 离地 ${$('vsHeight').value} m\n` +
+          `范围: 半径 ${radiusM} m · 水平视场 ${hFov}°（方位 ${$('vsAz').value}°）· 垂直视场 ${vFov < 180 ? vFov + '°（俯仰 ' + VS_PITCH_DEG + '°）' : '不裁剪'}\n` +
+          `网格: ${result.nx}×${result.ny} · 格距 ${result.cellSizeM.toFixed(1)} m · 每视线 ${result.samplesMin}–${result.samplesMax} 个中间采样\n` +
+          `计算 ${ms.toFixed(0)} ms · 图元 ${L.prims.length} 个（绿 = 可见，红 = 不可见）`);
+        window.__viewshed = { result, observer, radiusM, hFov, vFov, quads: { visible: mesh.visible ? mesh.visible.quadCount : 0, hidden: mesh.hidden ? mesh.hidden.quadCount : 0 }, rebuild: rebuildViewshed };
+      }
+
+      // ── 5. 天际线 ──
+      function drawSkyChart(current, proposed, limitDeg, withBuildings) {
+        const cv = $('skyChart');
+        const ctx = cv.getContext('2d');
+        const W = cv.width;
+        const H = cv.height;
+        const padL = 34;
+        const padB = 16;
+        const padT = 6;
+        const padR = 6;
+        const az0 = current.azimuths[0];
+        const span = current.azimuths[current.azimuths.length - 1] - az0 + current.stepDeg;
+        let maxEl = limitDeg;
+        for (const e of current.elevationsDeg) if (e > maxEl) maxEl = e;
+        if (withBuildings) for (const e of proposed.elevationsDeg) if (e > maxEl) maxEl = e;
+        const yMax = Math.max(5, Math.ceil((maxEl + 2) / 5) * 5);
+        const x = (az) => padL + ((az - az0) / span) * (W - padL - padR);
+        const y = (el) => H - padB - (Math.min(el, yMax) / yMax) * (H - padB - padT);
+        ctx.clearRect(0, 0, W, H);
+        ctx.fillStyle = 'rgba(8,16,28,0.96)';
+        ctx.fillRect(0, 0, W, H);
+        // 网格
+        ctx.strokeStyle = 'rgba(120,180,255,0.18)';
+        ctx.lineWidth = 1;
+        ctx.fillStyle = '#8fa8c8';
+        ctx.font = '10px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        for (let az = 0; az <= 360; az += 30) {
+          const px = x(az);
+          ctx.beginPath(); ctx.moveTo(px, padT); ctx.lineTo(px, H - padB); ctx.stroke();
+          if (az % 90 === 0) ctx.fillText({ 0: '北', 90: '东', 180: '南', 270: '西' }[az] + ' ' + az + '°', px, H - 4);
+        }
+        const yStep = yMax > 25 ? 10 : 5;
+        ctx.textAlign = 'right';
+        for (let el = 0; el <= yMax; el += yStep) {
+          const py = y(el);
+          ctx.beginPath(); ctx.moveTo(padL, py); ctx.lineTo(W - padR, py); ctx.stroke();
+          ctx.fillText(el + '°', padL - 3, py + 3);
+        }
+        // 控高限制角
+        ctx.strokeStyle = '#ffa63a';
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath(); ctx.moveTo(padL, y(limitDeg)); ctx.lineTo(W - padR, y(limitDeg)); ctx.stroke();
+        ctx.setLineDash([]);
+        const n = current.azimuths.length;
+        // 现状天际线
+        ctx.strokeStyle = '#35e0ff';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        for (let i = 0; i < n; i++) {
+          const px = x(current.azimuths[i]);
+          const py = y(current.elevationsDeg[i]);
+          if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        }
+        ctx.stroke();
+        // 拟建后超出段
+        if (withBuildings) {
+          ctx.strokeStyle = '#ff4d40';
+          ctx.lineWidth = 2.5;
+          ctx.beginPath();
+          let drawing = false;
+          for (let i = 0; i < n; i++) {
+            const over = proposed.elevationsDeg[i] > current.elevationsDeg[i] + 0.05;
+            const px = x(proposed.azimuths[i]);
+            const py = y(proposed.elevationsDeg[i]);
+            if (over) {
+              if (!drawing) { ctx.moveTo(px, y(current.elevationsDeg[i])); drawing = true; }
+              ctx.lineTo(px, py);
+            } else if (drawing) {
+              ctx.lineTo(px, py);
+              drawing = false;
+            }
+          }
+          ctx.stroke();
+        }
+      }
+
+      function rebuildSkyline() {
+        const L = layers.skyline;
+        clearLayer(L);
+        const ground = heightAt(OBS_LL[0], OBS_LL[1]);
+        const observer = { lon: OBS_LL[0], lat: OBS_LL[1], heightM: ground + Number($('skHeight').value) };
+        const rayLengthM = Number($('skRay').value);
+        const step = Number($('skStep').value);
+        const limit = Number($('skLimit').value);
+        const withBuildings = $('skBuildChk').checked;
+        const t0 = performance.now();
+        const current = computeSkyline({ observer, rayLengthM, azimuthStep: step, heightAt });
+        const proposed = withBuildings ? computeSkyline({ observer, rayLengthM, azimuthStep: step, heightAt: heightWithBuildings }) : current;
+        const compare = compareSkyline(current, proposed);
+        const limitLine = makeFlatSkyline(current, limit);
+        const exceedLimit = compareSkyline(limitLine, proposed);
+        const naturalOverLimit = compareSkyline(limitLine, current);
+        const ms = performance.now() - t0;
+
+        const obsTop = toUnit(observer.lon, observer.lat, observer.heightM);
+        const ovA = buildSkylineOverlay(observer, current, { distanceM: rayLengthM });
+        const ovLimit = buildSkylineOverlay(observer, limitLine, { distanceM: rayLengthM });
+        // 每 15° 一条遮挡线：观察点 → 天际线点
+        const spokeColor = new engine.Color(0.35, 0.85, 1.0, 0.35);
+        for (let i = 0; i < current.azimuths.length; i++) {
+          if (Math.abs(current.azimuths[i] / 15 - Math.round(current.azimuths[i] / 15)) > 1e-6) continue;
+          addLine3D(L, [obsTop, ovA.positions[i]], spokeColor, 1);
+        }
+        addLine3D(L, ovLimit.positions, new engine.Color(1.0, 0.65, 0.23, 0.85), 1.5);
+        if (withBuildings) {
+          const ovB = buildSkylineOverlay(observer, proposed, { distanceM: rayLengthM });
+          addLine3D(L, ovB.positions, new engine.Color(1.0, 0.3, 0.25, 0.4), 1);
+          // 超出现状天际线的方位段：加粗红线
+          const n = current.azimuths.length;
+          let runStart = -1;
+          const flush = (end) => {
+            if (runStart < 0) return;
+            addLine3D(L, ovB.positions.slice(Math.max(0, runStart - 1), Math.min(n, end + 1) + 1), new engine.Color(1.0, 0.3, 0.25, 1.0), 3.5);
+            runStart = -1;
+          };
+          for (let i = 0; i < n; i++) {
+            const over = proposed.elevationsDeg[i] > current.elevationsDeg[i] + 0.05;
+            if (over && runStart < 0) runStart = i;
+            if (!over && runStart >= 0) flush(i - 1);
+          }
+          flush(n - 1);
+          // 拟建楼体（透明管线同样只认绝对世界坐标：不给 ExtrudedGeometry 传 origin → 绝对顶点）
+          for (const b of BUILDINGS) {
+            const dLon = b.halfM / M_PER_DEG_LON;
+            const dLat = b.halfM / M_PER_DEG;
+            const geo = engine.ExtrudedGeometry.create({
+              ring: [
+                { lon: b.lon - dLon, lat: b.lat - dLat }, { lon: b.lon + dLon, lat: b.lat - dLat },
+                { lon: b.lon + dLon, lat: b.lat + dLat }, { lon: b.lon - dLon, lat: b.lat + dLat },
+              ],
+              // 【引擎契约】ExtrudedGeometry.create 的 heightM 是「拉伸高度」（相对 baseHeightM），
+            // 不是顶部绝对高程：传 b.top（≈ 地面 690 + 离地高）会把它再叠到 baseHeightM 上 → 871/848 m 巨柱。
+            heightM: b.heightM, baseHeightM: b.ground, flattened: true,
+            });
+            const prim = new engine.Primitive(viewer.context, {
+              vertices: geo.vertices, indices: geo.indices,
+              color: new engine.Color(1.0, 0.45, 0.35, 0.75), alpha: 0.8,   // 透明着色器只读 alpha 选项
+              translucent: true, unlit: true,
+            });
+            viewer.scene.addTransparentPrimitive(prim);
+            L.prims.push(prim);
+          }
+        }
+        addLine3D(L, ovA.positions, new engine.Color(0.25, 0.9, 1.0, 1.0), 3.5);
+        addObserverMarker(L, observer);
+        drawSkyChart(current, proposed, limit, withBuildings);
+
+        let maxEl = 0;
+        let maxAz = 0;
+        let sumEl = 0;
+        for (let i = 0; i < current.elevationsDeg.length; i++) {
+          if (current.elevationsDeg[i] > maxEl) { maxEl = current.elevationsDeg[i]; maxAz = current.azimuths[i]; }
+          sumEl += current.elevationsDeg[i];
+        }
+        setMetrics('skyline',
+          `现状天际线: 最大仰角 ${maxEl.toFixed(2)}°（方位 ${maxAz.toFixed(1)}°）· 平均 ${((sumEl / current.elevationsDeg.length)).toFixed(2)}°\n` +
+          `观察点: 地面 ${ground.toFixed(0)} m + 离地 ${$('skHeight').value} m · 射线 ${rayLengthM} m · 方位步长 ${step}°（${current.azimuths.length} 个方位）\n` +
+          `控高限制角 ${limit}°: 现状超限 ${(naturalOverLimit.exceedRatio * 100).toFixed(1)}%` +
+          (withBuildings
+            ? ` · 拟建后超限 ${(exceedLimit.exceedRatio * 100).toFixed(1)}%\n拟建后超出原天际线: ${(compare.exceedRatio * 100).toFixed(1)}% 方位（${compare.exceedCount} 个）· 最大超出 ${compare.maxExcessDeg.toFixed(2)}°`
+            : ' · 勾选「拟建高楼」查看建设后对比') +
+          `\n计算 ${ms.toFixed(0)} ms · 每射线 ${current.samplesPerRay} 个采样`);
+        window.__skyline = { current, proposed, compare, limitLine, exceedLimit, naturalOverLimit, observer, rayLengthM, withBuildings, rebuild: rebuildSkyline, buildings: BUILDINGS };
+      }
+
+      // ── 6. 模式切换 / 滑杆节流 ──
+      function applyMode() {
+        const mode = $('modeSel').value;
+        state.mode = mode;
+        for (const [name, L] of Object.entries(layers)) setLayerVisible(L, name === mode);
+        $('secBuffer').classList.toggle('hidden', mode !== 'buffer');
+        $('secViewshed').classList.toggle('hidden', mode !== 'viewshed');
+        $('secSkyline').classList.toggle('hidden', mode !== 'skyline');
+        $('metrics').textContent = metricsText[mode];
+      }
+      const pending = new Set();
+      let timer = 0;
+      function schedule(fn) {
+        pending.add(fn);
+        if (timer) return;
+        timer = setTimeout(() => {
+          timer = 0;
+          const fns = Array.from(pending);
+          pending.clear();
+          for (const fn of fns) fn();
+        }, DEBOUNCE_MS);
+      }
+      /** 滑杆数值标签；`fmt` 缺省原样显示。 */
+      const syncLabel = (id, fmt) => {
+        $(id + 'Val').textContent = fmt ? fmt(Number($(id).value)) : $(id).value;
+      };
+      /** 绑定滑杆：更新标签 + 节流重建。 */
+      const bindSlider = (id, fn, fmt) => {
+        $(id).oninput = () => { syncLabel(id, fmt); schedule(fn); };
+      };
+      $('modeSel').onchange = applyMode;
+      $('bufKind').onchange = () => { syncBufferControls(); schedule(rebuildBuffer); };
+      $('bufDist').oninput = () => { bufDist[$('bufKind').value] = Number($('bufDist').value); syncLabel('bufDist'); schedule(rebuildBuffer); };
+      $('bufCap').onchange = () => schedule(rebuildBuffer);
+      $('bufUnionChk').onchange = () => schedule(rebuildBuffer);
+      for (const id of ['vsHeight', 'vsRadius', 'vsHFov', 'vsAz', 'vsVFov', 'vsCell']) bindSlider(id, rebuildViewshed);
+      for (const id of ['skHeight', 'skRay', 'skLimit']) bindSlider(id, rebuildSkyline);
+      bindSlider('skStep', rebuildSkyline, (v) => v.toFixed(1));
+      $('skBuildChk').onchange = () => schedule(rebuildSkyline);
+
+      // ── 7. 首次构建三层 + 状态行 ──
+      syncBufferControls();
+      rebuildBuffer();
+      rebuildViewshed();
+      rebuildSkyline();
+      applyMode();
+      const statusTick = setInterval(() => {
+        const s = terrain.stats;
+        $('status').textContent =
+          `真实 TerrainLayer：缓存 ${s.cachedMeshes} 块 / 渲染 ${s.renderTiles} 块 · 分析区预载 z${ANALYZE_LEVEL}\n` +
+          `图元(Primitive): 缓冲 ${layers.buffer.prims.length} / 可视域 ${layers.viewshed.prims.length} / 天际线 ${layers.skyline.prims.length}` +
+          ` · 实体: 缓冲 ${layers.buffer.entities.length} / 可视域 ${layers.viewshed.entities.length} / 天际线 ${layers.skyline.entities.length}` +
+          ` · 当前模式 ${state.mode}`;
+      }, 500);
+      window.__analysis115 = { terrain, provider, layers, state, stop: () => clearInterval(statusTick), heightAt };
+    }
+
+    // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return）────────
+    (async () => {
+      let viewer;
+      window.viewer = null; // debug hook for QA probes
+      try {
+        ({ viewer } = await DemoUtils.startup({
+          engine,
+          view: null, // 各示例自行 setView
+          imagery: 'tianditu',
+          title: '115 · 缓冲区 / 可视域 / 天际线',
+        }));
+      } catch (err) {
+        window.__DEMO_OK = false;
+        return; // 错误面板已由 DemoUtils 显示（无 WebGPU 环境属正常降级）
+      }
+      try {
+        window.viewer = viewer; // debug hook for QA probes
+        await demo(viewer);
+        DemoUtils.showCode(demo, '115 · 缓冲区 / 可视域 / 天际线 · 核心代码');
+        window.__DEMO_OK = true; // 初始化 + 地形挂载 + UI 绑定全部成功
+      } catch (err) {
+        window.__DEMO_OK = false;
+        DemoUtils.showError('示例逻辑执行失败', err);
+      }
+    })();
+  </script>
+</body>
+</html>
