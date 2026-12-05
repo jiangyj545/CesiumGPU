@@ -1,0 +1,546 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 117：百万级 GPU 散点 · 结构熵描边 · 林火元胞自动机 - CesiumGPU</title>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:360px;max-width:440px;
+      padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);
+      font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 8px;color:#9fd0ff}
+    .cg-panel label{display:flex;align-items:center;gap:8px;margin:4px 0}
+    .cg-panel input[type=range]{flex:1;min-width:0}
+    .cg-panel select{background:#12233a;color:#d8e8ff;border:1px solid rgba(120,180,255,.3);border-radius:4px;padding:2px 6px}
+    .cg-panel .val{min-width:56px;text-align:right;color:#8fc7ff;font-variant-numeric:tabular-nums}
+    .cg-panel .metrics{margin-top:8px;padding:8px;background:rgba(20,38,62,.65);border-radius:6px;font-size:12px;white-space:pre-line}
+    .cg-panel .status{margin-top:6px;font-size:11px;color:#8fa8c8;white-space:pre-line}
+    .cg-panel .hidden{display:none}
+    .cg-panel button{background:#1d3b5e;color:#d8e8ff;border:1px solid rgba(120,180,255,.4);border-radius:4px;padding:3px 12px;margin:4px 6px 0 0;cursor:pointer}
+    .cg-panel button:hover{background:#28507c}
+  </style>
+</head>
+<body style="margin:0;background:#000">
+  <div id="cesiumContainer" style="position:absolute;inset:0"></div>
+  <div class="cg-panel">
+    <h1>117 百万散点 · 结构熵描边 · 林火 CA</h1>
+    <label>模式
+      <select id="modeSel">
+        <option value="points" selected>百万散点 · 中国人口密度核采样</option>
+        <option value="outline">结构熵描边 · 楼群</option>
+        <option value="fire">林火蔓延 · 元胞自动机</option>
+      </select>
+    </label>
+    <div id="pointsBox">
+      <label>点数
+        <select id="countSel">
+          <option value="10000">1 万</option>
+          <option value="100000">10 万</option>
+          <option value="1000000" selected>100 万</option>
+        </select>
+      </label>
+      <label>点大小(px)<input type="range" id="sizeSlider" min="1" max="10" step="0.5" value="3" /><span class="val" id="sizeVal">3.0</span></label>
+      <label><input type="checkbox" id="showPointsChk" checked /> 显示散点（单 draw call · quad instancing）</label>
+      <div class="metrics" id="pointsMetrics">合成点生成中…</div>
+    </div>
+    <div id="outlineBox" class="hidden">
+      <label><input type="checkbox" id="outlineChk" checked /> 结构熵描边（GBuffer 深度 / 法线边缘 × 法线方向熵）</label>
+      <label>强度<input type="range" id="intensitySlider" min="0" max="3" step="0.1" value="1.5" /><span class="val" id="intensityVal">1.5</span></label>
+      <label>深度阈值(%)<input type="range" id="depthSlider" min="0.5" max="10" step="0.5" value="2" /><span class="val" id="depthVal">2.0</span></label>
+      <label>法线阈值(°)<input type="range" id="normalSlider" min="10" max="80" step="1" value="40" /><span class="val" id="normalVal">40</span></label>
+      <label>采样半径(px)<input type="range" id="radiusSlider" min="1" max="4" step="1" value="1" /><span class="val" id="radiusVal">1</span></label>
+      <div class="metrics" id="outlineMetrics">—</div>
+    </div>
+    <div id="fireBox" class="hidden">
+      <label>风吹向(°)<input type="range" id="windDirSlider" min="0" max="360" step="5" value="90" /><span class="val" id="windDirVal">90</span></label>
+      <label>风速(m/s)<input type="range" id="windSpeedSlider" min="0" max="20" step="0.5" value="6" /><span class="val" id="windSpeedVal">6.0</span></label>
+      <label>湿度(%)<input type="range" id="moistureSlider" min="0" max="100" step="1" value="20" /><span class="val" id="moistureVal">20</span></label>
+      <button id="playBtn">暂停</button><button id="resetBtn">重置（中心点火）</button>
+      <div class="metrics" id="fireMetrics">—</div>
+    </div>
+    <div class="status" id="status">初始化…</div>
+  </div>
+  <script src="./js/demo-utils.js"></script>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+    import { PointBatchGeometry, packPointColor } from '/src/geometry/PointBatchGeometry.ts';
+    import { OutlineHaloPass } from '/src/postprocessing/OutlineHaloPass.ts';
+    import { FireSpreadCA, createFireMesh, firePaletteRgba8 } from '/src/analysis/FireSpreadCA.ts';
+
+    // ── 常量 ──────────────────────────────────────────────────────────────────
+    const DEG = Math.PI / 180;
+    const MAX_POINTS = 1_000_000;                     // 预生成上限（滑杆 1 万 / 10 万 / 100 万只是截取前 n 个）
+    const REF_DIST_M = 4_600_000;                     // 尺寸衰减参考距离 = 默认机位高度（此处点 = 基准像素）
+    const CHINA_BBOX = { west: 73.5, south: 18.0, east: 135.0, north: 53.6 };
+    const MASK_RES_DEG = 0.05;                        // 国界栅格掩膜分辨率（度）
+    const BACKGROUND_FRACTION = 0.12;                 // 全国均匀背景采样占比（让国土轮廓填满）
+    /** 中心城市高斯核：[lon, lat, 权重（常住人口百万）, σ（度）]。 */
+    const CITY_KERNELS = [
+      [116.40, 39.90, 21.9, 0.9], [121.47, 31.23, 24.9, 1.0], [113.26, 23.13, 18.7, 1.0], [114.06, 22.55, 17.6, 0.8],
+      [104.07, 30.57, 16.3, 1.0], [106.55, 29.56, 32.0, 1.3], [114.30, 30.59, 12.3, 0.9], [108.95, 34.27, 13.0, 0.9],
+      [113.63, 34.75, 12.6, 1.0], [120.15, 30.27, 12.2, 0.9], [118.80, 32.06, 9.4, 0.8], [117.20, 39.08, 13.9, 0.9],
+      [112.94, 28.23, 10.0, 0.9], [120.38, 36.07, 10.1, 0.8], [117.12, 36.65, 9.2, 0.8], [117.28, 31.86, 9.4, 0.8],
+      [119.30, 26.07, 8.3, 0.8], [118.09, 24.48, 5.2, 0.6], [102.83, 24.88, 8.5, 0.8], [106.63, 26.65, 6.0, 0.8],
+      [108.37, 22.82, 8.7, 0.8], [114.51, 38.04, 11.2, 0.9], [112.55, 37.87, 5.4, 0.7], [111.75, 40.84, 3.4, 0.7],
+      [126.53, 45.80, 10.0, 0.9], [125.32, 43.90, 9.1, 0.9], [123.43, 41.80, 9.1, 0.9], [121.61, 38.91, 7.5, 0.7],
+      [87.62, 43.82, 4.0, 0.8], [103.83, 36.06, 4.4, 0.8], [101.78, 36.62, 2.5, 0.7], [106.23, 38.49, 2.9, 0.7],
+      [91.11, 29.66, 0.9, 0.6], [115.86, 28.68, 6.4, 0.8], [120.62, 31.32, 12.7, 0.8], [121.55, 29.87, 9.4, 0.7],
+      [120.70, 28.00, 9.6, 0.7], [113.88, 22.55, 6.6, 0.7], [113.22, 23.40, 6.0, 0.7], [119.30, 26.08, 8.3, 0.7],
+      [110.20, 20.04, 2.3, 0.6], [109.51, 18.25, 1.0, 0.5],
+    ];
+    const KERNEL_WEIGHT_SUM = CITY_KERNELS.reduce((s, k) => s + k[2], 0);
+    /** 密度色带（log 密度 → 线性 RGB）：深紫 → 品红 → 橙 → 黄 → 近白。 */
+    const DENSITY_RAMP = [
+      [0.00, [0.16, 0.05, 0.36]], [0.30, [0.74, 0.15, 0.46]], [0.60, [0.98, 0.56, 0.12]],
+      [0.85, [0.98, 0.88, 0.30]], [1.00, [1.00, 1.00, 0.95]],
+    ];
+    const LOG_DENSITY_RANGE = [-0.6, 1.5];            // log10(百万 / 度²) 的归一化区间
+    /** 楼群：5 × 5 栅格，确定性高度 40–260 m。 */
+    const BUILDING_GRID = { lon: 114.315, lat: 30.548, cols: 5, rows: 5, spacing: 0.0013, half: 0.00045 };
+    /** 林火：100 × 100 格 × 60 m ≈ 6 km × 6 km，落在合成双峰山地（105 页同一 DEM）。 */
+    const FIRE = { nx: 100, ny: 100, cellSizeM: 60, center: { lon: 114.31, lat: 30.55 }, level: 14, stepIntervalMs: 400 };
+    const VIEWS = {
+      points: { destination: { lon: 104.5, lat: 36.0, height: REF_DIST_M }, orientation: { heading: 0, pitch: -1.35, roll: 0 } },
+      outline: { destination: { lon: 114.315, lat: 30.533, height: 1600 }, orientation: { heading: 0, pitch: -0.70, roll: 0 } },
+      fire: { destination: { lon: 114.31, lat: 30.497, height: 7000 }, orientation: { heading: 0, pitch: -0.75, roll: 0 } },
+    };
+
+    /** 确定性 LCG（Numerical Recipes 常数）。 */
+    function makeLcg(seed) {
+      let s = seed >>> 0;
+      return () => {
+        s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+        return (s >>> 8) / 16777216;
+      };
+    }
+
+    function clamp01(v) { return Math.max(0, Math.min(1, v)); }
+
+    function rampColor(t) {
+      t = clamp01(t);
+      for (let i = 0; i + 1 < DENSITY_RAMP.length; i++) {
+        const [t0, c0] = DENSITY_RAMP[i];
+        const [t1, c1] = DENSITY_RAMP[i + 1];
+        if (t <= t1) {
+          const k = (t - t0) / (t1 - t0);
+          return [c0[0] + (c1[0] - c0[0]) * k, c0[1] + (c1[1] - c0[1]) * k, c0[2] + (c1[2] - c0[2]) * k];
+        }
+      }
+      return DENSITY_RAMP[DENSITY_RAMP.length - 1][1].slice();
+    }
+
+    // ── 国界掩膜：GeoJSON 环 → 扫描线奇偶填充 ────────────────────────────────
+    function collectRings(geojson) {
+      const rings = [];
+      const walk = (coords) => {
+        // MultiPolygon: polygon[ring[point]]；Polygon: ring[point]
+        if (!Array.isArray(coords) || coords.length === 0) return;
+        if (typeof coords[0][0] === 'number') { rings.push(coords); return; }
+        for (const c of coords) walk(c);
+      };
+      for (const f of geojson.features ?? []) walk(f.geometry?.coordinates);
+      return rings;
+    }
+
+    function rasterizeRings(rings, bbox, res) {
+      const w = Math.ceil((bbox.east - bbox.west) / res);
+      const h = Math.ceil((bbox.north - bbox.south) / res);
+      const mask = new Uint8Array(w * h);
+      const xs = [];
+      for (let r = 0; r < h; r++) {
+        const lat = bbox.north - (r + 0.5) * res;
+        xs.length = 0;
+        for (const ring of rings) {
+          for (let i = 0; i + 1 < ring.length; i++) {
+            const x0 = ring[i][0], y0 = ring[i][1], x1 = ring[i + 1][0], y1 = ring[i + 1][1];
+            if ((y0 <= lat) !== (y1 <= lat)) xs.push(x0 + ((lat - y0) * (x1 - x0)) / (y1 - y0));
+          }
+        }
+        xs.sort((a, b) => a - b);
+        for (let k = 0; k + 1 < xs.length; k += 2) {
+          const c0 = Math.max(0, Math.floor((xs[k] - bbox.west) / res));
+          const c1 = Math.min(w - 1, Math.floor((xs[k + 1] - bbox.west) / res));
+          for (let c = c0; c <= c1; c++) mask[r * w + c] = 1;
+        }
+      }
+      return { mask, w, h, inside(lon, lat) {
+        const c = Math.floor((lon - bbox.west) / res);
+        const r = Math.floor((bbox.north - lat) / res);
+        return c >= 0 && r >= 0 && c < w && r < h && mask[r * w + c] === 1;
+      } };
+    }
+
+    async function loadChinaMask() {
+      try {
+        const res = await fetch('/data/china.geojson');
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const json = await res.json();
+        const rings = collectRings(json);
+        if (rings.length === 0) throw new Error('geojson 无环');
+        const m = rasterizeRings(rings, CHINA_BBOX, MASK_RES_DEG);
+        let filled = 0;
+        for (let i = 0; i < m.mask.length; i++) filled += m.mask[i];
+        return { ...m, source: 'china.geojson', rings: rings.length, filledRatio: filled / m.mask.length };
+      } catch (err) {
+        // 离线兜底：只用包围盒（国土轮廓不再由掩膜裁切，仅由核密度体现）
+        console.warn('[117] china.geojson 不可用，退回包围盒掩膜', err);
+        const w = 2, h = 2;
+        return { mask: new Uint8Array(w * h).fill(1), w, h, source: 'bbox-fallback', rings: 0, filledRatio: 1,
+          inside: (lon, lat) => lon >= CHINA_BBOX.west && lon <= CHINA_BBOX.east && lat >= CHINA_BBOX.south && lat <= CHINA_BBOX.north };
+      }
+    }
+
+    // ── 人口密度核采样 → 实例记录（center 3 + sizePx 1 + color 1 + pickId 1 + pad 1）──────────
+    function generatePopulationPoints(mask, rand, dpr) {
+      const t0 = performance.now();
+      const records = new Float32Array(MAX_POINTS * 7);
+      const recU32 = new Uint32Array(records.buffer);
+      const kernels = CITY_KERNELS;
+      const o = [0, 0, 0];
+      const bgDensity = (BACKGROUND_FRACTION * KERNEL_WEIGHT_SUM) / ((CHINA_BBOX.east - CHINA_BBOX.west) * (CHINA_BBOX.north - CHINA_BBOX.south));
+      const basePx = 2.5 * dpr;
+      let attempts = 0;
+      let kernelCount = 0;
+      let outsideCount = 0;
+      for (let i = 0; i < MAX_POINTS; i++) {
+        let lon, lat, density;
+        if (rand() < BACKGROUND_FRACTION) {
+          // 全国均匀背景：包围盒内拒绝采样（最多 30 次，仍不在掩膜内就放宽到包围盒）
+          let tries = 0;
+          do { lon = CHINA_BBOX.west + rand() * (CHINA_BBOX.east - CHINA_BBOX.west); lat = CHINA_BBOX.south + rand() * (CHINA_BBOX.north - CHINA_BBOX.south); } while (!mask.inside(lon, lat) && ++tries < 30);
+          if (tries >= 30) outsideCount++;
+          density = bgDensity;
+        } else {
+          // 按权重选核 → 二维高斯（Box–Muller）；落在掩膜外则重抽（累计 10 倍上限后退回核中心）
+          let u = rand() * KERNEL_WEIGHT_SUM;
+          let k = 0;
+          while (k < kernels.length - 1 && u > kernels[k][2]) { u -= kernels[k][2]; k++; }
+          const [cx, cy, wgt, sig] = kernels[k];
+          if (attempts < MAX_POINTS * 10) {
+            attempts++;
+            const r = Math.sqrt(-2 * Math.log(Math.max(rand(), 1e-12)));
+            const phi = 2 * Math.PI * rand();
+            lat = cy + r * Math.sin(phi) * sig;
+            lon = cx + (r * Math.cos(phi) * sig) / Math.cos(cy * DEG);
+            if (!mask.inside(lon, lat)) { i--; continue; }
+          } else {
+            lat = cy + (rand() - 0.5) * 1e-3;
+            lon = cx + (rand() - 0.5) * 1e-3;
+            outsideCount++;
+          }
+          density = wgt / (sig * sig);
+          kernelCount++;
+        }
+        const t = (Math.log10(density) - LOG_DENSITY_RANGE[0]) / (LOG_DENSITY_RANGE[1] - LOG_DENSITY_RANGE[0]);
+        const rgb = rampColor(t);
+        engine.ecefFromLonLatHeight(lon, lat, 0, o);
+        const w = i * 7;
+        records[w] = o[0];
+        records[w + 1] = o[1];
+        records[w + 2] = o[2];
+        records[w + 3] = basePx;
+        recU32[w + 4] = packPointColor(rgb[0], rgb[1], rgb[2], 0.9);
+        recU32[w + 5] = 0;
+        recU32[w + 6] = 0;
+      }
+      return { records, ms: performance.now() - t0, kernelCount, outsideCount, basePx };
+    }
+
+    async function demo(viewer) {
+      const $ = (id) => document.getElementById(id);
+      const state = { mode: 'points', playing: true, frames: 0, fpsWindowStart: performance.now(), fps: 0, frameMs: 0 };
+
+      // ── 1. 百万散点（PointBatchGeometry：quad instancing，单 draw call）──────
+      const batch = new PointBatchGeometry(viewer.context, { capacity: MAX_POINTS, refDistM: REF_DIST_M, minPx: 1, maxPx: 10, opacity: 0.95 });
+      viewer.scene.effects.add(batch);
+      const mask = await loadChinaMask();
+      const container = document.getElementById('cesiumContainer');
+      const dpr = Math.max(1, (viewer.context.drawingBufferWidth || 1) / (container.clientWidth || 1));
+      const generated = generatePopulationPoints(mask, makeLcg(20261205), dpr);
+      let shownPoints = Number($('countSel').value);
+      function applyPointCount() {
+        shownPoints = Math.min(MAX_POINTS, Math.max(1, Number($('countSel').value)));
+        batch.setPoints(generated.records.subarray(0, shownPoints * 7), 0);
+        batch.setCount(shownPoints);
+        $('pointsMetrics').textContent =
+          `点数: ${shownPoints.toLocaleString()} / 预生成 ${MAX_POINTS.toLocaleString()}（${generated.ms.toFixed(0)} ms，种子 LCG）\n` +
+          `国界掩膜: ${mask.source} · ${mask.w}×${mask.h} @ ${MASK_RES_DEG}° · 环 ${mask.rings}\n` +
+          `城市核: ${CITY_KERNELS.length} 个（${generated.kernelCount.toLocaleString()} 点）· 均匀背景 ${(BACKGROUND_FRACTION * 100).toFixed(0)}%\n` +
+          `实例缓冲: ${(batch.capacity * 28 / 1048576).toFixed(1)} MB · 基准 ${generated.basePx.toFixed(2)} 设备像素 @ ${(REF_DIST_M / 1000).toFixed(0)} km`;
+      }
+      applyPointCount();
+      $('countSel').onchange = applyPointCount;
+      $('sizeSlider').oninput = () => {
+        const v = Number($('sizeSlider').value);
+        $('sizeVal').textContent = v.toFixed(1);
+        // 尺寸衰减 sizePx = basePx · refDist / dist：改参考距离 = 全局缩放，零重传
+        batch.setSizeAttenuation(REF_DIST_M * (v / 3), batch.minPx, batch.maxPx);
+      };
+      $('showPointsChk').onchange = () => { batch.show = state.mode === 'points' && $('showPointsChk').checked; };
+
+      // ── 2. 结构熵描边（OutlineHaloPass：读 GBuffer 法线 / 深度）+ 25 栋真楼 ────
+      const outline = new OutlineHaloPass(viewer.context, { intensity: 1.5, depthThreshold: 0.02, normalThreshold: 1 - Math.cos(40 * DEG), radiusPx: 1 });
+      outline.setGbuffer(viewer.scene.gbufferPass);
+      viewer.scene.effects.add(outline);
+      const buildingPrims = [];
+      const heights = makeLcg(117);
+      for (let j = 0; j < BUILDING_GRID.rows; j++) {
+        for (let i = 0; i < BUILDING_GRID.cols; i++) {
+          const lon = BUILDING_GRID.lon + (i - (BUILDING_GRID.cols - 1) / 2) * BUILDING_GRID.spacing;
+          const lat = BUILDING_GRID.lat + (j - (BUILDING_GRID.rows - 1) / 2) * BUILDING_GRID.spacing;
+          const topHeight = 40 + Math.floor(heights() * 45) * 5;     // 40–260 m，5 m 一档
+          const d = BUILDING_GRID.half;
+          const origin = [0, 0, 0];
+          engine.ecefFromLonLatHeight(lon, lat, 0, origin);
+          const geo = engine.ExtrudedGeometry.create({
+            ring: [
+              { lon: lon - d, lat: lat - d }, { lon: lon + d, lat: lat - d },
+              { lon: lon + d, lat: lat + d }, { lon: lon - d, lat: lat + d },
+            ],
+            heightM: topHeight, baseHeightM: 0, flattened: true, origin,
+          });
+          const g = 0.55 + 0.25 * (topHeight - 40) / 220;
+          const prim = new engine.Primitive(viewer.context, {
+            vertices: geo.vertices, indices: geo.indices,
+            color: new engine.Color(0.72, g, 0.62, 1.0), origin,
+          });
+          prim.show = false;
+          viewer.scene.addPrimitive(prim);
+          buildingPrims.push(prim);
+        }
+      }
+      function syncOutlineUi() {
+        outline.intensity = Number($('intensitySlider').value);
+        outline.depthThreshold = Number($('depthSlider').value) / 100;
+        const deg = Number($('normalSlider').value);
+        outline.normalThreshold = 1 - Math.cos(deg * DEG);
+        outline.radiusPx = Number($('radiusSlider').value);
+        $('intensityVal').textContent = outline.intensity.toFixed(1);
+        $('depthVal').textContent = (outline.depthThreshold * 100).toFixed(1);
+        $('normalVal').textContent = String(deg);
+        $('radiusVal').textContent = String(outline.radiusPx);
+        $('outlineMetrics').textContent =
+          `楼群: ${buildingPrims.length} 栋 ExtrudedGeometry 真楼（40–260 m）\n` +
+          `GBuffer 视图: ${outline.hasSource ? 'normal rgba16float + depth32float 已接' : '未就绪（挂 1×1 占位）'}\n` +
+          `halo = edge × (${outline.baseHalo.toFixed(1)} + ${outline.entropyWeight.toFixed(1)} · H/3) × intensity`;
+      }
+      for (const id of ['intensitySlider', 'depthSlider', 'normalSlider', 'radiusSlider']) $(id).oninput = syncOutlineUi;
+      $('outlineChk').onchange = () => { outline.show = state.mode === 'outline' && $('outlineChk').checked; };
+      syncOutlineUi();
+
+      // ── 3. 林火 CA（FireSpreadCA：Rothermel 简化 + 贴地面网格）────────────────
+      const mPerDegLat = 110574;
+      const mPerDegLon = 111320 * Math.cos(FIRE.center.lat * DEG);
+      const FIRE_BOUNDS = {
+        west: FIRE.center.lon - (FIRE.nx * FIRE.cellSizeM / 2) / mPerDegLon,
+        east: FIRE.center.lon + (FIRE.nx * FIRE.cellSizeM / 2) / mPerDegLon,
+        south: FIRE.center.lat - (FIRE.ny * FIRE.cellSizeM / 2) / mPerDegLat,
+        north: FIRE.center.lat + (FIRE.ny * FIRE.cellSizeM / 2) / mPerDegLat,
+      };
+      const demFn = engine.syntheticMountainDem;
+      const fuel = new Uint8Array(FIRE.nx * FIRE.ny);
+      const dem = new Float32Array(FIRE.nx * FIRE.ny);
+      const dLon = (FIRE_BOUNDS.east - FIRE_BOUNDS.west) / FIRE.nx;
+      const dLat = (FIRE_BOUNDS.north - FIRE_BOUNDS.south) / FIRE.ny;
+      const fuelNoise = makeLcg(105);
+      for (let iy = 0; iy < FIRE.ny; iy++) {
+        for (let ix = 0; ix < FIRE.nx; ix++) {
+          const lon = FIRE_BOUNDS.west + (ix + 0.5) * dLon;
+          const lat = FIRE_BOUNDS.south + (iy + 0.5) * dLat;
+          const h = demFn(lon, lat);
+          const idx = iy * FIRE.nx + ix;
+          dem[idx] = h;
+          // 谷地草 (<300 m) / 坡地灌木 (300–520 m) / 山顶林 (>520 m)，另撒 6% 裸岩（不燃）
+          fuel[idx] = fuelNoise() < 0.06 ? 0 : h < 300 ? 1 : h < 520 ? 2 : 3;
+        }
+      }
+      const ca = new FireSpreadCA({
+        nx: FIRE.nx, ny: FIRE.ny, cellSizeM: FIRE.cellSizeM, fuel, dem,
+        windDirDeg: Number($('windDirSlider').value), windSpeedMs: Number($('windSpeedSlider').value),
+        moisture: Number($('moistureSlider').value) / 100, burnDurationMin: 40, jitter: 0.25, seed: 7,
+        // 演示用坡度放大：缺省 K = 0.075 时 30° 坡只差 4%，肉眼分不出上下坡
+        slopeCoefficient: 1.0,
+      });
+      ca.ignite(FIRE.nx >> 1, FIRE.ny >> 1);
+      const device = viewer.context.device;
+      // 调色板纹理每次重建图元时新建：Primitive.destroy() 会连带销毁 setTexture 绑上的纹理，
+      // 共享一张纹理会在下一帧变成「已销毁纹理」（D1 披覆踩过同一坑）；6×1 的 rgba8 开销可忽略。
+      const paletteBytes = firePaletteRgba8();
+      const paletteSampler = device.createSampler({ magFilter: 'nearest', minFilter: 'nearest', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
+      let firePrim = null;
+      let fireMeshInfo = null;
+      let fireTerrainAttached = false;
+      let cornerHeights = null;                        // (nx+1)×(ny+1) 角点高程缓存，随地形渲染集版本重建
+      let cornerVersion = -1;
+      function heightAtCorner(lon, lat) {
+        const layer = viewer.globe.terrainLayer;
+        if (!layer) return demFn(lon, lat);
+        if (cornerVersion !== layer.renderSetVersion || !cornerHeights) {
+          cornerHeights = new Float32Array((FIRE.nx + 1) * (FIRE.ny + 1));
+          for (let j = 0; j <= FIRE.ny; j++) {
+            for (let i = 0; i <= FIRE.nx; i++) {
+              const lo = FIRE_BOUNDS.west + i * dLon;
+              const la = FIRE_BOUNDS.south + j * dLat;
+              const hs = layer.sampleHeight(lo, la);
+              cornerHeights[j * (FIRE.nx + 1) + i] = hs > 0 ? hs : demFn(lo, la);   // 未加载瓦片 → 0 → 退回解析 DEM
+            }
+          }
+          cornerVersion = layer.renderSetVersion;
+        }
+        const fx = clamp01((lon - FIRE_BOUNDS.west) / (FIRE_BOUNDS.east - FIRE_BOUNDS.west)) * FIRE.nx;
+        const fy = clamp01((lat - FIRE_BOUNDS.south) / (FIRE_BOUNDS.north - FIRE_BOUNDS.south)) * FIRE.ny;
+        return cornerHeights[Math.round(fy) * (FIRE.nx + 1) + Math.round(fx)];
+      }
+      function rebuildFirePrimitive() {
+        if (firePrim) { viewer.scene.primitives.remove(firePrim); firePrim = null; }
+        const mesh = createFireMesh(ca, FIRE_BOUNDS, heightAtCorner, { liftM: 2 });
+        const prim = new engine.Primitive(viewer.context, {
+          vertices: mesh.vertices, indices: mesh.indices, origin: mesh.origin,
+          unlit: true, groundDepthBias: true,
+        });
+        const paletteTexture = device.createTexture({
+          label: 'fire117.palette', size: { width: 6, height: 1 }, format: 'rgba8unorm',
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+        });
+        device.queue.writeTexture({ texture: paletteTexture }, paletteBytes, { bytesPerRow: 6 * 4 }, { width: 6, height: 1 });
+        prim.setTexture(paletteTexture, paletteSampler);
+        prim.show = state.mode === 'fire';
+        viewer.scene.addPrimitive(prim);
+        firePrim = prim;
+        fireMeshInfo = { cells: mesh.cellCount, vertices: mesh.vertexCount, triangles: mesh.triangleCount };
+      }
+      function syncFireUi() {
+        ca.setWeather({
+          windDirDeg: Number($('windDirSlider').value), windSpeedMs: Number($('windSpeedSlider').value),
+          moisture: Number($('moistureSlider').value) / 100,
+        });
+        $('windDirVal').textContent = String(ca.windDirDeg);
+        $('windSpeedVal').textContent = ca.windSpeedMs.toFixed(1);
+        $('moistureVal').textContent = String(Math.round(ca.moisture * 100));
+      }
+      function updateFireMetrics() {
+        const s = ca.getStats();
+        $('fireMetrics').textContent =
+          `模拟时长: ${s.elapsedMin.toFixed(0)} min · 燃烧中 ${s.burningCells} 格 / ${(s.burningAreaM2 / 1e4).toFixed(1)} 公顷\n` +
+          `过火面积: ${(s.burnedAreaM2 / 1e4).toFixed(1)} 公顷（含燃烧中）· 未燃 ${s.intactCells} 格\n` +
+          `平均蔓延: ${s.averageSpreadRateMPerMin.toFixed(2)} m/min · 最远 ${s.maxSpreadDistanceM.toFixed(0)} m\n` +
+          `风: 吹向 ${ca.windDirDeg.toFixed(0)}° @ ${ca.windSpeedMs.toFixed(1)} m/s · 湿度 ${(ca.moisture * 100).toFixed(0)}% · 网格 ${FIRE.nx}×${FIRE.ny} × ${FIRE.cellSizeM} m`;
+      }
+      async function ensureFireTerrain() {
+        if (fireTerrainAttached) return;
+        fireTerrainAttached = true;
+        viewer.globe.setTerrainProvider(new engine.SyntheticTerrainProvider({ heightFunction: demFn, maximumLevel: FIRE.level }));
+        const layer = viewer.globe.terrainLayer;
+        try {
+          await layer.ensureRegion(FIRE_BOUNDS, FIRE.level);          // 分析区定点预载：网格高程不依赖流送时序
+        } catch (err) {
+          console.warn('[117] 地形预载部分失败（合成源应即时返回）', err);
+        }
+        cornerVersion = -1;                                            // 强制重采角点高程
+        rebuildFirePrimitive();
+      }
+      for (const id of ['windDirSlider', 'windSpeedSlider', 'moistureSlider']) $(id).oninput = syncFireUi;
+      syncFireUi();
+      rebuildFirePrimitive();
+      updateFireMetrics();
+      $('playBtn').onclick = () => {
+        state.playing = !state.playing;
+        $('playBtn').textContent = state.playing ? '暂停' : '播放';
+      };
+      $('resetBtn').onclick = () => {
+        ca.reset();
+        ca.ignite(FIRE.nx >> 1, FIRE.ny >> 1);
+        rebuildFirePrimitive();
+        updateFireMetrics();
+        state.playing = true;
+        $('playBtn').textContent = '暂停';
+      };
+
+      // ── 4. 模式切换 + 帧循环（preRender：CA 步进 + FPS 帧计数）────────────────
+      function applyMode() {
+        state.mode = $('modeSel').value;
+        $('pointsBox').classList.toggle('hidden', state.mode !== 'points');
+        $('outlineBox').classList.toggle('hidden', state.mode !== 'outline');
+        $('fireBox').classList.toggle('hidden', state.mode !== 'fire');
+        batch.show = state.mode === 'points' && $('showPointsChk').checked;
+        outline.show = state.mode === 'outline' && $('outlineChk').checked;
+        for (const p of buildingPrims) p.show = state.mode === 'outline';
+        if (firePrim) firePrim.show = state.mode === 'fire';
+        viewer.camera.setView(VIEWS[state.mode]);
+        if (state.mode === 'fire') {
+          ensureFireTerrain();
+        } else if (fireTerrainAttached) {
+          viewer.globe.setTerrainProvider(null);                        // 其它模式不挂地形（散点全国视角不必流送地形）
+          fireTerrainAttached = false;
+          cornerVersion = -1;
+        }
+      }
+      $('modeSel').onchange = applyMode;
+      applyMode();
+
+      let lastStepMs = performance.now();
+      viewer.preRender = () => {
+        const now = performance.now();
+        state.frames++;
+        state.frameMs = state.frameMs * 0.9 + (now - (state.lastFrameMs ?? now)) * 0.1;
+        state.lastFrameMs = now;
+        if (now - state.fpsWindowStart >= 500) {
+          state.fps = (state.frames * 1000) / (now - state.fpsWindowStart);
+          state.frames = 0;
+          state.fpsWindowStart = now;
+          const extra = state.mode === 'points' ? ` · ${shownPoints.toLocaleString()} 点 / 1 draw call` : '';
+          $('status').textContent = `FPS ${state.fps.toFixed(0)} · 帧 ${state.frameMs.toFixed(1)} ms${extra}\n${mask.source === 'bbox-fallback' ? '注意：china.geojson 不可用，散点只用包围盒' : ''}`;
+        }
+        if (state.mode === 'fire' && state.playing && now - lastStepMs >= FIRE.stepIntervalMs) {
+          lastStepMs = now;
+          const stats = ca.step(1);                                      // 每 tick 推进 1 分钟模拟
+          rebuildFirePrimitive();
+          updateFireMetrics();
+          if (stats.burningCells === 0) { state.playing = false; $('playBtn').textContent = '播放'; }
+        }
+      };
+
+      // QA 探针
+      window.__points = {
+        batch, generated, mask: { source: mask.source, w: mask.w, h: mask.h, rings: mask.rings },
+        setCount: (n) => { $('countSel').value = String(n); applyPointCount(); },
+        fps: () => state.fps,
+      };
+      window.__outline = { pass: outline, buildings: buildingPrims, setEnabled: (on) => { $('outlineChk').checked = on; outline.show = on && state.mode === 'outline'; }, sync: syncOutlineUi };
+      window.__fire = {
+        ca, bounds: FIRE_BOUNDS, get primitive() { return firePrim; }, get meshInfo() { return fireMeshInfo; },
+        step: (n = 1) => { for (let i = 0; i < n; i++) ca.step(1); rebuildFirePrimitive(); updateFireMetrics(); },
+        reset: () => $('resetBtn').onclick(), stats: () => ca.getStats(), state,
+        setPlaying: (p) => { state.playing = p; $('playBtn').textContent = p ? '暂停' : '播放'; },
+      };
+    }
+
+    // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return）────────
+    (async () => {
+      let viewer;
+      window.viewer = null; // debug hook for QA probes
+      try {
+        ({ viewer } = await DemoUtils.startup({
+          engine,
+          view: null, // 各示例自行 setView
+          imagery: 'tianditu',
+          title: '117 · 百万散点 / 结构熵描边 / 林火 CA',
+        }));
+      } catch (err) {
+        window.__DEMO_OK = false;
+        return; // 错误面板已由 DemoUtils 显示（无 WebGPU 环境属正常降级）
+      }
+      try {
+        window.viewer = viewer; // debug hook for QA probes
+        await demo(viewer);
+        DemoUtils.showCode(demo, '117 · 百万散点 / 结构熵描边 / 林火 CA · 核心代码');
+        window.__DEMO_OK = true; // 初始化 + 三模式对象 + UI 绑定全部成功
+      } catch (err) {
+        window.__DEMO_OK = false;
+        DemoUtils.showError('示例逻辑执行失败', err);
+      }
+    })();
+  </script>
+</body>
+</html>

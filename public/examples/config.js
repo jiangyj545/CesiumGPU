@@ -129,6 +129,7 @@ window.EXAMPLES_CONFIG = {
         { name: 'WebGPU 3D 体渲染（海洋/雷达/烟羽/云团）', fileName: '104_volumeRender.html' },
         { name: 'DGGS 离散格网与 MVT/OGC 标准', fileName: '110_dggsAndOgcStandards.html' },
         { name: 'KDE/IDW/Delaunay-Voronoi 与河道流场', fileName: '111_spatialBigDataAndRiver.html' },
+        { name: '百万级 GPU 散点/结构熵描边/林火蔓延 CA', fileName: '117_millionPointsOutlineFire.html' },
       ],
     },
     {
