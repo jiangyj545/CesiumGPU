@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 114：OSGB 倾斜摄影直读 - CesiumGPU</title>
+  <script src="./js/demo-utils.js"></script>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:320px;max-width:430px;
+      background:rgba(8,20,36,.84);border:1px solid rgba(90,160,255,.35);border-radius:10px;
+      padding:12px 14px;color:#dce8f8;font-size:12px;backdrop-filter:blur(4px);}
+    .cg-panel h1{font-size:15px;color:#8ecafc;margin-bottom:4px;font-weight:600;}
+    .cg-panel .desc{font-size:12px;line-height:1.6;color:#9db4d0;margin-bottom:8px;}
+    .cg-panel #stats{font:12px/1.8 Consolas,Monaco,monospace;color:#b5e3a8;
+      white-space:pre;background:rgba(0,0,0,.25);border-radius:6px;padding:6px 8px;margin-top:6px;}
+    .cg-panel .btns{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
+    .cg-panel button{flex:1;padding:6px 8px;border-radius:6px;border:1px solid rgba(120,190,255,.4);
+      background:rgba(40,100,180,.35);color:#e6f2ff;cursor:pointer;font:12px system-ui,sans-serif}
+    .cg-panel button:hover{background:rgba(60,130,220,.5)}
+    .cg-panel .warn{font-size:11px;line-height:1.6;color:#ffd479;margin-top:6px;}
+  </style>
+</head>
+<body style="margin:0;background:#000">
+  <div id="cesiumContainer" style="position:absolute;inset:0"></div>
+  <div class="cg-panel">
+    <h1>114 · OSGB 倾斜摄影直读（.osgb 二进制 / 懒加载 LOD）</h1>
+    <p class="desc">自研 OSG 二进制（.osgb）读取器：PagedLOD RangeList 驱动的 SSE 选层、
+      MatrixTransform 累计上球、Geometry → 交错顶点（RTC origin 精度路径）、内嵌 / 外部纹理；
+      LRU + 两段式延迟销毁。数据为合成白模城市（武汉 114.30°E 30.54°N，256 栋），
+      <code>node scripts/buildOsgbSample.mjs</code> 生成，L0 体块 + 4 个 L1 细节子块（坡屋顶 + 设备盒 + 立面贴图）。</p>
+    <div class="btns">
+      <button id="btnNear">俯视 1 km（细化到 L1）</button>
+      <button id="btnFar">俯视 20 km（只画 L0）</button>
+      <button id="btnOblique">斜视 900 m</button>
+    </div>
+    <div id="stats">初始化中…</div>
+    <p class="warn">滚轮在 3 km 以内会触发 L0→L1 细化（RangeList 距离阈值 3000 m）；
+      面板 maxLevel 显示当前可见的最高 OSGB 层级。</p>
+  </div>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+    import { OsgbTileset as DirectOsgbTileset } from '/src/loader/OsgbTilesetProvider.ts';
+
+    // index.ts 统一接线前走源码直连；接线后两者相同
+    const OsgbTilesetCtor = engine.OsgbTileset ?? DirectOsgbTileset;
+
+    const LON = 114.30, LAT = 30.54;
+
+    async function demo(viewer) {
+      const statsEl = document.getElementById('stats');
+
+      // ── 1. OsgbTileset：按 CC/Smart3D 目录约定懒加载 ─────────────────────
+      const tileset = new OsgbTilesetCtor({
+        url: '/data/osgb/sample/Tile_+000_+000/Tile_+000_+000.osgb',
+        scene: viewer.scene,
+        maximumSseError: 16,
+        cacheCapacity: 64,
+      });
+      await tileset.ready(); // 根文件缺失 / 非法 → 向上抛 → 错误面板
+
+      // ── 2. 每帧调度 + stats 面板（Viewer.preRender 每帧钩子）───────────
+      let lastPanel = 0;
+      viewer.preRender = () => {
+        tileset.update(viewer.camera, viewer.canvas.height);
+        const now = performance.now();
+        if (now - lastPanel > 250) { // 面板 4Hz 刷新
+          lastPanel = now;
+          const s = tileset.stats;
+          statsEl.textContent =
+            `selected ${s.selected} · requested ${s.requested}\n` +
+            `cached   ${s.cached} · failed    ${s.failed}\n` +
+            `drawn    ${s.drawn} · maxLevel  ${s.maxVisibleLevel}\n` +
+            `triangles ${s.triangles} · known tiles ${s.knownTiles}`;
+        }
+      };
+
+      // ── 3. 视角按钮 ───────────────────────────────────────────────────────
+      const flyTo = (lon, lat, height, heading, pitch) => {
+        viewer.camera.flyTo({
+          // Cartesian3(米) → 真 WGS84 ECEF，与 OSGB 瓦片同系
+          destination: engine.Cartesian3.fromDegrees(lon, lat, height),
+          orientation: { heading, pitch, roll: 0 },
+          duration: 1.2,
+        });
+      };
+      const rad = (d) => (d * Math.PI) / 180;
+      document.getElementById('btnNear').onclick = () => flyTo(LON, LAT, 1000, 0, -Math.PI / 2);
+      document.getElementById('btnFar').onclick = () => flyTo(LON, LAT, 20000, 0, -Math.PI / 2);
+      document.getElementById('btnOblique').onclick = () => flyTo(LON - 0.0052, LAT - 0.0055, 900, rad(38), rad(-32));
+
+      // ── 4. 初始机位：城市中心 1.5 km 俯视 ─────────────────────────────────
+      viewer.camera.setView({
+        destination: engine.Cartesian3.fromDegrees(LON, LAT, 1500),
+        orientation: { heading: 0, pitch: -Math.PI / 2, roll: 0 },
+      });
+
+      // __DEMO_OK 前置：等待内容实际上屏（drawn>0），20s 超时判失败
+      const t0 = Date.now();
+      await new Promise((resolveProbe) => {
+        const timer = setInterval(() => {
+          if (tileset.stats.drawn > 0 || Date.now() - t0 > 20000) {
+            clearInterval(timer);
+            resolveProbe();
+          }
+        }, 300);
+      });
+      if (tileset.stats.drawn === 0) {
+        throw new Error('tileset 已就绪但 20s 内无瓦片上屏（drawn=0）');
+      }
+      return { tileset };
+    }
+
+    // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return）────────
+    (async () => {
+      let viewer;
+      window.viewer = null; // QA 探针钩子
+      window.__osgb = null;
+      try {
+        ({ viewer } = await DemoUtils.startup({
+          engine,
+          view: [LON, LAT, 1500],
+          imagery: 'tianditu',
+          title: '114 · OSGB 倾斜摄影直读',
+        }));
+      } catch (err) {
+        window.__DEMO_OK = false;
+        return; // 错误面板已由 DemoUtils 显示（无 WebGPU 环境属正常降级）
+      }
+      try {
+        window.viewer = viewer;
+        const { tileset } = await demo(viewer);
+        window.__osgb = tileset; // QA 探针：stats 断言用
+        DemoUtils.showCode(demo, '114 OSGB 倾斜摄影直读 · 核心代码');
+        window.__DEMO_OK = true; // ready + drawn>0
+      } catch (err) {
+        window.__DEMO_OK = false;
+        DemoUtils.showError('OSGB 加载失败（样本文件缺失或格式非法）', err);
+        console.error('[114]', err);
+      }
+    })();
+  </script>
+</body>
+</html>

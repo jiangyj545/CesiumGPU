@@ -189,6 +189,7 @@ window.EXAMPLES_CONFIG = {
         { name: '3DTiles 瓦片加载', fileName: '94_tileset3d.html' },
         { name: 'Google 摄影实景 3DTiles', fileName: '95_googleTiles.html' },
         { name: '3D Tiles 压平/单体高亮与 XYZ Gizmo', fileName: '106_tilesetEditGizmo.html' },
+        { name: 'OSGB 倾斜摄影直读（合成样本）', fileName: '114_osgbLoader.html' },
       ],
     },
   ],
