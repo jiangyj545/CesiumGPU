@@ -1,0 +1,431 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 116：卫星轨道 / 星下点推演 - CesiumGPU</title>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:360px;max-width:440px;
+      padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);
+      font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 8px;color:#9fd0ff}
+    .cg-panel label{display:flex;align-items:center;gap:8px;margin:4px 0}
+    .cg-panel select{flex:1;background:#12233a;color:#d8e8ff;border:1px solid rgba(120,180,255,.3);border-radius:4px;padding:2px 6px}
+    .cg-panel .row{display:flex;gap:6px;margin-top:6px}
+    .cg-panel button{flex:1;margin:0;padding:6px 8px;border-radius:5px;border:1px solid rgba(120,190,255,.4);
+      background:rgba(40,100,180,.35);color:#e6f2ff;cursor:pointer;font:13px system-ui,sans-serif}
+    .cg-panel button.active{background:rgba(90,180,255,.55);border-color:#9fd0ff;color:#fff}
+    .cg-panel .metrics{margin-top:8px;padding:8px;background:rgba(20,38,62,.65);border-radius:6px;font-size:12px;white-space:pre-line}
+    .cg-panel .legend{margin-top:6px;font-size:12px;color:#9fb8d8}
+    .cg-panel .legend i{display:inline-block;width:22px;height:3px;vertical-align:middle;margin:0 5px 0 10px;border-radius:2px}
+  </style>
+</head>
+<body style="margin:0;background:#000">
+  <div id="cesiumContainer" style="position:absolute;inset:0"></div>
+  <div class="cg-panel">
+    <h1>116 卫星轨道 · 星下点推演（开普勒 + J2 长期项）</h1>
+    <label>卫星
+      <select id="satSel"></select>
+    </label>
+    <label>视角
+      <select id="viewSel">
+        <option value="global" selected>全球（含 GPS 轨道）</option>
+        <option value="leo">近地（ISS / 太阳同步）</option>
+      </select>
+    </label>
+    <div class="row">
+      <button id="btnPlay">暂停</button>
+      <button class="speed" data-speed="1">1×</button>
+      <button class="speed" data-speed="60">60×</button>
+      <button class="speed active" data-speed="300">300×</button>
+      <button class="speed" data-speed="2000">2000×</button>
+    </div>
+    <div class="metrics" id="metrics">初始化…</div>
+    <div class="legend">轨道<i style="background:#ffd34d"></i>星下点（日照）<i style="background:#ff4a3c"></i>星下点（地影）<i style="background:#4a86ff"></i></div>
+  </div>
+  <script src="./js/demo-utils.js"></script>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+    import * as orbit from '/src/analysis/SatelliteOrbit.ts';
+
+    // ── 预设卫星 ─────────────────────────────────────────────────────────────
+    // ISS：CelesTrak 真实 TLE（历元 2026-12-04 13:17 UTC），两行各 69 列
+    const ISS_TLE = [
+      '1 25544U 98067A   26338.55351771  .00007806  00000+0  14599-3 0  9997',
+      '2 25544  51.6304 176.9557 0007358  94.4444 265.7385 15.49715844598166',
+    ];
+    // 地面观测者：武汉
+    const WUHAN = { lon: 114.3, lat: 30.5, minElevDeg: 10 };
+    const RE_KM = orbit.EARTH_RADIUS_KM;
+    const TRACK_LIFT_M = 15000;      // 星下点轨迹抬高到地表以上 15 km，避免与影像壳深度冲突
+    const REBUILD_SIM_SEC = 60;      // 模拟时间每推进 60 s 重建一次轨道环 / 星下点 / 过境
+    const REBUILD_WALL_MS = 250;     // 重建的墙钟最小间隔（高倍速下限频）
+
+    function fmtClock(sec) {
+      const d = new Date(orbit.msFromJ2000Sec(sec));
+      const p = (n, w = 2) => String(n).padStart(w, '0');
+      return `${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`;
+    }
+    function fmtDate(sec) {
+      const d = new Date(orbit.msFromJ2000Sec(sec));
+      const p = (n, w = 2) => String(n).padStart(w, '0');
+      return `${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${fmtClock(sec)}`;
+    }
+
+    async function demo(viewer) {
+      const $ = (id) => document.getElementById(id);
+      const entities = viewer.scene.entities;
+
+      // 时间基准：页面启动时的 Date.now()（J2000 秒）
+      const bootMs = Date.now();
+      const simStartSec = orbit.j2000SecFromMs(bootMs);
+
+      // 三颗预设：ISS（TLE）/ 太阳同步（97.5°，780 km）/ GPS（55°，20200 km）
+      const issEl = orbit.tleToElements(ISS_TLE[0], ISS_TLE[1]);
+      const PRESETS = [
+        {
+          name: 'ISS (ZARYA)', short: 'ISS', elements: issEl,
+          color: new engine.Color(1.0, 0.83, 0.30, 1.0), ringSteps: 180, trackStepSec: 30, leo: true,
+          note: `TLE 历元 ${fmtDate(issEl.epochJ2000Sec)} UTC`,
+        },
+        {
+          name: '太阳同步卫星', short: 'SSO', leo: true, ringSteps: 180, trackStepSec: 30,
+          color: new engine.Color(0.30, 0.82, 1.0, 1.0),
+          elements: {
+            epochJ2000Sec: simStartSec, semiMajorKm: RE_KM + 780, ecc: 0.0012,
+            incDeg: 97.5, raanDeg: 210, argPerigeeDeg: 90, meanAnomaly0Deg: 0,
+          },
+          note: '预设根数：i 97.5° / 780 km',
+        },
+        {
+          name: 'GPS (NAVSTAR)', short: 'GPS', leo: false, ringSteps: 240, trackStepSec: 120,
+          color: new engine.Color(1.0, 0.55, 0.26, 1.0),
+          elements: {
+            epochJ2000Sec: simStartSec, semiMajorKm: RE_KM + 20200, ecc: 0.01,
+            incDeg: 55, raanDeg: 60, argPerigeeDeg: 30, meanAnomaly0Deg: 120,
+          },
+          note: '预设根数：i 55° / 20200 km',
+        },
+      ];
+      const sats = PRESETS.map((p) => ({
+        ...p,
+        periodSec: orbit.orbitalPeriodSec(p.elements.semiMajorKm),
+        sample: orbit.sampleSatellite(p.elements, simStartSec, { j2: true }),
+        posNormalized: new engine.Cartesian3(0, 0, 0),
+        orbitPositions: [],
+        track: null,
+        passes: [],
+        ownEntities: [],     // 点 + 标签 + 轨道环（近地视角下整组隐藏 GPS）
+        trackEntities: [],   // 星下点分段折线（重建时先移除）
+      }));
+      for (const s of sats) {
+        const c = s.posNormalized;
+        c.x = s.sample.posEcefNormalized.x;
+        c.y = s.sample.posEcefNormalized.y;
+        c.z = s.sample.posEcefNormalized.z;
+      }
+
+      // ── 实体 ─────────────────────────────────────────────────────────────
+      // 地面观测者标记（实体位置约定：归一化 ECEF，用 fromDegreesNormalized）
+      entities.add({
+        name: '武汉（观测者）',
+        position: engine.Cartesian3.fromDegreesNormalized(WUHAN.lon, WUHAN.lat, 0),
+        point: { pixelSize: 7, color: new engine.Color(0.3, 1.0, 0.5, 1.0) },
+        label: { text: '武汉 114.3°E 30.5°N', font: '12px sans-serif', fillColor: new engine.Color(0.6, 1.0, 0.7, 1.0), pixelOffset: new engine.Cartesian2(8, -10) },
+      });
+
+      for (const s of sats) {
+        s.ownEntities.push(entities.add({
+          name: s.name,
+          position: new engine.CallbackProperty(() => s.posNormalized),
+          point: { pixelSize: 9, color: s.color },
+          label: {
+            text: s.short, font: '13px sans-serif', fillColor: s.color,
+            pixelOffset: new engine.Cartesian2(10, -14),
+          },
+        }));
+        s.ownEntities.push(entities.add({
+          name: `${s.name} 轨道`,
+          polyline: {
+            positions: new engine.CallbackProperty(() => s.orbitPositions),
+            width: 2,
+            color: new engine.Color(s.color.red, s.color.green, s.color.blue, 0.75),
+            maxEdgeLength: 0,
+          },
+        }));
+      }
+
+      // ── 状态 ─────────────────────────────────────────────────────────────
+      let simSec = simStartSec;
+      let playing = true;
+      let speed = 300;
+      let selected = sats[0];
+      let viewMode = 'global';
+      let lastTickMs = performance.now();
+      let lastPanelMs = 0;
+      let lastRebuildSim = -Infinity;
+      let lastRebuildWall = 0;
+
+      for (const s of sats) {
+        const opt = document.createElement('option');
+        opt.value = s.short;
+        opt.textContent = s.name;
+        $('satSel').appendChild(opt);
+      }
+
+      function removeTrack(s) {
+        for (const e of s.trackEntities) entities.remove(e);
+        s.trackEntities = [];
+      }
+
+      function rebuildGeometry(force = false) {
+        const nowMs = performance.now();
+        if (!force && (simSec - lastRebuildSim < REBUILD_SIM_SEC || nowMs - lastRebuildWall < REBUILD_WALL_MS)) return;
+        lastRebuildSim = simSec;
+        lastRebuildWall = nowMs;
+        const gmst = orbit.gmstRad(simSec);
+        for (const s of sats) {
+          // 轨道环：按当前时刻做 J2 长期项修正后的根数，一周期内纯开普勒采样，
+          // 全环用同一个 GMST 转到 ECEF（这是该时刻在固连系里的闭合轨道）
+          const el = orbit.secularElements(s.elements, simSec);
+          const ring = [];
+          const n = s.ringSteps;
+          for (let i = 0; i <= n; i++) {
+            const st = orbit.propagateKepler(el, simSec + (i / n) * s.periodSec);
+            const ecef = orbit.eciToEcef(st.posEciKm, gmst);
+            ring.push(new engine.Cartesian3(ecef[0] / RE_KM, ecef[1] / RE_KM, ecef[2] / RE_KM));
+          }
+          s.orbitPositions = ring;
+
+          // 星下点：[当前 − 0.5 周期, 当前 + 1 周期]，按日照/地影切段
+          const T = s.periodSec;
+          const gt = orbit.groundTrack(s.elements, simSec - 0.5 * T, simSec + T, s.trackStepSec, { j2: true });
+          s.track = gt;
+          removeTrack(s);
+          const flush = (seg, sunlit) => {
+            if (seg.length < 2) return;
+            s.trackEntities.push(entities.add({
+              name: `${s.short} 星下点（${sunlit ? '日照' : '地影'}）`,
+              polyline: {
+                positions: seg.map((lonLat) => engine.Cartesian3.fromDegreesNormalized(lonLat[0], lonLat[1], TRACK_LIFT_M)),
+                width: 2.5,
+                color: sunlit
+                  ? new engine.Color(1.0, 0.29, 0.24, 1.0)
+                  : new engine.Color(0.29, 0.53, 1.0, 1.0),
+                maxEdgeLength: 0,
+              },
+            }));
+          };
+          let seg = [[gt.lonDeg[0], gt.latDeg[0]]];
+          let segSunlit = gt.sunlit[0] === 1;
+          for (let i = 1; i < gt.t.length; i++) {
+            seg.push([gt.lonDeg[i], gt.latDeg[i]]);
+            if ((gt.sunlit[i] === 1) !== segSunlit) {
+              // 日照 / 地影切换点：当前段在此收尾，下一段从同一点出发（共享端点、不重叠）
+              flush(seg, segSunlit);
+              segSunlit = gt.sunlit[i] === 1;
+              seg = [[gt.lonDeg[i], gt.latDeg[i]]];
+            }
+          }
+          flush(seg, segSunlit);
+
+          // 未来 24 h 对武汉的过境（J2 开）
+          s.passes = orbit.nextPasses(s.elements, WUHAN.lon, WUHAN.lat, simSec, simSec + 86400, WUHAN.minElevDeg, 30, { j2: true });
+        }
+        updatePanel(true);
+      }
+
+      function nextPassOf(s) {
+        for (const p of s.passes) if (p.endSec > simSec) return p;
+        return null;
+      }
+
+      function updatePanel(force = false) {
+        const nowMs = performance.now();
+        if (!force && nowMs - lastPanelMs < 250) return;
+        lastPanelMs = nowMs;
+        const s = selected;
+        const lla = s.sample.lla;
+        const epochAgeDays = Math.abs(simSec - s.elements.epochJ2000Sec) / 86400;
+        const el = s.elements;
+        const p = nextPassOf(s);
+        let passLine;
+        if (!p) {
+          passLine = '未来 24 h 无过境（仰角 ≥ 10°）';
+        } else {
+          const inProgress = simSec >= p.startSec;
+          const aosAz = p.aosAzDeg.toFixed(0);
+          const losAz = p.losAzDeg.toFixed(0);
+          passLine = (inProgress
+            ? `正在过境（${fmtClock(p.startSec)} 起，LOS ${fmtClock(p.endSec)} UTC）`
+            : `AOS ${fmtDate(p.startSec)} UTC`) +
+            `\n  历时 ${(p.durationSec / 60).toFixed(1)} min · 最大仰角 ${p.maxElevDeg.toFixed(1)}°` +
+            `\n  AOS 方位 ${aosAz}° / LOS 方位 ${losAz}°`;
+        }
+        const rates = orbit.j2SecularRates(el);
+        $('metrics').textContent =
+          `${s.name}  —  ${s.note}${epochAgeDays > 14 ? '（距历元 ' + epochAgeDays.toFixed(0) + ' 天，仅示意）' : ''}\n` +
+          `模拟时间 ${fmtDate(simSec)} UTC · ${playing ? speed + '×' : '已暂停'}\n` +
+          `星下点 ${lla.lonDeg.toFixed(3)}°E ${lla.latDeg.toFixed(3)}°N · 高度 ${lla.heightKm.toFixed(1)} km\n` +
+          `速度 ${s.sample.speedKmS.toFixed(3)} km/s · ${s.sample.sunlit ? '日照' : '地影'}\n` +
+          `轨道 a ${el.semiMajorKm.toFixed(1)} km · e ${el.ecc.toFixed(5)} · i ${el.incDeg.toFixed(2)}° · 周期 ${(s.periodSec / 60).toFixed(1)} min\n` +
+          `J2 长期项：RAAN ${((rates.raanDot * 86400 * 180) / Math.PI).toFixed(2)}°/天 · 近地点幅角 ${((rates.argpDot * 86400 * 180) / Math.PI).toFixed(2)}°/天\n` +
+          `武汉（${WUHAN.lon}, ${WUHAN.lat}）下一次过境：\n  ${passLine}`;
+      }
+
+      function setViewMode(mode) {
+        viewMode = mode;
+        const showGps = mode === 'global';
+        for (const s of sats) {
+          if (s.leo) continue;
+          for (const e of s.ownEntities) e.show = showGps;
+          for (const e of s.trackEntities) e.show = showGps;
+        }
+        if (mode === 'leo') {
+          // 22,000 km：ISS / 太阳同步轨道环（≈1.12 R）的视角半径 ≈ 14.6°，在 16:9 窗口的竖直半视场内
+          viewer.camera.setView({ destination: { lon: 110, lat: 25, height: 22_000_000 } });
+        } else {
+          // 90,000 km：GPS 轨道环（4.17 R）随 GMST 转动，一天里环面会转到竖直方向——
+          // fov 60° 作用于宽高较大边（宽屏下是横向角），16:9 竖直半视场仅 ≈ 18.0°，
+          // 环在竖向的视角半径 ≈ atan(4.17 / (1 + 90 000/6378)) ≈ 16.3° < 18.0° 才全时段完整
+          //（78,000 km 时 18.6° > 18.0°，一天约 7 h 上缘出界）。远侧最远 ≈ 19.3 R 仍在
+          // 远平面 1.4·√((1+14.1)²−1) ≈ 21.1 R 以内（24 h 扫描出界 0 步，最差 ndc.y −0.886）
+          viewer.camera.setView({ destination: { lon: 105, lat: 15, height: 90_000_000 } });
+        }
+      }
+
+      function setSpeed(next) {
+        speed = next;
+        for (const b of document.querySelectorAll('.cg-panel button.speed')) {
+          b.classList.toggle('active', Number(b.dataset.speed) === next);
+        }
+      }
+
+      // ── 交互 ─────────────────────────────────────────────────────────────
+      $('btnPlay').onclick = () => {
+        playing = !playing;
+        $('btnPlay').textContent = playing ? '暂停' : '播放';
+        updatePanel(true);
+      };
+      for (const b of document.querySelectorAll('.cg-panel button.speed')) {
+        b.onclick = () => {
+          setSpeed(Number(b.dataset.speed));
+          if (!playing) {
+            playing = true;
+            $('btnPlay').textContent = '暂停';
+          }
+          updatePanel(true);
+        };
+      }
+      $('satSel').onchange = () => {
+        selected = sats.find((x) => x.short === $('satSel').value) ?? sats[0];
+        updatePanel(true);
+      };
+      $('viewSel').onchange = () => setViewMode($('viewSel').value);
+      setSpeed(300);
+
+      // ── 每帧：推进时间 → 采样 → 节流重建 / 刷面板 ─────────────────────────
+      viewer.preRender = () => {
+        const nowMs = performance.now();
+        // 标签页切走后回来不让模拟时间暴跳（单帧最多 0.25 s 墙钟）
+        const dt = Math.min(0.25, (nowMs - lastTickMs) / 1000);
+        lastTickMs = nowMs;
+        if (playing) simSec += dt * speed;
+        for (const s of sats) {
+          orbit.sampleSatellite(s.elements, simSec, { j2: true }, s.sample);
+          s.posNormalized.x = s.sample.posEcefNormalized.x;
+          s.posNormalized.y = s.sample.posEcefNormalized.y;
+          s.posNormalized.z = s.sample.posEcefNormalized.z;
+        }
+        rebuildGeometry();
+        updatePanel();
+      };
+
+      // 初始几何 + 视角
+      rebuildGeometry(true);
+      setViewMode('global');
+
+      // ── 探针 ─────────────────────────────────────────────────────────────
+      window.__sats = {
+        get ready() { return true; },
+        get names() { return sats.map((s) => s.name); },
+        get simSec() { return simSec; },
+        get simTimeMs() { return orbit.msFromJ2000Sec(simSec); },
+        get simTimeIso() { return new Date(orbit.msFromJ2000Sec(simSec)).toISOString(); },
+        get speed() { return speed; },
+        get playing() { return playing; },
+        get viewMode() { return viewMode; },
+        get selected() { return selected.name; },
+        sats,
+        elements: Object.fromEntries(sats.map((s) => [s.short, s.elements])),
+        play() { playing = true; $('btnPlay').textContent = '暂停'; },
+        pause() { playing = false; $('btnPlay').textContent = '播放'; },
+        setSpeed,
+        /** 把模拟时间设为指定 Unix 毫秒。 */
+        setSimTime(ms) { simSec = orbit.j2000SecFromMs(ms); lastTickMs = performance.now(); rebuildGeometry(true); },
+        select(name) { $('satSel').value = name; $('satSel').onchange(); },
+        setViewMode,
+        /** 指定卫星在当前模拟时刻的状态（重新采样）。 */
+        getState(name = selected.short) {
+          const s = sats.find((x) => x.short === name);
+          if (!s) throw new Error(`__sats.getState: 未知卫星 ${name}`);
+          return orbit.sampleSatellite(s.elements, simSec, { j2: true });
+        },
+        /** 未来 hours 小时内对武汉的过境。 */
+        nextPasses(name = selected.short, hours = 24) {
+          const s = sats.find((x) => x.short === name);
+          if (!s) throw new Error(`__sats.nextPasses: 未知卫星 ${name}`);
+          return orbit.nextPasses(s.elements, WUHAN.lon, WUHAN.lat, simSec, simSec + hours * 3600, WUHAN.minElevDeg, 30, { j2: true });
+        },
+        groundTrack(name = selected.short, periods = 1.5) {
+          const s = sats.find((x) => x.short === name);
+          if (!s) throw new Error(`__sats.groundTrack: 未知卫星 ${name}`);
+          const T = s.periodSec;
+          return orbit.groundTrack(s.elements, simSec - 0.5 * T, simSec + (periods - 0.5) * T, s.trackStepSec, { j2: true });
+        },
+        /** 当前场景里各类实体数量（供自动化核对）。 */
+        get entityCounts() {
+          let points = 0, orbits = 0, tracks = 0;
+          for (const e of entities.values) {
+            if (e.point) points++;
+            if (e.polyline) {
+              if (e.name && e.name.includes('星下点')) tracks++;
+              else orbits++;
+            }
+          }
+          return { points, orbits, tracks, orbitPoints: sats.map((s) => s.orbitPositions.length) };
+        },
+        tle: ISS_TLE,
+        module: orbit,
+      };
+    }
+
+    // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return）────────
+    (async () => {
+      let viewer;
+      window.viewer = null; // debug hook for QA probes
+      try {
+        ({ viewer } = await DemoUtils.startup({
+          engine,
+          view: null, // 本页自行 setView（全球视角）
+          imagery: 'tianditu',
+          title: "116 · 卫星轨道与星下点推演",
+        }));
+      } catch (err) {
+        window.__DEMO_OK = false;
+        return; // 错误面板已由 DemoUtils 显示（无 WebGPU 环境属正常降级）
+      }
+      try {
+        window.viewer = viewer; // debug hook for QA probes
+        await demo(viewer);
+        DemoUtils.showCode(demo, "116 · 卫星轨道与星下点推演 · 核心代码");
+        window.__DEMO_OK = true; // 初始化 + 实体挂载 + UI 绑定全部成功
+      } catch (err) {
+        window.__DEMO_OK = false;
+        DemoUtils.showError('示例逻辑执行失败', err);
+      }
+    })();
+  </script>
+</body>
+</html>
