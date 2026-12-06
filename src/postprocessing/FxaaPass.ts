@@ -18,9 +18,13 @@ import type { Context } from '../renderer/Context';
  *   3. **沿边混合**：在 `dir` 两端各采一次（`rcpFrame` 为步长单位），按 luma
  *      做双线性权重混合，再与中心色按 `subpixTexel.x` 的子像素偏移量混合。
  *
- * **不接入 PostProcessManager**（共享文件，交接文档写接入位置）：
- * 推荐链路 = `ToneMappingPass` 输出到中间 RT → `FxaaPass` → swapChain。
- * 120 页用它对一张程序生成的测试图（棋盘 + 斜线）做处理演示对比。
+ * **接入 PostProcessManager（2026-12-06）**：`scene.postProcess.fxaa.enabled = true` 即走
+ * `ToneMappingPass → 中间 RT（swapChain 格式）→ FxaaPass → swapChain`；默认关闭时 ToneMapping
+ * 仍直接写 swapChain（旧路径逐 pass 不变）。120 页另有对程序生成测试图的离线对比演示。
+ *
+ * **已知观感（独立检查 2026-12-06 实测）**：FXAA 对 1 px 细线会把整条线揉进背景（线色像素
+ * −16%~−20%，呈珠串 / 虚线观感）——这是 FXAA 的固有表现，不是缺陷；以 1 px 矢量线为主的
+ * 场景慎开，2 px 以上的线正常平滑。斜线阶梯平顶占比 0.435 → 0.294，亮度均值不变。
  *
  * UBO 全 vec4（`rcpFrame` / `subpixTexel` / `contrastDirThreshold`），
  * 48 B，两种 vec2 对齐规则下布局一致。
@@ -28,6 +32,15 @@ import type { Context } from '../renderer/Context';
 
 /** FXAA UBO 字节数：3 个 vec4<f32> = 48 B。 */
 export const FXAA_UNIFORM_BYTES = 48;
+
+/**
+ * FxaaPass 只用到 Context 的 `device` 与 `preferredFormat`；PostProcessManager 手里只有
+ * `GPUDevice`（没有 Context），所以接受这个最小结构（`Context` 结构上兼容它）。
+ */
+export interface FxaaContextLike {
+  device: GPUDevice;
+  preferredFormat?: GPUTextureFormat;
+}
 
 /**
  * FXAA WGSL（全屏三角形 + uv→NDC 竖直翻转 + luma 边缘检测 + 沿边混合）。
@@ -155,7 +168,7 @@ export class FxaaPass implements IPass, TargetFormatAware {
   dirThreshold: number;
   relativeThreshold: number;
 
-  private readonly _context: Context | null;
+  private readonly _context: FxaaContextLike | null;
   private _targetFormat: GPUTextureFormat = 'bgra8unorm';
   private _sourceView: GPUTextureView | null = null;
   private _sourceSize: readonly number[] = [0, 0, 1];
@@ -168,7 +181,7 @@ export class FxaaPass implements IPass, TargetFormatAware {
   private _placeholderView: GPUTextureView | null = null;
   private readonly _uboData: Float32Array<ArrayBuffer> = new Float32Array(new ArrayBuffer(FXAA_UNIFORM_BYTES));
 
-  constructor(context: Context | null, options?: FxaaPassOptions) {
+  constructor(context: Context | FxaaContextLike | null, options?: FxaaPassOptions) {
     this._context = context;
     if (context?.preferredFormat) {
       this._targetFormat = context.preferredFormat;

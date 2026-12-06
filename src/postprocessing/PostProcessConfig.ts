@@ -49,6 +49,18 @@ export interface GodRaysParams {
   tint: [number, number, number];
 }
 
+/** FXAA 屏幕空间抗锯齿参数（2026-12-06 接入 PostProcessManager：ToneMapping → 中间 RT → FxaaPass → swapChain）。 */
+export interface FxaaParams {
+  /** FXAA 总开关（独立于后处理 enabled 总开关；默认 false —— execute 链零变化零回归）。 */
+  enabled: boolean;
+  /** 子像素混合量 0–1（0 = 只做边缘检测不混合）。 */
+  subpixMix: number;
+  /** 边缘绝对阈值（luma 差，0–1）。 */
+  contrastThreshold: number;
+  /** 边缘相对阈值（× 局部最大 luma，0–1）。 */
+  relativeThreshold: number;
+}
+
 export interface PostProcessConfig {
   /** 总开关。false 时 Scene 走旧 swapChain 直渲路径（零回归约束）。 */
   enabled: boolean;
@@ -56,6 +68,8 @@ export interface PostProcessConfig {
   lensFlare: LensFlareParams;
   godRays: GodRaysParams;
   toneMapping: ToneMappingMode;
+  /** FXAA 抗锯齿（可选字段：不写 = 缺省关闭，老的整份配置字面量无需补它）。 */
+  fxaa?: FxaaParams;
 }
 
 /** levels 合法域。 */
@@ -74,6 +88,8 @@ export function defaultPostProcessConfig(): PostProcessConfig {
     // 强度传 0 —— 90 页零回归）。threshold 1.0 同 bloom：只取 HDR 超亮光源。
     godRays: { enabled: false, intensity: 0.6, decay: 0.96, density: 0.92, weight: 0.45, threshold: 1.0, tint: [1.0, 0.93, 0.85] },
     toneMapping: 'aces',
+    // FXAA 默认关闭：ToneMapping 直接写 swapChain（旧路径逐 pass 不变）。数值与 FxaaPass 缺省一致。
+    fxaa: { enabled: false, subpixMix: 0.75, contrastThreshold: 0.06, relativeThreshold: 0.08 },
   };
 }
 
@@ -122,9 +138,27 @@ export function sanitizeGodRaysParams(gr: GodRaysParams): GodRaysParams {
   return gr;
 }
 
+/** FXAA 参数缺省值（sanitize 的回落值）。 */
+export const FXAA_DEFAULTS: Readonly<FxaaParams> = Object.freeze({
+  enabled: false, subpixMix: 0.75, contrastThreshold: 0.06, relativeThreshold: 0.08,
+});
+
+/**
+ * 夹取 FXAA 参数到合法域（就地修改并返回）：三个数值字段都在 [0, 1]；NaN 归到缺省值
+ * （同 sanitizeBloomParams 的「NaN 不穿透」约定）。`enabled` 只认布尔 true。
+ */
+export function sanitizeFxaaParams(fx: FxaaParams): FxaaParams {
+  const clamp01 = (v: number, fallback: number): number => (Number.isFinite(v) ? clampNum(v, 0, 1) : fallback);
+  fx.subpixMix = clamp01(fx.subpixMix, FXAA_DEFAULTS.subpixMix);
+  fx.contrastThreshold = clamp01(fx.contrastThreshold, FXAA_DEFAULTS.contrastThreshold);
+  fx.relativeThreshold = clamp01(fx.relativeThreshold, FXAA_DEFAULTS.relativeThreshold);
+  fx.enabled = fx.enabled === true;
+  return fx;
+}
+
 /**
  * 校验配置，返回告警信息列表（空数组 = 合法）。
- * 拒绝项：NaN / 负值 / levels 越界 / 未知 toneMapping。
+ * 拒绝项：NaN / 负值 / levels 越界 / 未知 toneMapping / fxaa 数值越界（写了 fxaa 才查）。
  */
 export function validatePostProcessConfig(cfg: PostProcessConfig): string[] {
   const problems: string[] = [];
@@ -168,6 +202,14 @@ export function validatePostProcessConfig(cfg: PostProcessConfig): string[] {
   }
   if (cfg.toneMapping !== 'none' && cfg.toneMapping !== 'reinhard' && cfg.toneMapping !== 'aces') {
     problems.push(`toneMapping 未知: ${String(cfg.toneMapping)}`);
+  }
+  if (cfg.fxaa) {
+    for (const key of ['subpixMix', 'contrastThreshold', 'relativeThreshold'] as const) {
+      const v = cfg.fxaa[key];
+      if (!Number.isFinite(v) || v < 0 || v > 1) {
+        problems.push(`fxaa.${key} 非法: ${v}（合法域 [0, 1]）`);
+      }
+    }
   }
   return problems;
 }

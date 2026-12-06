@@ -30,6 +30,7 @@
       <select id="modeSel">
         <option value="sandstorm" selected>沙尘暴（全屏叠加）</option>
         <option value="fxaa">FXAA（静态测试图）</option>
+        <option value="fxaalive">FXAA（实时：后处理链抗锯齿）</option>
         <option value="elec">电弧球</option>
         <option value="moon">月光</option>
       </select>
@@ -48,6 +49,12 @@
       <label>子像素混合<input type="range" id="fxSubpix" min="0" max="1" step="0.01" value="0.75" /><span class="val" id="fxSubpixVal">0.75</span></label>
       <label>边缘阈值<input type="range" id="fxContrast" min="0.01" max="0.3" step="0.005" value="0.06" /><span class="val" id="fxContrastVal">0.060</span></label>
       <div class="legend"><span>输入：程序生成棋盘格 + 斜线 + 细线（rgba8，writeTexture）</span></div>
+    </div>
+
+    <div id="secFxaalive" class="hidden">
+      <label><input type="checkbox" id="fxlEnabled" checked /> 实时 FXAA 开启（scene.postProcess.fxaa；关 = 同一后处理链直出，对比线条锯齿）</label>
+      <label>子像素混合<input type="range" id="fxlSubpix" min="0" max="1" step="0.01" value="0.75" /><span class="val" id="fxlSubpixVal">0.75</span></label>
+      <div class="legend"><span><i style="background:#142659"></i>2 px 放射线</span><span><i style="background:#cc0f1a"></i>2 px 矩形框</span><span>机位：3.2 km 斜视（切出本模式自动复原）</span><span>注：FXAA 会让 1 px 细线变淡，细线场景慎开</span></div>
     </div>
 
     <div id="secElec" class="hidden">
@@ -86,6 +93,12 @@
     /** 夜间把太阳那盏调到的亮度。 */
     const SUN_DIM = { intensity: 0.15, ambientIntensity: 0.05 };
     const SUN_DAY = { intensity: 1.2, ambientIntensity: 0.08 }; // Scene 默认值（恢复用）
+    /** 缺省机位（沙尘暴 / 静态 FXAA / 电弧球 / 月光共用；实时 FXAA 模式切出后复原）。 */
+    const DEFAULT_VIEW = { destination: { lon: SITE.lon, lat: SITE.lat - 0.9, height: 260000 }, orientation: { heading: 0, pitch: -0.55, roll: 0 } };
+    /** 实时 FXAA 模式机位：从细线中心以南约 3.5 km、3.2 km 高斜视（俯角 ~42°），1 px 细线铺满画面中部。
+     *  近裁剪面 = 0.1 × 椭球高 ≈ 320 m，细线离相机 3.5–4.8 km，不会被裁。 */
+    const FXAA_LIVE_VIEW = { destination: { lon: 114.305, lat: 30.5047, height: 3200 }, orientation: { heading: 0, pitch: -0.74, roll: 0 } };
+    const FXAA_LIVE_CENTER = { lon: 114.305, lat: 30.5362 };
     /** FXAA 测试图尺寸（与画布无关——它是独立输入纹理）。 */
     const FX_W = 512;
     const FX_H = 512;
@@ -124,10 +137,7 @@
       const $ = (id) => document.getElementById(id);
       const scene = viewer.scene;
       const device = viewer.context.device;
-      viewer.camera.setView({
-        destination: { lon: SITE.lon, lat: SITE.lat - 0.9, height: 260000 },
-        orientation: { heading: 0, pitch: -0.55, roll: 0 },
-      });
+      viewer.camera.setView(DEFAULT_VIEW);
 
       // ── 1. 四种效果全部建好，切模式只切 show ──
       const storm = new SandstormEffect(viewer.context, { intensity: 0.6, windDirDeg: 35, density: 0.55 });
@@ -193,17 +203,63 @@
 
       // ── 3. 模式切换 / 滑杆 ──
       const state = { mode: 'sandstorm' };
-      const metricsText = { sandstorm: '', fxaa: '', elec: '', moon: '' };
+      const metricsText = { sandstorm: '', fxaa: '', fxaalive: '', elec: '', moon: '' };
+
+      // ── 实时 FXAA 演示实体：16 条 2 px 放射线 + 2 px 矩形框（无 MSAA 时斜线锯齿明显；只在 fxaalive 模式显示）──
+      // 1 px 线经 FXAA 会被整条揉进背景（看不清），所以用 2 px + 高对比色：开 FXAA 看斜线的阶梯变平滑、线仍在。
+      let fxlEntities = null;
+      function ensureFxlEntities() {
+        if (fxlEntities) return fxlEntities;
+        fxlEntities = [];
+        const toEcef = (lon, lat) => { const o = [0, 0, 0]; engine.ecefFromLonLatHeight(lon, lat, 0, o); return new engine.Cartesian3(o[0], o[1], o[2]); };
+        const C = FXAA_LIVE_CENTER, R = 0.012, K = 1 / Math.cos(C.lat * Math.PI / 180);
+        for (let k = 0; k < 16; k++) {
+          const a = (k / 16) * Math.PI * 2;
+          fxlEntities.push(viewer.scene.entities.add({ show: false, polyline: { positions: [toEcef(C.lon, C.lat), toEcef(C.lon + Math.cos(a) * R * K, C.lat + Math.sin(a) * R)], width: 2, color: new engine.Color(0.03, 0.08, 0.35, 1) } }));
+        }
+        const ring = [[-1, -1], [1, -1], [1, 1], [-1, 1], [-1, -1]].map(([ex, en]) => toEcef(C.lon + ex * R * 0.55 * K, C.lat + en * R * 0.55));
+        fxlEntities.push(viewer.scene.entities.add({ show: false, polyline: { positions: ring, width: 2, color: new engine.Color(0.8, 0.06, 0.1, 1) } }));
+        return fxlEntities;
+      }
+      /** 实时 FXAA：只在本模式动后处理链（其它模式的画面与验收时逐位一致）。 */
+      function applyFxaaLive() {
+        if (state.mode !== 'fxaalive') return;
+        const pp = scene.postProcess;
+        const on = $('fxlEnabled').checked;
+        pp.enabled = true;
+        pp.fxaa.enabled = on;
+        pp.fxaa.subpixMix = Number($('fxlSubpix').value);
+        window.__fxaaLive = {
+          postEnabled: pp.enabled, fxaaEnabled: pp.fxaa.enabled, subpixMix: pp.fxaa.subpixMix, toneMapping: pp.toneMapping,
+          entities: fxlEntities ? fxlEntities.length : 0, canvas: [viewer.canvas.width, viewer.canvas.height], view: FXAA_LIVE_VIEW,
+        };
+        setMetrics('fxaalive',
+          `后处理链: 开（toneMapping ${pp.toneMapping}）· FXAA ${on ? '开' : '关'} · 子像素混合 ${pp.fxaa.subpixMix.toFixed(2)}\n` +
+          `链路: Composite → ToneMapping → 中间 RT（swapChain 格式）→ FxaaPass → 画布\n` +
+          `对比: 勾选框来回切，看 16 条 2 px 放射线与矩形框的阶梯锯齿（开 FXAA 斜线变平滑）`);
+      }
       function setMetrics(mode, text) {
         metricsText[mode] = text;
         if (state.mode === mode) $('metrics').textContent = text;
       }
       function applyMode() {
         const mode = $('modeSel').value;
+        const prev = state.mode;
         state.mode = mode;
         storm.show = mode === 'sandstorm';
         fxaa.show = mode === 'fxaa';
         elec.show = mode === 'elec';
+        // 实时 FXAA：进入 → 近景机位 + 细线实体 + 后处理链；切出 → 实体隐藏、后处理链关、机位复原
+        const live = mode === 'fxaalive';
+        for (const e of ensureFxlEntities()) e.show = live;
+        if (live) {
+          viewer.camera.setView(FXAA_LIVE_VIEW);
+          applyFxaaLive();
+        } else {
+          scene.postProcess.enabled = false;
+          scene.postProcess.fxaa.enabled = false;
+          if (prev === 'fxaalive') viewer.camera.setView(DEFAULT_VIEW);
+        }
         // 月光模式：灯常驻（push 过一次），只切 UI；非月光模式恢复太阳默认、月光灯 intensity 0
         if (mode === 'moon') {
           moonLight.intensity = MOON_LIGHT.intensity;
@@ -215,7 +271,7 @@
           sunLight.intensity = SUN_DAY.intensity;
           sunLight.ambientIntensity = SUN_DAY.ambientIntensity;
         }
-        for (const id of ['secSandstorm', 'secFxaa', 'secElec', 'secMoon']) {
+        for (const id of ['secSandstorm', 'secFxaa', 'secFxaalive', 'secElec', 'secMoon']) {
           $(id).classList.toggle('hidden', id !== 'sec' + mode.charAt(0).toUpperCase() + mode.slice(1));
         }
         $('metrics').textContent = metricsText[mode] || '(无指标)';
@@ -307,6 +363,8 @@
       $('fxEnabled').onchange = applyFxaa;
       bind('fxSubpix', applyFxaa, (v) => v.toFixed(2));
       bind('fxContrast', applyFxaa, (v) => v.toFixed(3));
+      $('fxlEnabled').onchange = applyFxaaLive;
+      bind('fxlSubpix', applyFxaaLive, (v) => v.toFixed(2));
       bind('elArcs', applyElec, (v) => v.toFixed(0));
       bind('elSegs', applyElec, (v) => v.toFixed(0));
       bind('elJitter', applyElec, (v) => v.toFixed(0));
@@ -329,7 +387,7 @@
           `模式 ${state.mode} · 特效挂载 ${scene.effects.list.length} 个（show: ${scene.effects.list.filter((e) => e.show).length}）` +
           ` · 场景灯 ${scene.lights.length} 盏`;
       }, 500);
-      window.__effects120 = { storm, fxaa, elec, moonLight, sunLight, state, stop: () => clearInterval(statusTick), applyMode };
+      window.__effects120 = { storm, fxaa, elec, moonLight, sunLight, state, stop: () => clearInterval(statusTick), applyMode, applyFxaaLive };
     }
 
     // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return）────────
