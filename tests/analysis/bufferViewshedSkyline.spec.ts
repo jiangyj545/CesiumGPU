@@ -658,8 +658,10 @@ describe('SkylineAnalysis · 天际线', () => {
 });
 
 describe('115 页 · 透明图元约定守卫', () => {
-  // 引擎契约：TransparentShader 不分派 origin RTC 标志（flag=1/2），顶点一律按世界坐标解释；
-  // 带 origin 的相对顶点（幅度 ~1e-3）会落到地心附近 → 真机 0 像素（独立检查 2026-12-05 实证）。
+  // 页面级约定守卫：115 页的 translucent 图元一律绝对顶点、不传 origin——这是 2026-12-05 真机
+  // 实证过的已验收画面（当时 TransparentShader 不分派 RTC，带 origin → 0 像素）。2026-12-06 引擎
+  // 已分派 flag=1/2（见 tests/shaders/cameraUniformLayout.spec.ts），绝对顶点路径逐式未变；本守卫
+  // 钉的是「页面不依赖新能力、画面与验收时一致」，不是引擎限制。
   const html = readFileSync(join(__dirname, '../../public/examples/115_bufferViewshedSkyline.html'), 'utf8');
   const script = html.match(/<script type="module">([\s\S]*?)<\/script>/)?.[1] ?? '';
   const primitiveBlocks = script.match(/new engine\.Primitive\(viewer\.context,\s*\{[\s\S]*?\}\)/g) ?? [];

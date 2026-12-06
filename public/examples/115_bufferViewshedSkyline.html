@@ -306,9 +306,10 @@
         const ms = performance.now() - t0;
         for (const part of [mesh.visible, mesh.hidden]) {
           if (!part) continue;
-          // 【引擎契约】透明管线（TransparentShader）不分派 origin RTC 标志，顶点一律按世界坐标解释：
-          // 带 origin 的相对顶点（幅度 ~1e-3）会落到地心附近 → 0 像素。这里在页面侧把相对顶点加回
-          // 中心变成绝对归一化 ECEF（f32 量化 ≈ 0.4 m，对贴地网格可接受），不传 origin。
+          // 【历史契约】2026-12-05 前透明管线（TransparentShader）不分派 origin RTC 标志，带 origin 的
+          // 相对顶点（幅度 ~1e-3）会落到地心附近 → 0 像素，所以这里在页面侧把相对顶点加回中心变成
+          // 绝对归一化 ECEF（f32 量化 ≈ 0.4 m，对贴地网格可接受）、不传 origin。2026-12-06 引擎已分派
+          // RTC，绝对顶点路径逐式未变，本页写法保留（行为与已验收画面逐位一致）。
           const prim = new engine.Primitive(viewer.context, {
             vertices: toAbsoluteVertices(part.vertices, mesh.origin), indices: part.indices, color: part.color,
             translucent: true, unlit: true, alpha: part.color.alpha,

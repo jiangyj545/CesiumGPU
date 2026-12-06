@@ -336,13 +336,82 @@ describe('世界坐标图元（flag=0）的相机相对精度裁剪路径：三�
 
   it('TransparentShader：普通网格与屏幕空间 ribbon 两个分支都从同一份 clip（viewRotProj）出发，侧向量同样经 viewRotProj', () => {
     const code = blankWgslComments(TRANSPARENT_ACCUMULATION_SHADER);
-    expect(code).toMatch(/let\s+clip\s*=\s*camera\.viewRotProj\s*\*\s*vec4<f32>\(pRelEye,\s*1\.0\);/);
+    // 2026-12-06 起三条裁剪路径（flag=2 / flag=1 / flag=0）各在自己的分支里给 clip 赋值，
+    // 都是 viewRotProj × (pRelEye, 1)
+    expect(code.match(/clip\s*=\s*camera\.viewRotProj\s*\*\s*vec4<f32>\(pRelEye,\s*1\.0\);/g)).toHaveLength(3);
     // 方向向量 w = 0：平移列不参与，与 viewProjMatrix 等价，但只留一份投影矩阵
     expect(code).toMatch(/let\s+sideClip\s*=\s*\(camera\.viewRotProj\s*\*\s*vec4<f32>\(side,\s*0\.0\)\)\.xy;/);
     // ribbon：只在 clip.xy 上做像素展开，z / w 原样（深度不被动）
     expect(code).toMatch(/out\.clipPos\s*=\s*vec4<f32>\(clip\.xy \+ sgn \* offPx \/ halfVp \* w,\s*clip\.z,\s*clip\.w\);/);
     // 普通网格：直接用 clip
     expect(code).toMatch(/out\.clipPos\s*=\s*clip;/);
+  });
+
+  it('TransparentShader：flag=2 / flag=1 / flag=0 三条裁剪路径与 GBufferShader 同构（2026-12-06 起分派 RTC，此前带 origin 的半透明图元 0 像素）', () => {
+    // 背景：Primitive._updateModelUBO 对带 origin 的图元一直写 flag=1（矩阵 RTC 写 2），
+    // 但透明管线此前不分派——「相对几何中心的偏移」（幅度 ~1e-3）被当成世界坐标投影，
+    // 落到地心附近 → 0 像素且零报错（115 页可视域网格 / 拟建楼，独立检查 2026-12-05 实证）。
+    const code = blankWgslComments(TRANSPARENT_ACCUMULATION_SHADER);
+    const i2 = code.indexOf('originHi.w > 1.5');
+    const i1 = code.indexOf('originHi.w > 0.5');
+    expect(i2, '缺 flag=2（> 1.5）分支').toBeGreaterThan(-1);
+    expect(i1, '缺 flag=1（> 0.5）分支').toBeGreaterThan(-1);
+    expect(i2, 'flag=2 分支须先于 flag=1（2.0 同时 > 0.5）').toBeLessThan(i1);
+    // flag=2：顶点 = 模型局部坐标，线性部分取 modelMatrix 3×3，平移列来自 originHi/Lo
+    expect(code).toMatch(/let pRelEye = local \+ model\.originLo\.xyz\s*\+\s*\(model\.originHi\.xyz - camera\.camHi\.xyz\)\s*-\s*camera\.camLo\.xyz;/);
+    expect(code).toMatch(/let local = vec3<f32>\(\s*m3\[0\]\[0\] \* p3\.x \+ m3\[1\]\[0\] \* p3\.y \+ m3\[2\]\[0\] \* p3\.z,/);
+    expect(code).toMatch(/worldPos\s*=\s*model\.originHi\.xyz \+ model\.originLo\.xyz \+ local;/);
+    // flag=1：顶点 = 相对几何中心的偏移，hi/lo 差分（与 GBufferShader 同名式）
+    expect(code).toContain('let pRelEye = in.position + dHi + dLo;');
+    expect(code).toMatch(/worldPos\s*=\s*model\.originHi\.xyz \+ model\.originLo\.xyz \+ in\.position;/);
+    // flag=0：世界坐标的相机相对精度路径落在最后的 else 分支里（flag=1 判别之后、深度偏置调用之前）
+    const iRel = code.indexOf('let pRelEye = worldPos4.xyz');
+    const iBias = code.indexOf('groundDepthBiasClip(out.clipPos');
+    expect(iRel).toBeGreaterThan(i1);
+    expect(iBias).toBeGreaterThan(iRel);
+    const body = code.slice(iRel, code.indexOf('}', iRel));
+    expect(body).toMatch(/clip\s*=\s*camera\.viewRotProj \* vec4<f32>\(pRelEye, 1\.0\);/);
+    // 三条路径之后世界坐标 / 法线 / uv 才写出，且 ribbon 分支读的仍是这份 clip
+    expect(iBias).toBeGreaterThan(code.indexOf('out.worldPos    = worldPos;'));
+  });
+
+  it('TransparentShader 守卫自检：删掉 flag=1 分支 / 调换 flag=2 与 flag=1 判别顺序 / 三个分支少一个赋值，都会被抓', () => {
+    const current = blankWgslComments(TRANSPARENT_ACCUMULATION_SHADER);
+    const check = (wgsl: string): string[] => {
+      const problems: string[] = [];
+      const c = blankWgslComments(wgsl);
+      const i2 = c.indexOf('originHi.w > 1.5');
+      const i1 = c.indexOf('originHi.w > 0.5');
+      if (i2 < 0) problems.push('flag=2 分支缺失');
+      if (i1 < 0) problems.push('flag=1 分支缺失');
+      if (i2 >= 0 && i1 >= 0 && i2 > i1) problems.push('flag=2 须先于 flag=1');
+      if (!c.includes('let pRelEye = in.position + dHi + dLo;')) problems.push('flag=1 相对相机坐标式缺失');
+      if ((c.match(/clip\s*=\s*camera\.viewRotProj\s*\*\s*vec4<f32>\(pRelEye,\s*1\.0\);/g) ?? []).length !== 3) problems.push('clip 赋值数 ≠ 3');
+      return problems;
+    };
+    expect(check(current)).toEqual([]);
+    // ① 退回「不分派」的旧写法：只剩世界坐标式
+    const start = current.indexOf('if (model.originHi.w > 1.5) {');
+    const end = current.indexOf('let pRelEye = worldPos4.xyz');
+    const noDispatch = current.slice(0, start) + current.slice(end);
+    expect(check(noDispatch)).toContain('flag=2 分支缺失');
+    expect(check(noDispatch)).toContain('flag=1 相对相机坐标式缺失');
+    // ② 判别阈值对调（flag=2 的位置写成 > 0.5、flag=1 的位置写成 > 1.5 → 值 2.0 落进第一分支即
+    //    「矩阵 RTC」体，值 1.0 落进第二分支即「origin RTC」体——两个体的公式对不上各自的顶点约定）
+    const swapped = current
+      .replace('originHi.w > 1.5', '@@FLAG2@@')
+      .replace('originHi.w > 0.5', 'originHi.w > 1.5')
+      .replace('@@FLAG2@@', 'originHi.w > 0.5');
+    expect(swapped).not.toBe(current);
+    expect(check(swapped)).toContain('flag=2 须先于 flag=1');
+    // 结构写法：`if (> 1.5) {矩阵 RTC} else if (> 0.5) {origin RTC} else {世界坐标}`
+    expect(current).toMatch(/if \(model\.originHi\.w > 1\.5\) \{[\s\S]*\} else if \(model\.originHi\.w > 0\.5\) \{[\s\S]*\} else \{/);
+    expect(swapped).not.toMatch(/if \(model\.originHi\.w > 1\.5\) \{[\s\S]*\} else if \(model\.originHi\.w > 0\.5\) \{[\s\S]*\} else \{/);
+    // ③ 三个分支少一个 clip 赋值（WGSL 里 clip 变成未初始化就用——真机编译期错误，node 抓不到，这里钉文本）
+    const firstAssign = /clip\s*=\s*camera\.viewRotProj \* vec4<f32>\(pRelEye, 1\.0\);/;
+    expect(current.match(firstAssign)).not.toBeNull();
+    const missingOne = current.replace(firstAssign, 'clip = vec4<f32>(0.0);');
+    expect(check(missingOne)).toContain('clip 赋值数 ≠ 3');
   });
 
   it('守卫自检：把 flag=0 分支换回旧写法（camera.viewProjMatrix × worldPos）会被抓', () => {
