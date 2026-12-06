@@ -370,11 +370,25 @@ export type {
   TerrainTileBounds,
 } from './terrain/TerrainLayer';
 
-// 独立后处理管线（P2：Bloom / LensFlare / HDR ToneMapping）
+// 独立后处理管线（P2：Bloom / LensFlare / HDR ToneMapping；2026-12-06 起含 FXAA 抗锯齿）
 export { PostProcessManager } from './postprocessing/PostProcessManager';
+export {
+  defaultPostProcessConfig,
+  sanitizeBloomParams,
+  sanitizeFxaaParams,
+  sanitizeGodRaysParams,
+  validatePostProcessConfig,
+  BLOOM_LEVELS_MAX,
+  BLOOM_LEVELS_MIN,
+  FXAA_DEFAULTS,
+} from './postprocessing/PostProcessConfig';
 export type {
   PostProcessConfig,
   ToneMappingMode,
+  BloomParams,
+  FxaaParams,
+  GodRaysParams,
+  LensFlareParams,
 } from './postprocessing/PostProcessConfig';
 export { RenderTexture } from './renderer/RenderTexture';
 export { acesFilmic, reinhard, toneMapFunction } from './postprocessing/ToneMapping';
@@ -1142,3 +1156,40 @@ export { CrowdEvacuation, createAgents } from './analysis/CrowdEvacuation';
 export type {
   CrowdAgent, CrowdExit, CrowdObstacle, CrowdBounds, CrowdAgentSeed, CrowdOptions, CrowdStats,
 } from './analysis/CrowdEvacuation';
+
+// 天体时钟（太阳 / 月亮方向、昼夜因子；2026-12-06 补导出——此前 120 页月光模式只能直接 import 源路径）
+export {
+  CELESTIAL_YEAR,
+  julianDay,
+  sunDirectionECEF,
+  moonDirectionECEF,
+  upVectorECEF,
+  elevationDeg,
+  daylightFactor,
+  normalizeLocalDate,
+  formatDayLabel,
+  formatTimeLabel,
+} from './celestial/CelestialClock';
+
+// ── 第五轮（E 清单，2026-12-06）─────────────────────────────────────────────
+// SPH 流体：PBF 确定性 CPU 求解器 + 实例化公告板球 pass（124 页）
+export {
+  SphFluid, SphFluidPass, UniformNeighborGrid, SPH_FLUID_WGSL, SPH_PASS_UNIFORM_BYTES, SPH_INSTANCE_BYTES,
+  SPH_QUAD_CORNERS, SPH_DEPTH_FORMAT, SPH_EARTH_RADIUS_M, HALF_NEIGHBOR_OFFSETS,
+  poly6Kernel, spikyGradientMagnitude, poly6LatticeSum, latticeFill, gridDims, cellIndexOf, decodeCellIndex,
+  sphFrameFromMatrix, sphLocalToEcef,
+} from './effect/SphFluid';
+export type {
+  SphFluidOptions, SphStats, SphScenario, SphObstacle, SphFrame, SphFluidPassOptions, LatticeFill, GridDims,
+} from './effect/SphFluid';
+// GPU 泥石流侵蚀：CPU 确定性参考 + WebGPU compute（123 页）
+export {
+  DEBRIS_FLOW_DEFAULTS, createDebrisFlow, stepDebrisFlow, runDebrisFlow, readback, summarizeDebrisFlow, compareSnapshots,
+  computeSlopeTan, hydrographValue, inflowWindow, sourceDepthRate, validateSource, packDebrisFlowUniform, parseDebrisFlowReadback,
+  createValleyDem, sampleDemRaster, buildDebrisFlowScenario, DebrisFlowGpu,
+} from './analysis/DebrisFlowErosion';
+export type {
+  DebrisFlowOptions, DebrisFlowResolvedOptions, DebrisFlowSource, DebrisFlowState, DebrisFlowStepInfo, DebrisFlowSnapshot,
+  DebrisFlowSummary, DebrisFlowParity, DebrisFlowValleyDem, DebrisFlowScenarioKind, DebrisFlowScenario,
+} from './analysis/DebrisFlowErosion';
+export { DEBRIS_FLOW_CFL_WGSL, DEBRIS_FLOW_FLUX_WGSL, DEBRIS_FLOW_UPDATE_WGSL, DEBRIS_FLOW_UNIFORM_BYTES, DEBRIS_FLOW_UNIFORM_VECS, DEBRIS_FLOW_MAX_HYDRO_POINTS } from './shaders/DebrisFlowShader';
