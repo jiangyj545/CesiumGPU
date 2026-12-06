@@ -764,6 +764,9 @@ export class EntityVisualizer {
         PolygonGeometry.fromCartesianPositions(hierarchy.positions, {
           height: polygon.height ?? 0,
           holes:  hierarchy.holes ?? [],
+          // perPositionHeight（Cesium 同名语义）：原样透传；不写则用几何类缺省 false
+          // （非贴地多边形顶点落在 1 + height 平壳——旧契约逐位不变）。
+          ...(polygon.perPositionHeight !== undefined ? { perPositionHeight: polygon.perPositionHeight } : {}),
           ...options,
         })
       );
