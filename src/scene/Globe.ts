@@ -148,6 +148,12 @@ export class Globe {
   /** Live tile primitives, keyed by tile key. */
   private _tilePrimitives = new Map<string, TilePrimitiveEntry>();
   /**
+   * 影像瓦片的绘制顺序缓存（按 tile key 升序，见 {@link _sortedImagery}）；null = 需重排。
+   * `_tilePrimitives` 的任何增删（都在 {@link _syncTilePrimitives} / {@link _clearTilePrimitives}
+   * 里）把它置空。
+   */
+  private _imageryDrawOrder: Array<[string, TilePrimitiveEntry]> | null = null;
+  /**
    * 影像壳当前的径向缩放量（归一化半径比例；1.0 = 与椭球面重合）。影像瓦片、
    * 极地填充与底座椭球的几何恒按 h=0 基面生成，挂地形后由
    * {@link Globe._applyImageryShellScale} 把这三类图元的 `modelMatrix` 原地写成
@@ -728,7 +734,7 @@ export class Globe {
     }
     if (onTerrainPipeline) pass.setPipeline(surfacePipeline as GPURenderPipeline);
     const skip = this._imagerySkipKeys;
-    for (const [imageryKey, entry] of this._tilePrimitives) {
+    for (const [imageryKey, entry] of this._sortedImagery()) {
       if (skip.has(imageryKey)) continue;
       entry.primitive.drawOpaque(pass, cameraBindGroup);
     }
@@ -760,7 +766,7 @@ export class Globe {
     const out: Primitive[] = [];
     for (const entry of this._terrainPrimitives.values()) out.push(entry.primitive);
     const skip = this._imagerySkipKeys;
-    for (const [imageryKey, entry] of this._tilePrimitives) {
+    for (const [imageryKey, entry] of this._sortedImagery()) {
       if (skip.has(imageryKey)) continue;
       out.push(entry.primitive);
     }
@@ -770,6 +776,25 @@ export class Globe {
       for (const entry of entries) out.push(entry.primitive);
     }
     return out;
+  }
+
+  /**
+   * 影像瓦片的确定性绘制顺序（按 tile key 升序）。
+   *
+   * P2-21 根因：`_tilePrimitives` 是 Map，迭代顺序 = 插入顺序 = 瓦片纹理上传完成的
+   * 先后（网络时序）。相邻瓦片四边形在公共边上有亚像素级的重叠，落在像素中心的
+   * 那个像素由「谁后画谁赢」决定——于是 grid 时钟 + 完成门下仍会按上传时序出现两种
+   * 稳定画面，表现为固定位置（接缝列）的 1 px 差；同页重渲染逐位确定，人为重排
+   * 绘制顺序可任意翻转该像素（实测）。渲染结果不应依赖加载时序：绘制顺序固定为
+   * key 升序后，同一视锥下两次运行逐位一致。{@link tilePrimitives}（拾取重绘）同序。
+   * 缓存只在集合变化时重排（置 null），每帧零排序开销。
+   */
+  private _sortedImagery(): Array<[string, TilePrimitiveEntry]> {
+    // 长度不等也视为过期：防将来有人绕过 sync 直接改 Map（测试替身就会这么注入）
+    if (this._imageryDrawOrder === null || this._imageryDrawOrder.length !== this._tilePrimitives.size) {
+      this._imageryDrawOrder = [...this._tilePrimitives.entries()].sort((a, b) => compareTileKeys(a[0], b[0]));
+    }
+    return this._imageryDrawOrder;
   }
 
   /** Reconcile tile primitives with the layer's selected set. */
@@ -783,6 +808,7 @@ export class Globe {
       if (!keep.has(key)) {
         this._destroyTilePrimitive(entry);
         this._tilePrimitives.delete(key);
+        this._imageryDrawOrder = null;
       }
     }
 
@@ -830,6 +856,7 @@ export class Globe {
           tile.key,
           this._createTilePrimitive(tile, this._getTerrainFallbackTexture(), 0)
         );
+        this._imageryDrawOrder = null;
         continue;
       }
 
@@ -840,6 +867,7 @@ export class Globe {
         this._destroyTilePrimitive(entry);
         entry = undefined;
         this._tilePrimitives.delete(tile.key);
+        this._imageryDrawOrder = null;
       }
       if (entry === undefined) {
         entry = this._createTilePrimitive(tile, resolved.texture, resolved.ancestorLevels);
@@ -852,6 +880,7 @@ export class Globe {
         // 条目退役时要据它判断「还有人在用」——见 _unpinEntryTexture）。
         this._addPinHolder(entry.pinKey);
         this._tilePrimitives.set(tile.key, entry);
+        this._imageryDrawOrder = null;
       }
     }
   }
@@ -2248,6 +2277,7 @@ export class Globe {
       this._destroyTilePrimitive(entry);
     }
     this._tilePrimitives.clear();
+    this._imageryDrawOrder = null;
     this._clearPolarFills();
   }
 
@@ -2369,6 +2399,14 @@ interface DrapeResolution {
 interface CachedTileGeometry {
   vertices: Float32Array;
   indices: Uint32Array;
+}
+
+/**
+ * 影像瓦片 key（`z/x/y`）的确定性全序（字典序）。只要求稳定、与加载时序无关，
+ * 不要求地理含义——任何固定的全序都能让绘制结果不随上传顺序变化（P2-21）。
+ */
+export function compareTileKeys(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 /** Subdivisions per axis for tile geometry (a tile is small on screen). */
