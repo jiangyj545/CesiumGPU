@@ -47,10 +47,11 @@ export {
   HeightReference,
   billboardAnchorOffset,
   billboardScreenOffset,
+  normalizePixelOffset,
   depthTestDisabled,
   applyHeightReference,
 } from './dataSource/BillboardStyle';
-export type { TerrainHeightSampler } from './dataSource/BillboardStyle';
+export type { TerrainHeightSampler, PixelOffsetLike } from './dataSource/BillboardStyle';
 export { RenderScheduler } from './core/RenderScheduler';
 export type { PropertyLike, PropertyOrValue } from './dataSource/CallbackProperty';
 export { HermiteSpline, CatmullRomSpline } from './math/Spline';
