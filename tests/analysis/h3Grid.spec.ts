@@ -13,19 +13,30 @@ import {
   cellAreaKm2,
   cellToBoundary,
   cellToCenterChild,
+  cellToChildPos,
   cellToChildren,
   cellToLatLng,
   cellToParent,
+  cellsToDirectedEdge,
   cellsToLineSegments,
+  childPosToCell,
   compactCells,
+  directedEdgeToBoundary,
+  directedEdgeToCells,
   getBaseCellNumber,
+  getDirectedEdgeDestination,
+  getDirectedEdgeOrigin,
   getResolution,
   gridDisk,
+  gridDistance,
   isPentagon,
   isResClassIII,
   isValidCell,
+  isValidDirectedEdge,
   latLngToCell,
+  originToDirectedEdges,
   polygonToCells,
+  reverseDirectedEdge,
   uncompactCells,
   type H3LatLonPair,
 } from '../../src/analysis/H3Grid';
@@ -554,8 +565,19 @@ describe('H3Grid · 第二轮独立检查回归', () => {
   });
 });
 
+/** 官方 gridDistance 向量 `[a, b, 官方距离或 null（官方算不出）, 真值]`；真值 = 官方 gridDisk 成员核对（b ∈ disk(a, d) 且 b ∉ disk(a, d−1)）。 */
+const V_GRID_DISTANCE: ReadonlyArray<[string, string, number | null, number]> = [["81c13ffffffffff","81c03ffffffffff",1,1],["81c0fffffffffff","81c17ffffffffff",2,2],["841f219ffffffff","841f21dffffffff",1,1],["841f217ffffffff","841f211ffffffff",1,1],["854a5abbfffffff","854a5ab3fffffff",1,1],["854a5ab7fffffff","854a5aa7fffffff",1,1],["8414a25ffffffff","8414a2dffffffff",1,1],["8414a21ffffffff","8414a25ffffffff",1,1],["821adffffffffff","821ac7fffffffff",1,1],["8b79a425a609fff","8b79a425a656fff",1,1],["8b79a425a60cfff","8b79a425a60dfff",1,1],["804bfffffffffff","8041fffffffffff",1,1],["8047fffffffffff","805dfffffffffff",1,1],["81c63ffffffffff","81c7bffffffffff",1,1],["81147ffffffffff","81173ffffffffff",1,1],["816ebffffffffff","8149bffffffffff",2,2],["82720ffffffffff","827207fffffffff",1,1],["825407fffffffff","825417fffffffff",1,1],["83155afffffffff","831558fffffffff",1,1],["83d116fffffffff","83d114fffffffff",1,1],["834cebfffffffff","834cc5fffffffff",2,2],["85c40e13fffffff","85c40e07fffffff",2,2],["85dba1cffffffff","85dba153fffffff",1,1],["87821db6affffff","87821db62ffffff",3,3],["87c8162f0ffffff","87c8162f1ffffff",1,1],["891125a1e27ffff","891125a1e23ffff",1,1],["89cf1572623ffff","89cf1572637ffff",1,1],["892134caca3ffff","892134cacbbffff",1,1],["8c7729346d65dff","8c7729346d64bff",1,1],["8c34e6c24d745ff","8c34e6c24d29bff",2,2],["8f242372595e8e6","8f242372595e8e4",1,1],["8001fffffffffff","8019fffffffffff",null,2],["8009fffffffffff","8031fffffffffff",null,4],["8041fffffffffff","8091fffffffffff",null,7],["81093ffffffffff","8109bffffffffff",1,1],["81097ffffffffff","8108bffffffffff",null,2],["81083ffffffffff","81093ffffffffff",1,1],["81077ffffffffff","811f7ffffffffff",null,4],["81077ffffffffff","81197ffffffffff",2,2],["830802fffffffff","830804fffffffff",null,2],["830803fffffffff","830805fffffffff",1,1],["830800fffffffff","830802fffffffff",1,1],["830822fffffffff","830815fffffffff",null,3],["830822fffffffff","83082efffffffff",2,2],["8508000ffffffff","85080017fffffff",1,1],["85080013fffffff","8508001bfffffff",1,1],["85080003fffffff","8508000ffffffff",1,1],["8508008bfffffff","85080073fffffff",null,4],["8508008bfffffff","850800abfffffff",3,3],["811cbffffffffff","811d3ffffffffff",null,2],["811cfffffffffff","811d7ffffffffff",1,1],["811c3ffffffffff","811cbffffffffff",1,1],["8113bffffffffff","81373ffffffffff",null,4],["8113bffffffffff","810c7ffffffffff",1,1],["831c04fffffffff","831c06fffffffff",1,1],["831c05fffffffff","831c02fffffffff",null,2],["831c00fffffffff","831c04fffffffff",1,1],["831c2afffffffff","831c1dfffffffff",1,1],["831c2afffffffff","831c33fffffffff",null,4],["851c000bfffffff","851c0013fffffff",null,2],["851c000ffffffff","851c0017fffffff",1,1],["851c0003fffffff","851c000bfffffff",1,1],["851c0073fffffff","851c008ffffffff",null,3],["851c0073fffffff","851c00cffffffff",null,3],["81eafffffffffff","81eb7ffffffffff",1,1],["81eb3ffffffffff","81ebbffffffffff",1,1],["81ea3ffffffffff","81eafffffffffff",1,1],["81db3ffffffffff","81db7ffffffffff",1,1],["81db3ffffffffff","81ed3ffffffffff",2,2],["83ea06fffffffff","83ea03fffffffff",null,2],["83ea02fffffffff","83ea04fffffffff",null,2],["83ea00fffffffff","83ea06fffffffff",1,1],["83ea33fffffffff","83ea11fffffffff",2,2],["83ea33fffffffff","83ea2afffffffff",null,4],["85ea000bfffffff","85ea0013fffffff",null,2],["85ea000ffffffff","85ea0017fffffff",1,1],["85ea0003fffffff","85ea000bfffffff",1,1],["85ea00bbfffffff","85ea0047fffffff",null,4],["85ea00bbfffffff","85ea0057fffffff",null,4]];
+const V_GRID_DISTANCE_MEDIUM: ReadonlyArray<[string, string, number, number]> = [["8940a6821b7ffff","8940a682e97ffff",6,6],["8940a6952dbffff","8940a68201bffff",12,12],["8940a695207ffff","8940a68215bffff",12,12]];
+/** 子单元位置向量 `[cell, parentRes, pos, cellRes, parent]`（官方 cellToChildPos / childPosToCell）。 */
+const V_CHILD_POS: ReadonlyArray<[string, number, number, number, string]> = [["8640a6807ffffff",5,0,6,"8540a683fffffff"],["8640a680fffffff",5,1,6,"8540a683fffffff"],["8640a6837ffffff",5,6,6,"8540a683fffffff"],["8640a681fffffff",5,3,6,"8540a683fffffff"],["8740a6800ffffff",5,0,7,"8540a683fffffff"],["8740a6801ffffff",5,1,7,"8540a683fffffff"],["8740a6806ffffff",5,6,7,"8540a683fffffff"],["8740a6808ffffff",5,7,7,"8540a683fffffff"],["8740a680effffff",5,13,7,"8540a683fffffff"],["8740a682dffffff",5,40,7,"8540a683fffffff"],["8740a682effffff",5,41,7,"8540a683fffffff"],["8740a681bffffff",5,24,7,"8540a683fffffff"],["8740a6836ffffff",5,48,7,"8540a683fffffff"],["8740a6800ffffff",6,0,7,"8640a6807ffffff"],["8740a6801ffffff",6,1,7,"8640a6807ffffff"],["8740a6806ffffff",6,6,7,"8640a6807ffffff"],["8740a6808ffffff",6,0,7,"8640a680fffffff"],["8740a680effffff",6,6,7,"8640a680fffffff"],["8740a682dffffff",6,5,7,"8640a682fffffff"],["8740a682effffff",6,6,7,"8640a682fffffff"],["8740a681bffffff",6,3,7,"8640a681fffffff"],["8740a6836ffffff",6,6,7,"8640a6837ffffff"],["81083ffffffffff",0,0,1,"8009fffffffffff"],["8108bffffffffff",0,1,1,"8009fffffffffff"],["81093ffffffffff",0,3,1,"8009fffffffffff"],["8109bffffffffff",0,5,1,"8009fffffffffff"],["820807fffffffff",0,0,2,"8009fffffffffff"],["820817fffffffff",0,1,2,"8009fffffffffff"],["820887fffffffff",0,6,2,"8009fffffffffff"],["82088ffffffffff",0,7,2,"8009fffffffffff"],["8208c7fffffffff",0,13,2,"8009fffffffffff"],["8209b7fffffffff",0,40,2,"8009fffffffffff"],["820907fffffffff",0,20,2,"8009fffffffffff"],["830800fffffffff",0,0,3,"8009fffffffffff"],["830802fffffffff",0,1,3,"8009fffffffffff"],["830810fffffffff",0,6,3,"8009fffffffffff"],["830811fffffffff",0,7,3,"8009fffffffffff"],["830818fffffffff",0,13,3,"8009fffffffffff"],["830836fffffffff",0,40,3,"8009fffffffffff"],["830880fffffffff",0,41,3,"8009fffffffffff"],["830904fffffffff",0,143,3,"8009fffffffffff"],["8309b6fffffffff",0,285,3,"8009fffffffffff"],["8940a68256bffff",0,15598536,9,"8041fffffffffff"],["8940a68256bffff",7,23,9,"8740a6825ffffff"],["8940a68256bffff",8,2,9,"8840a68257fffff"],["8940a68256bffff",9,0,9,"8940a68256bffff"],["8f40a680000095a",0,1834959219144,15,"8041fffffffffff"],["8f40a680000095a",14,2,15,"8e40a680000095f"],["8f40a680000095a",15,0,15,"8f40a680000095a"]];
+/** 有向边向量：单元 → 全部有向边、起点、终点、反转边、（起点, 终点）重建的边、首条边的边界 `[lat, lon][]`、末条边的 GeoJSON 边界 `[lon, lat][]`。 */
+const V_DIRECTED_EDGE: ReadonlyArray<{ cell: string; pentagon: boolean; edges: string[]; origins: string[]; dests: string[]; reverse: string[]; toEdge: string[]; valid: boolean[]; boundary0: Array<[number, number]>; boundaryLastGeo: Array<[number, number]> }> = [{"cell":"8940a68256bffff","pentagon":false,"edges":["11940a68256bffff","12940a68256bffff","13940a68256bffff","14940a68256bffff","15940a68256bffff","16940a68256bffff"],"origins":["8940a68256bffff","8940a68256bffff","8940a68256bffff","8940a68256bffff","8940a68256bffff","8940a68256bffff"],"dests":["8940a68256fffff","8940a6820a7ffff","8940a6821d3ffff","8940a68257bffff","8940a682563ffff","8940a6820b7ffff"],"reverse":["16940a68256fffff","15940a6820a7ffff","14940a6821d3ffff","13940a68257bffff","12940a682563ffff","11940a6820b7ffff"],"toEdge":["11940a68256bffff","12940a68256bffff","13940a68256bffff","14940a68256bffff","15940a68256bffff","16940a68256bffff"],"valid":[true,true,true,true,true,true],"boundary0":[[30.5411807565559,114.30328706377007],[30.53950833282736,114.30368166947773]],"boundaryLastGeo":[[114.30701404728644,30.53977039130603],[114.30661947648,30.541442791226345]]},{"cell":"8009fffffffffff","pentagon":true,"edges":["12009fffffffffff","13009fffffffffff","14009fffffffffff","15009fffffffffff","16009fffffffffff"],"origins":["8009fffffffffff","8009fffffffffff","8009fffffffffff","8009fffffffffff","8009fffffffffff"],"dests":["801ffffffffffff","8011fffffffffff","8007fffffffffff","8001fffffffffff","8019fffffffffff"],"reverse":["1401ffffffffffff","14011fffffffffff","14007fffffffffff","14001fffffffffff","14019fffffffffff"],"toEdge":["12009fffffffffff","13009fffffffffff","14009fffffffffff","15009fffffffffff","16009fffffffffff"],"valid":[true,true,true,true,true],"boundary0":[[55.70676846515226,5.523646549290314],[58.40154487035269,25.08272232670789]],"boundaryLastGeo":[[-10.444977544778345,63.09505407752544],[5.523646549290314,55.70676846515226]]},{"cell":"81083ffffffffff","pentagon":true,"edges":["121083ffffffffff","131083ffffffffff","141083ffffffffff","151083ffffffffff","161083ffffffffff"],"origins":["81083ffffffffff","81083ffffffffff","81083ffffffffff","81083ffffffffff","81083ffffffffff"],"dests":["8108bffffffffff","8108fffffffffff","81093ffffffffff","81097ffffffffff","8109bffffffffff"],"reverse":["15108bffffffffff","14108fffffffffff","131093ffffffffff","121097ffffffffff","11109bffffffffff"],"toEdge":["121083ffffffffff","131083ffffffffff","141083ffffffffff","151083ffffffffff","161083ffffffffff"],"valid":[true,true,true,true,true],"boundary0":[[61.5405146000252,11.08066005848237],[62.889968357962516,15.771773841154108],[63.800792653212156,17.535446308408357]],"boundaryLastGeo":[[4.012620898449967,63.3270613280184],[8.644221197607187,61.89083847532621],[11.08066005848237,61.5405146000252]]},{"cell":"830800fffffffff","pentagon":true,"edges":["1230800fffffffff","1330800fffffffff","1430800fffffffff","1530800fffffffff","1630800fffffffff"],"origins":["830800fffffffff","830800fffffffff","830800fffffffff","830800fffffffff","830800fffffffff"],"dests":["830802fffffffff","830803fffffffff","830804fffffffff","830805fffffffff","830806fffffffff"],"reverse":["1530802fffffffff","1430803fffffffff","1330804fffffffff","1230805fffffffff","1130806fffffffff"],"toEdge":["1230800fffffffff","1330800fffffffff","1430800fffffffff","1530800fffffffff","1630800fffffffff"],"valid":[true,true,true,true,true],"boundary0":[[64.26370010626032,10.618774789501828],[64.45967787186096,11.305775975562904],[64.59594861249025,11.529258368045026]],"boundaryLastGeo":[[9.597145345124398,64.5280903801888],[10.249885376586976,64.31052464736975],[10.618774789501828,64.26370010626032]]},{"cell":"820807fffffffff","pentagon":true,"edges":["1220807fffffffff","1320807fffffffff","1420807fffffffff","1520807fffffffff","1620807fffffffff"],"origins":["820807fffffffff","820807fffffffff","820807fffffffff","820807fffffffff","820807fffffffff"],"dests":["820817fffffffff","82081ffffffffff","820827fffffffff","82082ffffffffff","820837fffffffff"],"reverse":["1520817fffffffff","142081ffffffffff","1320827fffffffff","122082ffffffffff","1120837fffffffff"],"toEdge":["1220807fffffffff","1320807fffffffff","1420807fffffffff","1520807fffffffff","1620807fffffffff"],"valid":[true,true,true,true,true],"boundary0":[[63.519707127446054,9.693860813817624],[63.960727463737385,12.823918552178466]],"boundaryLastGeo":[[7.6462011167574175,64.66507030510411],[9.693860813817624,63.519707127446054]]},{"cell":"81303ffffffffff","pentagon":true,"edges":["121303ffffffffff","131303ffffffffff","141303ffffffffff","151303ffffffffff","161303ffffffffff"],"origins":["81303ffffffffff","81303ffffffffff","81303ffffffffff","81303ffffffffff","81303ffffffffff"],"dests":["8130bffffffffff","8130fffffffffff","81313ffffffffff","81317ffffffffff","8131bffffffffff"],"reverse":["15130bffffffffff","14130fffffffffff","131313ffffffffff","121317ffffffffff","11131bffffffffff"],"toEdge":["121303ffffffffff","131303ffffffffff","141303ffffffffff","151303ffffffffff","161303ffffffffff"],"valid":[true,true,true,true,true],"boundary0":[[37.4298544842811,118.86929883406582],[36.20528264541884,121.69015392422405],[36.00561444807195,123.16276457697893]],"boundaryLastGeo":[[119.13690952882241,41.14827082786993],[118.5828850895855,38.614966776615006],[118.86929883406582,37.4298544842811]]},{"cell":"8041fffffffffff","pentagon":false,"edges":["11041fffffffffff","12041fffffffffff","13041fffffffffff","14041fffffffffff","15041fffffffffff","16041fffffffffff"],"origins":["8041fffffffffff","8041fffffffffff","8041fffffffffff","8041fffffffffff","8041fffffffffff","8041fffffffffff"],"dests":["803dfffffffffff","8031fffffffffff","8025fffffffffff","8069fffffffffff","8065fffffffffff","804bfffffffffff"],"reverse":["1103dfffffffffff","12031fffffffffff","13025fffffffffff","14069fffffffffff","12065fffffffffff","1604bfffffffffff"],"toEdge":["11041fffffffffff","12041fffffffffff","13041fffffffffff","14041fffffffffff","15041fffffffffff","16041fffffffffff"],"valid":[true,true,true,true,true,true],"boundary0":[[33.621069780683484,98.22850425577055],[22.297036352375546,97.14850212623088]],"boundaryLastGeo":[[118.80300158646772,19.252194904738648],[120.50339385995801,29.892985338693542]]}];
+const V_EDGE_NEGATIVES = {"self":null,"nonNeighbor":null,"cellAsEdge":false,"dir0":false,"dir7":false,"pentK":false,"badBaseCell":false};
+const V_POLYGON_2X2 = {"res9":{"officialN":450550,"sample":["89401208a0bffff","8940134d883ffff","8940a13266fffff","8940a1a6a2bffff","8940a3ac3d3ffff","8940a8d511bffff","8940ac3490bffff","8940ac84bd3ffff","8940acd0ebbffff","8940ae3637bffff","8940ae8f413ffff","8940aedb6dbffff"]},"res7":{"officialN":9197}};
+
 // ── 第三轮独立检查（2026-12-06，裁决 PASS，三条 minor）后的收尾 ─────────────
-// G-I-10：跨反子午线修复把候选集改成目标分辨率的单个 k 盘，多边形过大时抛 RangeError（取舍已在文件头写明）；
+// G-I-10：跨反子午线修复曾把候选集改成目标分辨率的单个 k 盘，多边形过大时抛 RangeError——第六轮（包 M1）已改成
+// 由粗到细枚举、不再抛错，下面的用例随之改为「正常返回且不小于官方格数」；
 // G-I-11：两端都是 ±180 的零面积环曾返回沿经线的一串格（官方为空）→ 展开后面积为 0 的退化环返回空集。
 describe('H3Grid · 第三轮独立检查回归（polygonToCells 尺寸上限与退化环）', () => {
   it('两端都是 ±180 的零面积环返回空集（官方同样为空），正反绕序都是；紧挨反子午线的窄条仍有结果', () => {
@@ -585,17 +607,228 @@ describe('H3Grid · 第三轮独立检查回归（polygonToCells 尺寸上限与
     expect(polygonToCells([[[110, 30], [111, 30], [111, 30]]], 9)).toEqual([]);
   });
 
-  it('尺寸上限：2°×2° @res 9（半对角线约 146 km > 142 km 上限）抛 RangeError；同一多边形 @res 7 正常且是官方超集', () => {
+  it('2°×2° @res 9 正常返回（第六轮去掉尺寸上限之前这里抛 RangeError）：不小于官方格数、官方抽样格全在、升序；同一多边形 @res 7 是官方超集', () => {
     const square = [[[110, 30], [112, 30], [112, 32], [110, 32]]];
-    expect(() => polygonToCells(square, 9)).toThrow(/多边形过大/);
-    const cells = polygonToCells(square, 7);
+    const cells = polygonToCells(square, 9);
+    // 官方 h3-js 4.5.0 对同一多边形返回 450,550 格；本实现是官方的超集（多出的是边穿越格）
+    expect(cells.length).toBeGreaterThanOrEqual(V_POLYGON_2X2.res9.officialN);
+    expect(cells.length).toBeLessThan(V_POLYGON_2X2.res9.officialN * 1.05);
+    const set = new Set(cells);
+    for (const c of V_POLYGON_2X2.res9.sample) expect(set.has(c), `官方格 ${c}`).toBe(true);
+    expect(set.size).toBe(cells.length);
+    for (let i = 1; i < cells.length; i++) expect(cells[i] > cells[i - 1]).toBe(true);
+    const cells7 = polygonToCells(square, 7);
+    expect(cells7.length).toBeGreaterThanOrEqual(V_POLYGON_2X2.res7.officialN);
     // res 7 平均六边形面积约 5.16 km²；2°×2° 在 31°N 约 222 km × 190 km → 量级 7–9 千格
-    expect(cells.length).toBeGreaterThan(6000);
-    expect(cells.length).toBeLessThan(12000);
+    expect(cells7.length).toBeGreaterThan(6000);
+    expect(cells7.length).toBeLessThan(12000);
     // 全部格的中心落在多边形外接范围内（经度 110–112、纬度 30–32 加一个单元的余量）
-    for (const c of cells) {
+    for (const c of cells7) {
       const { lat, lon } = cellToLatLng(c);
       expect(lat > 29.9 && lat < 32.1 && lon > 109.9 && lon < 112.1, `格 ${c} 中心 (${lat}, ${lon})`).toBe(true);
     }
   });
 });
+
+// ── 第六轮（包 M1，2026-12-06）：gridDistance / 子单元位置 / 有向边 / polygonToCells 去尺寸上限 ──────
+// 向量由官方 h3-js 4.5.0 生成（.omc/tmp/f-list/m1-h3/gen-m1-vectors.mjs），以字面量钉在本文件里；不 import h3-js。
+describe('H3Grid · gridDistance', () => {
+  it('82 对向量：官方能算的 58 对逐一相同；官方算不出的 21 对（五边形两侧 / res 0）等于官方 gridDisk 核对出的真值；对称', () => {
+    let oracleOk = 0;
+    let oracleNull = 0;
+    for (const [a, b, official, truth] of V_GRID_DISTANCE) {
+      expect(gridDistance(a, b), `${a} → ${b}`).toBe(truth);
+      expect(gridDistance(b, a), `${b} → ${a}`).toBe(truth);
+      if (official === null) oracleNull++;
+      else {
+        expect(official).toBe(truth);
+        oracleOk++;
+      }
+    }
+    expect(oracleOk).toBe(58);
+    expect(oracleNull).toBe(21);
+    for (const [a, b, official] of V_GRID_DISTANCE_MEDIUM) expect(gridDistance(a, b)).toBe(official);
+    expect(gridDistance('8940a68256bffff', '8940a68256bffff')).toBe(0);
+  });
+  it('与 gridDisk 自洽：d = gridDistance(a, b) ⟺ b ∈ gridDisk(a, d) 且 b ∉ gridDisk(a, d−1)（含五边形起点）', () => {
+    const rnd = makeLcg(20261207);
+    const seeds = [latLngToCell(rnd() * 140 - 70, rnd() * 360 - 180, 9), latLngToCell(rnd() * 140 - 70, rnd() * 360 - 180, 12), V_PENTAGONS.r3[0], V_PENTAGONS.r1[5], V_PENTAGONS.r2[9]];
+    let checked = 0;
+    for (const a of seeds) {
+      const disk3 = gridDisk(a, 3);
+      const disk2 = new Set(gridDisk(a, 2));
+      const disk1 = new Set(gridDisk(a, 1));
+      for (const b of disk3) {
+        const d = gridDistance(a, b);
+        const expected = b === a ? 0 : disk1.has(b) ? 1 : disk2.has(b) ? 2 : 3;
+        expect(d).toBe(expected);
+        expect(gridDistance(b, a)).toBe(d);
+        checked++;
+      }
+    }
+    expect(checked).toBeGreaterThan(30);
+  });
+  it('性能上限：距离超过 512 步抛 RangeError（res 15 相距 1.1 km ≈ 1900 步）；不同分辨率抛错；上限内的同向距离正常', () => {
+    const a = latLngToCell(30.54, 114.305, 15);
+    const far = latLngToCell(30.55, 114.305, 15);
+    expect(() => gridDistance(a, far)).toThrow(/超过/);
+    // 同一几何关系在 res 9 约 5 步
+    const a9 = latLngToCell(30.54, 114.305, 9);
+    const b9 = latLngToCell(30.55, 114.305, 9);
+    const d9 = gridDistance(a9, b9);
+    expect(d9).toBeGreaterThan(3);
+    expect(d9).toBeLessThan(12);
+    expect(() => gridDistance('8940a68256bffff', '8540a683fffffff')).toThrow(RangeError);
+    expect(() => gridDistance('8940a68256bffff', 'not-a-cell')).toThrow(RangeError);
+  });
+});
+
+describe('H3Grid · 子单元位置 cellToChildPos / childPosToCell', () => {
+  it('49 条官方向量：序号逐一相同；两种参数顺序的逆映射都还原出原单元', () => {
+    for (const [cell, parentRes, pos, cellRes, parent] of V_CHILD_POS) {
+      expect(cellToChildPos(cell, parentRes), `${cell} @${parentRes}`).toBe(pos);
+      expect(cellToParent(cell, parentRes)).toBe(parent);
+      expect(getResolution(cell)).toBe(cellRes);
+      expect(childPosToCell(pos, parent, cellRes)).toBe(cell);
+      expect(childPosToCell(parent, cellRes, pos)).toBe(cell);
+    }
+  });
+  it('五边形祖先只有 6 个子单元（序号 0–5，6 越界）；六边形 0–6（7 越界）；越界 / 分辨率非法一律抛错', () => {
+    const pent = '8009fffffffffff';
+    expect(cellToChildren(pent, 1).map((c) => cellToChildPos(c, 0))).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(cellToChildren(pent, 2).map((c) => cellToChildPos(c, 0))).toEqual(Array.from({ length: 41 }, (_, i) => i));
+    expect(() => childPosToCell(6, pent, 1)).toThrow(RangeError);
+    expect(childPosToCell(40, pent, 2)).toBe('8209b7fffffffff');
+    expect(() => childPosToCell(41, pent, 2)).toThrow(RangeError);
+    const hex = '8540a683fffffff';
+    expect(cellToChildren(hex, 6).map((c) => cellToChildPos(c, 5))).toEqual([0, 1, 2, 3, 4, 5, 6]);
+    expect(() => childPosToCell(7, hex, 6)).toThrow(RangeError);
+    expect(() => childPosToCell(-1, hex, 6)).toThrow(RangeError);
+    expect(() => childPosToCell(1.5, hex, 6)).toThrow(RangeError);
+    expect(() => childPosToCell(0, '8940a68256bffff', 5)).toThrow(RangeError);
+    expect(() => childPosToCell(1, '8940a68256bffff', 9)).toThrow(RangeError);
+    expect(childPosToCell(0, '8940a68256bffff', 9)).toBe('8940a68256bffff');
+    expect(() => childPosToCell(0, '8940a68256bffff', 16)).toThrow(RangeError);
+    expect(() => childPosToCell(0, 'zz', 9)).toThrow(RangeError);
+    expect(() => cellToChildPos('8940a68256bffff', 10)).toThrow(RangeError);
+    expect(() => cellToChildPos('8940a68256bffff', -1)).toThrow(RangeError);
+    expect(cellToChildPos('8940a68256bffff', 9)).toBe(0);
+  });
+  it('全枚举：随机六边形 / 五边形祖先在深度 1–3 的子单元序号恰是 0..N−1 的排列，逆映射全部还原', () => {
+    const rnd = makeLcg(5150);
+    for (let t = 0; t < 30; t++) {
+      const pres = rndInt(rnd, 10);
+      const parent = t % 5 === 0 ? (pres === 0 ? V_PENTAGONS.r0[rndInt(rnd, 12)] : cellToCenterChild(V_PENTAGONS.r0[rndInt(rnd, 12)], pres)) : latLngToCell(rnd() * 160 - 80, rnd() * 360 - 180, pres);
+      const childRes = pres + 1 + rndInt(rnd, 3);
+      const kids = cellToChildren(parent, childRes);
+      const positions = kids.map((c) => cellToChildPos(c, pres)).sort((x, y) => x - y);
+      expect(positions).toEqual(kids.map((_, i) => i));
+      for (const c of kids) expect(childPosToCell(cellToChildPos(c, pres), parent, childRes)).toBe(c);
+    }
+  });
+});
+
+describe('H3Grid · 有向边', () => {
+  const near = (a: [number, number], b: [number, number], tol = 1e-9) => Math.abs(a[0] - b[0]) < tol && Math.abs(a[1] - b[1]) < tol;
+  it('7 个单元（六边形 / 各类五边形）的全部有向边：列表、起点、终点、反转、重建、合法性与官方逐一相同', () => {
+    for (const v of V_DIRECTED_EDGE) {
+      expect(isPentagon(v.cell)).toBe(v.pentagon);
+      expect(originToDirectedEdges(v.cell)).toEqual(v.edges);
+      v.edges.forEach((e, i) => {
+        expect(getDirectedEdgeOrigin(e)).toBe(v.origins[i]);
+        expect(getDirectedEdgeDestination(e)).toBe(v.dests[i]);
+        expect(reverseDirectedEdge(e)).toBe(v.reverse[i]);
+        expect(cellsToDirectedEdge(v.origins[i], v.dests[i])).toBe(v.toEdge[i]);
+        expect(isValidDirectedEdge(e)).toBe(v.valid[i]);
+        expect(directedEdgeToCells(e)).toEqual([v.origins[i], v.dests[i]]);
+      });
+      const first = directedEdgeToBoundary(v.edges[0]);
+      expect(first.length).toBe(v.boundary0.length);
+      first.forEach((p, i) => expect(near(p, v.boundary0[i])).toBe(true));
+      const last = v.edges[v.edges.length - 1];
+      const lastGeo = directedEdgeToBoundary(last, true);
+      expect(lastGeo.length).toBe(v.boundaryLastGeo.length);
+      lastGeo.forEach((p, i) => expect(near(p, v.boundaryLastGeo[i])).toBe(true));
+      // 非 GeoJSON 形式是 [lat, lon]
+      directedEdgeToBoundary(last).forEach((p, i) => expect(near(p, [v.boundaryLastGeo[i][1], v.boundaryLastGeo[i][0]])).toBe(true));
+      expect(directedEdgeToBoundary(last).length).toBe(isPentagon(v.cell) && getResolution(v.cell) % 2 === 1 ? 3 : 2);
+    }
+  });
+  it('非法情形与官方一致：自身 / 不相邻抛错；单元索引、方向 0 / 7、五边形 K 向、基础单元越界都不是合法有向边', () => {
+    expect(V_EDGE_NEGATIVES.self).toBeNull();
+    expect(V_EDGE_NEGATIVES.nonNeighbor).toBeNull();
+    expect(() => cellsToDirectedEdge('8940a68256bffff', '8940a68256bffff')).toThrow(RangeError);
+    expect(() => cellsToDirectedEdge('8001fffffffffff', '8031fffffffffff')).toThrow(RangeError);
+    expect(() => cellsToDirectedEdge('8001fffffffffff', '81083ffffffffff')).toThrow(RangeError);
+    expect(() => cellsToDirectedEdge('8001fffffffffff', 'zz')).toThrow(RangeError);
+    for (const bad of ['8940a68256bffff', '10940a68256bffff', '17940a68256bffff', '11083ffffffffff', '117ffffffffffffff', 'zz', 'ffffffffffffffff', '']) expect(isValidDirectedEdge(bad), bad).toBe(false);
+    expect(() => getDirectedEdgeOrigin('8940a68256bffff')).toThrow(RangeError);
+    expect(() => directedEdgeToBoundary('11083ffffffffff')).toThrow(RangeError);
+  });
+  it('结构不变量：六边形 6 条（方向 1–6）、五边形 5 条（方向 2–6）；终点集合 = 邻居集合；边界端点是单元的相邻顶点；反转两次还原', () => {
+    const rnd = makeLcg(9911);
+    const cells = [latLngToCell(rnd() * 140 - 70, rnd() * 360 - 180, 2 + rndInt(rnd, 13))];
+    for (const res of [0, 1, 4, 9, 15]) {
+      // 各分辨率的五边形（中心子单元链）；res 0 的中心子单元分辨率必须高于自身，所以直接取 res 0 五边形
+      const r0 = V_PENTAGONS.r0[rndInt(rnd, 12)];
+      cells.push(res === 0 ? r0 : cellToCenterChild(r0, res));
+      const r1 = V_PENTAGONS.r1[rndInt(rnd, 12)];
+      cells.push(res <= 1 ? r1 : cellToCenterChild(r1, res));
+      const r2 = V_PENTAGONS.r2[rndInt(rnd, 12)];
+      cells.push(res <= 2 ? r2 : cellToCenterChild(r2, res));
+    }
+    let threePointEdges = 0;
+    for (const c of cells) {
+      const pent = isPentagon(c);
+      const edges = originToDirectedEdges(c);
+      expect(edges.length).toBe(pent ? 5 : 6);
+      const neighbors = gridDisk(c, 1).filter((x) => x !== c).sort();
+      const dests = edges.map((e) => getDirectedEdgeDestination(e));
+      expect([...dests].sort()).toEqual(neighbors);
+      edges.forEach((e, i) => {
+        const dir = Number((BigInt('0x' + e) >> 56n) & 7n);
+        expect(dir).toBe(i + (pent ? 2 : 1));
+        expect(getDirectedEdgeOrigin(e)).toBe(c);
+        expect(isValidDirectedEdge(e)).toBe(true);
+        expect(reverseDirectedEdge(reverseDirectedEdge(e))).toBe(e);
+        expect(cellsToDirectedEdge(c, dests[i])).toBe(e);
+        expect(getDirectedEdgeDestination(reverseDirectedEdge(e))).toBe(c);
+        // 边界：2 个点（跨二十面体棱 3 个），首尾是单元的两个相邻顶点
+        const boundary = directedEdgeToBoundary(e);
+        expect(boundary.length === 2 || boundary.length === 3).toBe(true);
+        if (boundary.length === 3) threePointEdges++;
+        const verts = cellToBoundary(c);
+        const i0 = verts.findIndex((p) => near(p, boundary[0]));
+        expect(i0).toBeGreaterThanOrEqual(0);
+        // 边界是单元边界（含插入的棱交点）里从首顶点起的连续一段
+        boundary.forEach((p, j) => expect(near(verts[(i0 + j) % verts.length], p), `${c} 边 ${dir} 第 ${j} 点`).toBe(true));
+      });
+    }
+    expect(threePointEdges).toBeGreaterThan(0);
+  });
+});
+
+describe('H3Grid · polygonToCells 去尺寸上限（由粗到细枚举）', () => {
+  it('细长条 0.5°×0.01° @res 11（k 盘半径 ≈ 970 > 707，走由粗到细路径）= 两个半段（各走单 k 盘路径）结果的并集', () => {
+    const whole: Array<[number, number]> = [[110, 30], [110.5, 30], [110.5, 30.01], [110, 30.01]];
+    const west: Array<[number, number]> = [[110, 30], [110.25, 30], [110.25, 30.01], [110, 30.01]];
+    const east: Array<[number, number]> = [[110.25, 30], [110.5, 30], [110.5, 30.01], [110.25, 30.01]];
+    const a = polygonToCells([whole], 11);
+    const union = new Set([...polygonToCells([west], 11), ...polygonToCells([east], 11)]);
+    expect(a.length).toBeGreaterThan(1000);
+    expect(new Set(a).size).toBe(a.length);
+    expect(new Set(a)).toEqual(union);
+    for (let i = 1; i < a.length; i++) expect(a[i] > a[i - 1]).toBe(true);
+    // 内部若干采样点所在格都在结果里
+    for (let k = 0; k <= 10; k++) expect(a).toContain(latLngToCell(30.005, 110 + k * 0.05, 11));
+  });
+  it('保护性上限：按包围盒估计超过 5000 万格（25°×15° @res 15）抛 RangeError；同一范围 @res 5 正常', () => {
+    const big = [[[100, 25], [125, 25], [125, 40], [100, 40]]];
+    expect(() => polygonToCells(big, 15)).toThrow(/范围过大/);
+    expect(polygonToCells(big, 5).length).toBeGreaterThan(10000);
+  });
+});
+
+function rndInt(rnd: () => number, n: number): number {
+  return Math.floor(rnd() * n);
+}

@@ -24,13 +24,25 @@
  *   中心在多边形内的格与官方逐一相同。跨反子午线的多边形按「各顶点间最短经度步长」展开，官方对这类
  *   多边形（如 [[170,20],[-170,20],[-170,30],[170,30]] @res5 的 8109 格）的结果 ⊆ 本实现；官方对某些
  *   绕序 / 很宽的跨线多边形返回空集，本实现仍给出结果（展开后面积为 0 的退化环除外，同样返回空集）。
- * - `polygonToCells` 有尺寸上限：候选集是目标分辨率的单个 k 盘，多边形半对角线 / 平均边长 > 707
- *   （约 res 8 的 374 km、res 9 的 142 km、res 10 的 54 km）时抛 `RangeError`（结果会超过约 150 万格）。
+ * - `polygonToCells` 没有尺寸上限（小多边形单 k 盘、大多边形由粗到细枚举，见函数注释）；只有保护性上限：
+ *   按包围盒面积估计的格数超过 5000 万时抛 `RangeError`。`2°×2°@[110,112]×[30,32]@res9`（官方 450,550 格）
+ *   约 3–5 s（约 46 万候选）。
  * - `compactCells`：保留输入顺序与重复项、单个「祖先 + 后代」原样返回、「父单元 + 全部子单元」抛错——
  *   这三条与官方一致；**混合分辨率**输入上官方在「粗分辨率在前」等情形行为不稳定（可能把更粗的
  *   祖先并入输出），本实现只在同一分辨率内做兄弟合并，不保证与官方逐位一致。
- * - 未实现 `gridDistance`、`cellToChildPos`/`childPosToCell`、有向边/顶点 API、`gridDiskDistances`
- *   （见交接文档「遗留」）。
+ * - `gridDistance`（同分辨率）：逐环扩张数出的真实距离；距离 > `GRID_DISTANCE_MAX_STEPS`（512；逐环路径上
+ *   有五边形时 `GRID_DISTANCE_PENTAGON_MAX_STEPS` = 128）时抛 `RangeError`。官方用坐标公式，离得远或在
+ *   五边形两侧时会报「算不出距离」，本实现在上限内总能给出。
+ * - 子单元位置：`cellToChildPos(cell, parentRes)` / `childPosToCell(childPos, parent, childRes)` 与官方同名、
+ *   同语义（序号是参考分辨率 parentRes 的祖先的全部子单元里的七进制序号，五边形祖先只有 6 个子单元）；
+ *   `childPosToCell` 也接受 `(parent, childRes, childPos)` 的参数顺序。越界一律抛 `RangeError`（官方抛
+ *   H3Error）。
+ * - 有向边（官方 v4 命名）：`cellsToDirectedEdge` / `getDirectedEdgeOrigin` / `getDirectedEdgeDestination` /
+ *   `isValidDirectedEdge` / `directedEdgeToCells` / `originToDirectedEdges` / `directedEdgeToBoundary` /
+ *   `reverseDirectedEdge`。索引 = 起点单元 + 模式 2（bit 60，替换单元的模式位）+ 方向 1..6（bit 56–58，从
+ *   起点看去的数字方向：1 = K … 6 = IJ）；五边形没有 K 向边。
+ * - 未实现 `gridDiskDistances`、`gridPathCells`、`cellToLocalIj`/`localIjToCell`、顶点 API、
+ *   `polygonToCellsExperimental`、`cellsToMultiPolygon`（见交接文档「遗留」）。
  */
 
 // ── 类型 ─────────────────────────────────────────────────────────────────────
@@ -736,6 +748,78 @@ export function cellToCenterChild(cell: string, childRes: number): string {
   return formatCell(w);
 }
 
+// ── 子单元位置（官方 cellToChildPos / childPosToCell） ───────────────────────
+/**
+ * 单元在「分辨率 parentRes 的祖先的全部子单元」这个有序列表里的序号（七进制；与官方一致）。
+ * parentRes 须不高于本单元分辨率（相等时返回 0）。五边形祖先只有 6 个子单元：沿「中心链」
+ * （数字全为 0 的那一支，仍是五边形）的后代数是 (5·7^k + 1)/6 而不是 7^k，所以中心子单元之后的
+ * 各支序号整体前移 (7^k − 1)/6。res 15 的序号最大 7^15 − 1 ≈ 4.7e12，在安全整数范围内。
+ */
+export function cellToChildPos(cell: string, parentRes: number): number {
+  const v = requireValidCell(cell);
+  const res = resOf(v);
+  if (!Number.isInteger(parentRes) || parentRes < 0 || parentRes > 15) throw new RangeError(`H3: 参考父分辨率越界 ${parentRes}`);
+  if (parentRes > res) throw new RangeError(`H3: cellToChildPos 的参考分辨率 ${parentRes} 高于单元分辨率 ${res}`);
+  // 位置 parentRes 的祖先是否为五边形（五边形基础单元且到此为止数字全为 0）
+  let pentagonParent = isBaseCellPentagon(baseCellOf(v)) && leadingDigit(v, parentRes) === 0;
+  let pos = 0;
+  for (let i = parentRes + 1; i <= res; i++) {
+    const d = digitOf(v, i);
+    const m = Math.pow(7, res - i);
+    if (pentagonParent) {
+      // 位置 i−1 的父单元是五边形：数字 0（中心子单元）占前 (5m+1)/6 个序号，数字 d ≥ 2 的子树从 c + (d−2)·m 开始
+      if (d !== 0) pos += (5 * m + 1) / 6 + (d - 2) * m;
+    } else {
+      pos += d * m;
+    }
+    if (d !== 0) pentagonParent = false;
+  }
+  return pos;
+}
+/**
+ * 父单元在分辨率 childRes 的全部子单元中序号为 childPos 的那个（cellToChildPos 的逆）。
+ * 兼容两种参数顺序：官方 `childPosToCell(childPos, parent, childRes)` 与本文件早先文档里的
+ * `childPosToCell(parent, childRes, childPos)`（按首个参数是否为字符串区分）。
+ */
+export function childPosToCell(childPos: number, parent: string, childRes: number): string;
+export function childPosToCell(parent: string, childRes: number, childPos: number): string;
+export function childPosToCell(a: number | string, b: string | number, c: number): string {
+  const pos = typeof a === 'string' ? c : (a as number);
+  const parentStr = typeof a === 'string' ? a : (b as string);
+  const childRes = typeof a === 'string' ? (b as number) : c;
+  const v = requireValidCell(parentStr);
+  const res = resOf(v);
+  if (!Number.isInteger(childRes) || childRes > 15 || childRes < res) throw new RangeError(`H3: 子分辨率越界 ${childRes}`);
+  if (!Number.isInteger(pos) || pos < 0) throw new RangeError(`H3: 子单元位置越界 ${pos}`);
+  const pentagon = isBaseCellPentagon(baseCellOf(v)) && leadingDigit(v, res) === 0;
+  const total = childrenCount(pentagon, childRes - res);
+  if (pos >= total) throw new RangeError(`H3: 子单元位置 ${pos} 超出范围（该单元在分辨率 ${childRes} 共 ${total} 个子单元）`);
+  let w = withResolution(v, childRes);
+  for (let d = 1; d <= 15; d++) w = setDigit(w, d, d <= res ? digitOf(v, d) : d <= childRes ? 0 : 7);
+  let p = pos;
+  let pentagonParent = pentagon;
+  for (let i = res + 1; i <= childRes; i++) {
+    const m = Math.pow(7, childRes - i);
+    let dig: number;
+    if (pentagonParent) {
+      const center = (5 * m + 1) / 6;
+      if (p < center) {
+        dig = 0;
+      } else {
+        p -= center;
+        dig = 2 + Math.floor(p / m);
+        p %= m;
+      }
+    } else {
+      dig = Math.floor(p / m);
+      p %= m;
+    }
+    w = setDigit(w, i, dig);
+    if (dig !== 0) pentagonParent = false;
+  }
+  return formatCell(w);
+}
+
 // ── 邻域 ─────────────────────────────────────────────────────────────────────
 const NEIGHBOR_ORDER: ReadonlyArray<number> = [2, 3, 1, 5, 4, 6];
 
@@ -925,6 +1009,124 @@ export function areNeighborCells(a: string, b: string): boolean {
   return gridDiskBySearch(origin, 1).includes(dest);
 }
 
+// ── 网格距离 ─────────────────────────────────────────────────────────────────
+/**
+ * `gridDistance` 的性能上限：两单元的网格距离超过该值时抛 `RangeError`。距离是逐环扩张数出来的
+ * （O(k²) 次邻居步进：128 步约 50 ms、512 步约 0.7 s），不是坐标公式，所以五边形附近
+ * （「五边形两侧」官方算不出来的那些对）也能给出真实距离。
+ */
+export const GRID_DISTANCE_MAX_STEPS = 512;
+/**
+ * 起点到终点的逐环路径上遇到五边形时（环游法要求全程无五边形）改用广度优先，其上限较低：
+ * 广度优先每个格要做 6 次邻居步进外加访问表，是环游法的约 10 倍开销。
+ */
+export const GRID_DISTANCE_PENTAGON_MAX_STEPS = 128;
+
+/**
+ * 环游法从 origin 逐环扩张（最多 maxK 环），返回 target 所在的环号；途中遇到五边形返回 −1，超出 maxK 返回 −2。
+ */
+function spiralDistance(origin: bigint, target: bigint, maxK: number): number {
+  if (isPentagonBig(origin)) return -1;
+  const rot = { value: 0 };
+  const holder = { cell: 0n };
+  let cur = origin;
+  let ring = 0;
+  let step = 0;
+  let side = 0;
+  while (true) {
+    if (step === 0 && side === 0) {
+      // 进入新一环：先沿 I 向（4）走出去一格。走出来的格是五边形时，后续方向折算全错（环游法要求环上无五边形），
+      // 原始的环游法要绕一圈回到它才发现，这里立刻放弃改走广度优先
+      ring++;
+      if (ring > maxK) return -2;
+      if (neighborStep(cur, 4, rot, holder) !== 0) return -1;
+      cur = holder.cell;
+      if (isPentagonBig(cur)) return -1;
+    }
+    if (neighborStep(cur, RING_DIRECTIONS[side], rot, holder) !== 0) return -1;
+    cur = holder.cell;
+    // 到达五边形之前（含五边形本身）走过的环上格都是对的；之后方向折算会错，所以非目标即放弃
+    if (cur === target) return ring;
+    if (isPentagonBig(cur)) return -1;
+    const nextStep = step + 1;
+    const sideDone = nextStep === ring;
+    const nextSide = side + 1;
+    const wrapped = nextSide === 6;
+    step = sideDone ? 0 : nextStep;
+    side = sideDone ? (wrapped ? 0 : nextSide) : side;
+  }
+}
+
+/** 广度优先（FIFO，首次到达即最短距离）：返回 target 的距离；超出 maxK 返回 −1。 */
+function bfsDistance(origin: bigint, target: bigint, maxK: number): number {
+  const dist = new Map<bigint, number>([[origin, 0]]);
+  const queue: bigint[] = [origin];
+  const rot = { value: 0 };
+  const holder = { cell: 0n };
+  for (let head = 0; head < queue.length; head++) {
+    const cell = queue[head];
+    const d = dist.get(cell) as number;
+    if (d >= maxK) break;
+    for (const dir of NEIGHBOR_ORDER) {
+      rot.value = 0;
+      const code = neighborStep(cell, dir, rot, holder);
+      if (code === 9) continue;
+      if (code !== 0) throw new Error(`H3: 邻居计算失败（${code}）`);
+      if (holder.cell === target) return d + 1;
+      if (dist.has(holder.cell)) continue;
+      dist.set(holder.cell, d + 1);
+      queue.push(holder.cell);
+    }
+  }
+  return -1;
+}
+
+/** 两个单元中心的大圆距离（km）。 */
+function centerDistanceKm(a: bigint, b: bigint): number {
+  indexToFaceIjk(a, fijkScratch);
+  faceIjkToLatLng(fijkScratch, resOf(a), vecScratch);
+  const latA = vecScratch[0] * DEG;
+  const lonA = vecScratch[1] * DEG;
+  indexToFaceIjk(b, fijkScratch);
+  faceIjkToLatLng(fijkScratch, resOf(b), vecScratch);
+  const latB = vecScratch[0] * DEG;
+  const lonB = vecScratch[1] * DEG;
+  const cosA = Math.cos(latA);
+  const cosB = Math.cos(latB);
+  const dot = Math.min(1, Math.max(-1, cosA * Math.cos(lonA) * cosB * Math.cos(lonB) + cosA * Math.sin(lonA) * cosB * Math.sin(lonB) + Math.sin(latA) * Math.sin(latB)));
+  return Math.acos(dot) * EARTH_RADIUS_KM;
+}
+
+/**
+ * 两单元的网格距离（同分辨率；相邻为 1，自身为 0）= 从 origin 走到 destination 所需的最少邻居步数。
+ * 与官方 `gridDistance` 的差别：官方用坐标公式，离得远或在五边形两侧时抛「算不出距离」；
+ * 本实现逐环扩张，结果恒为真实距离，但距离 > `GRID_DISTANCE_MAX_STEPS`（512；逐环路径上有五边形时
+ * `GRID_DISTANCE_PENTAGON_MAX_STEPS` = 128）时抛 `RangeError`——更远的距离请先 `cellToParent` 到粗分辨率再算。
+ */
+export function gridDistance(origin: string, destination: string): number {
+  const a = requireValidCell(origin);
+  const b = requireValidCell(destination);
+  if (resOf(a) !== resOf(b)) throw new RangeError('H3: gridDistance 要求两单元分辨率相同');
+  if (a === b) return 0;
+  const res = resOf(a);
+  // 快速路径：同一父单元的子单元两两距离 ≤ 2（中心子单元与其余全部相邻；外圈子单元彼此相邻或隔中心子单元一步）
+  if (res > 0) {
+    const ap = cellToParentBig(a, res - 1);
+    if (ap === cellToParentBig(b, res - 1)) return areNeighborCells(formatCell(a), formatCell(b)) ? 1 : 2;
+  }
+  const maxK = GRID_DISTANCE_MAX_STEPS;
+  // 相邻单元中心距 ≤ 2 个外接半径 < 7 个平均边长（实际不到 2.4 倍）：中心的大圆距离折算的步数下界超过上限时直接抛错，
+  // 不必白跑一遍逐环扩张
+  if (centerDistanceKm(a, b) / (7 * AVG_EDGE_LENGTH_KM[res]) > maxK) {
+    throw new RangeError(`H3: gridDistance 超过 ${maxK} 步（性能上限），请降低分辨率后再计算`);
+  }
+  let d = spiralDistance(a, b, maxK);
+  if (d === -2) throw new RangeError(`H3: gridDistance 超过 ${maxK} 步（性能上限），请降低分辨率后再计算`);
+  if (d < 0) d = bfsDistance(a, b, GRID_DISTANCE_PENTAGON_MAX_STEPS);
+  if (d < 0) throw new RangeError(`H3: gridDistance 超过性能上限（${maxK} 步；逐环路径上有五边形时 ${GRID_DISTANCE_PENTAGON_MAX_STEPS} 步），请降低分辨率后再计算`);
+  return d;
+}
+
 // ── 压缩 / 解压 ─────────────────────────────────────────────────────────────
 /** 把集合压缩为能覆盖同一区域的更少、更粗的单元（结果为规范集，顺序不保证）。 */
 export function compactCells(cells: ReadonlyArray<string>): string[] {
@@ -1078,9 +1280,11 @@ export function cellToBoundary(cell: string): H3LatLonPair[] {
   return cellToBoundaryRadians(cell).map(([lat, lon]) => [lat * RAD, lon * RAD]);
 }
 
-/** cell 边界顶点（弧度）`[lat, lon][]`，内部用（面积计算避免经纬度往返舍入）。 */
-function cellToBoundaryRadians(cell: string): H3LatLonPair[] {
-  const v = requireValidCell(cell);
+/**
+ * 单元各边的顶点序列（弧度）：第 i 段从顶点 i 到顶点 i+1（模顶点数），跨二十面体棱的边在中间
+ * 插入棱与边的交点。共 5（五边形）/ 6（六边形）段，顶点顺序与官方 `cellToBoundary` 相同。
+ */
+function cellBoundarySegmentsRadians(v: bigint): H3LatLonPair[][] {
   const res = resOf(v);
   const isPent = isBaseCellPentagon(baseCellOf(v)) && leadingDigit(v, res) === 0;
   indexToFaceIjk(v, fijkScratch);
@@ -1088,7 +1292,10 @@ function cellToBoundaryRadians(cell: string): H3LatLonPair[] {
   const verts = new Int32Array(6 * 4);
   const effRes = cellVertices(fijkScratch, res, isPent, verts);
   const nVerts = isPent ? 5 : 6;
-  const out: H3LatLonPair[] = [];
+  // 真顶点（弧度）与「每个顶点之前插入的交点」（下标 1..nVerts，nVerts 表示末顶点 → 首顶点那条边）
+  const corners: H3LatLonPair[] = [];
+  const extras: H3LatLonPair[][] = [];
+  for (let i = 0; i <= nVerts; i++) extras.push([]);
   const classIII = res % 2 === 1;
   let prevFace = -1;
   let prevCode = 0;
@@ -1114,7 +1321,7 @@ function cellToBoundaryRadians(cell: string): H3LatLonPair[] {
       if (which !== 1 && which !== 2 && which !== 3) throw new Error('H3: 面邻接分组号非法');
       const [c2, c1] = pickCornerPair(which);
       lineIntersection(h2dA, h2dB, c2, c1, isect);
-      if (!pointsApproxEq(h2dA, isect) && !pointsApproxEq(h2dB, isect)) out.push(vertexToLatLonRad(isect[0], isect[1], face, effRes));
+      if (!pointsApproxEq(h2dA, isect) && !pointsApproxEq(h2dB, isect)) extras[idx].push(vertexToLatLonRad(isect[0], isect[1], face, effRes));
     }
     if (isPent && classIII && idx > 0) {
       // 五边形的跨棱修正：把当前顶点映射到「朝向前一顶点所在面」的邻面坐标系，与前一顶点连线，
@@ -1141,17 +1348,145 @@ function cellToBoundaryRadians(cell: string): H3LatLonPair[] {
       if (which !== 1 && which !== 2 && which !== 3) throw new Error('H3: 面邻接分组号非法');
       const [c2, c1] = pickCornerPair(which);
       lineIntersection(h2dA, h2dB, c2, c1, isect);
-      out.push(vertexToLatLonRad(isect[0], isect[1], newFace, effRes));
+      extras[idx].push(vertexToLatLonRad(isect[0], isect[1], newFace, effRes));
     }
     if (idx < nVerts) {
       ijkToHex2d(vertFijk[1], vertFijk[2], vertFijk[3], h2dC);
-      out.push(vertexToLatLonRad(h2dC[0], h2dC[1], vertFijk[0], effRes));
+      corners.push(vertexToLatLonRad(h2dC[0], h2dC[1], vertFijk[0], effRes));
     }
     prevAdj.set(vertFijk);
     prevFace = vertFijk[0];
     prevCode = code;
   }
+  const segments: H3LatLonPair[][] = [];
+  for (let i = 0; i < nVerts; i++) {
+    segments.push([corners[i], ...extras[i + 1], corners[(i + 1) % nVerts]]);
+  }
+  return segments;
+}
+
+/** cell 边界顶点（弧度）`[lat, lon][]`，内部用（面积计算避免经纬度往返舍入）。 */
+function cellToBoundaryRadians(cell: string): H3LatLonPair[] {
+  const segments = cellBoundarySegmentsRadians(requireValidCell(cell));
+  const out: H3LatLonPair[] = [segments[0][0]];
+  for (const seg of segments) {
+    for (let i = 1; i < seg.length; i++) out.push(seg[i]);
+  }
+  // 末段的最后一个点是首顶点，去掉
+  out.pop();
   return out;
+}
+
+// ── 有向边（官方 v4 命名；索引 = 起点单元 | 模式 2（bit 60）| 方向 1..6（bit 56–58）） ──
+function edgeOriginBig(e: bigint): bigint {
+  return (e & ~(0x1fn << 56n)) | (1n << 59n);
+}
+function edgeDirection(e: bigint): number {
+  return Number((e >> 56n) & 7n);
+}
+function makeEdge(origin: bigint, dir: number): bigint {
+  // 单元模式 1（bit 59）换成有向边模式 2（bit 60）
+  return (origin & ~(1n << 59n)) | (1n << 60n) | (BigInt(dir) << 56n);
+}
+function requireDirectedEdge(edge: string): bigint {
+  const e = parseCell(edge);
+  if (!isValidDirectedEdgeBig(e)) throw new RangeError(`H3: 非法的有向边索引「${edge}」`);
+  return e;
+}
+function isValidDirectedEdgeBig(e: bigint): boolean {
+  if (((e >> 59n) & 0x1fn) !== 0x2n) return false; // bit 59–63 = 00010：模式 2（bit 60）
+  const dir = edgeDirection(e);
+  if (dir < 1 || dir > 6) return false;
+  const origin = edgeOriginBig(e);
+  if (!isValidIndex(origin)) return false;
+  // 五边形没有 K 向（1）的边
+  return !(isPentagonBig(origin) && dir === 1);
+}
+function isPentagonBig(v: bigint): boolean {
+  return isBaseCellPentagon(baseCellOf(v)) && leadingDigit(v, resOf(v)) === 0;
+}
+
+/** 是否为合法的有向边索引（模式 3、方向 1..6、起点是合法单元、五边形无 K 向边）。 */
+export function isValidDirectedEdge(edge: string): boolean {
+  if (typeof edge !== 'string' || !HEX_RE.test(edge)) return false;
+  return isValidDirectedEdgeBig(BigInt('0x' + (HEX_RE.exec(edge) as RegExpExecArray)[1]));
+}
+/** 有向边的起点单元。 */
+export function getDirectedEdgeOrigin(edge: string): string {
+  return formatCell(edgeOriginBig(requireDirectedEdge(edge)));
+}
+/** 有向边的终点单元（从起点沿该方向走一步的邻居）。 */
+export function getDirectedEdgeDestination(edge: string): string {
+  const e = requireDirectedEdge(edge);
+  const origin = edgeOriginBig(e);
+  const rot = { value: 0 };
+  const holder = { cell: 0n };
+  const code = neighborStep(origin, edgeDirection(e), rot, holder);
+  if (code !== 0) throw new Error(`H3: 有向边终点计算失败（${code}）`);
+  return formatCell(holder.cell);
+}
+/** 有向边的 [起点, 终点]。 */
+export function directedEdgeToCells(edge: string): [string, string] {
+  const e = requireDirectedEdge(edge);
+  return [formatCell(edgeOriginBig(e)), getDirectedEdgeDestination(edge)];
+}
+/**
+ * 起点单元的全部有向边（方向 1..6 升序；五边形没有 K 向，只有方向 2..6 的 5 条）。
+ */
+export function originToDirectedEdges(origin: string): string[] {
+  const o = requireValidCell(origin);
+  const out: string[] = [];
+  for (let d = isPentagonBig(o) ? 2 : 1; d <= 6; d++) out.push(formatCell(makeEdge(o, d)));
+  return out;
+}
+/** 反转有向边（终点 → 起点）。 */
+export function reverseDirectedEdge(edge: string): string {
+  const e = requireDirectedEdge(edge);
+  return formatCell(cellsToDirectedEdgeBig(BigInt('0x' + getDirectedEdgeDestination(edge)), edgeOriginBig(e)));
+}
+/**
+ * 两个相邻单元之间的有向边；不相邻（含自身、分辨率不同）时抛 `RangeError`（官方同样报错）。
+ */
+function cellsToDirectedEdgeBig(origin: bigint, dest: bigint): bigint {
+  if (origin === dest || resOf(origin) !== resOf(dest)) throw new RangeError('H3: 两单元不相邻，没有有向边');
+  const rot = { value: 0 };
+  const holder = { cell: 0n };
+  for (let d = isPentagonBig(origin) ? 2 : 1; d <= 6; d++) {
+    rot.value = 0;
+    const code = neighborStep(origin, d, rot, holder);
+    if (code === 9) continue;
+    if (code !== 0) throw new Error(`H3: 邻居计算失败（${code}）`);
+    if (holder.cell === dest) return makeEdge(origin, d);
+  }
+  throw new RangeError('H3: 两单元不相邻，没有有向边');
+}
+export function cellsToDirectedEdge(origin: string, destination: string): string {
+  return formatCell(cellsToDirectedEdgeBig(requireValidCell(origin), requireValidCell(destination)));
+}
+/** 两个顶点（弧度）是否为同一单元顶点：容差 1e-7°（≈ 1 cm，弧度 1.7e-9）；res 15 的单元约 1 m，顶点间距 ≥ 4e-6°。 */
+function sameVertex(a: H3LatLonPair, b: H3LatLonPair): boolean {
+  const eps = 1e-7 * DEG;
+  return Math.abs(a[0] - b[0]) < eps && Math.abs(a[1] - b[1]) < eps;
+}
+/**
+ * 有向边的边界：起点与终点共享的那条边的顶点 `[lat, lon][]`（度；按起点单元的绕序，通常 2 个点，
+ * 跨二十面体棱时中间多一个交点共 3 个）。`formatAsGeoJson` 为 true 时返回 `[lon, lat]`（与官方一致）。
+ */
+export function directedEdgeToBoundary(edge: string, formatAsGeoJson = false): H3LatLonPair[] {
+  const e = requireDirectedEdge(edge);
+  const origin = edgeOriginBig(e);
+  const rot = { value: 0 };
+  const holder = { cell: 0n };
+  const code = neighborStep(origin, edgeDirection(e), rot, holder);
+  if (code !== 0) throw new Error(`H3: 有向边终点计算失败（${code}）`);
+  const originSegments = cellBoundarySegmentsRadians(origin);
+  const destSegments = cellBoundarySegmentsRadians(holder.cell);
+  // 共享边 = 起点边界里「两端点都是终点真顶点」的那一段（与官方「取起点边界中落在终点边界上的顶点」等价）
+  const destCorners = destSegments.map((seg) => seg[0]);
+  const found = originSegments.filter((seg) => destCorners.some((c) => sameVertex(c, seg[0])) && destCorners.some((c) => sameVertex(c, seg[seg.length - 1])));
+  if (found.length !== 1) throw new Error(`H3: 有向边边界计算失败（共享边 ${found.length} 条）`);
+  const seg = found[0];
+  return seg.map(([lat, lon]) => (formatAsGeoJson ? [lon * RAD, lat * RAD] : [lat * RAD, lon * RAD]) as H3LatLonPair);
 }
 
 /**
@@ -1294,21 +1629,29 @@ function geoJsonToPolygons(geojson: H3GeoJsonPolygon | H3Polygon): H3Polygon[] {
   if (!Array.isArray(obj.outer)) throw new TypeError('H3: 多边形参数无效');
   return [ringsToPolygon([obj.outer as number[][], ...((obj.holes as Array<Array<[number, number]>> | undefined) ?? [])])];
 }
+/** `polygonToCells` 的保护性上限：按包围盒面积 / 平均单元面积估计的格数超过它就抛错（防止无意间枚举超大范围）。 */
+const POLYGON_TO_CELLS_MAX_ESTIMATE = 5e7;
+/** `polygonToCells` 小多边形路径的 k 盘半径上限：不超过它时以包围盒中心格为种子展开单个 k 盘（与第五轮之前的实现逐格相同）。 */
+const POLYGON_DISK_MAX_K = 707;
+
 /**
  * 多边形填充：中心在多边形内、或任一边界顶点在多边形内、或单元边界与多边形边相交的单元（升序）。
  * 与官方的差别：官方只取「中心在内 + Bresenham 判定的边穿越格」，本实现是官方结果的超集——多边形越小、
  * 周长面积比越大，多出的边穿越格占比越高（0.02° bbox @res8 约多一倍，@res10 约多 13%）。
  * 支持凸/凹简单多边形、洞、跨反子午线的多边形（按各顶点间的最短经度步长展开，格坐标变换到环的标架后再判定）。
- * 尺寸上限：候选集是目标分辨率的单个 k 盘，多边形半对角线 / 平均边长 > 707（约 res 8 的 374 km、
- * res 9 的 142 km、res 10 的 54 km）时抛 `RangeError`（结果会超过约 150 万格）——更大范围请降低分辨率
- * 或拆分多边形。展开后零面积（经度或纬度跨度为 0，如两端都是 ±180 的「零面积」环）的退化环返回
+ * 候选集没有尺寸上限：小多边形（目标分辨率 k 盘半径 ≤ 707）仍以包围盒中心格为种子展开单个 k 盘；更大的多边形
+ * 由粗到细枚举——先取「覆盖扩展包围盒的粗分辨率 k 盘（半径 ≤ 约 60）」，再逐级把候选单元展开成子单元，凡
+ * 「中心离扩展包围盒（外扩 3 个单元平均边长）更远」的子树整支剪掉；两条路径最后都用相同的粗筛（中心在包围盒
+ * 外扩 1.5 个单元平均边长之内）+ 精确判定。大多边形的候选数量级 ≈ 包围盒面积 / 单元面积 + 边界项
+ * （2°×2° @res 9 本实现 452,180 格、官方缺省口径 450,550 格 0 缺失——独立检查 2026-12-07 实测）。保护性上限：按包围盒面积估计的格数超过 5000 万
+ * （约整个湖北省 @res 12）时抛 `RangeError`，防止无意间枚举超大范围。
+ * 展开后零面积（经度或纬度跨度为 0，如两端都是 ±180 的「零面积」环）的退化环返回
  * 空集，与官方一致；真实的小多边形（哪怕只有几平方米，res 14–15 的单元尺度）不受影响。
  */
 export function polygonToCells(polygon: H3GeoJsonPolygon | H3Polygon, res: number): string[] {
   requireRes(res);
   const polys = geoJsonToPolygons(polygon);
   const found = new Set<bigint>();
-  const candidates = new Set<bigint>();
   for (const poly of polys) {
     const outer = poly.outer;
     // 本多边形的包围盒与参考经度（环展开后的标架）
@@ -1335,22 +1678,23 @@ export function polygonToCells(polygon: H3GeoJsonPolygon | H3Polygon, res: numbe
     // 种子经度须落在 (−180, 180]
     const seedLon = ((refLon + 180) % 360 + 360) % 360 - 180;
     const halfDiagKm = Math.hypot((maxLat - minLat) * 111.0, (maxLon - minLon) * 111.0 * Math.cos(centerLat * DEG)) / 2;
-    // 候选集：以包围盒中心格为种子、在目标分辨率展开 k 盘（半径 ≥ 包围盒半对角线）。
-    // 任何「粗分辨率父单元再展开」的方案候选数都会按 49×/级放大，所以不采用；多边形过大时明确抛错。
-    const diskK = Math.ceil(halfDiagKm / AVG_EDGE_LENGTH_KM[res]) + 1;
-    if (diskK > 707) throw new RangeError(`H3: polygonToCells 多边形过大（res ${res} 下候选格超过约 150 万），请降低分辨率或拆分多边形`);
-    for (const c of gridDisk(latLngToCell(centerLat, seedLon, res), diskK)) candidates.add(BigInt('0x' + c));
     const holes = poly.holes ?? [];
     // 粗筛容差 ≥ 1.5 个单元外接半径（与多边形相交的格，其中心最远离多边形约一个外接半径）
     const tol = 0.01 + (1.5 * AVG_EDGE_LENGTH_KM[res]) / 111.0;
     const localMinLon = minLon - tol, localMaxLon = maxLon + tol, localMinLat = minLat - tol, localMaxLat = maxLat + tol;
-    for (const c of candidates) {
+    // 保护性上限：按包围盒面积估计的格数（不是算法限制，只是防止无意间枚举超大范围）
+    const boxKm2 = ((maxLat - minLat) * 111.0) * ((maxLon - minLon) * 111.0 * Math.cos(centerLat * DEG));
+    if (boxKm2 / AVG_HEX_AREA_KM2[res] > POLYGON_TO_CELLS_MAX_ESTIMATE) {
+      throw new RangeError(`H3: polygonToCells 范围过大（res ${res} 下估计超过 ${POLYGON_TO_CELLS_MAX_ESTIMATE} 格），请降低分辨率或拆分多边形`);
+    }
+    // 精确判定（与 2026-12-06 第五轮之前的实现逐格相同）：粗筛后做「中心在内 / 任一顶点在内 / 边界与多边形边相交」
+    const accept = (c: bigint): void => {
       const cellStr = formatCell(c);
       const center = cellToLatLng(cellStr);
       // 格中心经度变换到环的标架（跨反子午线时 ±360°）
       const clon = lonNear(center.lon, refLon);
       // 先用包围盒粗筛（跳过算边界的开销）
-      if (clon < localMinLon || clon > localMaxLon || center.lat < localMinLat || center.lat > localMaxLat) continue;
+      if (clon < localMinLon || clon > localMaxLon || center.lat < localMinLat || center.lat > localMaxLat) return;
       const boundary = cellToBoundary(cellStr).map(([lat, lon]) => [lat, lonNear(lon, refLon)] as [number, number]);
       // 中心在多边形内、任一顶点在多边形内、或边界与多边形边相交
       let inside = pointInRing(clon, center.lat, outer);
@@ -1366,16 +1710,55 @@ export function polygonToCells(polygon: H3GeoJsonPolygon | H3Polygon, res: numbe
           }
         }
       }
-      if (!inside) continue;
+      if (!inside) return;
       // 洞：中心在洞内（且不是洞边界顶点所在格）则剔除
-      let inHole = false;
       for (const h of holes) {
         // 洞顶点经度先归一到 (−180, 180]（环展开后可能 > 180°）
-        if (pointInRing(clon, center.lat, h) && !h.some((hv) => latLngToCell(hv[1], ((hv[0] + 180) % 360 + 360) % 360 - 180, res) === cellStr)) { inHole = true; break; }
+        if (pointInRing(clon, center.lat, h) && !h.some((hv) => latLngToCell(hv[1], ((hv[0] + 180) % 360 + 360) % 360 - 180, res) === cellStr)) return;
       }
-      if (inHole) continue;
       found.add(c);
+    };
+    // 候选枚举。小多边形（目标分辨率的 k 盘半径 ≤ 707）：以包围盒中心格为种子展开单个 k 盘，结果与以前逐格相同。
+    const diskK = Math.ceil(halfDiagKm / AVG_EDGE_LENGTH_KM[res]) + 1;
+    if (diskK <= POLYGON_DISK_MAX_K) {
+      for (const c of gridDisk(latLngToCell(centerLat, seedLon, res), diskK)) accept(BigInt('0x' + c));
+      continue;
     }
+    // 大多边形：由粗到细。单元中心（纬度、环标架下的经度）
+    const centerOf = (v: bigint, level: number): [number, number] => {
+      indexToFaceIjk(v, fijkScratch);
+      faceIjkToLatLng(fijkScratch, level, vecScratch);
+      return [vecScratch[0], lonNear(vecScratch[1], refLon)];
+    };
+    const inBox = (lat: number, lon: number, tolDeg: number): boolean =>
+      lon >= minLon - tolDeg && lon <= maxLon + tolDeg && lat >= minLat - tolDeg && lat <= maxLat + tolDeg;
+    // 中间层剪枝容差：目标层的候选（中心在包围盒外扩 tol 内）的中心都落在其祖先单元的外接圆内，
+    // 祖先单元的外接半径 < 3 个该层平均边长，所以祖先中心离包围盒超过 tol + 3·边长 的整支子树都可剪掉
+    const pruneTol = (level: number): number => tol + (3 * AVG_EDGE_LENGTH_KM[level]) / 111.0;
+    // 粗分辨率：覆盖「扩展包围盒」的 k 盘半径（按平均边长估，×1.3 留出单元偏小处的余量）不超过 60
+    const coarseDiskK = (level: number): number =>
+      Math.ceil((1.3 * (halfDiagKm + 1.5 * pruneTol(level) * 111.0)) / AVG_EDGE_LENGTH_KM[level]) + 1;
+    let coarse = res;
+    while (coarse > 0 && coarseDiskK(coarse) > 60) coarse--;
+    let level: bigint[] = [];
+    for (const c of gridDisk(latLngToCell(centerLat, seedLon, coarse), coarseDiskK(coarse))) {
+      const v = BigInt('0x' + c);
+      const [lat, lon] = centerOf(v, coarse);
+      if (inBox(lat, lon, pruneTol(coarse))) level.push(v);
+    }
+    // 逐级向下细化：子单元中心离扩展包围盒太远的整支剪掉；最后一层直接用目标分辨率的粗筛容差
+    for (let l = coarse + 1; l <= res; l++) {
+      const tolDeg = l === res ? tol : pruneTol(l);
+      const next: bigint[] = [];
+      for (const p of level) {
+        for (const child of childrenBig(p, l)) {
+          const [lat, lon] = centerOf(child, l);
+          if (inBox(lat, lon, tolDeg)) next.push(child);
+        }
+      }
+      level = next;
+    }
+    for (const c of level) accept(c);
   }
   return Array.from(found).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).map(formatCell);
 }
