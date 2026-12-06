@@ -163,6 +163,12 @@ export {
   f32ToBase64,
   defaultEncodeUris,
   buildFrameRecord,
+  cameraSensorSnapshot,
+  resolveMotionBlurOptions,
+  motionBlurSubSampleOffsetS,
+  MOTION_BLUR_MAX_SAMPLES,
+  SENSOR_CAM_SIZE_MISMATCH_ERROR,
+  sensorSizeMismatchError,
 } from './sensors/SensorCam';
 export type {
   SensorCamParams,
@@ -175,6 +181,10 @@ export type {
   FrameRecord,
   EpisodeResult,
   SensorRecorderOptions,
+  MotionBlurOptions,
+  CameraSensorSnapshot,
+  SensorSizeMismatchInfo,
+  SensorCaptureError,
 } from './sensors/SensorCam';
 
 // Data sources (Entity / GeoJSON)
