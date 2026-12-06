@@ -111,6 +111,8 @@ window.EXAMPLES_CONFIG = {
         { name: '合成传感器通道', fileName: '90_sensorCam.html' },
         { name: 'Episode 轨迹回放', fileName: '91_episodeReplay.html' },
         { name: 'WebGPU CFD 绕流与工程物理仿真', fileName: '112_cfdAndPhysicsSim.html' },
+        { name: 'GPU 泥石流侵蚀仿真（WebGPU compute）', fileName: '123_debrisFlow.html' },
+        { name: 'SPH 流体仿真（PBF 溃坝）', fileName: '124_sphFluid.html' },
       ],
     },
     {
