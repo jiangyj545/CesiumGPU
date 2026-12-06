@@ -7,9 +7,11 @@ import type { RasterGrid } from './HydroAnalysis';
  *
  * 1. {@link buildGroundQuadMesh}：**按类别出四边形**（每格 / 每 stride×stride 块独立 4 顶点 + 2 三角），
  *    顶点为**绝对归一化 ECEF**（不传 origin）——给透明通道 `addTransparentPrimitive` 用。
- *    【引擎契约】透明管线（TransparentShader）不分派 origin RTC 标志，顶点一律按世界坐标解释；
- *    带原点的相对顶点会落到地心附近 → 0 像素。所以这里只出绝对顶点，f32 量化 ≈ 0.4 m，
- *    贴地面靠 `liftM` + `groundDepthBias` 压过地形。
+ *    【历史契约】2026-12-05 前透明管线（TransparentShader）不分派 origin RTC 标志，带原点的相对
+ *    顶点会落到地心附近 → 0 像素，所以这里只出绝对顶点。2026-12-06 起 TransparentShader 已分派
+ *    flag=1/2（与 GBufferShader 同构），绝对顶点照常可用（flag=0 路径逐式未变）；f32 量化 ≈ 0.4 m，
+ *    贴地面靠 `liftM` + `groundDepthBias` 压过地形。需要亚米级顶点精度时改用
+ *    {@link buildGroundTextureMesh} 的 RTC 网格 + `origin`。
  * 2. {@link buildGroundTextureMesh}：**角点网格 + uv**（(nx+1)×(ny+1) 共享顶点），顶点相对 RTC
  *    中心、法线取 DEM 梯度——给不透明通道 `addPrimitive` + `setTexture` 用（同 117 页林火网格），
  *    纹理每格一个纹素（uv = ix/nx、iy/ny，纹素行 j ↔ 栅格行 j，v = 0 在南边）。

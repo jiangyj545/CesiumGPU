@@ -32,8 +32,11 @@ struct CameraUniforms {
 }
 
 // 模型 UBO（192B）：尾段两个 vec4 与 GBufferShader / PickShader 同款声明（CPU 侧
-// 一直在写）。本管线不分派 flag=1 / flag=2：顶点一律按世界坐标处理（modelMatrix ×
-// position → 相机相对精度路径），originHi / originLo 只读 originLo.w——地表深度偏置开关。
+// 一直在写）。originHi.w 是 RTC 标志（0 = 世界坐标图元 / 1 = origin RTC：顶点为相对
+// 几何中心的偏移 / 2 = 矩阵 RTC：顶点为模型局部坐标、平移列拆在 originHi/Lo）；三条
+// 裁剪路径与 GBufferShader.vs_main 逐式相同（2026-12-06 起分派 flag=1/2——此前本管线
+// 不分派，带 origin 的半透明图元把「相对中心的偏移」当成世界坐标去投影，落到地心
+// 附近 → 0 像素且零报错）。originLo.w 另作地表深度偏置开关。
 struct ModelUniforms {
   modelMatrix  : mat4x4<f32>,
   normalMatrix : mat4x4<f32>,
@@ -75,17 +78,42 @@ fn vs_main(in: VSIn) -> VSOut {
   var out: VSOut;
   let worldPos4 = model.modelMatrix * vec4<f32>(in.position, 1.0);
   let worldN4   = model.normalMatrix * vec4<f32>(in.normal, 0.0);
-  out.worldPos    = worldPos4.xyz;
+  var worldPos  = worldPos4.xyz;
+  var clip      : vec4<f32>;
+
+  if (model.originHi.w > 1.5) {
+    // 矩阵 RTC（flag=2，须在 flag=1 分支之前——2.0 数值上 > 0.5）：顶点 = 模型局部坐标，
+    // 线性部分在 modelMatrix 3×3，平移列拆在 originHi/Lo。与 GBufferShader.vs_main 的
+    // flag=2 分支逐式相同。
+    let m3    = model.modelMatrix;
+    let p3    = in.position;
+    let local = vec3<f32>(
+      m3[0][0] * p3.x + m3[1][0] * p3.y + m3[2][0] * p3.z,
+      m3[0][1] * p3.x + m3[1][1] * p3.y + m3[2][1] * p3.z,
+      m3[0][2] * p3.x + m3[1][2] * p3.y + m3[2][2] * p3.z);
+    let pRelEye = local + model.originLo.xyz + (model.originHi.xyz - camera.camHi.xyz) - camera.camLo.xyz;
+    worldPos = model.originHi.xyz + model.originLo.xyz + local;
+    clip     = camera.viewRotProj * vec4<f32>(pRelEye, 1.0);
+  } else if (model.originHi.w > 0.5) {
+    // origin RTC（flag=1）：顶点 = 相对几何中心的偏移（幅度小 → f32 量化亚毫米）；
+    // hi/lo 差值经 Sterbenz 精确相减。与 GBufferShader.vs_main 的 flag=1 分支逐式相同。
+    let dHi = model.originHi.xyz - camera.camHi.xyz;
+    let dLo = model.originLo.xyz - camera.camLo.xyz;
+    let pRelEye = in.position + dHi + dLo;
+    worldPos = model.originHi.xyz + model.originLo.xyz + in.position;
+    clip     = camera.viewRotProj * vec4<f32>(pRelEye, 1.0);
+  } else {
+    // 世界坐标图元的相机相对精度路径：worldPos 与 camHi 同量级，f32 相减精确（Sterbenz），
+    // 再减低位、乘去掉平移的投影矩阵——不再有「约 1 的大数相乘相消」带来的米级深度噪声。
+    // 与 GBufferShader.vs_main 的 flag=0 分支同式：本管线拿这份裁剪深度去和 G-Buffer
+    // 深度（主相机缓冲算的）做 depthCompare 'less'，两侧同一把尺子，贴地图元的
+    // 深度偏置才真正够用。
+    let pRelEye = worldPos4.xyz - camera.camHi.xyz - camera.camLo.xyz;
+    clip = camera.viewRotProj * vec4<f32>(pRelEye, 1.0);
+  }
+  out.worldPos    = worldPos;
   out.worldNormal = normalize(worldN4.xyz);
   out.uv          = in.uv;
-
-  // 世界坐标图元的相机相对精度路径：worldPos 与 camHi 同量级，f32 相减精确（Sterbenz），
-  // 再减低位、乘去掉平移的投影矩阵——不再有「约 1 的大数相乘相消」带来的米级深度噪声。
-  // 与 GBufferShader.vs_main 的 flag=0 分支同式：本管线拿这份裁剪深度去和 G-Buffer
-  // 深度（主相机缓冲算的）做 depthCompare 'less'，两侧同一把尺子，贴地图元的
-  // 深度偏置才真正够用。
-  let pRelEye = worldPos4.xyz - camera.camHi.xyz - camera.camLo.xyz;
-  let clip    = camera.viewRotProj * vec4<f32>(pRelEye, 1.0);
 
   if (material.screenHalfWidthPx > 0.0) {
     // Screen-space constant pixel width (CesiumJS polyline semantics —
