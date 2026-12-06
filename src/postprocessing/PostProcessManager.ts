@@ -4,12 +4,14 @@ import { SunPosition } from '../scene/SunPosition';
 import { JulianDate } from '../math/JulianDate';
 import {
   defaultPostProcessConfig,
+  FXAA_DEFAULTS,
   sanitizeBloomParams,
+  sanitizeFxaaParams,
   sanitizeGhostCount,
   sanitizeGodRaysParams,
   validatePostProcessConfig,
 } from './PostProcessConfig';
-import type { BloomParams, GodRaysParams, LensFlareParams, PostProcessConfig, ToneMappingMode } from './PostProcessConfig';
+import type { BloomParams, FxaaParams, GodRaysParams, LensFlareParams, PostProcessConfig, ToneMappingMode } from './PostProcessConfig';
 import { BrightPass } from './passes/BrightPass';
 import { DownsamplePass } from './passes/DownsamplePass';
 import { UpsamplePass } from './passes/UpsamplePass';
@@ -17,6 +19,7 @@ import { CompositePass } from './passes/CompositePass';
 import type { CompositeFrameParams } from './passes/CompositePass';
 import { ToneMappingPass } from './passes/ToneMappingPass';
 import { GodRaysPass } from './passes/GodRaysPass';
+import { FxaaPass } from './FxaaPass';
 import { createProceduralDirtTexture } from './DirtTexture';
 
 /** 太阳投影屏外判定的 NDC 边界（任务约定 |ndc| > 1.3 跳过 flare）。 */
@@ -39,12 +42,15 @@ export type { PostProcessConfig, ToneMappingMode };
  *   → UpsamplePass ×(levels-1)（3×3 tent 回升叠加 → bloomTex）
  *   → [godRays.enabled 时] GodRaysPass（场景亮度 mask 径向 march → 光束纹理）
  *   → CompositePass（scene + bloom + lensFlare ghost/DirtMask + godRays 光束）
- *   → ToneMappingPass（none/reinhard/aces + gamma）→ targetView（swapChain）
+ *   → ToneMappingPass（none/reinhard/aces + gamma）
+ *   → [fxaa.enabled 时] 中间 RT（swapChain 格式）→ FxaaPass → targetView（swapChain）
+ *   → [fxaa 关闭时] ToneMappingPass 直接写 targetView（swapChain）
  *
  * 用法（对外 API，直接改公开字段即可，下一帧生效）：
  *   scene.postProcess.enabled = true;
  *   scene.postProcess.bloom.threshold = 0.9;
  *   scene.postProcess.godRays.enabled = true;   // Track G：屏幕空间光柱
+ *   scene.postProcess.fxaa.enabled = true;      // 2026-12-06：FXAA 抗锯齿（默认关闭零回归）
  *   scene.postProcess.toneMapping = 'aces';
  *
  * 太阳屏幕位置：SunPosition 方向（归一化 ECEF）经 camera.viewProjectionMatrix
@@ -64,6 +70,9 @@ export class PostProcessManager {
   /** godRays 参数（Track G：默认 enabled=false —— execute 链零变化零回归）。 */
   readonly godRays: GodRaysParams = { ...defaultPostProcessConfig().godRays };
 
+  /** FXAA 抗锯齿参数（2026-12-06：默认 enabled=false —— ToneMapping 仍直接写 swapChain）。 */
+  readonly fxaa: FxaaParams = { ...FXAA_DEFAULTS };
+
   /** 色调映射模式。 */
   toneMapping: ToneMappingMode = 'aces';
 
@@ -80,6 +89,8 @@ export class PostProcessManager {
   private _upRTs: RenderTexture[] = [];     // levels-1 个，尺寸 = down[0..levels-2]
   private _compositeRT: RenderTexture | null = null;
   private _godRaysRT: RenderTexture | null = null;  // 全分辨率光束；仅 enabled 时分配
+  private _fxaaPass: FxaaPass | null = null;        // 仅 fxaa.enabled 时创建
+  private _fxaaRT: RenderTexture | null = null;     // ToneMapping 输出（swapChain 格式）；仅 fxaa.enabled 时分配
   private _dirtTexture: GPUTexture | null = null;
   private _blackTex: GPUTexture | null = null;  // bloom/godRays 关闭 / dirt 缺失时占位
 
@@ -114,6 +125,7 @@ export class PostProcessManager {
       if (config.bloom) Object.assign(this.bloom, config.bloom);
       if (config.lensFlare) Object.assign(this.lensFlare, config.lensFlare);
       if (config.godRays) Object.assign(this.godRays, config.godRays);
+      if (config.fxaa) Object.assign(this.fxaa, config.fxaa);
       if (config.toneMapping) this.toneMapping = config.toneMapping;
     }
   }
@@ -128,6 +140,7 @@ export class PostProcessManager {
       lensFlare: { ...this.lensFlare },
       godRays: { ...this.godRays, tint: [...this.godRays.tint] as [number, number, number] },
       toneMapping: this.toneMapping,
+      fxaa: { ...this.fxaa },
     };
   }
 
@@ -230,15 +243,36 @@ export class PostProcessManager {
     };
     composite.execute(encoder, this._bgComposite!, this._compositeRT!.view!, p);
 
-    // ── 3. ToneMapping → swapChain ────────────────────────────────────────
+    // ── 3. ToneMapping → [FXAA 开启：中间 RT → FxaaPass] → swapChain ────────
     const mode = this.toneMapping === 'reinhard' ? 1 : this.toneMapping === 'aces' ? 2 : 0;
-    tone.execute(encoder, this._bgTone!, targetView, mode);
+    if (this.fxaa.enabled) {
+      // FxaaPass 是「重绘整幅」（loadOp clear）→ 必须在链末：ToneMapping 先写一张与
+      // swapChain 同格式的全分辨率中间 RT，FXAA 读它、写 targetView。
+      const fxaa = this._ensureFxaaPass();
+      const fxaaView = this._ensureFxaaTarget();
+      if (fxaa && fxaaView) {
+        const fx = sanitizeFxaaParams(this.fxaa);
+        fxaa.subpixMix = fx.subpixMix;
+        fxaa.contrastThreshold = fx.contrastThreshold;
+        fxaa.relativeThreshold = fx.relativeThreshold;
+        fxaa.setTargetFormat(this._outputFormat);
+        // 视图身份随 resize 变（RenderTexture 延迟退役）：变了才 setSource（它会使 bindGroup 失效）
+        if (fxaa.sourceView !== fxaaView) fxaa.setSource(fxaaView, [this._width, this._height]);
+        tone.execute(encoder, this._bgTone!, fxaaView, mode);
+        fxaa.execute(encoder, targetView, time);
+      } else {
+        tone.execute(encoder, this._bgTone!, targetView, mode);
+      }
+    } else {
+      tone.execute(encoder, this._bgTone!, targetView, mode);
+    }
 
     // ── 4. 帧尾：推进延迟退役（3 帧宽限，照 OverlayPass 范式）────────────────
     for (const rt of this._downRTs) rt.onFrameEnd();
     for (const rt of this._upRTs) rt.onFrameEnd();
     this._compositeRT!.onFrameEnd();
     if (this._godRaysRT) this._godRaysRT.onFrameEnd();
+    if (this._fxaaRT) this._fxaaRT.onFrameEnd();
   }
 
   /**
@@ -277,6 +311,10 @@ export class PostProcessManager {
     this._compositeRT = null;
     this._godRaysRT?.destroy();
     this._godRaysRT = null;
+    this._fxaaPass?.destroy();
+    this._fxaaPass = null;
+    this._fxaaRT?.destroy();
+    this._fxaaRT = null;
     this._dirtTexture = null; // 自建 dirt 由 GC/设备释放；外部注入的归调用方
     this._blackTex = null;
     this._sampler = null;
@@ -322,6 +360,26 @@ export class PostProcessManager {
       this._godRaysRT = new RenderTexture(this._device, INTERNAL_FORMAT, 'PostProcess.GodRays');
     }
     if (this._godRaysRT.ensure(this._width, this._height)) this._bindGroupsDirty = true;
+  }
+
+  /** FxaaPass（仅 fxaa.enabled 时创建一次；本类没有 Context，给它最小结构 {device, preferredFormat}）。 */
+  private _ensureFxaaPass(): FxaaPass | null {
+    if (!this._fxaaPass) {
+      this._fxaaPass = new FxaaPass({ device: this._device, preferredFormat: this._outputFormat });
+    }
+    return this._fxaaPass;
+  }
+
+  /**
+   * FXAA 的输入 RT（ToneMapping 的输出）：全分辨率、格式 = 输出（swapChain）格式。
+   * 尺寸随画布（ensure 重建 → 视图身份变 → execute 里重新 setSource）。
+   */
+  private _ensureFxaaTarget(): GPUTextureView | null {
+    if (!this._fxaaRT) {
+      this._fxaaRT = new RenderTexture(this._device, this._outputFormat, 'PostProcess.Fxaa');
+    }
+    this._fxaaRT.ensure(this._width, this._height);
+    return this._fxaaRT.view;
   }
 
   private _ensureTargets(levels: number): void {
