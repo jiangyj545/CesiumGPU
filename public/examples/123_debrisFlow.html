@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 123：GPU 泥石流侵蚀 - CesiumGPU</title>
+  <script src="./js/demo-utils.js"></script>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:360px;max-width:440px;
+      padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);
+      font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 8px;color:#9fd0ff}
+    .cg-panel h2{font-size:13px;margin:10px 0 4px;color:#7fb8ff;font-weight:600}
+    .cg-panel label{display:flex;align-items:center;gap:8px;margin:4px 0}
+    .cg-panel input[type=range]{flex:1}
+    .cg-panel select{background:#12233a;color:#d8e8ff;border:1px solid rgba(120,180,255,.3);border-radius:4px;padding:2px 6px}
+    .cg-panel .val{min-width:56px;text-align:right;color:#8fc7ff;font-variant-numeric:tabular-nums}
+    .cg-panel .metrics{margin-top:8px;padding:8px;background:rgba(20,38,62,.65);border-radius:6px;font-size:12px;white-space:pre-line}
+    .cg-panel .status{margin-top:6px;font-size:11px;color:#8fa8c8;white-space:pre-line}
+    .cg-panel .legend{display:flex;flex-wrap:wrap;gap:4px 12px;margin-top:4px;font-size:11px;color:#b8cce6}
+    .cg-panel .legend i{display:inline-block;width:22px;height:3px;vertical-align:middle;margin:0 5px 0 10px;border-radius:2px}
+    .cg-panel .btns{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+    .cg-panel button{background:#1d3a5c;color:#d8e8ff;border:1px solid rgba(120,180,255,.35);border-radius:4px;padding:3px 10px;font:12px system-ui,sans-serif;cursor:pointer}
+    .cg-panel button:hover{background:#27507c}
+  </style>
+</head>
+<body style="margin:0;background:#000">
+  <div id="cesiumContainer" style="position:absolute;inset:0"></div>
+  <div class="cg-panel">
+    <h1>123 GPU 泥石流侵蚀（浅水 + 泥沙交换）</h1>
+    <label>网格
+      <select id="gridSel"><option value="128" selected>128 × 128</option><option value="192">192 × 192</option><option value="256">256 × 256</option></select>
+      模式
+      <select id="modeSel"><option value="breach" selected>溃口（源头湖 + 入流过程线）</option><option value="rain">均匀降雨</option></select>
+    </label>
+    <label>侵蚀系数 K<input type="range" id="kRange" min="0" max="3" step="0.1" value="1" /><span class="val" id="kVal">1.0</span></label>
+    <label>模拟时长 (s)<input type="range" id="durRange" min="60" max="1800" step="30" value="600" /><span class="val" id="durVal">600</span></label>
+    <label>步 / 帧<input type="range" id="spfRange" min="1" max="8" step="1" value="3" /><span class="val" id="spfVal">3</span></label>
+    <label>着色满量程流深 (m)<input type="range" id="depthRange" min="0.5" max="6" step="0.5" value="3" /><span class="val" id="depthVal">3.0</span></label>
+    <div class="btns">
+      <button id="playBtn">开始</button><button id="resetBtn">重置</button>
+      <button id="viewBtn">切换正俯视</button><button id="parityBtn">GPU/CPU 一致性（30 步）</button>
+    </div>
+    <div class="legend"><span><i style="background:#0d47f2"></i>浅水</span><span><i style="background:#ffffff"></i>深水</span><span><i style="background:#ff381f"></i>侵蚀</span><span><i style="background:#40f259"></i>淤积</span><span><i style="background:#8a765f"></i>干床面（山体阴影）</span></div>
+    <div class="metrics" id="metrics">初始化中…</div>
+    <div class="status" id="status"></div>
+  </div>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+    import { buildGroundTextureMesh } from '/src/analysis/RasterGroundMesh.ts';
+    import {
+      DebrisFlowGpu, buildDebrisFlowScenario, createValleyDem, runDebrisFlow, readback, summarizeDebrisFlow, compareSnapshots,
+    } from '/src/analysis/DebrisFlowErosion.ts';
+
+    // ── 解析 DEM：向南下倾的 V 形沟谷 + 沟口扇（两翼 22°、沟床 9°、扇面 3.5°），地形层与模型栅格同一个函数 ──
+    const TERRAIN_LEVEL = 16;
+    const LIFT_M = 1.5;
+    const VIEWS = {
+      // 斜视：正南 2.4 km 外、2.6 km 高，朝北沿沟谷俯瞰（竖向视场 36°：扇缘 → 沟头全部入镜；
+      // 相机椭球高 2.6 km → 近裁剪 ~260 m，最近地面斜距 ~1.1 km）
+      oblique: { destination: { lon: 114.305, lat: 30.5175, height: 2600 }, orientation: { heading: 0, pitch: -0.85, roll: 0 } },
+      // 正俯视 5.4 km：竖向覆盖 3.6 km > 域 2.88 km；中心东移让域避开左上面板
+      top: { destination: { lon: 114.3125, lat: 30.5395, height: 5400 }, orientation: { heading: 0, pitch: -1.5707963, roll: 0 } },
+    };
+
+    async function demo(viewer) {
+      const $ = (id) => document.getElementById(id);
+      viewer.camera.setView(VIEWS.oblique);
+
+      const dem = createValleyDem();                                   // 解析 DEM 句柄（范围 / 高程函数 / 米-度换算）
+      const BOUNDS = dem.bounds;
+      viewer.globe.setTerrainProvider(new engine.SyntheticTerrainProvider({ heightFunction: dem.heightAt, maximumLevel: TERRAIN_LEVEL }));
+      const terrain = viewer.globe.terrainLayer;
+      try {
+        await terrain.ensureRegion(BOUNDS, TERRAIN_LEVEL);            // 合成源即时返回；定点预载让网格高程不依赖流送时序
+      } catch (err) {
+        console.warn('[123] 地形预载部分失败（合成源应即时返回）', err);
+      }
+
+      const device = viewer.context.device;
+      const gpu = new DebrisFlowGpu(viewer.context);
+      const sampler = device.createSampler({ label: 'debris123.nearest', magFilter: 'nearest', minFilter: 'nearest', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
+      const state = { playing: false, mode: 'breach', n: 128, stepsPerFrame: 3, durationS: 600, frame: 0, view: 'oblique' };
+      let scenario = null;            // 当前 CPU 初态（重置源）
+      let prim = null;
+      let primN = 0;
+      let lastSnap = null;
+      let lastSummary = null;
+      let lastParity = null;
+      let gpuStepMs = null;           // timestamp-query 的 compute pass 耗时
+      let readbackBusy = false;
+
+      /** 按面板参数重建 CPU 初态。 */
+      function buildScenario() {
+        return buildDebrisFlowScenario(state.mode, state.n, { erosionK: Number($('kRange').value) });
+      }
+
+      /** 贴地显示网格：每格一纹素，采样 gpu.colorTexture（重建图元 = 重建着色纹理的绑定；Primitive.destroy 会销毁绑定的纹理）。 */
+      function rebuildPrimitive(n) {
+        if (prim) { viewer.scene.primitives.remove(prim); prim = null; }
+        const cell = (2 * dem.halfSizeM) / n;
+        const mesh = buildGroundTextureMesh({ nx: n, ny: n, cellSizeM: cell, bounds: BOUNDS }, dem.heightAt, { liftM: LIFT_M });
+        const p = new engine.Primitive(viewer.context, {
+          vertices: mesh.vertices, indices: mesh.indices, origin: mesh.origin, unlit: true, groundDepthBias: true,
+        });
+        p.setTexture(gpu.colorTexture, sampler);
+        viewer.scene.addPrimitive(p);
+        prim = p;
+        primN = n;
+      }
+
+      /** 重置：CPU 初态 → GPU；网格变了或首次 → 重建图元；立即走 1 步让着色纹理反映初态。 */
+      function resetAll() {
+        scenario = buildScenario();
+        const sizeChanged = gpu.nx !== state.n;
+        if (prim && sizeChanged) { viewer.scene.primitives.remove(prim); prim = null; }   // 先摘旧图元（会销毁旧纹理）再让 GPU 重建
+        gpu.depthScale = Number($('depthRange').value);
+        gpu.reset(scenario.state);
+        if (!prim) rebuildPrimitive(state.n);
+        else prim.setTexture(gpu.colorTexture, sampler);
+        gpu.step();                                                    // 初态着色
+        lastSnap = null;
+        lastSummary = null;
+        lastParity = null;
+      }
+
+      function updateMetrics() {
+        const sum = lastSummary;
+        const snap = lastSnap;
+        const timing = gpuStepMs !== null ? `${gpuStepMs.toFixed(3)} ms（GPU 时间戳）` : `${gpu.lastEncodeMs.toFixed(3)} ms（编码+提交侧；无 timestamp-query 特性）`;
+        let text = `步数 ${gpu.steps} · 模拟时间 ${snap ? snap.time.toFixed(1) : '0.0'} s · dt ${snap ? snap.lastDt.toFixed(3) : '-'} s · 网格 ${state.n}×${state.n}（${((2 * dem.halfSizeM) / state.n).toFixed(1)} m）\n`;
+        if (sum) {
+          text += `最大流深 ${sum.maxDepth.toFixed(2)} m · 湿润格 ${sum.wetCells} · 平均浓度 ${sum.meanConcentration.toFixed(3)}\n`;
+          text += `累计侵蚀 ${(sum.erodedVolume / 1e3).toFixed(1)} ×10³ m³ · 淤积 ${(sum.depositedVolume / 1e3).toFixed(1)} ×10³ m³（红 / 绿）\n`;
+        }
+        text += `GPU/CPU 一致性：${lastParity ? `${lastParity.steps} 步 maxDiffH ${lastParity.maxDiffH.toExponential(2)} · maxDiffZ ${lastParity.maxDiffZ.toExponential(2)} m` : '未测（点按钮）'}\n`;
+        text += `每步 GPU 耗时 ${timing}`;
+        $('metrics').textContent = text;
+      }
+
+      // ── 控件 ──
+      const syncControls = () => {
+        $('kVal').textContent = Number($('kRange').value).toFixed(1);
+        $('durVal').textContent = $('durRange').value;
+        $('spfVal').textContent = $('spfRange').value;
+        $('depthVal').textContent = Number($('depthRange').value).toFixed(1);
+        state.durationS = Number($('durRange').value);
+        state.stepsPerFrame = Number($('spfRange').value);
+      };
+      $('playBtn').onclick = () => {
+        state.playing = !state.playing;
+        $('playBtn').textContent = state.playing ? '暂停' : '继续';
+      };
+      $('resetBtn').onclick = () => { resetAll(); state.playing = false; $('playBtn').textContent = '开始'; updateMetrics(); };
+      $('viewBtn').onclick = () => {
+        state.view = state.view === 'oblique' ? 'top' : 'oblique';
+        viewer.camera.setView(VIEWS[state.view]);
+        $('viewBtn').textContent = state.view === 'oblique' ? '切换正俯视' : '切换斜视';
+      };
+      $('gridSel').onchange = () => { state.n = Number($('gridSel').value); resetAll(); state.playing = false; $('playBtn').textContent = '开始'; };
+      $('modeSel').onchange = () => { state.mode = $('modeSel').value; resetAll(); state.playing = false; $('playBtn').textContent = '开始'; };
+      $('depthRange').oninput = () => { syncControls(); gpu.setDepthScale(Number($('depthRange').value)); };
+      for (const id of ['kRange', 'durRange', 'spfRange']) $(id).oninput = () => { syncControls(); if (id === 'kRange') { resetAll(); state.playing = false; $('playBtn').textContent = '开始'; } };
+      $('parityBtn').onclick = async () => { try { lastParity = await parity(30); updateMetrics(); } catch (err) { $('status').textContent = `一致性测试失败：${err && err.message ? err.message : err}`; console.error(err); } };
+
+      /** GPU/CPU 一致性：同一初态各跑 n 步（步长策略相同 = dtMax 上限 + 各自 CFL），逐格比 h / z / C。 */
+      async function parity(n = 30) {
+        const wasPlaying = state.playing;
+        const sc = buildScenario();
+        gpu.reset(sc.state);
+        for (let i = 0; i < n; i++) gpu.step();
+        const gpuSnap = await gpu.readback();
+        runDebrisFlow(sc.state, n);
+        const cpuSnap = readback(sc.state);
+        const res = compareSnapshots(gpuSnap, cpuSnap, n);
+        res.gpuStep = gpuSnap.step;
+        res.time = gpuSnap.time;
+        resetAll();                                                    // 恢复现场演示
+        state.playing = wasPlaying;
+        $('playBtn').textContent = state.playing ? '暂停' : '继续';
+        return res;
+      }
+
+      // ── 帧循环：preRender 里手动步进 compute；每 12 帧回读一次刷新指标 ──
+      viewer.preRender = () => {
+        if (!gpu.ready) return;
+        state.frame++;
+        if (state.playing) {
+          const t = lastSnap ? lastSnap.time : 0;
+          if (t >= state.durationS) {
+            state.playing = false;
+            $('playBtn').textContent = '重新开始（或点重置）';
+          } else {
+            for (let i = 0; i < state.stepsPerFrame; i++) gpu.step();
+          }
+        }
+        if (state.frame % 12 === 0 && !readbackBusy) {
+          readbackBusy = true;
+          gpu.readback()
+            .then((snap) => { lastSnap = snap; lastSummary = summarizeDebrisFlow(snap); updateMetrics(); })
+            .catch((err) => {
+              const msg = err && err.message ? err.message : String(err);
+              if (msg.includes('资源已重建')) console.debug('[123] 回读期间重建了 GPU 资源，丢弃该次回读', msg);   // 网格切换时的预期竞态，下一轮回读即恢复
+              else { $('status').textContent = `回读失败：${msg}`; console.error(err); }
+            })
+            .finally(() => { readbackBusy = false; });
+        }
+        if (state.frame % 40 === 0 && gpu.timingSupported) {
+          gpu.readTiming().then((ms) => { if (ms !== null) { gpuStepMs = ms; updateMetrics(); } }).catch((err) => { console.error('[123] 读 GPU 时间戳失败', err); });
+        }
+        if (state.frame % 30 === 0) {
+          $('status').textContent = `地形 z${TERRAIN_LEVEL} 缓存 ${terrain.stats.cachedTiles ?? '-'} 块 · ${state.playing ? '运行中' : '已暂停'} · ${gpu.timingSupported ? 'timestamp-query 可用' : '无 timestamp-query 特性'}\n模型：Bates 2010 局部惯性近似（θ 0.7）+ Takahashi 平衡浓度侵蚀/淤积，Δz = −Δ(hC)`;
+        }
+      };
+
+      syncControls();
+      resetAll();
+      updateMetrics();
+
+      // ── 探针 ──
+      window.__debris = {
+        gpu,
+        get state() { return scenario ? scenario.state : null; },
+        get metrics() { return { steps: gpu.steps, time: lastSnap ? lastSnap.time : 0, lastDt: lastSnap ? lastSnap.lastDt : 0, summary: lastSummary, parity: lastParity, gpuStepMs, encodeMs: gpu.lastEncodeMs, playing: state.playing }; },
+        get primitive() { return prim; },
+        get primitiveGrid() { return primN; },
+        get bounds() { return BOUNDS; },
+        get snapshot() { return lastSnap; },
+        /** 同步推进 GPU n 步后回读快照。 */
+        step: async (n = 1) => { for (let i = 0; i < n; i++) gpu.step(); const s = await gpu.readback(); lastSnap = s; lastSummary = summarizeDebrisFlow(s); updateMetrics(); return s; },
+        parity,
+        /** 按参数重置：{ mode, grid, erosionK, durationS }（缺省沿用面板）。 */
+        reset: (opts = {}) => {
+          if (opts.mode) $('modeSel').value = opts.mode;
+          if (opts.grid) $('gridSel').value = String(opts.grid);
+          if (opts.erosionK !== undefined) $('kRange').value = String(opts.erosionK);
+          if (opts.durationS !== undefined) $('durRange').value = String(opts.durationS);
+          state.mode = $('modeSel').value;
+          state.n = Number($('gridSel').value);
+          syncControls();
+          resetAll();
+          state.playing = false;
+          $('playBtn').textContent = '开始';
+          updateMetrics();
+          return { mode: state.mode, grid: state.n, erosionK: scenario.state.options.erosionK, steps: gpu.steps, primGrid: primN };
+        },
+        setPlaying: (p) => { state.playing = !!p; $('playBtn').textContent = state.playing ? '暂停' : '继续'; },
+        setView: (v) => { if (v === 'top' || v === 'oblique') { state.view = v; viewer.camera.setView(VIEWS[v]); $('viewBtn').textContent = v === 'oblique' ? '切换正俯视' : '切换斜视'; } },
+      };
+    }
+
+    // ── 标准启动模板 ──
+    (async () => {
+      let viewer;
+      window.viewer = null;
+      try {
+        ({ viewer } = await DemoUtils.startup({ engine, view: null, imagery: 'tianditu', title: '123 · GPU 泥石流侵蚀' }));
+      } catch (err) { window.__DEMO_OK = false; return; }
+      try {
+        window.viewer = viewer;
+        await demo(viewer);
+        DemoUtils.showCode(demo, '123 · GPU 泥石流侵蚀 · 核心代码');
+        window.__DEMO_OK = true;
+      } catch (err) { window.__DEMO_OK = false; DemoUtils.showError('示例逻辑执行失败', err); }
+    })();
+  </script>
+</body>
+</html>
