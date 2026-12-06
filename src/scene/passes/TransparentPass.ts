@@ -7,6 +7,8 @@ import type { IPass } from './IPass';
 import {
   TRANSPARENT_ACCUMULATION_ENTRY_POINT,
   TRANSPARENT_ACCUMULATION_SHADER,
+  TRANSPARENT_BLEND_ENTRY_POINT,
+  TRANSPARENT_BLEND_UNLIT_ENTRY_POINT,
   TRANSPARENT_COMPOSITE_SHADER,
   TRANSPARENT_UNLIT_ENTRY_POINT,
 } from '../../shaders/TransparentShader';
@@ -17,6 +19,19 @@ import {
 } from '../../renderer/CameraUniforms';
 
 /**
+ * 累积 / 压顶两类管线共用的顶点输入布局：8 float / 顶点（位置 3 + 法线 3 + uv 2），
+ * `GeometryPipeline.VERTEX_STRIDE`。屏幕空间 ribbon 的侧向量放在法线槽、`uv.y` = 边号。
+ */
+const TRANSPARENT_VERTEX_BUFFERS: GPUVertexBufferLayout[] = [{
+  arrayStride: 32,
+  attributes: [
+    { shaderLocation: 0, offset: 0,  format: 'float32x3' }, // position
+    { shaderLocation: 1, offset: 12, format: 'float32x3' }, // normal
+    { shaderLocation: 2, offset: 24, format: 'float32x2' }, // uv
+  ],
+}];
+
+/**
  * TransparentPass - Weighted Blended Order-Independent Transparency (WBOIT).
  *
  * Two sub-passes, both encapsulated in {@link execute}:
@@ -24,6 +39,10 @@ import {
  *     render targets (accum + reveal), depth-tested read-only against the
  *     G-Buffer depth.
  *  2. Composite: the accum/reveal textures are blended over the opaque scene.
+ *
+ * 加一个可选的第三段（2026-12-07，`Primitive.blendOnTop`）：声明「压顶」的半透明图元不进
+ * WBOIT 加权平均，在合成之后按普通 alpha 混合画在全部 WBOIT 层之上（见
+ * {@link _executeBlendOnTop}）。缺省关——没有压顶图元时三段退化为原来的两段，逐像素不变。
  *
  * No-ops when the scene has no transparent primitives.
  */
@@ -54,7 +73,22 @@ export class TransparentPass implements IPass {
    */
   private _accumPipelineUnlit: GPURenderPipeline | null = null;
   private _accumPipelineUnlitAlways: GPURenderPipeline | null = null;
+  /**
+   * 压顶混合管线（2026-12-07，`Primitive.blendOnTop`）：lit / unlit × less / always 四条，与四条累积
+   * 管线共用同一个显式 GPUPipelineLayout（图元绑定组无需重建）、同一个顶点阶段与图元状态；
+   * 不同的是片段入口（{@link TRANSPARENT_BLEND_ENTRY_POINT} / {@link TRANSPARENT_BLEND_UNLIT_ENTRY_POINT}，
+   * 输出普通 rgba）、目标格式（= 场景颜色输出 `_outputFormat`，随 `setTargetFormat` 重建）与混合状态
+   * （普通 src-alpha / one-minus-src-alpha）。深度仍只读测试 G-Buffer，不写。
+   */
+  private _blendPipeline:           GPURenderPipeline | null = null;
+  private _blendPipelineAlways:     GPURenderPipeline | null = null;
+  private _blendPipelineUnlit:      GPURenderPipeline | null = null;
+  private _blendPipelineUnlitAlways: GPURenderPipeline | null = null;
   private _compositePipeline: GPURenderPipeline | null = null;
+
+  /** 累积 / 压顶管线共用的显式 layout 与着色器模块（`setTargetFormat` 重建压顶管线时复用）。 */
+  private _pipelineLayout: GPUPipelineLayout | null = null;
+  private _shaderModule: GPUShaderModule | null = null;
 
   private _compositeBindGroup: GPUBindGroup | null = null;
   private _nearestSampler: GPUSampler | null = null;
@@ -100,6 +134,7 @@ export class TransparentPass implements IPass {
   prepare(): void {
     this._createRenderTargets();
     this._createAccumPipeline();
+    this._createBlendPipelines();
     this._createCompositePipeline();
   }
 
@@ -114,15 +149,20 @@ export class TransparentPass implements IPass {
 
   /**
    * T5 真 HDR：目标格式下发（Scene.render 逐帧调用，构造参 =
-   * Scene._sceneColorFormat 单一来源）。格式变更时仅重建 composite 管线
-   * （其目标 = 场景颜色输出）；accum/reveal 是内部纹理（rgba16float /
-   * r8unorm），accumulation 管线不随场景目标变。同格式幂等早退。
-   * rgba16float 为 FP16 可混合格式，WBOIT composite 的 src-alpha 混合合法。
+   * Scene._sceneColorFormat 单一来源）。格式变更时重建目标 = 场景颜色输出的两条管线：
+   * composite（合成）与压顶混合四条（`Primitive.blendOnTop`）；accum/reveal 是内部纹理
+   * （rgba16float / r8unorm），accumulation 管线不随场景目标变。同格式幂等早退。
+   * rgba16float 为 FP16 可混合格式，WBOIT composite 与压顶混合的 src-alpha 混合都合法。
    */
   setTargetFormat(format: GPUTextureFormat): void {
     if (format === this._outputFormat) return;
     this._outputFormat = format;
     this._compositePipeline = null;
+    this._blendPipeline = null;
+    this._blendPipelineAlways = null;
+    this._blendPipelineUnlit = null;
+    this._blendPipelineUnlitAlways = null;
+    this._createBlendPipelines();
     this._createCompositePipeline();
   }
 
@@ -188,13 +228,17 @@ export class TransparentPass implements IPass {
   /**
    * @inheritdoc IPass
    *
-   * Encapsulates both WBOIT sub-passes: accumulation (clears accum/reveal and
+   * Encapsulates the WBOIT sub-passes: accumulation (clears accum/reveal and
    * draws every transparent primitive, reading the G-Buffer depth read-only)
    * followed by composite (blended over `target`, which carries the lit opaque
    * scene).  No-ops when there is nothing transparent to draw or the pass is
    * not prepared yet.
    * (`_time` is unused — WBOIT is stateless per frame; the optional parameter
    * keeps the {@link IPass} signature satisfied.)
+   *
+   * 2026-12-07 起按 `Primitive.blendOnTop` 分两组：未声明的进 WBOIT（累积 + 合成，与此前逐式
+   * 相同）；声明的在合成之后按普通 alpha 混合压顶绘制。只有压顶图元时不开累积 / 合成
+   * （合成对全屏做 src-alpha 混合，accum 为空时等价于不动）。
    */
   execute(encoder: GPUCommandEncoder, target: GPUTextureView, _time?: number): void {
     const transparents = this._primitives.transparent;
@@ -214,8 +258,18 @@ export class TransparentPass implements IPass {
       : transparents;
     if (drawn.length === 0) return;
 
-    this._executeAccumulation(encoder, drawn);
-    this._executeComposite(encoder, target);
+    // 分组保持 `drawn` 内的相对顺序（两组各自按加入顺序绘制）。
+    const oit: Primitive[] = [];
+    const onTop: Primitive[] = [];
+    for (const prim of drawn) {
+      if (prim.blendOnTop) onTop.push(prim);
+      else oit.push(prim);
+    }
+    if (oit.length > 0) {
+      this._executeAccumulation(encoder, oit);
+      this._executeComposite(encoder, target);
+    }
+    if (onTop.length > 0) this._executeBlendOnTop(encoder, target, onTop);
   }
 
   destroy(): void {
@@ -303,6 +357,56 @@ export class TransparentPass implements IPass {
     pass.end();
   }
 
+  /**
+   * 压顶混合子段（2026-12-07，`Primitive.blendOnTop`）：在合成之后，把声明压顶的半透明图元按
+   * 普通 alpha 混合（src-alpha / one-minus-src-alpha，管线状态）画到 `outputView` 上——这些片元
+   * 不进 accum / reveal，所以不受其它半透明层的加权平均影响，以本色压在全部 WBOIT 层之上。
+   * 深度与累积段一样只读测试 G-Buffer（`alwaysPassDepth` 走恒过管线），不写深度：压顶图元之间
+   * 按加入顺序混合，彼此不做排序；几何上比它们更近的 WBOIT 图元（不写深度）也压不住它们——
+   * 所以只给「确实在最上面」的矢量线开（见 Primitive.blendOnTop 的契约）。
+   */
+  private _executeBlendOnTop(
+    encoder: GPUCommandEncoder,
+    outputView: GPUTextureView,
+    onTop: readonly Primitive[],
+  ): void {
+    const drawable = onTop.filter((prim) => this._blendPipelineFor(prim) !== null);
+    if (drawable.length === 0) return;
+    const pass = encoder.beginRenderPass({
+      label: 'Transparent Blend-On-Top Pass',
+      colorAttachments: [{
+        view:    outputView,
+        loadOp:  'load',   // blend ON TOP of opaque + WBOIT composite
+        storeOp: 'store',
+      }],
+      depthStencilAttachment: {
+        view: this._gbufferPass.getDepthView(),
+        depthReadOnly: true,
+      },
+    });
+    let pipeline: GPURenderPipeline | null = null;
+    for (const prim of drawable) {
+      const target = this._blendPipelineFor(prim)!;
+      if (pipeline !== target) {
+        pass.setPipeline(target);
+        pipeline = target;
+      }
+      prim.drawTransparent(pass);
+    }
+    pass.end();
+  }
+
+  /**
+   * 压顶图元对应的混合管线：`unlit` × `alwaysPassDepth` 四选一（与累积段同款路由）。管线未就绪
+   * （pass 未 prepare / 目标格式重建中）时返回 null（调用方跳过）。
+   */
+  private _blendPipelineFor(prim: Primitive): GPURenderPipeline | null {
+    if (prim.unlit) {
+      return prim.alwaysPassDepth ? this._blendPipelineUnlitAlways : this._blendPipelineUnlit;
+    }
+    return prim.alwaysPassDepth ? this._blendPipelineAlways : this._blendPipeline;
+  }
+
   private _createRenderTargets(): void {
     const device = this._context.device;
     const w = this._width, h = this._height;
@@ -335,6 +439,7 @@ export class TransparentPass implements IPass {
   private _createAccumPipeline(): void {
     const device = this._context.device;
     const shader = device.createShaderModule({ code: TRANSPARENT_ACCUMULATION_SHADER, label: 'TransparentAccumShader' });
+    this._shaderModule = shader;
 
     this._cameraBindGroupLayout = device.createBindGroupLayout({
       label: 'Transparent.BGL0',
@@ -351,7 +456,9 @@ export class TransparentPass implements IPass {
 
     // 四条累积管线（lit / unlit × less / always）共用同一个显式 layout 对象：图元的绑定组按
     // accumulationPipeline 的 BGL 建，对另外三条同样有效（管线切换不重建绑定组）。
+    // 压顶混合四条（_createBlendPipelines）也用它。
     const layout = device.createPipelineLayout({ bindGroupLayouts: [this._cameraBindGroupLayout, modelBGL] });
+    this._pipelineLayout = layout;
 
     const descriptor: GPURenderPipelineDescriptor = {
       label:  'TransparentAccumPipeline',
@@ -359,14 +466,7 @@ export class TransparentPass implements IPass {
       vertex: {
         module:     shader,
         entryPoint: 'vs_main',
-        buffers: [{
-          arrayStride: 32, // 8 floats × 4 bytes
-          attributes: [
-            { shaderLocation: 0, offset: 0,  format: 'float32x3' }, // position
-            { shaderLocation: 1, offset: 12, format: 'float32x3' }, // normal
-            { shaderLocation: 2, offset: 24, format: 'float32x2' }, // uv
-          ],
-        }],
+        buffers:    TRANSPARENT_VERTEX_BUFFERS,
       },
       fragment: {
         module:     shader,
@@ -417,6 +517,61 @@ export class TransparentPass implements IPass {
       ...unlitDescriptor,
       label: 'TransparentUnlitAccumPipelineAlways',
       depthStencil: { format: this._depthFormat, depthWriteEnabled: false, depthCompare: 'always' },
+    });
+  }
+
+  /**
+   * 压顶混合四条管线（lit / unlit × less / always）：顶点阶段 / 图元状态 / 深度状态 / layout 与
+   * 四条累积管线逐项相同，只有片段入口、目标格式（= 场景颜色输出）与混合状态不同——普通 alpha
+   * 混合（颜色 src-alpha / one-minus-src-alpha，覆盖度 α 累加 one / one-minus-src-alpha），
+   * 单目标。依赖 `_createAccumPipeline` 建好的 layout 与着色器模块；目标格式变更时由
+   * {@link setTargetFormat} 重建。
+   */
+  private _createBlendPipelines(): void {
+    if (!this._pipelineLayout || !this._shaderModule) return;
+    const device = this._context.device;
+    const blendTarget: GPUColorTargetState = {
+      format: this._outputFormat,
+      blend: {
+        color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+        alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+      },
+    };
+    const vertex: GPUVertexState = { module: this._shaderModule, entryPoint: 'vs_main', buffers: TRANSPARENT_VERTEX_BUFFERS };
+    const primitive: GPUPrimitiveState = { topology: 'triangle-list', cullMode: 'none' };
+    const less: GPUDepthStencilState = { format: this._depthFormat, depthWriteEnabled: false, depthCompare: 'less' };
+    const always: GPUDepthStencilState = { format: this._depthFormat, depthWriteEnabled: false, depthCompare: 'always' };
+    this._blendPipeline = device.createRenderPipeline({
+      label: 'TransparentBlendPipeline',
+      layout: this._pipelineLayout,
+      vertex,
+      fragment: { module: this._shaderModule, entryPoint: TRANSPARENT_BLEND_ENTRY_POINT, targets: [blendTarget] },
+      primitive,
+      depthStencil: less,
+    });
+    this._blendPipelineAlways = device.createRenderPipeline({
+      label: 'TransparentBlendPipelineAlways',
+      layout: this._pipelineLayout,
+      vertex,
+      fragment: { module: this._shaderModule, entryPoint: TRANSPARENT_BLEND_ENTRY_POINT, targets: [blendTarget] },
+      primitive,
+      depthStencil: always,
+    });
+    this._blendPipelineUnlit = device.createRenderPipeline({
+      label: 'TransparentUnlitBlendPipeline',
+      layout: this._pipelineLayout,
+      vertex,
+      fragment: { module: this._shaderModule, entryPoint: TRANSPARENT_BLEND_UNLIT_ENTRY_POINT, targets: [blendTarget] },
+      primitive,
+      depthStencil: less,
+    });
+    this._blendPipelineUnlitAlways = device.createRenderPipeline({
+      label: 'TransparentUnlitBlendPipelineAlways',
+      layout: this._pipelineLayout,
+      vertex,
+      fragment: { module: this._shaderModule, entryPoint: TRANSPARENT_BLEND_UNLIT_ENTRY_POINT, targets: [blendTarget] },
+      primitive,
+      depthStencil: always,
     });
   }
 

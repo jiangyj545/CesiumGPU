@@ -179,6 +179,36 @@ fn fs_accum(in: VSOut) -> FSOut {
   return out;
 }
 
+// 压顶混合入口（2026-12-07，Primitive.blendOnTop）：这类半透明图元**不进 WBOIT 加权平均**，
+// TransparentPass 在半透明合成之后用普通 alpha 混合（src-alpha / one-minus-src-alpha）把它们画在
+// 全部 WBOIT 层之上（见 TransparentPass._executeBlendOnTop）。
+// 为什么需要：WBOIT 的合成是「按 α²·f(z) 加权求平均」（fs_accum 的 accum = c·α·weight，而 weight 本身
+// 已含 α）——同深度的两层各按 α² 占比混色。一条 α = 0.95 的矢量线压在 α = 0.5 的面填充上，
+// 合成色 = (0.5²·填充色 + 0.95²·线色) / (0.5² + 0.95²)，线色里掺了约 22% 的填充色
+//（119 页河流线 (52,157,246) 被混成 (95,163,212)，真机实测 (93–97,162–165,210–214)，
+// 肉眼即「被填充盖住」）；
+// 线只比面高 1.5 m，权重函数 w(z) 在这个深度差上分不出先后，没法靠权重修。
+// 颜色规则与 fs_accum 逐式相同（屏幕空间 ribbon 原色、普通网格乘固定光向 Lambert），只是输出
+// 普通 rgba 片元（α = material.baseColor.a），混合状态由管线决定。
+@fragment
+fn fs_blend(in: VSOut) -> @location(0) vec4<f32> {
+  let alpha     = material.baseColor.a;
+  let color     = material.baseColor.rgb;
+
+  let L       = normalize(vec3<f32>(0.5, 1.0, 0.3));
+  let NdotL   = max(dot(normalize(in.worldNormal), L), 0.0) * 0.8 + 0.2;
+  let litColor = select(color, color * NdotL, material.screenHalfWidthPx <= 0.0);
+
+  return vec4<f32>(litColor, alpha);
+}
+
+// 压顶混合的 unlit 入口（Primitive.unlit === true 且 blendOnTop）：原色输出，不读法线 / 光向
+//（与下面的 fs_accum_unlit 同一契约）。
+@fragment
+fn fs_blend_unlit(in: VSOut) -> @location(0) vec4<f32> {
+  return material.baseColor;
+}
+
 // unlit 累积入口（2026-12-06，F 清单包 A）：Primitive.unlit === true 的半透明图元走
 // TransparentPass 的 unlit 累积管线（同顶点阶段、同输出结构、同混合状态，只有片段入口不同）。
 // 契约与不透明通道的 unlit 一致——「原色输出、不做任何明暗」。
@@ -259,5 +289,15 @@ export const TRANSPARENT_ACCUMULATION_ENTRY_POINT = 'fs_accum';
  * 的消费处 `_accumPipelineFor`）。
  */
 export const TRANSPARENT_UNLIT_ENTRY_POINT = 'fs_accum_unlit';
+
+/**
+ * 压顶混合（`Primitive.blendOnTop === true` 的半透明图元）的片段入口：输出普通 rgba 片元，由
+ * TransparentPass 在 WBOIT 合成**之后**用普通 alpha 混合绘制（见 {@link TRANSPARENT_BLEND_UNLIT_ENTRY_POINT}
+ * 的 unlit 变体）。颜色规则与 {@link TRANSPARENT_ACCUMULATION_ENTRY_POINT} 逐式相同。
+ */
+export const TRANSPARENT_BLEND_ENTRY_POINT = 'fs_blend';
+
+/** 压顶混合的 unlit 片段入口（`Primitive.unlit === true` 且 `blendOnTop`）：原色输出。 */
+export const TRANSPARENT_BLEND_UNLIT_ENTRY_POINT = 'fs_blend_unlit';
 
 export default TRANSPARENT_ACCUMULATION_SHADER;
