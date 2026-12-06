@@ -70,13 +70,15 @@
      * 机位（相对水箱中心）。斜视：东南上方、水平距 34 m（距中心 ~59 m）、高 48 m；近裁剪 ≈ 0.1×椭球高 = 4.8 m，
      * 水箱在 48 m 外。【引擎实测 2026-12-06】pitch −0.55 rad（俯角 31.5°）时地面中心俯角 55°、整箱落到画面外
      * （NDC y ≈ −1.33），故取 −0.92 rad（俯角 53°）让画面中心落在水体上；航向 310°（相对视线 315° 左转 5°）
-     * 让水箱偏到画面右侧，避开左侧面板。侧视：正东 52 m、高 22 m、pitch −0.34 rad（俯角 19.5°）——
-     * 画面上边缘在地平线以下 ~3°：地面机位的远裁剪面会裁掉天空（独立检查 2026-12-06 实测侧视图上方
-     * 是一条纯黑天空），把地平线挪出画面即可避开；原先的 −0.25 rad 会露出 ~4° 的黑天。
+     * 让水箱偏到画面右侧，避开左侧面板。侧视：正东 52 m、高 18 m、pitch −0.25 rad（俯角 14.3°）——地平线留在
+     * 画面里（画面上边缘在地平线以上约 3.7°，天空占画面上部约 10%），地平线以上由 `scene.backgroundColor`
+     * 填天空蓝（引擎 2026-12-06 新增：只在没有几何的像素画背景色）。此前引擎没有背景色概念，地面机位
+     * 地平线以上是光照 pass 的清屏色（近黑），上一轮曾把侧视机位压到高 22 m / pitch −0.34 把地平线挪出
+     * 画面绕开；现在不需要绕了。
      */
     const VIEWS = {
       oblique: { eastM: 24, northM: -24, heightM: 48, headingDeg: 310, pitch: -0.92 },
-      side: { eastM: 52, northM: 0, heightM: 22, headingDeg: 270, pitch: -0.34 },
+      side: { eastM: 52, northM: 0, heightM: 18, headingDeg: 270, pitch: -0.25 },
     };
     const OBSTACLE = { min: [13, 0, 0], max: [15, 12, 3] };
     const STEP = 1 / 60;
@@ -101,6 +103,11 @@
 
     async function demo(viewer) {
       const $ = (id) => document.getElementById(id);
+      // ── 0. 天空：地平线以上（没有任何几何的像素）填天空蓝 ──
+      // 引擎缺省背景 = 光照 pass 的清屏色（近黑），地面机位看得见地平线时上方一片黑；
+      // scene.backgroundColor 只画在没有几何的像素上，不碰水体 / 线框。颜色是 sRGB 显示色：
+      // postProcess 关时原样上屏；开时 pass 内转线性，再由色调映射（缺省 ACES）+ gamma 压回显示域。
+      viewer.scene.backgroundColor = new engine.Color(0.53, 0.71, 0.92, 1);
       // ── 1. 场景参考系：椭球面归一化 ECEF 作原点，基向量取引擎 ENU 矩阵的列 ──
       const origin = [0, 0, 0];
       engine.ecefFromLonLatHeight(SITE.lon, SITE.lat, 0, origin);
