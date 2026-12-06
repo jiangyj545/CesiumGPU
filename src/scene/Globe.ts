@@ -198,6 +198,8 @@ export class Globe {
   private _terrainLayer: TerrainLayer | null = null;
   /** Live terrain tile primitives, keyed by rendered tile key. */
   private _terrainPrimitives = new Map<string, TilePrimitiveEntry>();
+  /** 地形图元绘制顺序缓存（按 tile key 升序，见 {@link _sortedTerrain}）；取用前自校验。 */
+  private _terrainDrawOrder: Array<[string, TilePrimitiveEntry]> | null = null;
   /** CPU geometry cache for terrain meshes, keyed `terrain:<key>#<levels>`. */
   private _terrainGeometryCache = new Map<string, CachedTileGeometry>();
   /** 1×1 earthy texture bound to terrain tiles with no resolvable imagery. */
@@ -718,7 +720,7 @@ export class Globe {
       ? (this.enableLighting ? pipelines.lit : pipelines.unlit)
       : null;
     let onTerrainPipeline = false;
-    for (const entry of this._terrainPrimitives.values()) {
+    for (const [, entry] of this._sortedTerrain()) {
       const bindGroup = entry.drape !== undefined ? entry.drape.bindGroup : null;
       if (terrainPipeline !== null && bindGroup !== null) {
         if (!onTerrainPipeline) {
@@ -764,7 +766,7 @@ export class Globe {
    */
   get tilePrimitives(): Primitive[] {
     const out: Primitive[] = [];
-    for (const entry of this._terrainPrimitives.values()) out.push(entry.primitive);
+    for (const [, entry] of this._sortedTerrain()) out.push(entry.primitive);
     const skip = this._imagerySkipKeys;
     for (const [imageryKey, entry] of this._sortedImagery()) {
       if (skip.has(imageryKey)) continue;
@@ -795,6 +797,41 @@ export class Globe {
       this._imageryDrawOrder = [...this._tilePrimitives.entries()].sort((a, b) => compareTileKeys(a[0], b[0]));
     }
     return this._imageryDrawOrder;
+  }
+
+  /**
+   * 地形图元的确定性绘制顺序（按 tile key 升序；`#n` / `#s` 段后缀一并参与排序）。
+   *
+   * P2-22 根因与 P2-21（影像，见 {@link _sortedImagery}）同类：`_terrainPrimitives`
+   * 是 Map，迭代顺序 = 插入顺序 = 网格上传完成的先后。实测近处 / 天底视角下重排
+   * 不改变画面，但远场像素上实测到两块相邻地形瓦片写出逐位相同的 depth32float 值
+   * （7 km 高度、俯角 35° 的斜视里，约 17 km 处上下相邻的两块 z12 瓦片在 (358, 76)；
+   * 成因未定），深度测试分不出先后——地形与拾取管线都是 `depthCompare: 'less'`，深度
+   * 相同则后到的片元被拒、先画的赢——于是 RGB / 拾取 id / 法向都随上传时序变。
+   * 固定为 key 升序后，同一视锥下逐位一致。{@link tilePrimitives}（拾取重绘）同序。
+   * （天底视角为何没有观测到平局，机制未完全定清；修复针对「结果依赖加载时序」
+   * 这一确定事实，不依赖该机制。）
+   *
+   * 缓存**自校验**，不靠在各写入点逐处置空：地形 Map 的写入点分散在异步回调
+   * （{@link setTerrainProvider} 里的 onTileReady）、退役循环和两处「先建后拆」的
+   * 原子换画里，漏掉任何一处都会让缓存继续画已销毁的图元。所以每次取用先做
+   * O(n) 身份核对——长度相等，且每个缓存条目仍是该 key 在 Map 里的当前值——任何
+   * 改写（包括将来新增的写入点、测试替身直接注入）都会自愈；集合没变时不重排
+   * （返回同一数组），稳态零排序开销。
+   */
+  private _sortedTerrain(): Array<[string, TilePrimitiveEntry]> {
+    const map = this._terrainPrimitives;
+    const cached = this._terrainDrawOrder;
+    if (cached !== null && cached.length === map.size) {
+      let fresh = true;
+      for (let i = 0; i < cached.length; i++) {
+        if (map.get(cached[i][0]) !== cached[i][1]) { fresh = false; break; }
+      }
+      if (fresh) return cached;
+    }
+    const sorted = [...map.entries()].sort((a, b) => compareTileKeys(a[0], b[0]));
+    this._terrainDrawOrder = sorted;
+    return sorted;
   }
 
   /** Reconcile tile primitives with the layer's selected set. */
@@ -2190,6 +2227,9 @@ export class Globe {
     // 必须在下面 size === 0 的早退之前调用：地形图元已经清空的后续帧（update()
     // 无地形分支每帧都调这里）走早退时，抑制集合仍可能残留。
     this._resetImagerySuppression();
+    // 释放顺序缓存对条目的引用（正确性不靠它——缓存取用前自校验——只是不多持有一份）。
+    // 放在下面 size === 0 的早退之前：Map 已空时缓存可能还是上一帧的数组。
+    this._terrainDrawOrder = null;
     if (this._terrainPrimitives.size === 0) return;
     for (const entry of this._terrainPrimitives.values()) {
       this._destroyTilePrimitive(entry);

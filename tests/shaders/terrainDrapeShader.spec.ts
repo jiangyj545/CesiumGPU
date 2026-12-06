@@ -295,7 +295,9 @@ describe('Globe.drawTiles：多纹理地形条目走地形管线', () => {
     const globe = new Globe({ device: {} } as never);
     globe.setTerrainPipelines(terrainPipelines);
     globe.enableLighting = false;
-    injectTerrain(globe, [{ key: '5/25/12', drape: 'bg-a' }, { key: '12/6614/2775' }, { key: '5/26/12', drape: 'bg-b' }]);
+    // 地形绘制顺序 = tile key 字典序，与注入顺序无关（P2-22，见 globeTerrainDrawOrder.spec.ts）。
+    // 这里故意倒序注入：按字典序 5/25/12 < 5/25/20 < 5/26/12，无 drape 的那块恰好排在两块带 drape 的中间。
+    injectTerrain(globe, [{ key: '5/26/12', drape: 'bg-b' }, { key: '5/25/20' }, { key: '5/25/12', drape: 'bg-a' }]);
     const { calls, pass } = recordingPass();
     globe.drawTiles(pass, {} as GPUBindGroup, surface);
     expect(calls).toEqual([
