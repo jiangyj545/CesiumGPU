@@ -80,6 +80,23 @@ export interface PrimitiveOptions {
    * 模型 UBO，但不施加偏置。
    */
   groundDepthBias?: boolean;
+  /**
+   * 压顶混合（缺省 false；`translucent` 图元专用，初值也可事后改字段 {@link Primitive.blendOnTop}）：
+   * 为 true 时该半透明图元**不进 WBOIT 加权平均**，TransparentPass 在半透明合成之后按普通 alpha
+   * 混合（src-alpha / one-minus-src-alpha）把它画在全部 WBOIT 层之上；深度仍按 G-Buffer 只读测试
+   * （`alwaysPassDepth` 时恒过），不写深度。
+   *
+   * 为什么需要：WBOIT（加权混合的顺序无关透明）的合成色 = 各层按 α²·f(z) 加权平均（fs_accum 的
+   * accum = c·α·weight，weight 自身已含 α）——同深度的两层各按 α² 占比混色。一条 α = 0.95 的
+   * 矢量线压在 α = 0.5 的面填充上只比面高 1.5 m，权重函数在这个深度差上分不出先后，结果 =
+   * 22% 填充色 + 78% 线色，线被冲淡成「被填充盖住」（119 页河流线 (52,157,246) → (95,163,212)）。
+   * CesiumJS 的半透明通道按距离排序做普通 alpha 混合，没有这个问题。
+   *
+   * 契约：声明压顶 = 断言「本图元在所有半透明层之上」。几何上比它更近的 WBOIT 图元（不写深度）
+   * 压不住它；压顶图元之间按加入顺序混合、不排序。只给确实浮在半透明面之上的矢量线 / 描边开
+   * （河流线、分区边界、格网描边）；水下的线、被体积包住的线不要开。不透明图元不受影响。
+   */
+  blendOnTop?: boolean;
 }
 
 /**
@@ -108,6 +125,12 @@ export class Primitive {
    * TransparentPass pipeline switch (`depthCompare: 'always'`).
    */
   alwaysPassDepth = false;
+  /**
+   * 压顶混合开关（语义与契约见 {@link PrimitiveOptions.blendOnTop}）：true = 本半透明图元不进
+   * WBOIT 加权平均，TransparentPass 在合成之后按普通 alpha 混合把它画在全部半透明层之上。
+   * 逐帧由 TransparentPass.execute 读取（分组）；可写（实体可视化器建图元后按 polyline 声明置位）。
+   */
+  blendOnTop = false;
   modelMatrix: Matrix4;
 
   private readonly _pickId: number;
@@ -168,6 +191,7 @@ export class Primitive {
     this._origin = options.origin ?? null;
     this._transSplit = options.transSplit ?? false;
     this._groundDepthBias = options.groundDepthBias ?? false;
+    this.blendOnTop = options.blendOnTop ?? false;
 
     // Allocate the 24-bit GPU pick id (0 = background / no hit)
     if (Primitive._nextPickId > 0xFFFFFF) {

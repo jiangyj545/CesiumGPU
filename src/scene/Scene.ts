@@ -597,7 +597,8 @@ export class Scene {
 
     // ── T5 真 HDR：Overlay/Transparent 无 HDR 开关感知，逐帧同步目标格式 ──
     // 切换帧各重建一次管线（同格式幂等早退）；Transparent 的 accum/reveal
-    // 目标是内部纹理，不随场景目标变，仅 composite 管线跟随。
+    // 目标是内部纹理，不随场景目标变，仅 composite 管线与压顶混合四条
+    //（Primitive.blendOnTop，目标 = 场景颜色输出）跟随。
     this._transparentPass?.setTargetFormat(effectTargetFormat);
     this._overlayPass?.setTargetFormat(effectTargetFormat);
     // 背景色 pass（包 D）：每帧同步颜色引用与目标格式（同格式幂等早退）。缺省黑 →

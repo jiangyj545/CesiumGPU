@@ -429,6 +429,8 @@ interface EntityPrimitives {
  *   → `Primitive`, always translucent (ribbons hug the surface and are
  *   usually semi-transparent); the transparent pipeline expands the ribbon
  *   to a constant on-screen pixel width (CesiumJS semantics).
+ *   `polyline.blendOnTop` → `Primitive.blendOnTop`（不进 WBOIT 加权平均，合成之后
+ *   以本色压顶——压在半透明面填充之上的矢量线用）。
  * - **model** → `Model.fromGltfAsync` loaded per uri (destroyed and reloaded
  *   when `entity.model.uri` changes), then re-transformed every frame from
  *   `entity.position` + `entity.orientation` (see
@@ -806,6 +808,9 @@ export class EntityVisualizer {
         buffers, entity.polyline?.color ?? Color.WHITE, out, true, outPolyline, width / 2,
         clamp.sampleHeight !== undefined || geometryHugsGround(buffers.vertices),
       );
+      // 压顶混合（polyline.blendOnTop）：建图元后置位——TransparentPass.execute 逐帧按它分组，
+      // 不进 WBOIT 加权平均、合成之后以本色压顶（119 页河流线压在集水区填充上）。
+      if (prim) prim.blendOnTop = entity.polyline?.blendOnTop === true;
       void prim;
     }
 

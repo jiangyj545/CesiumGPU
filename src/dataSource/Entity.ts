@@ -67,6 +67,15 @@ export interface PolylineGraphics {
    * 不受本选项影响。
    */
   maxEdgeLength?: number;
+  /**
+   * 压顶混合（缺省 false，逐像素不变）：true = 这条折线不进半透明加权平均（WBOIT），改在全部
+   * 半透明层合成之后以本色（普通 alpha 混合）画在最上面；深度仍按地形 / 不透明物测试
+   * （`disableDepthTestDistance` 照常生效）。给压在半透明面填充（集水区 / 分区 / 格网）之上的
+   * 矢量线用——否则 WBOIT 按 α² 加权平均，线色被填充色冲淡（α 0.95 的线压在 α 0.5 的面上约掺
+   * 22% 面色；119 页河流线）。契约：声明压顶 = 断言这条线在所有半透明层之上（水下的线、被
+   * 半透明体积包住的线不要开）。完整说明见 `Primitive.blendOnTop`。
+   */
+  blendOnTop?: boolean;
 }
 
 /** Polygon contour: outer `positions` ring plus optional `holes` rings. */

@@ -416,15 +416,16 @@ viewer.scene.entities.add(new Entity({
     outlineColor: Color.BLACK, outlineWidth: 2,
     horizontalOrigin: HorizontalOrigin.LEFT,
   },
-  polyline: { positions, disableDepthTestDistance: 5_000 }, // 线穿深可见
+  polyline: { positions, disableDepthTestDistance: 5_000, blendOnTop: true }, // 线穿深可见 + 压在半透明面之上
 }));
 ```
 
 - **LabelStyle / 描边**：OUTLINE 烘焙白描边字形 + 8 向偏移平铺（`outlineWidth` 像素），FILL_AND_OUTLINE 先描边后填充，tint 着色（OverlayPass）。
-- **pixelOffset**：`pixelOffset?: Cartesian2`（point/label，可接 Property）逐像素偏移，与九宫锚点叠加（`billboardScreenOffset`）。
+- **pixelOffset**：`pixelOffset?: Cartesian2 | [x, y]`（point/label，可接 Property）逐像素偏移，与九宫锚点叠加（`billboardScreenOffset`）。
 - **锚点**：`billboardAnchorOffset(h, v, w, h)` 九宫偏移（LEFT/CENTER/RIGHT × BASELINE/BOTTOM/CENTER/TOP）；label 未显式指定时保留旧行为（点上方 + lift）。
 - **DistanceDisplayCondition**：near/far 双闭区间（米），每帧按相机距离判定，超窗不渲染。point/label（OverlayPass）与 **polyline/path/cylinder**（EntityVisualizer 逐帧 prim.show 门控，可接 CallbackProperty）均支持。
 - **disableDepthTestDistance**：米；距离内忽略深度遮挡（billboard 走 OverlayPass 深度 0 通道，polyline 走 TransparentPass `depthCompare:'always'` 管线）；`Infinity` = 始终可见——`Entity.showPointOnTop` 的泛化。
+- **polyline.blendOnTop**（缺省 `false`）：线以本色压在所有半透明层之上。半透明通道是 WBOIT（各层按 α² 加权平均），一条 α 0.95 的线压在 α 0.5 的面填充上会被掺进约 22% 的面色（「被填充盖住」的观感）；开启后该线不进加权平均，在合成之后按普通 alpha 混合绘制，深度仍按地形 / 不透明物测试（`disableDepthTestDistance` 照常生效）。给压在半透明面（集水区 / 分区 / 格网）之上的矢量线用；**声明压顶 = 断言这条线在所有半透明层之上**（水下的线、被半透明体积包住的线不要开）。直接建 `Primitive` 时用同名构造选项 / 字段。
 - **HeightReference**：entity 级 `applyHeightReference`（径向重定标，压扁系 surfaceRadius），CLAMP_TO_GROUND = 地形高，RELATIVE_TO_GROUND = 当前海拔 + 地形高；无地形层时回退椭球（h=0）。billboard（OverlayPass）与几何（EntityVisualizer）共用同一实现。
 
 ### FlowArrow 流动箭头线（P2-6）
