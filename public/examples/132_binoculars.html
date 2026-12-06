@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 132：双筒望远镜 Binoculars - CesiumGPU</title>
+  <script src="./js/demo-utils.js"></script>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:340px;max-width:420px;
+      padding:12px 14px;background:rgba(10,18,30,.9);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);
+      font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 8px;color:#9fd0ff}
+    .cg-panel label{display:flex;align-items:center;gap:8px;margin:4px 0}
+    .cg-panel input[type=range]{flex:1}
+    .cg-panel .val{min-width:56px;text-align:right;color:#8fc7ff;font-variant-numeric:tabular-nums}
+    .cg-panel .metrics{margin-top:8px;padding:8px;background:rgba(20,38,62,.65);border-radius:6px;font-size:12px;white-space:pre-line}
+    .cg-panel .status{margin-top:6px;font-size:11px;color:#8fa8c8;white-space:pre-line}
+    .cg-panel .desc{font-size:12px;line-height:1.6;color:#9db4d0;margin:0 0 6px}
+    /* 双筒圆形视场：遮罩层（圆形以外纯黑）+ 分划板（外圈 / 十字 / 中心点） */
+    #binoMask{position:fixed;inset:0;pointer-events:none;z-index:8000;}
+    #binoReticle{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);pointer-events:none;z-index:8001;
+      border-radius:50%;border:3px solid #050505;box-sizing:border-box;
+      box-shadow:inset 0 0 70px 16px rgba(0,0,0,.6), inset 0 0 0 2px rgba(255,255,255,.14);}
+    #binoReticle::before,#binoReticle::after{content:'';position:absolute;background:rgba(12,16,12,.92);}
+    #binoReticle::before{left:50%;top:0;bottom:0;width:1px;transform:translateX(-.5px);}
+    #binoReticle::after{top:50%;left:0;right:0;height:1px;transform:translateY(-.5px);}
+    #binoDot{position:fixed;left:50%;top:50%;width:6px;height:6px;margin:-3px 0 0 -3px;border-radius:50%;
+      background:#ff4d40;z-index:8002;pointer-events:none;box-shadow:0 0 4px rgba(0,0,0,.8)}
+    #binoMag{position:fixed;right:18px;bottom:16px;z-index:8003;pointer-events:none;
+      font:600 15px/1.4 Consolas,Monaco,monospace;color:#9fe8ff;text-shadow:0 1px 3px #000}
+  </style>
+</head>
+<body style="margin:0;background:#000">
+  <div id="cesiumContainer" style="position:absolute;inset:0"></div>
+  <div id="binoMask"></div>
+  <div id="binoReticle"></div>
+  <div id="binoDot"></div>
+  <div id="binoMag">8×</div>
+  <div class="cg-panel">
+    <h1>132 双筒望远镜 · 倍率 / 视场 / 出瞳</h1>
+    <p class="desc">相机竖向视场按<b>角放大率</b>缩小：θ = 2·atan(tan(θ₀/2)/M)，画面中心放大恰为 M 倍
+      （<code>BinocularOptics.zoomFov</code>）；圆形视场遮罩 = <code>vignetteMaskCss</code>。800 m 斜视武汉·光谷。</p>
+    <label>倍率<input type="range" id="mag" min="4" max="20" step="1" value="8" /><span class="val" id="magVal">8×</span></label>
+    <label>圆形视场直径 / 视口短边<input type="range" id="aperture" min="0.6" max="1" step="0.01" value="0.92" /><span class="val" id="apertureVal">0.92</span></label>
+    <div class="metrics" id="metrics">初始化中…</div>
+    <div class="status" id="status"></div>
+  </div>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+    import {
+      APERTURE_FRACTION, BASE_FOV_DEG, apertureFovDeg, exitPupilDiameterMm, fieldOfViewM,
+      relativeBrightness, twilightFactor, vignetteMaskCss, zoomFov,
+    } from '/src/analysis/BinocularOptics.ts';
+
+    const TARGET = { lon: 114.393, lat: 30.500 };      // 武汉·光谷（89 页同一锚点）
+    const CAM_HEIGHT_M = 800;
+    const BACK_M = 1200;                                // 相机在目标西南（南 / 西各 1200 m）
+    const OBJECTIVE_MM = 42;                            // 物镜口径（8×42 规格）
+    const RE = 6378137;
+    const D2R = Math.PI / 180;
+
+    async function demo(viewer) {
+      const $ = (id) => document.getElementById(id);
+      const C3 = engine.Cartesian3;
+      const cam = viewer.camera;
+      const toRad = D2R, toDeg = 180 / Math.PI;
+
+      // ── 局部 ENU 基（目标处）─────────────────────────────────────────
+      const lonR = TARGET.lon * toRad, latR = TARGET.lat * toRad;
+      const E = [-Math.sin(lonR), Math.cos(lonR), 0];
+      const N = [-Math.sin(latR) * Math.cos(lonR), -Math.sin(latR) * Math.sin(lonR), Math.cos(latR)];
+      const U = [Math.cos(latR) * Math.cos(lonR), Math.cos(latR) * Math.sin(lonR), Math.sin(latR)];
+      /** ENU 偏移（米）→ ECEF（米）：目标真椭球点 + E·x + N·y + U·z */
+      const targetM = C3.fromDegrees(TARGET.lon, TARGET.lat, 0);
+      const enuM = (x, y, z) => new C3(targetM.x + E[0] * x + N[0] * y + U[0] * z,
+        targetM.y + E[1] * x + N[1] * y + U[1] * z, targetM.z + E[2] * x + N[2] * y + U[2] * z);
+      // 固定光照（不随真实昼夜：默认光向 (0.5,−0.3,−0.8) 下屋顶比侧面暗，白模观感差）——来自西南、仰角 55°
+      const light = viewer.scene.lights[0];
+      if (light) {
+        const d = [E[0] * -0.45 + N[0] * 0.35 + U[0] * -0.82, E[1] * -0.45 + N[1] * 0.35 + U[1] * -0.82, E[2] * -0.45 + N[2] * 0.35 + U[2] * -0.82];
+        const l = Math.hypot(d[0], d[1], d[2]);
+        light.direction = [d[0] / l, d[1] / l, d[2] / l];
+        light.intensity = 1.2;
+        light.ambientIntensity = 0.3;
+      }
+
+      // ── 程序化白模（CityBlockBuilder 合批 + RTC origin：20× 时楼边仍直）────
+      const M_PER_DEG_LAT = 110861, M_PER_DEG_LON = 96013;
+      const origin = C3.fromDegreesNormalized(TARGET.lon, TARGET.lat, 0);
+      const builder = new engine.CityBlockBuilder({ origin: [origin.x, origin.y, origin.z] });
+      let seed = 20261206;
+      const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
+      const CELL = 70, COLS = 22, ROWS = 22;
+      for (let r = 0; r < ROWS; r++) {
+        for (let c = 0; c < COLS; c++) {
+          if (r % 6 === 5 || c % 6 === 5) continue;          // 街道
+          if (rnd() < 0.08) continue;                        // 空地 / 绿地
+          const w = 26 + rnd() * 22, d = 26 + rnd() * 22;    // 楼体边长（米）
+          const cx = (c + 0.5 - COLS / 2) * CELL, cy = (r + 0.5 - ROWS / 2) * CELL;
+          if (Math.hypot(cx, cy) < 115) continue;            // 中央广场：目标点周围留空，圆内看到地面而不是屋顶
+          // 视线走廊：相机在西南（对角线方向），4× 时圆的半角 4.27° → 离目标越近处走廊越窄；
+          // 走廊内不留高楼（否则楼体会把圆心挡住——真机 8× 时圆心是一栋楼的屋顶 + 侧面）
+          const along = (-cx - cy) / Math.SQRT2;            // 沿视线、朝相机方向的距离（> 0 = 在目标与相机之间）
+          const across = (cx - cy) / Math.SQRT2;
+          if (along > -60 && Math.abs(across) < 0.0823 * (1697 - along) + 45) continue;
+          const hl = w / 2 / M_PER_DEG_LON, hv = d / 2 / M_PER_DEG_LAT;
+          const lon = TARGET.lon + cx / M_PER_DEG_LON, lat = TARGET.lat + cy / M_PER_DEG_LAT;
+          const h = rnd() < 0.08 ? 90 + rnd() * 90 : 15 + rnd() * 60;
+          builder.addBuilding([{ lon: lon - hl, lat: lat - hv }, { lon: lon + hl, lat: lat - hv }, { lon: lon + hl, lat: lat + hv }, { lon: lon - hl, lat: lat + hv }], h, r * COLS + c + 1);
+        }
+      }
+      // 入场景必须走 scene.addPrimitive（自动 buildOpaqueBindGroup；primitives.add 会被 drawOpaque 静默跳过）
+      for (const p of builder.build(viewer.context)) viewer.scene.addPrimitive(p);
+
+      // ── 目标标记（画面正中）───────────────────────────────────────────
+      const targetEcef = C3.fromDegreesNormalized(TARGET.lon, TARGET.lat, 2);
+      viewer.scene.entities.add({
+        name: 'target', position: targetEcef,
+        point: { color: new engine.Color(1.0, 0.3, 0.25, 1), pixelSize: 9 },
+        label: { text: '目标 · 光谷', font: '13px sans-serif', fillColor: new engine.Color(1, 0.85, 0.85, 1), pixelOffset: [0, -18], disableDepthTestDistance: Number.POSITIVE_INFINITY },
+      });
+
+      // ── 机位：目标西南 1200/1200 m、高 800 m，看向目标（heading 45°、pitch −25.2°）──
+      const heading = Math.atan2(BACK_M, BACK_M);
+      const pitch = -Math.atan2(CAM_HEIGHT_M, BACK_M * Math.SQRT2);
+      const setView = () => cam.setView({
+        destination: enuM(-BACK_M, -BACK_M, CAM_HEIGHT_M),
+        orientation: { heading, pitch, roll: 0 },
+      });
+      setView();
+
+      // ── 放大：竖向视场 = zoomFov(M)，换算到引擎的「宽边 fov」────────────
+      const fovFromVerticalDeg = (fovYDeg, aspect) => {
+        const t = Math.tan(fovYDeg * toRad * 0.5);
+        return aspect >= 1 ? 2 * Math.atan(t * aspect) : fovYDeg * toRad;
+      };
+      let magnification = Number($('mag').value);
+      let aperture = Number($('aperture').value);
+      let lastAspect = cam.frustum.aspectRatio;
+      const fovYDeg = () => zoomFov(magnification, BASE_FOV_DEG);
+      const applyZoom = () => {
+        cam.frustum.fov = fovFromVerticalDeg(fovYDeg(), cam.frustum.aspectRatio);
+        lastAspect = cam.frustum.aspectRatio;
+        cam.setAspectRatio(lastAspect);                      // 改 fov 不会自动标脏投影矩阵 → 显式标脏，下一帧用新值
+      };
+      const applyMask = () => {
+        $('binoMask').style.background = vignetteMaskCss(aperture);
+        $('binoReticle').style.width = $('binoReticle').style.height = `${aperture * 100}vmin`;
+        $('apertureVal').textContent = aperture.toFixed(2);
+      };
+      applyZoom();
+      applyMask();
+
+      let frame = 0;
+      viewer.preRender = () => {
+        // 宽高比变化（窗口缩放）后按「竖向视场不变」重算 fov
+        if (cam.frustum.aspectRatio !== lastAspect) applyZoom();
+        if (++frame % 10 === 0) refresh();
+      };
+
+      function metrics() {
+        const fovY = fovYDeg();
+        const circle = apertureFovDeg(fovY, aperture);
+        const exitPupil = exitPupilDiameterMm(OBJECTIVE_MM, magnification);
+        return {
+          magnification, baseFovYDeg: BASE_FOV_DEG, fovYDeg: fovY, circleFovDeg: circle,
+          fieldAt1000m: fieldOfViewM(1000, circle), exitPupilMm: exitPupil,
+          relativeBrightness: relativeBrightness(exitPupil), twilightFactor: twilightFactor(OBJECTIVE_MM, magnification),
+          cameraFovDeg: cam.frustum.fov * toDeg, cameraFovYDeg: cam.frustum.fovy * toDeg,
+          aspect: cam.frustum.aspectRatio, aperture, maskCss: vignetteMaskCss(aperture),
+        };
+      }
+      function refresh() {
+        const m = metrics();
+        $('magVal').textContent = `${magnification}×`;
+        $('binoMag').textContent = `${magnification}×  Ø${m.exitPupilMm.toFixed(1)} mm`;
+        $('metrics').textContent =
+          `倍率 ${magnification}×   竖向视场 ${m.fovYDeg.toFixed(3)}°   圆内视场 ${m.circleFovDeg.toFixed(3)}°\n` +
+          `1000 m 处视场 ${m.fieldAt1000m.toFixed(1)} m（圆内）\n` +
+          `出瞳直径 ${OBJECTIVE_MM}/${magnification} = ${m.exitPupilMm.toFixed(2)} mm   相对亮度 ${m.relativeBrightness.toFixed(2)}   黄昏系数 ${m.twilightFactor.toFixed(1)}\n` +
+          `相机 frustum.fov（宽边）${m.cameraFovDeg.toFixed(3)}°   fovy ${m.cameraFovYDeg.toFixed(3)}°   宽高比 ${m.aspect.toFixed(3)}`;
+        $('status').textContent =
+          `θ = 2·atan(tan(${BASE_FOV_DEG}°/2)/M)：中心角放大率恰好 ${magnification}×（线性近似 ${ (BASE_FOV_DEG / magnification).toFixed(2) }° 只在小角度成立）\n` +
+          `建筑白模 ${builder.buildingCount} 栋 · 机位 ${CAM_HEIGHT_M} m 斜视 · 右下角拖动 / 滚轮仍可移动相机`;
+      }
+      $('mag').addEventListener('input', () => { magnification = Number($('mag').value); applyZoom(); refresh(); });
+      $('aperture').addEventListener('input', () => { aperture = Number($('aperture').value); applyMask(); refresh(); });
+      refresh();
+
+      // ── 探针 ──
+      const ndcOf = (world) => {
+        // 世界点 → 裁剪空间（引擎 viewProjectionMatrix，列主序）
+        const m = cam.viewProjectionMatrix.values;
+        const x = world.x, y = world.y, z = world.z;
+        const cx = m[0] * x + m[4] * y + m[8] * z + m[12];
+        const cy = m[1] * x + m[5] * y + m[9] * z + m[13];
+        const cz = m[2] * x + m[6] * y + m[10] * z + m[14];
+        const cw = m[3] * x + m[7] * y + m[11] * z + m[15];
+        return { x: cx / cw, y: cy / cw, z: cz / cw };
+      };
+      window.__bino = {
+        get magnification() { return magnification; },
+        get cameraFovRad() { return cam.frustum.fov; },
+        get cameraFovDeg() { return cam.frustum.fov * toDeg; },
+        get aspect() { return cam.frustum.aspectRatio; },
+        metrics,
+        setMagnification: (m) => { $('mag').value = String(Math.max(4, Math.min(20, Math.round(m)))); $('mag').dispatchEvent(new Event('input')); },
+        get targetNdc() { return ndcOf(targetEcef); },
+        get cameraPosition() { return { x: cam.position.x, y: cam.position.y, z: cam.position.z }; },
+        zoomFov, fieldOfViewM, exitPupilDiameterMm, vignetteMaskCss, apertureFovDeg,
+      };
+    }
+
+    // ── 标准启动模板 ──
+    (async () => {
+      let viewer;
+      window.viewer = null;
+      try {
+        ({ viewer } = await DemoUtils.startup({ engine, view: null, imagery: 'tianditu', title: '132 · 双筒望远镜 Binoculars' }));
+      } catch (err) { window.__DEMO_OK = false; return; }
+      try {
+        window.viewer = viewer;
+        await demo(viewer);
+        DemoUtils.showCode(demo, '132 · 双筒望远镜 · 核心代码');
+        window.__DEMO_OK = true;
+      } catch (err) { window.__DEMO_OK = false; DemoUtils.showError('示例逻辑执行失败', err); }
+    })();
+  </script>
+</body>
+</html>
