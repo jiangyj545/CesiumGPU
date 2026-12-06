@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 129：钻孔地层（三维柱状 / 剖切显示）- CesiumGPU</title>
+  <script src="./js/demo-utils.js"></script>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:340px;max-width:420px;
+      padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);
+      font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 8px;color:#9fd0ff}
+    .cg-panel h2{font-size:13px;margin:10px 0 4px;color:#7fb8ff;font-weight:600}
+    .cg-panel label{display:flex;align-items:center;gap:8px;margin:4px 0}
+    .cg-panel input[type=range]{flex:1}
+    .cg-panel .val{min-width:56px;text-align:right;color:#8fc7ff;font-variant-numeric:tabular-nums}
+    .cg-panel .metrics{margin-top:8px;padding:8px;background:rgba(20,38,62,.65);border-radius:6px;font-size:12px;white-space:pre-line}
+    .cg-panel .status{margin-top:6px;font-size:11px;color:#8fa8c8;white-space:pre-line}
+    .cg-panel .legend{display:grid;grid-template-columns:1fr 1fr;gap:2px 10px;margin-top:4px;font-size:11px;color:#b8cce6}
+    .cg-panel .legend i{display:inline-block;width:14px;height:14px;vertical-align:middle;margin-right:6px;border-radius:2px;border:1px solid rgba(0,0,0,.4)}
+    .cg-panel .btns{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+    .cg-panel button{background:#1d3a5c;color:#d8e8ff;border:1px solid rgba(120,180,255,.35);border-radius:4px;padding:3px 10px;font:12px system-ui,sans-serif;cursor:pointer}
+    .cg-panel button:hover{background:#27507c}
+    .cg-bore{position:absolute;top:12px;right:60px;z-index:9000;width:300px;padding:12px 14px;background:rgba(10,18,30,.9);
+      border:1px solid rgba(120,180,255,.35);border-radius:8px;color:#d8e8ff;font:12px/1.6 system-ui,sans-serif}
+    .cg-bore h2{margin:0 0 6px;font-size:14px;color:#9fd0ff}
+    .cg-bore table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+    .cg-bore td{padding:2px 4px;border-bottom:1px solid rgba(120,180,255,.12);white-space:nowrap}
+    .cg-bore td.c{width:18px}
+    .cg-bore .c i{display:inline-block;width:14px;height:14px;border-radius:2px;border:1px solid rgba(0,0,0,.4);vertical-align:middle}
+    .cg-bore .hint{color:#8fa8c8;font-size:11px}
+  </style>
+</head>
+<body style="margin:0;background:#000">
+  <div id="cesiumContainer" style="position:absolute;inset:0"></div>
+  <div class="cg-panel">
+    <h1>129 钻孔地层（逐层拉伸体 · 剖切显示）</h1>
+    <label>地层倾角 (°)<input type="range" id="dipRange" min="0" max="15" step="0.5" value="6" /><span class="val" id="dipVal">6.0</span></label>
+    <label>倾向 (° 自北顺时针)<input type="range" id="azRange" min="0" max="360" step="5" value="135" /><span class="val" id="azVal">135</span></label>
+    <label>柱体半径 (m，夸大显示)<input type="range" id="rRange" min="4" max="16" step="0.5" value="8" /><span class="val" id="rVal">8.0</span></label>
+    <div class="btns"><button id="resetBtn">重置视角</button><button id="pickBtn">拾取 ZK-05（演示）</button></div>
+    <h2>图例</h2>
+    <div class="legend" id="legend"></div>
+    <div class="metrics" id="metrics">初始化中…</div>
+    <div class="status" id="status"></div>
+  </div>
+  <div class="cg-bore" id="boreTable" style="display:none"></div>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+    import {
+      buildStrataColumns, buildCasingColumns, strataLegend, boreholesCentroid, nearestBorehole,
+    } from '/src/analysis/BoreholeStrata.ts';
+
+    // ── 站点：6 口井（3 × 2，间距 150 m × 240 m），每口 5–7 层（层名 / 顶底埋深 m / 岩性颜色）──
+    const SITE = { lon: 114.3, lat: 30.54 };
+    const S = (name, topM, bottomM, color, lithology) => ({ name, topM, bottomM, color, lithology });
+    const STRATA_A = [
+      S('填土', 0, 2.5, [0.55, 0.4, 0.25], '素填土，松散'),
+      S('粉质黏土', 2.5, 9, [0.72, 0.55, 0.3], '可塑，局部软塑'),
+      S('淤泥质土', 9, 15, [0.35, 0.45, 0.5], '流塑，高含水量'),
+      S('中砂', 15, 24, [0.85, 0.75, 0.4], '中密，饱和'),
+      S('砂卵石', 24, 33, [0.6, 0.6, 0.6], '密实，含漂石'),
+      S('强风化泥岩', 33, 42, [0.45, 0.4, 0.35], '岩芯破碎，手可掰断'),
+      S('中风化泥岩', 42, 60, [0.25, 0.3, 0.3], '层状构造，RQD 60%'),
+    ];
+    const STRATA_B = [
+      S('填土', 0, 1.8, [0.55, 0.4, 0.25], '素填土'),
+      S('粉质黏土', 1.8, 7.5, [0.72, 0.55, 0.3], '可塑'),
+      S('粉细砂', 7.5, 18, [0.9, 0.8, 0.5], '稍密～中密'),
+      S('砂卵石', 18, 30, [0.6, 0.6, 0.6], '密实'),
+      S('中风化泥岩', 30, 48, [0.25, 0.3, 0.3], 'RQD 70%'),
+    ];
+    const STRATA_C = [
+      S('填土', 0, 3.2, [0.55, 0.4, 0.25], '杂填土'),
+      S('淤泥质土', 3.2, 12, [0.35, 0.45, 0.5], '流塑'),
+      S('中砂', 12, 22, [0.85, 0.75, 0.4], '中密'),
+      S('砂卵石', 22, 36, [0.6, 0.6, 0.6], '密实'),
+      S('强风化泥岩', 36, 46, [0.45, 0.4, 0.35], '破碎'),
+      S('中风化泥岩', 46, 70, [0.25, 0.3, 0.3], 'RQD 55%'),
+    ];
+    const mLon = 111320 * Math.cos(SITE.lat * Math.PI / 180);
+    const mLat = 110574;
+    const B = (id, e, n, strata, groundHeightM = 0) => ({ id, lon: SITE.lon + e / mLon, lat: SITE.lat + n / mLat, groundHeightM, strata, casingHeightM: 8 });
+    const BOREHOLES = [
+      B('ZK-01', -150, -120, STRATA_A, 2),
+      B('ZK-02', 0, -120, STRATA_B, 0),
+      B('ZK-03', 150, -120, STRATA_C, -1.5),
+      B('ZK-04', -150, 120, STRATA_B, 3),
+      B('ZK-05', 0, 120, STRATA_A, 1),
+      B('ZK-06', 150, 120, STRATA_C, 0),
+    ];
+    const VIEWS = {
+      oblique: { destination: { lon: SITE.lon + 300 / mLon, lat: SITE.lat - 520 / mLat, height: 400 }, orientation: { heading: -0.523, pitch: -0.585, roll: 0 } },
+      north: { destination: { lon: SITE.lon + 120 / mLon, lat: SITE.lat - 700 / mLat, height: 300 }, orientation: { heading: -0.17, pitch: -0.38, roll: 0 } },
+    };
+
+    function toCart(lon, lat, hM) {
+      const o = [0, 0, 0];
+      engine.ecefFromLonLatHeight(lon, lat, hM, o);
+      return new engine.Cartesian3(o[0], o[1], o[2]);
+    }
+
+    /** 半透明地块（剖切面）：unlit + translucent，绝对顶点（透明管线不传 origin）。 */
+    function buildPlate(bounds, heightM, liftM) {
+      const v = [];
+      const corners = [[bounds.west, bounds.south], [bounds.east, bounds.south], [bounds.east, bounds.north], [bounds.west, bounds.north]];
+      const o = [0, 0, 0];
+      for (const [lon, lat] of corners) {
+        engine.ecefFromLonLatHeight(lon, lat, heightM + liftM, o);
+        const len = Math.hypot(o[0], o[1], o[2]);
+        v.push(o[0], o[1], o[2], o[0] / len, o[1] / len, o[2] / len, 0, 0);
+      }
+      return { vertices: new Float32Array(v), indices: new Uint32Array([0, 1, 2, 0, 2, 3]) };
+    }
+
+    function colorOf(c, a = 1) { return new engine.Color(c[0], c[1], c[2], a); }
+
+    async function demo(viewer) {
+      const $ = (id) => document.getElementById(id);
+      const scene = viewer.scene;
+      // 剖切显示：隐藏地球（地下部分才看得见），地面用半透明地块 + ENU 网格代替
+      viewer.globe.show = false;
+      viewer.camera.setView(VIEWS.oblique);
+
+      const center = boreholesCentroid(BOREHOLES);
+      const state = { dipDeg: 6, dipAzimuthDeg: 135, radiusM: 8, selectedId: null, view: 'oblique' };
+      let columns = [];
+      let columnPrims = [];
+      let casingPrims = [];
+      const pickToWell = new Map();
+      const primToWell = new Map();
+
+      // ── 地块 + 网格线（ENU 每 100 m，±600 × ±450 m）──
+      const PLATE = { west: SITE.lon - 2000 / mLon, east: SITE.lon + 2000 / mLon, south: SITE.lat - 1500 / mLat, north: SITE.lat + 1500 / mLat };
+      const plate = new engine.Primitive(viewer.context, { ...buildPlate(PLATE, 0, 0), translucent: true, unlit: true, color: new engine.Color(0.16, 0.2, 0.16, 1), alpha: 0.55 });
+      scene.addTransparentPrimitive(plate);
+      const gridColor = new engine.Color(0.35, 0.55, 0.7, 0.55);
+      const axisColor = new engine.Color(0.9, 0.85, 0.5, 0.9);
+      for (let e = -600; e <= 600; e += 100) {
+        scene.entities.add({ polyline: { positions: [toCart(SITE.lon + e / mLon, SITE.lat - 450 / mLat, 0.6), toCart(SITE.lon + e / mLon, SITE.lat + 450 / mLat, 0.6)], width: e === 0 ? 2.5 : 1.2, color: e === 0 ? axisColor : gridColor } });
+      }
+      for (let n = -450; n <= 450; n += 100) {
+        scene.entities.add({ polyline: { positions: [toCart(SITE.lon - 600 / mLon, SITE.lat + n / mLat, 0.6), toCart(SITE.lon + 600 / mLon, SITE.lat + n / mLat, 0.6)], width: n === 0 ? 2.5 : 1.2, color: n === 0 ? axisColor : gridColor } });
+      }
+      // 地块边框
+      scene.entities.add({ polyline: { positions: [toCart(PLATE.west, PLATE.south, 0.8), toCart(PLATE.east, PLATE.south, 0.8), toCart(PLATE.east, PLATE.north, 0.8), toCart(PLATE.west, PLATE.north, 0.8), toCart(PLATE.west, PLATE.south, 0.8)], width: 2, color: new engine.Color(0.55, 0.75, 0.9, 0.9) } });
+      scene.entities.add({ position: toCart(SITE.lon + 600 / mLon, SITE.lat, 2), label: { text: 'E 600 m', font: '12px system-ui', fillColor: new engine.Color(0.9, 0.85, 0.5, 1), disableDepthTestDistance: Number.POSITIVE_INFINITY } });
+      scene.entities.add({ position: toCart(SITE.lon, SITE.lat + 450 / mLat, 2), label: { text: 'N 450 m', font: '12px system-ui', fillColor: new engine.Color(0.9, 0.85, 0.5, 1), disableDepthTestDistance: Number.POSITIVE_INFINITY } });
+
+      // ── 地层柱 + 套管 + 标签 ──
+      const labels = [];
+      function rebuildColumns() {
+        for (const p of columnPrims) scene.primitives.remove(p);
+        for (const p of casingPrims) scene.primitives.remove(p);
+        for (const e of labels) scene.entities.remove(e);
+        columnPrims = [];
+        casingPrims = [];
+        labels.length = 0;
+        pickToWell.clear();
+        primToWell.clear();
+        columns = buildStrataColumns(BOREHOLES, state.radiusM, { segments: 16, dipDeg: state.dipDeg, dipAzimuthDeg: state.dipAzimuthDeg });
+        const originByWell = new Map();
+        for (const b of BOREHOLES) {
+          const o = [0, 0, 0];
+          engine.ecefFromLonLatHeight(b.lon, b.lat, 0, o);
+          originByWell.set(b.id, o);
+        }
+        for (const c of columns) {
+          const g = engine.ExtrudedGeometry.create({ ring: c.ring, heightM: c.heightM, baseHeightM: c.baseHeightM, flattened: true, origin: originByWell.get(c.boreholeId) });
+          const selected = state.selectedId === c.boreholeId;
+          const p = new engine.Primitive(viewer.context, {
+            vertices: g.vertices, indices: g.indices, origin: originByWell.get(c.boreholeId),
+            translucent: true, unlit: true, alpha: state.selectedId === null || selected ? 0.88 : 0.45, color: colorOf(c.color),
+          });
+          scene.addTransparentPrimitive(p);
+          columnPrims.push(p);
+          pickToWell.set(p.pickId, c.boreholeId);
+          primToWell.set(p, c.boreholeId);
+        }
+        const casings = buildCasingColumns(BOREHOLES, state.radiusM, state.radiusM * 0.3, 8);
+        for (const c of casings) {
+          const g = engine.ExtrudedGeometry.create({ ring: c.ring, heightM: c.heightM, baseHeightM: c.baseHeightM, flattened: true, origin: originByWell.get(c.boreholeId) });
+          const p = new engine.Primitive(viewer.context, { vertices: g.vertices, indices: g.indices, origin: originByWell.get(c.boreholeId), color: new engine.Color(0.75, 0.77, 0.8, 1) });
+          scene.addPrimitive(p);
+          casingPrims.push(p);
+          pickToWell.set(p.pickId, c.boreholeId);
+          primToWell.set(p, c.boreholeId);
+          const b = BOREHOLES[c.boreholeIndex];
+          labels.push(scene.entities.add({
+            position: toCart(b.lon, b.lat, c.topHeightM + 3),
+            label: { text: `${b.id}  ${b.strata.length} 层 / ${b.strata[b.strata.length - 1].bottomM} m`, font: '13px system-ui', fillColor: new engine.Color(0.85, 0.95, 1, 1), showBackground: true, backgroundColor: new engine.Color(0.05, 0.1, 0.18, 0.7), disableDepthTestDistance: Number.POSITIVE_INFINITY, pixelOffset: [0, -16] },
+          }));
+        }
+        updateMetrics();
+      }
+
+      function showTable(id) {
+        const b = BOREHOLES.find((x) => x.id === id);
+        const el = $('boreTable');
+        if (!b) { el.style.display = 'none'; return; }
+        const rows = columns.filter((c) => c.boreholeId === id).map((c) =>
+          `<tr><td class="c"><i style="background:rgb(${c.color.map((v) => Math.round(v * 255)).join(',')})"></i></td><td>${c.name}</td><td>${c.topDepthM.toFixed(1)}–${c.bottomDepthM.toFixed(1)}</td><td>${c.thicknessM.toFixed(1)}</td></tr>`).join('');
+        el.innerHTML = `<h2>${b.id} 地层表（地面 ${b.groundHeightM} m）</h2>
+<table><tr class="hint"><td></td><td>层名</td><td>埋深 m</td><td>厚 m</td></tr>${rows}</table>
+<div class="hint" style="margin-top:6px">岩性：${b.strata.map((s) => `${s.name}=${s.lithology || '-'}`).join('；')}</div>
+<div class="hint">倾角 ${state.dipDeg}° / 倾向 ${state.dipAzimuthDeg}°：层界沿倾向平移 s·tan(dip)（层厚不变）。点其它井切换。</div>`;
+        el.style.display = '';
+      }
+
+      function select(id) {
+        state.selectedId = id;
+        for (let i = 0; i < columns.length; i++) {
+          const p = columnPrims[i];
+          p.alpha = id === null || columns[i].boreholeId === id ? 0.88 : 0.45;
+        }
+        if (id) showTable(id); else $('boreTable').style.display = 'none';
+        updateMetrics();
+      }
+
+      function updateMetrics() {
+        const legend = strataLegend(BOREHOLES);
+        $('legend').innerHTML = legend.map((l) => `<span><i style="background:rgb(${l.color.map((v) => Math.round(v * 255)).join(',')})"></i>${l.name} <span style="color:#7fa0c8">${l.wells} 井 · ${l.minTopDepthM.toFixed(0)}–${l.maxBottomDepthM.toFixed(0)} m</span></span>`).join('');
+        const total = columns.reduce((s, c) => s + c.thicknessM, 0);
+        const deepest = Math.max(...columns.map((c) => c.bottomDepthM));
+        $('metrics').textContent = `钻孔 ${BOREHOLES.length} 口 · 地层 ${legend.length} 种 · 拉伸体 ${columnPrims.length} 个（半透明 unlit）+ 套管 ${casingPrims.length}\n` +
+          `柱体半径 ${state.radiusM.toFixed(1)} m（真实孔径 ~0.1 m，夸大显示）· 最深 ${deepest.toFixed(1)} m · 累计层厚 ${total.toFixed(0)} m\n` +
+          `倾角 ${state.dipDeg.toFixed(1)}° / 倾向 ${state.dipAzimuthDeg}° · 选中：${state.selectedId ?? '无（点击井）'}`;
+      }
+
+      /** 拾取：先按屏幕距离（≤ 40 px），再 GPU 拾取（图元 pickId / primitive → 井）兜底。 */
+      const screenPositions = () => BOREHOLES.map((b) => {
+        const p = engine.SceneTransforms.wgs84ToWindowCoordinates(scene, { lon: b.lon, lat: b.lat, height: (b.groundHeightM ?? 0) - 10 });
+        return { id: b.id, x: p ? p.x : null, y: p ? p.y : null };
+      });
+      const pickByDistance = (x, y) => {
+        let best = null;
+        let bestD = 40;
+        for (const s of screenPositions()) {
+          if (s.x === null) continue;
+          const d = Math.hypot(s.x - x, s.y - y);
+          if (d < bestD) { bestD = d; best = s.id; }
+        }
+        return best;
+      };
+      const handleClick = async (pos) => {
+        let id = pickByDistance(pos.x, pos.y);
+        if (!id) {
+          try {
+            const r = await scene.pick(pos.x, pos.y);
+            if (r && r.primitive && primToWell.has(r.primitive)) id = primToWell.get(r.primitive) ?? null;
+            else if (r && r.id > 0 && r.id < 0x800000) id = pickToWell.get(r.id) ?? null;
+          } catch (err) {
+            console.warn('[129] GPU 拾取失败，退回距离拾取', err);
+          }
+        }
+        if (id) select(id);
+        else select(null);
+      };
+      viewer.screenSpaceEventHandler?.setInputAction((pos) => { handleClick(pos).catch((err) => console.error('[129] 拾取异常', err)); }, 'LEFT_CLICK');
+
+      // ── 控件 ──
+      const syncControls = () => {
+        state.dipDeg = Number($('dipRange').value);
+        state.dipAzimuthDeg = Number($('azRange').value);
+        state.radiusM = Number($('rRange').value);
+        $('dipVal').textContent = state.dipDeg.toFixed(1);
+        $('azVal').textContent = String(state.dipAzimuthDeg);
+        $('rVal').textContent = state.radiusM.toFixed(1);
+      };
+      for (const id of ['dipRange', 'azRange', 'rRange']) $(id).oninput = () => { syncControls(); rebuildColumns(); if (state.selectedId) showTable(state.selectedId); };
+      const applyView = (v) => { state.view = v; viewer.camera.setView(VIEWS[v]); };
+      $('resetBtn').onclick = () => applyView('oblique');
+      $('pickBtn').onclick = () => select('ZK-05');
+
+      syncControls();
+      rebuildColumns();
+      select(null);
+      $('status').textContent = '显示方式：隐藏地球做「剖切」——半透明地块 = 地表（0 m），其下为逐层拉伸的地层柱（半透明 unlit），地表以上 8 m 为套管。\n点击井（或井口标签附近）弹出该井地层表；倾角 / 倾向滑杆让所有层界沿倾向平移（层厚守恒）。';
+
+      // ── 探针 ──
+      window.__bore = {
+        site: SITE,
+        boreholes: BOREHOLES,
+        get columns() { return columns; },
+        get legend() { return strataLegend(BOREHOLES); },
+        get state() { return { ...state }; },
+        get columnPrimitives() { return columnPrims.slice(); },
+        get casingPrimitives() { return casingPrims.slice(); },
+        plate,
+        center,
+        setDip: (deg, az) => { $('dipRange').value = String(deg); if (az !== undefined) $('azRange').value = String(az); $('dipRange').oninput(); },
+        setRadius: (r) => { $('rRange').value = String(r); $('rRange').oninput(); },
+        select: (id) => select(id),
+        selectAt: (x, y) => pickByDistance(x, y),
+        screenPositions,
+        nearest: (lon, lat) => nearestBorehole(BOREHOLES, lon, lat),
+        click: (x, y) => handleClick({ x, y }),
+        setView: (v) => { if (VIEWS[v]) applyView(v); },
+        tableVisible: () => $('boreTable').style.display !== 'none',
+        tableHtml: () => $('boreTable').innerText,
+      };
+    }
+
+    // ── 标准启动模板 ──
+    (async () => {
+      let viewer;
+      window.viewer = null;
+      try {
+        ({ viewer } = await DemoUtils.startup({ engine, view: null, imagery: 'none', title: '129 · 钻孔地层（剖切显示）' }));
+      } catch (err) { window.__DEMO_OK = false; return; }
+      try {
+        window.viewer = viewer;
+        await demo(viewer);
+        DemoUtils.showCode(demo, '129 · 钻孔地层 · 核心代码');
+        window.__DEMO_OK = true;
+      } catch (err) { window.__DEMO_OK = false; DemoUtils.showError('示例逻辑执行失败', err); }
+    })();
+  </script>
+</body>
+</html>

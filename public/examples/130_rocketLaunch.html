@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 130：火箭发射弹道（推力—重力—阻力）- CesiumGPU</title>
+  <script src="./js/demo-utils.js"></script>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:360px;max-width:450px;
+      padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);
+      font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 8px;color:#9fd0ff}
+    .cg-panel label{display:flex;align-items:center;gap:8px;margin:4px 0}
+    .cg-panel input[type=range]{flex:1}
+    .cg-panel .val{min-width:72px;text-align:right;color:#8fc7ff;font-variant-numeric:tabular-nums}
+    .cg-panel .metrics{margin-top:8px;padding:8px;background:rgba(20,38,62,.65);border-radius:6px;font-size:12px;white-space:pre-line}
+    .cg-panel .status{margin-top:6px;font-size:11px;color:#8fa8c8;white-space:pre-line}
+    .cg-panel .btns{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+    .cg-panel button{background:#1d3a5c;color:#d8e8ff;border:1px solid rgba(120,180,255,.35);border-radius:4px;padding:3px 10px;font:12px system-ui,sans-serif;cursor:pointer}
+    .cg-panel button:hover{background:#27507c}
+    .cg-panel canvas{display:block;width:100%;height:110px;margin-top:6px;background:rgba(8,16,28,.9);border-radius:4px}
+  </style>
+</head>
+<body style="margin:0;background:#000">
+  <div id="cesiumContainer" style="position:absolute;inset:0"></div>
+  <div class="cg-panel">
+    <h1>130 火箭发射弹道（RK4：推力—重力—ISA 阻力 · 程序转弯）</h1>
+    <label>时间 (s)<input type="range" id="tRange" min="0" max="300" step="0.1" value="0" /><span class="val" id="tVal">0.0</span></label>
+    <label>播放速度 (×)<input type="range" id="spdRange" min="1" max="20" step="1" value="3" /><span class="val" id="spdVal">3</span></label>
+    <div class="btns">
+      <button id="playBtn">开始</button><button id="resetBtn">重置</button>
+      <button id="viewBtn">视角：跟随（点换）</button>
+    </div>
+    <div class="metrics" id="metrics">初始化中…</div>
+    <canvas id="chart" width="410" height="110"></canvas>
+    <div class="status" id="status"></div>
+  </div>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+    import { PointBatchGeometry, packPointColor } from '/src/geometry/PointBatchGeometry.ts';
+    import {
+      EARTH_RADIUS_M, ascentPointOnSphere, ascentSummary, launchAscent, resolveRocketSpec, sampleTrajectory,
+    } from '/src/analysis/RocketTrajectory.ts';
+
+    // ── 火箭参数：8 t 起飞 / 2.4 t 干重 / 160 kN / 比冲 270 s / C_dA 0.8 m² / 8–70 s 程序转弯到 55° ──
+    const SPEC = {
+      liftoffMassKg: 8000, dryMassKg: 2400, thrustN: 160e3, ispS: 270, cdA: 0.8,
+      pitchProgram: { startS: 8, endS: 70, endDeg: 55 },
+    };
+    const SITE = { lon: 110.9513, lat: 19.6146 };   // 文昌发射场
+    const AZIMUTH_DEG = 90;                           // 下游方向：正东（海上）
+    const BODY_LEN_M = 12, NOSE_LEN_M = 3, BODY_R_M = 0.7;
+    const REF_RANGE_M = 260;                          // 火箭符号按此距离的角尺寸归一（随相机距离等比放大）
+    const PLUME_M = 16, PLUME_POINTS = 220;
+    const DEG = Math.PI / 180;
+    const INV_R = 1 / EARTH_RADIUS_M;
+
+    // 发射点 ENU：origin（归一化）+ 东 / 北 / 天单位向量
+    const ORIGIN = [0, 0, 0];
+    engine.ecefFromLonLatHeight(SITE.lon, SITE.lat, 0, ORIGIN);
+    const enuM = engine.Transforms.eastNorthUpToFixedFrame(new engine.Cartesian3(ORIGIN[0] * EARTH_RADIUS_M, ORIGIN[1] * EARTH_RADIUS_M, ORIGIN[2] * EARTH_RADIUS_M));
+    const EAST = [enuM.values[0], enuM.values[1], enuM.values[2]];
+    const NORTH = [enuM.values[4], enuM.values[5], enuM.values[6]];
+    const UP = [enuM.values[8], enuM.values[9], enuM.values[10]];
+    const az = AZIMUTH_DEG * DEG;
+    const DOWNRANGE = [EAST[0] * Math.sin(az) + NORTH[0] * Math.cos(az), EAST[1] * Math.sin(az) + NORTH[1] * Math.cos(az), EAST[2] * Math.sin(az) + NORTH[2] * Math.cos(az)];
+
+    /** 弹道点（切平面 x 下游 / h 高度）→ 归一化 ECEF（沿大圆按地球曲率映射）。 */
+    function toEcef(xM, hM, out = [0, 0, 0]) {
+      const p = ascentPointOnSphere(EARTH_RADIUS_M, UP, DOWNRANGE, xM, hM);
+      out[0] = p[0] * INV_R; out[1] = p[1] * INV_R; out[2] = p[2] * INV_R;
+      return out;
+    }
+    function toCart(xM, hM) { const p = toEcef(xM, hM); return new engine.Cartesian3(p[0], p[1], p[2]); }
+
+    // ── 火箭本体（局部坐标：Z = 箭体轴，米 → 归一化）：机身圆柱 + 头锥 + 4 片尾翼 ──
+    function buildBodyParts() {
+      const parts = [];
+      const push = (arr, v) => { arr.push(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]); };
+      const cyl = { v: [], idx: [] };
+      const N = 14;
+      for (let i = 0; i < N; i++) {
+        const a0 = (2 * Math.PI * i) / N, a1 = (2 * Math.PI * (i + 1)) / N;
+        const c0 = [Math.cos(a0), Math.sin(a0)], c1 = [Math.cos(a1), Math.sin(a1)];
+        const b = cyl.v.length / 8;
+        push(cyl.v, [c0[0] * BODY_R_M * INV_R, c0[1] * BODY_R_M * INV_R, 0, c0[0], c0[1], 0, 0, 0]);
+        push(cyl.v, [c1[0] * BODY_R_M * INV_R, c1[1] * BODY_R_M * INV_R, 0, c1[0], c1[1], 0, 1, 0]);
+        push(cyl.v, [c1[0] * BODY_R_M * INV_R, c1[1] * BODY_R_M * INV_R, BODY_LEN_M * INV_R, c1[0], c1[1], 0, 1, 1]);
+        push(cyl.v, [c0[0] * BODY_R_M * INV_R, c0[1] * BODY_R_M * INV_R, BODY_LEN_M * INV_R, c0[0], c0[1], 0, 0, 1]);
+        cyl.idx.push(b, b + 1, b + 2, b, b + 2, b + 3);
+      }
+      parts.push({ name: 'body', v: cyl.v, idx: cyl.idx, color: [0.93, 0.93, 0.96] });
+      const cone = { v: [], idx: [] };
+      const nz = BODY_LEN_M + NOSE_LEN_M;
+      for (let i = 0; i < N; i++) {
+        const a0 = (2 * Math.PI * i) / N, a1 = (2 * Math.PI * (i + 1)) / N;
+        const c0 = [Math.cos(a0), Math.sin(a0)], c1 = [Math.cos(a1), Math.sin(a1)];
+        const b = cone.v.length / 8;
+        push(cone.v, [c0[0] * BODY_R_M * INV_R, c0[1] * BODY_R_M * INV_R, BODY_LEN_M * INV_R, c0[0], c0[1], 0.5, 0, 0]);
+        push(cone.v, [c1[0] * BODY_R_M * INV_R, c1[1] * BODY_R_M * INV_R, BODY_LEN_M * INV_R, c1[0], c1[1], 0.5, 1, 0]);
+        push(cone.v, [0, 0, nz * INV_R, 0, 0, 1, 0.5, 1]);
+        cone.idx.push(b, b + 1, b + 2);
+      }
+      parts.push({ name: 'nose', v: cone.v, idx: cone.idx, color: [0.85, 0.16, 0.16] });
+      const fins = { v: [], idx: [] };
+      for (let k = 0; k < 4; k++) {
+        const a = (Math.PI / 2) * k + Math.PI / 4;
+        const ux = Math.cos(a), uy = Math.sin(a);     // 翼面径向
+        const tx = -uy * 0.06 * INV_R, ty = ux * 0.06 * INV_R;         // 翼厚方向（±6 cm）
+        const r0 = BODY_R_M * 0.9 * INV_R, r1 = 2.2 * INV_R, z0 = 0.3 * INV_R, z1 = 2.6 * INV_R;
+        const quad = (p0, p1, p2, p3, n) => {
+          const b = fins.v.length / 8;
+          for (const p of [p0, p1, p2, p3]) push(fins.v, [p[0], p[1], p[2], n[0], n[1], n[2], 0, 0]);
+          fins.idx.push(b, b + 1, b + 2, b, b + 2, b + 3);
+        };
+        const P = (r, z, s) => [ux * r + tx * s, uy * r + ty * s, z];
+        const nT = [-uy, ux, 0];
+        quad(P(r0, z0, 1), P(r1, z0, 1), P(r1, z1, 1), P(r0, z1, 1), nT);
+        quad(P(r0, z0, -1), P(r1, z0, -1), P(r1, z1, -1), P(r0, z1, -1), [-nT[0], -nT[1], 0]);
+        quad(P(r1, z0, 1), P(r1, z0, -1), P(r1, z1, -1), P(r1, z1, 1), [ux, uy, 0]);
+      }
+      parts.push({ name: 'fins', v: fins.v, idx: fins.idx, color: [0.25, 0.27, 0.3] });
+      return parts;
+    }
+
+    // 确定性伪随机（尾焰抖动）
+    const hash = (i, k) => { const s = Math.sin(i * 12.9898 + k * 78.233) * 43758.5453; return s - Math.floor(s); };
+
+    async function demo(viewer) {
+      const $ = (id) => document.getElementById(id);
+      const camera = viewer.camera;
+      const scene = viewer.scene;
+      const spec = resolveRocketSpec(SPEC);
+      const summary = ascentSummary(SPEC, 0.5);
+      const tEnd = summary.apogee.tS + 60;
+      const traj = sampleTrajectory(SPEC, tEnd, 0.5);
+      $('tRange').max = tEnd.toFixed(1);
+
+      // ── 轨迹弧：全程细线（暗）+ 已飞段（亮）──
+      const allPos = [];
+      for (let k = 0; k < traj.tS.length; k++) allPos.push(toCart(traj.downrangeM[k], traj.altitudeM[k]));
+      scene.entities.add({ polyline: { positions: allPos, width: 1.5, color: new engine.Color(0.55, 0.8, 1.0, 0.55) } });
+      const flown = scene.entities.add({ polyline: { positions: [allPos[0], allPos[0]], width: 2.5, color: new engine.Color(1, 0.9, 0.4, 0.95) } });
+      const b = summary.burnout;
+      scene.entities.add({ position: toCart(b.downrangeM, b.altitudeM), point: { pixelSize: 8, color: new engine.Color(1, 0.85, 0.3, 1) },
+        label: { text: `关机点 t=${b.tS.toFixed(1)} s  v=${b.speedMps.toFixed(0)} m/s  h=${(b.altitudeM / 1000).toFixed(1)} km`, font: '12px system-ui', fillColor: new engine.Color(1, 0.9, 0.6, 1), disableDepthTestDistance: Number.POSITIVE_INFINITY, pixelOffset: [10, -10] } });
+      const ap = summary.apogee;
+      scene.entities.add({ position: toCart(ap.downrangeM, ap.altitudeM), point: { pixelSize: 8, color: new engine.Color(0.5, 1, 0.6, 1) },
+        label: { text: `最高点 t=${ap.tS.toFixed(0)} s  h=${(ap.altitudeM / 1000).toFixed(1)} km  x=${(ap.downrangeM / 1000).toFixed(0)} km`, font: '12px system-ui', fillColor: new engine.Color(0.6, 1, 0.7, 1), disableDepthTestDistance: Number.POSITIVE_INFINITY, pixelOffset: [10, -10] } });
+      // 发射台：25 m 半径、3 m 高的圆盘 + 标签
+      const padRing = [];
+      for (let i = 0; i < 24; i++) { const a = (2 * Math.PI * i) / 24; padRing.push({ lon: SITE.lon + (25 * Math.cos(a)) / (111320 * Math.cos(SITE.lat * DEG)), lat: SITE.lat + (25 * Math.sin(a)) / 110574 }); }
+      const pad = new engine.Primitive(viewer.context, { ...engine.ExtrudedGeometry.create({ ring: padRing, heightM: 3, baseHeightM: 0, flattened: true }), unlit: true, color: new engine.Color(0.6, 0.6, 0.62, 1) });
+      scene.addPrimitive(pad);
+      scene.entities.add({ position: toCart(0, 40), label: { text: '发射点（文昌）', font: '13px system-ui', fillColor: new engine.Color(0.85, 0.95, 1, 1), disableDepthTestDistance: Number.POSITIVE_INFINITY, pixelOffset: [0, -14] } });
+
+      // ── 火箭（矩阵 RTC：顶点 = 局部小坐标，modelMatrix = ENU(位置)·Ry(φ)·S）──
+      const parts = buildBodyParts();
+      const rocket = parts.map((p) => {
+        const prim = new engine.Primitive(viewer.context, {
+          vertices: new Float32Array(p.v), indices: new Uint32Array(p.idx), transSplit: true, unlit: true, color: new engine.Color(p.color[0], p.color[1], p.color[2], 1),
+        });
+        scene.addPrimitive(prim);
+        return prim;
+      });
+      // ── 尾焰：PointBatchGeometry 点束（effects 通道，尺寸随相机参考距离衰减）──
+      const flame = new PointBatchGeometry(viewer.context, { capacity: PLUME_POINTS, refDistM: REF_RANGE_M, minPx: 1.5, maxPx: 60 });
+      const flameColors = new Float32Array(PLUME_POINTS * 4);
+      const flameSizes = new Float32Array(PLUME_POINTS);
+      const flameA = new Float32Array(PLUME_POINTS);
+      const flamePos = new Float32Array(PLUME_POINTS * 3);
+      for (let i = 0; i < PLUME_POINTS; i++) {
+        flameA[i] = Math.pow((i + 0.5) / PLUME_POINTS, 0.7);              // 沿尾焰轴的归一化位置
+        const a = flameA[i];
+        const c = a < 0.15 ? [1, 1, 0.9, 0.95] : a < 0.45 ? [1, 0.85, 0.35, 0.85] : a < 0.75 ? [1, 0.45, 0.12, 0.6] : [0.7, 0.15, 0.08, 0.3];
+        flameColors.set(c, i * 4);
+        flameSizes[i] = 24 - 16 * a;
+      }
+      flame.addPoints(flamePos, flameColors, flameSizes);
+      flame.setCount(0);
+      scene.effects.add(flame);
+
+      const state = { t: 0, playing: false, speed: 3, follow: true, frame: 0, lastMs: 0 };
+      const FOLLOW = { heading: 145 * DEG, pitch: -0.3 };
+      const SITE_VIEW = { destination: { lon: SITE.lon - 1.2, lat: SITE.lat - 2.4, height: 320e3 }, orientation: { heading: 0.62, pitch: -0.5, roll: 0 } };
+
+      /** 时刻 t 的显示：火箭位姿 + 尾焰 + 相机跟随。 */
+      function updateDisplay(t) {
+        const st = launchAscent(SPEC, t);
+        const posM = ascentPointOnSphere(EARTH_RADIUS_M, UP, DOWNRANGE, st.downrangeM, st.altitudeM);
+        const posN = new engine.Cartesian3(posM[0] * INV_R, posM[1] * INV_R, posM[2] * INV_R);
+        const enu = engine.Transforms.eastNorthUpToFixedFrame(new engine.Cartesian3(posM[0], posM[1], posM[2]));
+        let range = Math.max(REF_RANGE_M, 0.16 * st.altitudeM + 100);
+        if (state.follow) {
+          camera.lookAt(new engine.Cartesian3(posM[0], posM[1], posM[2]), new engine.HeadingPitchRange(FOLLOW.heading, FOLLOW.pitch, range));
+        } else {
+          range = Math.max(range, camera.position ? Math.hypot(camera.position.x - posN.x, camera.position.y - posN.y, camera.position.z - posN.z) * EARTH_RADIUS_M : range);
+        }
+        const scale = 1.6 * range / REF_RANGE_M;   // 符号放大 1.6×：高空机位下仍清楚可见
+        const phi = st.pitchDeg * DEG;
+        const rot = engine.Matrix4.multiply(engine.Matrix4.fromRotationY(phi), engine.Matrix4.fromUniformScale(scale), new engine.Matrix4());
+        const mm = engine.Matrix4.multiply(enu, rot, new engine.Matrix4());
+        for (const p of rocket) { p.modelMatrix = mm; p.show = true; }
+        // 尾焰：沿 −轴 向后，锥形扩散 + 确定性抖动
+        const ax = [Math.sin(phi), 0, Math.cos(phi)];  // ENU 下轴向
+        const flick = Math.floor(state.frame / 2);
+        const Lm = PLUME_M * scale;
+        const perp1 = [Math.cos(phi), 0, -Math.sin(phi)];  // ENU 下垂直于轴（竖直面内）
+        const perp2 = [0, 1, 0];                            // ENU 北向
+        const on = st.thrustOn;
+        flame.setCount(on ? PLUME_POINTS : 0);
+        if (on) {
+          for (let i = 0; i < PLUME_POINTS; i++) {
+            const a = flameA[i];
+            const along = a * Lm * (0.75 + 0.5 * hash(i, flick));
+            const spread = a * Lm * 0.16 * hash(i, 7);
+            const th = 2 * Math.PI * hash(i, 3);
+            // ENU 下的偏移：沿 −轴 后退 along，再在垂直轴的平面内扩散 spread（perp1 = 竖直面内，perp2 = 北向）
+            const e = -ax[0] * along + perp1[0] * spread * Math.cos(th);
+            const n = perp2[1] * spread * Math.sin(th);
+            const u = -ax[2] * along + perp1[2] * spread * Math.cos(th);
+            const dx = (EAST[0] * e + NORTH[0] * n + UP[0] * u) * INV_R;
+            const dy = (EAST[1] * e + NORTH[1] * n + UP[1] * u) * INV_R;
+            const dz = (EAST[2] * e + NORTH[2] * n + UP[2] * u) * INV_R;
+            flamePos[i * 3] = posN.x + dx; flamePos[i * 3 + 1] = posN.y + dy; flamePos[i * 3 + 2] = posN.z + dz;
+          }
+          flame.updatePositions(flamePos, 0);
+          flame.setSizeAttenuation(range, 1.5, 60);
+        }
+        if (state.frame % 6 === 0) {
+          const kEnd = Math.min(traj.tS.length - 1, Math.max(0, Math.round(t / 0.5)));
+          const pts = [];
+          for (let k = 0; k <= kEnd; k++) pts.push(allPos[k]);
+          if (pts.length === 1) pts.push(allPos[0]);
+          flown.polyline.positions = pts;
+        }
+        return { st, range, scale, posN };
+      }
+
+      function updateMetrics(st, range, scale) {
+        $('tVal').textContent = state.t.toFixed(1);
+        $('tRange').value = String(state.t);
+        $('spdVal').textContent = String(state.speed);
+        $('metrics').textContent =
+          `t = ${st.tS.toFixed(1)} s · 阶段：${st.thrustOn ? '主动段（推力 ' + (SPEC.thrustN / 1e3).toFixed(0) + ' kN）' : '滑行段（关机）'}\n` +
+          `高度 ${(st.altitudeM / 1000).toFixed(2)} km · 速度 ${st.speedMps.toFixed(0)} m/s (Mach ${st.mach.toFixed(2)}) · 下游 ${(st.downrangeM / 1000).toFixed(1)} km\n` +
+          `弹道倾角 ${st.flightPathAngleDeg.toFixed(1)}° · 程序角 ${st.pitchDeg.toFixed(1)}° · 质量 ${(st.massKg / 1000).toFixed(2)} t · 动压 ${(st.dynamicPressurePa / 1e3).toFixed(1)} kPa\n` +
+          `关机点 t=${summary.burnout.tS.toFixed(1)} s  v=${summary.burnout.speedMps.toFixed(0)} m/s  h=${(summary.burnout.altitudeM / 1000).toFixed(1)} km（理想 Δv ${(spec.exhaustVelocityMps * Math.log(spec.liftoffMassKg / spec.burnoutMassKg)).toFixed(0)} m/s）\n` +
+          `最高点 t=${summary.apogee.tS.toFixed(0)} s  h=${(summary.apogee.altitudeM / 1000).toFixed(1)} km  x=${(summary.apogee.downrangeM / 1000).toFixed(0)} km · 最大 Mach ${summary.maxMach.toFixed(2)} @ ${summary.maxMachTimeS.toFixed(1)} s · 最大动压 ${(summary.maxDynamicPressurePa / 1e3).toFixed(1)} kPa @ ${summary.maxDynamicPressureTimeS.toFixed(1)} s\n` +
+          `相机跟随：距离 ${(range / 1000).toFixed(2)} km · 火箭符号 ×${scale.toFixed(1)}`;
+        drawChart(st);
+      }
+
+      function drawChart(st) {
+        const cv = $('chart'), ctx = cv.getContext('2d'), w = cv.width, h = cv.height;
+        ctx.clearRect(0, 0, w, h);
+        const hMax = summary.apogee.altitudeM, xMax = traj.downrangeM[traj.tS.length - 1];
+        // 高度（青）/ 速度（黄）随时间
+        const n = traj.tS.length;
+        const plot = (vals, max, color) => {
+          ctx.strokeStyle = color; ctx.lineWidth = 1.5; ctx.beginPath();
+          for (let k = 0; k < n; k += 3) {
+            const x = (traj.tS[k] / traj.tS[n - 1]) * w, y = h - 6 - (vals[k] / max) * (h - 12);
+            if (k === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+          }
+          ctx.stroke();
+        };
+        plot(traj.altitudeM, hMax, '#5ad0ff');
+        plot(traj.speedMps, Math.max(...Array.from(traj.speedMps)), '#ffd25a');
+        ctx.lineWidth = 1; ctx.fillStyle = '#8fc7ff'; ctx.font = '10px system-ui';
+        ctx.fillText(`高度 (峰值 ${(hMax / 1000).toFixed(0)} km)`, 4, 10); ctx.fillText(`速度 (m/s) · 下游 ${(xMax / 1000).toFixed(0)} km`, 150, 10);
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(Math.min(1, st.tS / traj.tS[n - 1]) * w, 0, 1, h);
+        ctx.fillStyle = 'rgba(120,180,255,.35)';
+        ctx.fillRect((summary.burnout.tS / traj.tS[n - 1]) * w, 0, 1, h);
+      }
+
+      // ── 控件 ──
+      const setPlaying = (p) => { state.playing = !!p; $('playBtn').textContent = state.playing ? '暂停' : (state.t >= tEnd ? '重新开始' : '继续'); };
+      $('playBtn').onclick = () => { if (!state.playing && state.t >= tEnd) state.t = 0; setPlaying(!state.playing); };
+      $('resetBtn').onclick = () => { state.t = 0; setPlaying(false); $('playBtn').textContent = '开始'; };
+      $('tRange').oninput = () => { state.t = Number($('tRange').value); state.playing = false; $('playBtn').textContent = '继续'; };
+      $('spdRange').oninput = () => { state.speed = Number($('spdRange').value); $('spdVal').textContent = String(state.speed); };
+      const applyView = () => {
+        state.follow = !state.follow;
+        if (!state.follow) camera.setView(SITE_VIEW);
+        $('viewBtn').textContent = state.follow ? '视角：跟随（点换）' : '视角：固定场区（点换）';
+      };
+      $('viewBtn').onclick = applyView;
+      updateMetrics(summary.burnout && launchAscent(SPEC, 0), REF_RANGE_M, 1);
+
+      // ── 帧循环 ──
+      viewer.preRender = () => {
+        const now = performance.now();
+        const dt = state.lastMs ? Math.min(0.1, (now - state.lastMs) / 1000) : 0;
+        state.lastMs = now;
+        state.frame++;
+        if (state.playing) {
+          state.t = Math.min(tEnd, state.t + state.speed * dt);
+          if (state.t >= tEnd) setPlaying(false);
+        }
+        const { st, range, scale } = updateDisplay(state.t);
+        if (state.frame % 3 === 0) updateMetrics(st, range, scale);
+        if (state.frame % 30 === 0) {
+          $('status').textContent = `模型：切平面二维质点 · 推力沿箭体轴（程序转弯 smoothstep）· 常重力 · ISA 大气阻力 · 定步长 RK4（0.05 s，关机时刻两侧分开积分）\n` +
+            `位置按大圆弧长 × 地球曲率映射到球面；相机跟随（距离 ≥ 0.16×高度 + 100 m，避开近裁剪 = 0.1×椭球高）· 火箭符号按距离等比放大保持角尺寸`;
+        }
+      };
+      state.t = 0;
+      updateDisplay(0);
+      updateMetrics(launchAscent(SPEC, 0), REF_RANGE_M, 1);
+
+      // ── 探针 ──
+      window.__rocket = {
+        spec, summary, traj, site: SITE, azimuthDeg: AZIMUTH_DEG,
+        get state() { return { ...state }; },
+        rocketPrims: rocket,
+        flame,
+        get flameCount() { return flame.count; },
+        stateAt: (t) => launchAscent(SPEC, t),
+        positionAt: (t) => { const s = launchAscent(SPEC, t); return ascentPointOnSphere(EARTH_RADIUS_M, UP, DOWNRANGE, s.downrangeM, s.altitudeM); },
+        cameraInfo: () => ({ position: [camera.position.x, camera.position.y, camera.position.z], near: camera.frustum.near, far: camera.frustum.far, direction: [camera.direction.x, camera.direction.y, camera.direction.z] }),
+        setT: (t) => { state.t = Math.max(0, Math.min(tEnd, t)); state.playing = false; $('playBtn').textContent = '继续'; },
+        setPlaying: (p) => { if (p && state.t >= tEnd) state.t = 0; setPlaying(p); },
+        setSpeed: (s) => { $('spdRange').value = String(s); $('spdRange').oninput(); },
+        setFollow: (f) => { if (state.follow !== !!f) applyView(); },
+        rocketScreen: () => { const s = launchAscent(SPEC, state.t); const p = toCart(s.downrangeM, s.altitudeM); const w = engine.SceneTransforms.worldToWindowCoordinates(scene, p); return w ? { x: w.x, y: w.y } : null; },
+      };
+    }
+
+    // ── 标准启动模板 ──
+    (async () => {
+      let viewer;
+      window.viewer = null;
+      try {
+        ({ viewer } = await DemoUtils.startup({ engine, view: null, imagery: 'tianditu', title: '130 · 火箭发射弹道' }));
+      } catch (err) { window.__DEMO_OK = false; return; }
+      try {
+        window.viewer = viewer;
+        await demo(viewer);
+        DemoUtils.showCode(demo, '130 · 火箭发射弹道 · 核心代码');
+        window.__DEMO_OK = true;
+      } catch (err) { window.__DEMO_OK = false; DemoUtils.showError('示例逻辑执行失败', err); }
+    })();
+  </script>
+</body>
+</html>
