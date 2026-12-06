@@ -857,12 +857,16 @@ describe('PolygonGeometry maxEdgeLength：最长边中点细分', () => {
     const sampler = (lon: number, lat: number): number =>
       1500 + 800 * Math.sin(lon * 0.7) * Math.cos(lat * 0.9);
     // 本用例钉的是 maxEdgeLength 语义；自适应细分默认带 80 ms 墙钟上限（CLAMP_TIME_BUDGET_MS），
-    // 大面两次构建会在不同的三角形处被截停 → 这里关闭时间闸保证逐位可重复。
+    // 大面两次构建会在不同的三角形处被截停 → 这里关闭时间闸保证逐位可重复。探针偏差细分
+    // 也一并关掉（clampDeviationMetres: Infinity，第六轮起有这个选项）：这个起伏采样器下
+    // 21 公里的三角形质心偏差约 2.4 米——旧阈值 3 米时本来就不红，第六轮起阈值收到 1 米
+    // 就会再加一层，与「最长边上限决定三角形数」无关。
     const build = (ring: Cartesian3[], maxEdgeLength?: number) =>
       PolygonGeometry.fromCartesianPositions(ring, {
         heightReference: 'clampToGround',
         sampleHeight: sampler,
         clampTimeBudgetMs: Infinity,
+        clampDeviationMetres: Number.POSITIVE_INFINITY,
         ...(maxEdgeLength !== undefined ? { maxEdgeLength } : {}),
       });
 
