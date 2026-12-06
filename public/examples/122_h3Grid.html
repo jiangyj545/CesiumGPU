@@ -1,0 +1,491 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 122：H3 六边形层级索引 - CesiumGPU</title>
+  <script src="./js/demo-utils.js"></script>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:360px;max-width:440px;
+      padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);
+      font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 8px;color:#9fd0ff}
+    .cg-panel h2{font-size:13px;margin:10px 0 4px;color:#7fb8ff;font-weight:600}
+    .cg-panel label{display:flex;align-items:center;gap:8px;margin:4px 0}
+    .cg-panel input[type=range]{flex:1}
+    .cg-panel select{background:#12233a;color:#d8e8ff;border:1px solid rgba(120,180,255,.3);border-radius:4px;padding:2px 6px}
+    .cg-panel .val{min-width:56px;text-align:right;color:#8fc7ff;font-variant-numeric:tabular-nums}
+    .cg-panel .metrics{margin-top:8px;padding:8px;background:rgba(20,38,62,.65);border-radius:6px;font-size:12px;white-space:pre-line}
+    .cg-panel .status{margin-top:6px;font-size:11px;color:#8fa8c8;white-space:pre-line}
+    .cg-panel .legend{display:flex;flex-wrap:wrap;gap:4px 12px;margin-top:4px;font-size:11px;color:#b8cce6}
+    .cg-panel .legend i{display:inline-block;width:22px;height:3px;vertical-align:middle;margin:0 5px 0 10px;border-radius:2px}
+    .cg-panel button{background:#12233a;color:#d8e8ff;border:1px solid rgba(120,180,255,.3);border-radius:4px;padding:2px 8px;cursor:pointer;font:12px system-ui,sans-serif}
+  </style>
+</head>
+<body style="margin:0;background:#000">
+  <div id="cesiumContainer" style="position:absolute;inset:0"></div>
+  <div class="cg-panel">
+    <h1>122 H3 六边形层级索引（与官方编号兼容的原创实现）</h1>
+    <label>模式
+      <select id="modeSel">
+        <option value="grid" selected>1 层级展示（bbox 填充 + 边一次画完）</option>
+        <option value="agg">2 点聚合（20000 点 → 6 级 choropleth）</option>
+        <option value="ring">3 邻域 / 父子（k-ring + 子单元描边）</option>
+        <option value="compact">4 Compact（500 格压缩前后对比）</option>
+      </select>
+    </label>
+    <label>机位<button id="camBtn" type="button">切到斜视</button></label>
+    <section id="secGrid">
+      <label>分辨率<input type="range" id="gridRes" min="6" max="10" step="1" value="8" /><span class="val" id="gridResVal">8</span></label>
+      <label><input type="checkbox" id="gridFill" /> 半透明填充（按父单元着色）</label>
+    </section>
+    <section id="secAgg">
+      <label>聚合分辨率<input type="range" id="aggRes" min="7" max="10" step="1" value="9" /><span class="val" id="aggResVal">9</span></label>
+      <label><input type="checkbox" id="aggPts" /> 显示原始点（点实体）</label>
+      <div class="legend"><span><i style="background:#1a9641"></i>低</span><span><i style="background:#a6d96a"></i></span><span><i style="background:#ffffbf"></i></span><span><i style="background:#fdae61"></i></span><span><i style="background:#d7191c"></i>高</span></div>
+    </section>
+    <section id="secRing">
+      <label>k-ring 范围 k<input type="range" id="ringK" min="1" max="3" step="1" value="1" /><span class="val" id="ringKVal">1</span></label>
+      <label>种子分辨率<select id="ringRes"><option value="7">7</option><option value="8" selected>8</option><option value="9">9</option></select>
+        <button id="ringReset" type="button">重置种子</button></label>
+      <div class="legend"><span><i style="background:#ffffff"></i>种子格</span><span><i style="background:#ffd54a"></i>k-ring</span><span><i style="background:#35e0ff"></i>子单元（res+2）</span></div>
+    </section>
+    <section id="secCompact">
+      <label>分辨率<select id="compactRes"><option value="8">8</option><option value="9" selected>9</option><option value="10">10</option></select>
+        <button id="compactRun" type="button">重新取样 500 格</button></label>
+    </section>
+    <div class="metrics" id="metrics">初始化中…</div>
+    <div class="status" id="status"></div>
+  </div>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+    import {
+      latLngToCell, cellToLatLng, cellToBoundary, cellToParent, cellToChildren, gridDisk, polygonToCells,
+      aggregatePointsH3, cellsToLineSegments, compactCells, uncompactCells, averageHexagonEdgeLengthKm,
+      getResolution, getBaseCellNumber,
+    } from '/src/analysis/H3Grid.ts';
+
+    // 分析区：武汉，0.02° bbox（≈ 2.2 km × 2.2 km）；不挂地形（椭球面 h = 0）
+    const CENTER = { lon: 114.305, lat: 30.540 };
+    const BBOX = { west: 114.295, south: 30.530, east: 114.315, north: 30.550 };
+    const BBOX_RING = [[BBOX.west, BBOX.south], [BBOX.east, BBOX.south], [BBOX.east, BBOX.north], [BBOX.west, BBOX.north]];
+    const VIEWS = {
+      top: { destination: { lon: CENTER.lon, lat: CENTER.lat, height: 6000 }, orientation: { heading: 0, pitch: -1.5707963, roll: 0 } },
+      tilt: { destination: { lon: CENTER.lon - 0.0025, lat: CENTER.lat - 0.004, height: 2400 }, orientation: { heading: 0.49, pitch: -1.2, roll: 0 } },
+    };
+    const LINE_PALETTE = [[0x9f, 0xd0, 0xff], [0xff, 0x9a, 0x6b], [0x7f, 0xe0, 0xa0], [0xff, 0xd5, 0x4a], [0xd6, 0x9b, 0xff], [0xff, 0x7f, 0x7f], [0x5f, 0xc8, 0xff]].map((c) => c.map((v) => v / 255));
+    const AGG_PALETTE = [[26, 150, 65], [166, 217, 106], [255, 255, 191], [253, 174, 97], [215, 25, 28], [120, 0, 10]].map((c) => c.map((v) => v / 255));
+
+    async function demo(viewer) {
+      const $ = (id) => document.getElementById(id);
+      const canvas = viewer.container ? (viewer.container.querySelector('canvas') || document.querySelector('#cesiumContainer canvas')) : document.querySelector('#cesiumContainer canvas');
+      const toEcef = (lon, lat, hM) => {
+        const o = [0, 0, 0];
+        engine.ecefFromLonLatHeight(lon, lat, hM, o);
+        return new engine.Cartesian3(o[0], o[1], o[2]);
+      };
+      const lonLatToXyz = (lon, lat, out) => { engine.ecefFromLonLatHeight(lon, lat, 0, out); };
+      // 引擎约定：位置 = 真大地 ECEF（米）÷ 6378137；逆解用 Cartographic.fromCartesian(p·S)（照 77 页 camGeodetic）
+      const EARTH_SCALE = viewer.camera.constructor.EARTH_SCALE;
+      const pickLonLat = (ndcX, ndcY) => {
+        const hit = viewer.camera.pickGlobe(ndcX, ndcY);
+        if (!hit || !Number.isFinite(hit.x)) return null;
+        const carto = engine.Cartographic.fromCartesian(new engine.Cartesian3(hit.x * EARTH_SCALE, hit.y * EARTH_SCALE, hit.z * EARTH_SCALE));
+        if (!carto || !Number.isFinite(carto.latitude)) return null;
+        return { lon: engine.CesiumMath.toDegrees(carto.longitude), lat: engine.CesiumMath.toDegrees(carto.latitude) };
+      };
+      /** 屏幕空间宽度的描边（polyline 实体，逐格一条闭合折线）。 */
+      const addOutlineEntities = (L, cells, color, widthPx, hM) => {
+        for (const c of cells) {
+          const pts = cellToBoundary(c).map(([lat, lon]) => toEcef(lon, lat, hM));
+          pts.push(pts[0]);
+          L.ents.push(viewer.scene.entities.add({ polyline: { positions: pts, width: widthPx, color: new engine.Color(color[0], color[1], color[2], 0.95) } }));
+        }
+      };
+
+      // ── 图元工具：绝对顶点（位置 3 + 法线 3 + uv 2 = stride 8） ──
+      const pushVertex = (arr, lon, lat, hM, u, v) => {
+        const p = [0, 0, 0];
+        engine.ecefFromLonLatHeight(lon, lat, hM, p);
+        const len = Math.hypot(p[0], p[1], p[2]) || 1;
+        arr.push(p[0], p[1], p[2], p[0] / len, p[1] / len, p[2] / len, u, v);
+      };
+      /** 一组单元的填充：每单元按边界顶点做扇形三角化，合并为一个三角网格。 */
+      const buildFillMesh = (cells, hM) => {
+        const verts = [];
+        const idx = [];
+        for (const c of cells) {
+          const b = cellToBoundary(c);
+          const base = verts.length / 8;
+          for (let i = 0; i < b.length; i++) pushVertex(verts, b[i][1], b[i][0], hM, i / b.length, 0);
+          for (let i = 1; i < b.length - 1; i++) idx.push(base, base + i, base + i + 1);
+        }
+        return { vertices: Float32Array.from(verts), indices: Uint32Array.from(idx) };
+      };
+      /** 一组单元的边：cellsToLineSegments 合并去重后，每段展开为贴地的细四边形（2 个三角），合并为一个网格。 */
+      const buildLineMesh = (cells, hM, widthM) => {
+        const seg = cellsToLineSegments(cells, lonLatToXyz);
+        const R = 6378137;
+        const verts = [];
+        const idx = [];
+        const p = seg.positions;
+        for (let s = 0; s < seg.count; s++) {
+          const o = s * 6;
+          // 切平面内的边方向与法向（宽度方向）
+          const ax = p[o] * R, ay = p[o + 1] * R, az = p[o + 2] * R;
+          const bx = p[o + 3] * R, by = p[o + 4] * R, bz = p[o + 5] * R;
+          const al = Math.hypot(ax, ay, az);
+          const ux = ax / al, uy = ay / al, uz = az / al;          // 径向（天顶）
+          let dx = bx - ax, dy = by - ay, dz = bz - az;
+          const dl = Math.hypot(dx, dy, dz) || 1;
+          dx /= dl; dy /= dl; dz /= dl;
+          // 侧向 = 径向 × 边方向
+          let sx = uy * dz - uz * dy, sy = uz * dx - ux * dz, sz = ux * dy - uy * dx;
+          const sl = Math.hypot(sx, sy, sz) || 1;
+          sx = sx / sl * widthM * 0.5; sy = sy / sl * widthM * 0.5; sz = sz / sl * widthM * 0.5;
+          // 角点直接写归一化 ECEF（不做经纬度往返：球面反算得到的是地心纬度，会偏 ~19 km）
+          const base = verts.length / 8;
+          const corner = (x, y, z, u, v) => {
+            // x,y,z 为米制 ECEF：走引擎逆解得到经纬度，再用与填充相同的正算写顶点（保证两条路径一致）
+            const carto = engine.Cartographic.fromCartesian(new engine.Cartesian3(x, y, z));
+            if (!carto || !Number.isFinite(carto.latitude)) throw new Error('线角点逆解失败');
+            pushVertex(verts, engine.CesiumMath.toDegrees(carto.longitude), engine.CesiumMath.toDegrees(carto.latitude), hM, u, v);
+          };
+          corner(ax + sx, ay + sy, az + sz, 0, 0);
+          corner(bx + sx, by + sy, bz + sz, 0, 1);
+          corner(bx - sx, by - sy, bz - sz, 1, 1);
+          corner(ax - sx, ay - sy, az - sz, 1, 0);
+          // 双面：不透明管线做背面剔除，两个绕序都放
+          // 不透明管线做背面剔除：按俯视逆时针绕序给三角（本页实测：逆时针可见、顺时针整片被剔）
+          idx.push(base, base + 2, base + 1, base, base + 3, base + 2);
+        }
+        return { vertices: Float32Array.from(verts), indices: Uint32Array.from(idx), segments: seg.count };
+      };
+      const addFill = (L, cells, color, hM, alpha) => {
+        if (cells.length === 0) return null;
+        const m = buildFillMesh(cells, hM);
+        const prim = new engine.Primitive(viewer.context, {
+          vertices: m.vertices, indices: m.indices, color: new engine.Color(color[0], color[1], color[2], 1),
+          translucent: true, unlit: true, alpha, groundDepthBias: true,
+        });
+        viewer.scene.addTransparentPrimitive(prim);
+        L.prims.push(prim);
+        return prim;
+      };
+      const addLines = (L, cells, color, hM) => {
+        if (cells.length === 0) return 0;
+        // 线宽：约 1.6 px，按当前机位高度换算成米（fov 60° 作用于画布宽边）
+        const w = Math.max(320, (canvas && canvas.clientWidth) || 1600);
+        // 相机大地高（米）：引擎逆解（Cartographic.height 归一化 × EARTH_SCALE）
+        const cp = viewer.camera.position;
+        const carto = engine.Cartographic.fromCartesian(new engine.Cartesian3(cp.x * EARTH_SCALE, cp.y * EARTH_SCALE, cp.z * EARTH_SCALE));
+        const hMeters = Math.max(800, (carto ? carto.height : 6000 / EARTH_SCALE) * EARTH_SCALE);
+        const mPerPx = (2 * hMeters * Math.tan(Math.PI / 6)) / w;
+        const widthM = Math.max(1.5, 1.6 * mPerPx);
+        const m = buildLineMesh(cells, hM, widthM);
+        lastLineStats = { verts: m.vertices.length / 8, segs: m.segments, widthM, camH: hMeters };
+        // 不透明 unlit 管线（本页实测：同一份几何走透明管线不出片元，走不透明管线正常显示）
+        const prim = new engine.Primitive(viewer.context, {
+          vertices: m.vertices, indices: m.indices, color: new engine.Color(color[0], color[1], color[2], 1),
+          unlit: true, groundDepthBias: true,
+        });
+        viewer.scene.addPrimitive(prim);
+        L.prims.push(prim);
+        return m.segments;
+      };
+
+      let lastLineStats = null;
+      /** 归一化 ECEF → NDC（列主序 viewProjection，f64 计算）。 */
+      const projectEcef = (x, y, z) => {
+        const M = viewer.camera.viewProjectionMatrix.values;
+        const v = [x, y, z, 1];
+        const out = [0, 0, 0, 0];
+        for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) out[r] += M[c * 4 + r] * v[c];
+        return { ndc: [out[0] / out[3], out[1] / out[3], out[2] / out[3]], camDist: out[3] };
+      };
+      const ecefOf = (lon, lat, hM) => { const o = [0, 0, 0]; engine.ecefFromLonLatHeight(lon, lat, hM, o); return o; };
+
+      // ── 图层 ──
+      const layers = { grid: { ents: [], prims: [] }, agg: { ents: [], prims: [] }, ring: { ents: [], prims: [] }, compact: { ents: [], prims: [] } };
+      const clearLayer = (L) => {
+        for (const e of L.ents) viewer.scene.entities.remove(e);
+        for (const p of L.prims) viewer.scene.primitives.remove(p);
+        L.ents.length = 0;
+        L.prims.length = 0;
+      };
+
+      // 确定性 LCG 与高斯采样（Math.imul 做 32 位乘法：seed * 1103515245 会超 2^53 丢低位，
+      // 独立检查 2026-12-06 实测低 9 位恒 0、只有 2^22 种取值）
+      let seed = 20261206;
+      const rnd = () => { seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
+      const gauss = () => {
+        let u = 0, v = 0;
+        while (u === 0) u = rnd();
+        v = rnd();
+        return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+      };
+      // Compact 模式的取样区：bbox 以中心放大 5 倍（≈ 11 km × 11 km），保证 res 8–10 都有 ≥ 500 个格
+      const COMPACT_RING = (() => {
+        const cx = CENTER.lon, cy = CENTER.lat;
+        const w = (BBOX.east - BBOX.west) * 2.5, h = (BBOX.north - BBOX.south) * 2.5;
+        return [[cx - w, cy - h], [cx + w, cy - h], [cx + w, cy + h], [cx - w, cy + h]];
+      })();
+      const pickInBbox = (res) => {
+        // 500 格 = 55 个随机父单元（res − 1）的全部子单元（385 格，可被压缩回父单元）+ 115 个随机散格
+        const pool = polygonToCells(COMPACT_RING, res);
+        const shuffled = pool.slice();
+        for (let i = shuffled.length - 1; i > 0; i--) {
+          const j = Math.floor(rnd() * (i + 1));
+          [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+        }
+        const picked = new Set();
+        const parents = new Set();
+        for (const c of shuffled) {
+          const parent = cellToParent(c, res - 1);
+          if (!parents.has(parent) && parents.size < 55) {
+            parents.add(parent);
+            for (const k of cellToChildren(parent, res)) picked.add(k);
+          }
+        }
+        for (const c of shuffled) {
+          if (picked.size >= 500) break;
+          picked.add(c);
+        }
+        return Array.from(picked).slice(0, 500);
+      };
+
+      // ── 模式 1：层级展示 ──
+      let last = {};
+      function buildGrid() {
+        const L = layers.grid;
+        clearLayer(L);
+        const res = Number($('gridRes').value);
+        const t0 = performance.now();
+        const cells = polygonToCells(BBOX_RING, res);
+        // 按父单元（res − 3，不小于 0）着色：同父同色
+        const groups = new Map();
+        for (const c of cells) {
+          const key = cellToParent(c, Math.max(0, res - 3));
+          if (!groups.has(key)) groups.set(key, []);
+          groups.get(key).push(c);
+        }
+        let segments = 0;
+        let gi = 0;
+        for (const [, list] of groups) {
+          segments += addLines(L, list, LINE_PALETTE[gi % LINE_PALETTE.length], 6);
+          if ($('gridFill').checked) addFill(L, list, LINE_PALETTE[gi % LINE_PALETTE.length], 3.0, 0.28);
+          gi++;
+        }
+        const bases = new Set(cells.map((c) => getBaseCellNumber(c)));
+        last.grid = { res, cells: cells.length, segments, groups: groups.size, baseCells: bases.size, edgeKm: averageHexagonEdgeLengthKm(res), ms: performance.now() - t0 };
+        return last.grid;
+      }
+
+      // ── 模式 2：点聚合 ──
+      let points = [];
+      function makePoints() {
+        seed = 20261206;
+        const clusters = [
+          { lon: 114.3015, lat: 30.5355, sl: 0.0012, n: 9000 },
+          { lon: 114.3090, lat: 30.5445, sl: 0.0018, n: 7000 },
+          { lon: 114.3040, lat: 30.5450, sl: 0.0010, n: 4000 },
+        ];
+        points = [];
+        for (const c of clusters) {
+          for (let i = 0; i < c.n; i++) points.push({ lon: c.lon + gauss() * c.sl, lat: c.lat + gauss() * c.sl * 1.15, value: 1 + rnd() * 4 });
+        }
+      }
+      function buildAgg() {
+        const L = layers.agg;
+        clearLayer(L);
+        const res = Number($('aggRes').value);
+        const t0 = performance.now();
+        const agg = aggregatePointsH3(points, res);
+        // 6 级 choropleth：按计数排序后按分位分级（相同的计数同级）
+        const sorted = Array.from(new Set(agg.map((a) => a.count))).sort((a, b) => a - b);
+        const level = (n) => {
+          if (sorted.length <= 1) return Math.min(5, n > 0 ? 3 : 0);
+          // 分位断点（计数种类不足 6 时按比例映射）
+          const pos = sorted.indexOf(n) / (sorted.length - 1);
+          return Math.min(5, Math.floor(pos * 5.999));
+        };
+        const byLevel = [[], [], [], [], [], []];
+        for (const a of agg) byLevel[level(a.count)].push(a.cell);
+        for (let lv = 0; lv < 6; lv++) addFill(L, byLevel[lv], AGG_PALETTE[lv], 3.0, 0.62);
+        addOutlineEntities(L, agg.map((a) => a.cell), [0.95, 0.97, 1.0], 1, 5);
+        if ($('aggPts').checked) {
+          for (const p of points) {
+            L.ents.push(viewer.scene.entities.add({ position: toEcef(p.lon, p.lat, 3), point: { pixelSize: 2, color: new engine.Color(1, 1, 1, 0.55) } }));
+          }
+        }
+        const counts = agg.map((a) => a.count);
+        last.agg = { res, points: points.length, cells: agg.length, max: Math.max(...counts), mean: counts.reduce((s, x) => s + x, 0) / counts.length, ms: performance.now() - t0, levels: byLevel.map((l) => l.length), agg };
+        return last.agg;
+      }
+
+      // ── 模式 3：邻域 / 父子 ──
+      let seedCell = latLngToCell(CENTER.lat, CENTER.lon, 8);
+      function buildRing() {
+        const L = layers.ring;
+        clearLayer(L);
+        const k = Number($('ringK').value);
+        const res = getResolution(seedCell);
+        const t0 = performance.now();
+        const disk = gridDisk(seedCell, k);
+        const ringCells = disk.filter((c) => c !== seedCell);
+        const children = cellToChildren(seedCell, res + 2);
+        addFill(L, ringCells, [1.0, 0.84, 0.29], 3.0, 0.5);
+        addFill(L, [seedCell], [1, 1, 1], 3.5, 0.6);
+        addOutlineEntities(L, children, [0.21, 0.88, 1.0], 1.5, 6);
+        addOutlineEntities(L, [seedCell], [1, 1, 1], 3, 8);
+        const g = cellToLatLng(seedCell);
+        const label = viewer.scene.entities.add({
+          position: toEcef(g.lon, g.lat, 20),
+          label: { text: seedCell, pixelOffset: [0, -14], font: '11px monospace', fillColor: new engine.Color(1, 1, 1, 1), disableDepthTestDistance: Number.POSITIVE_INFINITY },
+        });
+        L.ents.push(label);
+        last.ring = { seed: seedCell, res, k, ring: ringCells.length, children: children.length, ms: performance.now() - t0, disk, ringCells, children };
+        return last.ring;
+      }
+      function buildCompact() {
+        const L = layers.compact;
+        clearLayer(L);
+        const res = Number($('compactRes').value);
+        const input = pickInBbox(res);
+        const t0 = performance.now();
+        const compacted = compactCells(input);
+        const byRes = new Map();
+        for (const c of compacted) {
+          const r = getResolution(c);
+          if (!byRes.has(r)) byRes.set(r, []);
+          byRes.get(r).push(c);
+        }
+        let gi = 0;
+        for (const [r, list] of Array.from(byRes.entries()).sort((a, b) => a[0] - b[0])) {
+          addFill(L, list, LINE_PALETTE[gi % LINE_PALETTE.length], 3.0, 0.22);
+          addLines(L, list, LINE_PALETTE[gi % LINE_PALETTE.length], 6);
+          gi++;
+        }
+        last.compact = { res, before: input.length, after: compacted.length, byRes: Array.from(byRes.entries()).map(([r, l]) => [r, l.length]), roundtrip: uncompactCells(compacted, res).length, ms: performance.now() - t0 };
+        return last.compact;
+      }
+
+      // ── 切换与面板 ──
+      function rebuild() {
+        const mode = $('modeSel').value;
+        for (const [k, L] of Object.entries(layers)) {
+          for (const e of L.ents) e.show = k === mode;
+          for (const p of L.prims) p.show = k === mode;
+        }
+        if (mode === 'grid') buildGrid();
+        else if (mode === 'agg') buildAgg();
+        else if (mode === 'ring') buildRing();
+        else buildCompact();
+        for (const id of ['secGrid', 'secAgg', 'secRing', 'secCompact']) $(id).style.display = 'none';
+        $(secMap[mode]).style.display = '';
+        let text = '';
+        if (mode === 'grid') {
+          const o = last.grid;
+          text += `bbox ${(BBOX.east - BBOX.west).toFixed(2)}° × ${(BBOX.north - BBOX.south).toFixed(2)}° · 分辨率 ${o.res} · 格数 ${o.cells} · 去重边 ${o.segments} 条（${o.groups} 个父单元着色组，基础单元 ${o.baseCells} 个）\n平均边长 ${o.edgeKm.toFixed(4)} km · 生成 + 建图 ${o.ms.toFixed(0)} ms`;
+        } else if (mode === 'agg') {
+          const o = last.agg;
+          text += `20000 点（3 个高斯簇）@ res ${o.res} → ${o.cells} 格\n最大计数 ${o.max} · 平均计数 ${o.mean.toFixed(2)} · 聚合 ${o.ms.toFixed(1)} ms\n6 级 choropleth 各级格数：${o.levels.join(' / ')}`;
+        } else if (mode === 'ring') {
+          const o = last.ring;
+          text += `种子格 ${o.seed}（res ${o.res}，基础单元 ${getBaseCellNumber(o.seed)}）\nk = ${o.k}：k-ring ${o.ring} 格（k 盘共 ${o.disk.length} 格）\n子单元 res ${o.res + 2}：${o.children} 格 · ${o.ms.toFixed(0)} ms\n点击地图换种子格`;
+        } else {
+          const o = last.compact;
+          text += `取样区 ≈ 11 km × 11 km：${o.before} 格（55 个父单元的全部子单元 + 散格）@ res ${o.res} → compactCells → ${o.after} 格（压缩率 ${(100 * (1 - o.after / o.before)).toFixed(1)}%）\n按分辨率：${o.byRes.map(([r, n]) => `res ${r}: ${n}`).join('，')}\nuncompact 往返 ${o.roundtrip} 格（= ${o.before}）· ${o.ms.toFixed(1)} ms`;
+        }
+        $('metrics').textContent = text;
+        $('status').textContent = `当前模式 ${mode} · 机位 ${camMode === 'top' ? '正俯视 6 km' : '斜视'} · 不挂地形（椭球面）`;
+      }
+      const secMap = { grid: 'secGrid', agg: 'secAgg', ring: 'secRing', compact: 'secCompact' };
+      let camMode = 'top';
+      viewer.camera.setView(VIEWS.top);
+      $('camBtn').onclick = () => {
+        camMode = camMode === 'top' ? 'tilt' : 'top';
+        viewer.camera.setView(VIEWS[camMode]);
+        $('camBtn').textContent = camMode === 'top' ? '切到斜视' : '切到正俯视';
+        rebuild();
+      };
+      $('modeSel').onchange = rebuild;
+      $('gridRes').oninput = () => { $('gridResVal').textContent = $('gridRes').value; rebuild(); };
+      $('gridFill').onchange = rebuild;
+      $('aggRes').oninput = () => { $('aggResVal').textContent = $('aggRes').value; rebuild(); };
+      $('aggPts').onchange = rebuild;
+      $('ringK').oninput = () => { $('ringKVal').textContent = $('ringK').value; rebuild(); };
+      $('ringRes').onchange = () => { const res = Number($('ringRes').value); const g = cellToLatLng(seedCell); seedCell = latLngToCell(g.lat, g.lon, res); rebuild(); };
+      $('ringReset').onclick = () => { seedCell = latLngToCell(CENTER.lat, CENTER.lon, Number($('ringRes').value)); rebuild(); };
+      $('compactRes').onchange = rebuild;
+      $('compactRun').onclick = () => { seed = (Date.now() % 2147483647) | 0; rebuild(); };
+      // 点击换种子格：按下/抬起位移 < 4 px 才算点击（NDC：x 右正，y 上正）
+      let downAt = null;
+      canvas.addEventListener('pointerdown', (ev) => { downAt = [ev.clientX, ev.clientY]; });
+      canvas.addEventListener('pointerup', (ev) => {
+        if (!downAt) return;
+        const moved = Math.hypot(ev.clientX - downAt[0], ev.clientY - downAt[1]);
+        downAt = null;
+        if (moved > 4) return;
+        const rect = canvas.getBoundingClientRect();
+        const ndcX = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
+        const ndcY = 1 - ((ev.clientY - rect.top) / rect.height) * 2;
+        const g = pickLonLat(ndcX, ndcY);
+        if (!g) return;
+        const lon = g.lon, lat = g.lat;
+        seedCell = latLngToCell(lat, lon, Number($('ringRes').value));
+        last.pick = { lon, lat, cell: seedCell };
+        if ($('modeSel').value === 'ring') rebuild();
+      });
+
+      makePoints();
+      buildGrid();
+      buildAgg();
+      buildRing();
+      buildCompact();
+      rebuild();
+
+      // ── 探针 ──
+      window.__h3 = {
+        get res() { const m = $('modeSel').value; return m === 'grid' ? last.grid.res : m === 'agg' ? last.agg.res : m === 'ring' ? last.ring.res : last.compact.res; },
+        get cellCount() { const m = $('modeSel').value; return m === 'grid' ? last.grid.cells : m === 'agg' ? last.agg.cells : m === 'ring' ? last.ring.disk.length : last.compact.after; },
+        get aggregates() { return last.agg ? last.agg.agg : []; },
+        get ring() { return last.ring; },
+        get children() { return last.ring ? last.ring.children : []; },
+        get compact() { return last.compact ? { before: last.compact.before, after: last.compact.after } : { before: 0, after: 0 }; },
+        get errors() { return (window.__errors || []).length; },
+        get mode() { return $('modeSel').value; },
+        get last() { return last; },
+        get lineStats() { return lastLineStats; },
+        projectLonLat: (lon, lat, hM) => { const e = ecefOf(lon, lat, hM); return { ecef: e, ...projectEcef(e[0], e[1], e[2]) }; },
+        projectEcef: (x, y, z) => projectEcef(x, y, z),
+        camPos: () => ({ p: { x: viewer.camera.position.x, y: viewer.camera.position.y, z: viewer.camera.position.z }, nPrims: viewer.scene.primitives.length }),
+        cellToEcef: (cell, hM) => { const g = cellToLatLng(cell); return ecefOf(g.lon, g.lat, hM); },
+        setMode: (m) => { $('modeSel').value = m; rebuild(); },
+        setGridRes: (r) => { $('gridRes').value = String(r); $('gridResVal').textContent = String(r); if ($('modeSel').value !== 'grid') $('modeSel').value = 'grid'; rebuild(); },
+        setRingK: (k) => { $('ringK').value = String(k); $('ringKVal').textContent = String(k); if ($('modeSel').value !== 'ring') $('modeSel').value = 'ring'; rebuild(); },
+        setCamera: (c) => { camMode = c === 'tilt' ? 'tilt' : 'top'; viewer.camera.setView(VIEWS[camMode]); $('camBtn').textContent = camMode === 'top' ? '切到斜视' : '切到正俯视'; rebuild(); },
+        pickAt: (ndcX, ndcY) => pickLonLat(ndcX, ndcY),
+        setSeed: (lon, lat) => { seedCell = latLngToCell(lat, lon, Number($('ringRes').value)); if ($('modeSel').value !== 'ring') $('modeSel').value = 'ring'; rebuild(); return seedCell; },
+        seed: () => seedCell,
+      };
+    }
+
+    // ── 标准启动模板 ──
+    (async () => {
+      let viewer;
+      window.viewer = null;
+      try {
+        ({ viewer } = await DemoUtils.startup({ engine, view: null, imagery: 'tianditu', title: '122 · H3 六边形层级索引' }));
+      } catch (err) { window.__DEMO_OK = false; return; }
+      try {
+        window.viewer = viewer;
+        await demo(viewer);
+        DemoUtils.showCode(demo, '122 · H3 六边形层级索引 · 核心代码');
+        window.__DEMO_OK = true;
+      } catch (err) { window.__DEMO_OK = false; DemoUtils.showError('示例逻辑执行失败', err); }
+    })();
+  </script>
+</body>
+</html>
