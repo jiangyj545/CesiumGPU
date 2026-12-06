@@ -37,11 +37,13 @@ export interface PolygonGeometryOptions {
    *   三角形内部仍是平面片。2026-11-28 起最长边细分之后再按地形起伏做**探针偏差
    *   驱动的细分**（`_refineByClampDeviation`）：三角形的质心与三条边中点共 4 个探针
    *   （各贴地采样）处，地形高程与平面片高度之差任一超过 `CLAMP_TRIANGLE_DEVIATION_METRES`
-   *   （3 米）就一分为四，直到各探针都在阈值内或三角形地面尺寸小于
-   *   `CLAMP_MIN_TRIANGLE_METRES`（150 米）；绿补切切出的子三角形同样再判定，收敛后每个
-   *   大于下限的三角形都在阈值内。整个建几何期间采样器最多调用
-   *   `CLAMP_MAX_POLYGON_SAMPLES`（60000）次（记忆化，同一点只采一次），用完即停止细分、
-   *   剩余三角形保持原样。平地采样器下一个三角形都不加。
+   *   （1 米，低于地表图元深度偏置的 1.5 米——平面片落后地形更多就会被地形盖出空洞）就
+   *   一分为四，直到各探针都在阈值内或三角形地面尺寸小于 `CLAMP_MIN_TRIANGLE_METRES`
+   *   （60 米，约地形网格格距的一半——三个顶点落在同一个地形三角形里的平面片与地形共面）；
+   *   细分按层推进（每轮每个红叶子只切一刀），预算 / 时间用完时各处粗细一致。整个建几何
+   *   期间采样器最多调用 `CLAMP_MAX_POLYGON_SAMPLES`（60000）次（记忆化，同一点只采一次）。
+   *   平地采样器下一个三角形都不加。阈值与下限可用 {@link clampDeviationMetres} /
+   *   {@link clampMinTriangleMetres} 覆盖。
    *
    * Requires {@link sampleHeight}; without it this behaves as `'none'`.
    */
@@ -104,6 +106,24 @@ export interface PolygonGeometryOptions {
    * 采样器时生效。
    */
   clampTimeBudgetMs?: number;
+  /**
+   * 贴地模式下探针偏差细分的**偏差阈值**（米），缺省 `CLAMP_TRIANGLE_DEVIATION_METRES`
+   * （`src/math/GeodeticHeight.ts`）。三角形 4 个探针（质心 + 三条边中点）处地形高程与
+   * 平面片高度之差任一超过它就一分为四。阈值应低于地表图元深度偏置盖得住的量
+   * （`GROUND_DEPTH_BIAS_MIN_METRES`，`src/scene/groundDepthBias.ts`）：平面片比地形低的
+   * 部分只有不超过偏置才赢得过深度测试，超过就是地形从面里「戳出来」的空洞。
+   * 与折线的 `clampDeviationMetres` 同名同义。`Infinity` / `NaN` = 永不超阈 = 关闭探针
+   * 偏差细分；`0` / 负数 = 只要偏差非零就细分（仍受尺寸下限 / 预算 / 时间约束）。
+   * 只在 `'clampToGround'` 且有采样器时生效。
+   */
+  clampDeviationMetres?: number;
+  /**
+   * 贴地模式下探针偏差细分的**三角形地面尺寸下限**（米），缺省
+   * `CLAMP_MIN_TRIANGLE_METRES`（`src/math/GeodeticHeight.ts`）：最长边的地面长度不超过
+   * 它的三角形不再细分。与折线的 `clampMinSegmentMetres` 同名同义。`0` / 负数 = 不设
+   * 下限（只受递归轮数 / 预算 / 时间约束）。只在 `'clampToGround'` 且有采样器时生效。
+   */
+  clampMinTriangleMetres?: number;
 }
 
 // ── Earcut (self-contained 2D triangulation, classic algorithm) ──────────────
@@ -601,6 +621,12 @@ const MAX_DENSIFIED_TRIANGLE_COUNT = 1_000_000;
  * `lo * MIDPOINT_KEY_STRIDE + hi` 不碰撞。有总量上限兜底，索引远到不了这里。
  */
 const MIDPOINT_KEY_STRIDE = 1 << 26;
+/**
+ * 「判过不红的叶三角形」缓存键的进制（= 2¹⁷）：三个顶点下标都小于它时
+ * `a·进制² + b·进制 + c` < 2⁵¹，是精确的 f64 整数。细分后的顶点数受
+ * {@link MAX_DENSIFIED_TRIANGLE_COUNT} / `CLAMP_MAX_TRIANGLES` 约束，远到不了这里。
+ */
+const TRIANGLE_KEY_LIMIT = 1 << 17;
 
 /**
  * 解析 `maxEdgeLength`：缺省（`undefined`）取调用方按模式传入的默认值
@@ -861,8 +887,8 @@ function fixSphericalWinding(
  * 三角化之后按 {@link PolygonGeometryOptions.maxEdgeLength} 做最长边中点细分：
  * earcut 只在环顶点之间连边，长边的弦会沉到球面下，细分把新顶点放回球面弧上。
  * 贴地模式（`heightReference: 'clampToGround'`）在此之后再按地形起伏做质心偏差
- * 驱动的细分（{@link _refineByClampDeviation}）：平面片离地形超过 3 米的三角形
- * 一分为四，直到跟住地形或三角形小于 150 米。
+ * 驱动的细分（{@link _refineByClampDeviation}）：平面片离地形超过 1 米（低于地表图元
+ * 深度偏置的 1.5 米）的三角形一分为四，按层推进，直到跟住地形或三角形小于 60 米。
  *
  * 最后过一道球面朝向校正（{@link fixSphericalWinding}）：earcut 的针状三角形
  * 放回球面后可能朝内，这里把它翻回朝外。所以「从球外看逆时针」对任何形状都
@@ -1004,8 +1030,8 @@ export class PolygonGeometry {
         indices,
         verts,
         budget,
-        CLAMP_TRIANGLE_DEVIATION_METRES,
-        CLAMP_MIN_TRIANGLE_METRES,
+        options.clampDeviationMetres ?? CLAMP_TRIANGLE_DEVIATION_METRES,
+        options.clampMinTriangleMetres ?? CLAMP_MIN_TRIANGLE_METRES,
         CLAMP_MAX_TRIANGLES,
         options.clampTimeBudgetMs ?? CLAMP_TIME_BUDGET_MS,
       );
@@ -1115,6 +1141,10 @@ export class PolygonGeometry {
    * @param isRed            - 红细分触发条件（a、b、c 为顶点下标）
    * @param midpointOf       - 生成边 (a, b) 的中点位置（贴地模式返回贴地点）
    * @param maxTriangleCount - 细分产生的叶三角形总数上限
+   * @param maxDepth         - 单次调用里红细分的递归深度上限（相对输入三角形计）。缺省
+   *                          {@link MAX_EDGE_SUBDIVISION_DEPTH}（最长边细分：一路切到不超限）；
+   *                          贴地偏差细分传 1 = 每个红叶子只切一刀（按层推进，见
+   *                          `_refineByClampDeviation`）。触到深度上限的叶子直接落下、不做红判定。
    * @returns 细分后的三角形表（没有一个中点时原样返回 `triangles`）、是否触顶，以及
    *          绿补切追加的三角形数（> 0 表示有叶子是绿切出来的、未经 `isRed` 判定）
    */
@@ -1124,6 +1154,7 @@ export class PolygonGeometry {
     isRed: (a: number, b: number, c: number) => boolean,
     midpointOf: (a: number, b: number) => Cartesian3,
     maxTriangleCount: number,
+    maxDepth: number = MAX_EDGE_SUBDIVISION_DEPTH,
   ): { indices: Uint32Array; budgetExceeded: boolean; greenCuts: number } {
     // 「顶点索引对 → 中点索引」缓存，同时登记「这条边已被切开」。
     const midpoints = new Map<number, number>();
@@ -1160,7 +1191,7 @@ export class PolygonGeometry {
     };
 
     const refine = (a: number, b: number, c: number, depth: number): void => {
-      if (depth >= MAX_EDGE_SUBDIVISION_DEPTH) {
+      if (depth >= maxDepth) {
         leaves.push(a, b, c);
         return;
       }
@@ -1277,15 +1308,28 @@ export class PolygonGeometry {
    * 保证不了整块平面片的最大偏差。任一探针超过阈值且三角形地面尺寸（最长边的地面长度：
    * 两端径向夹角 × 平均模长 × 地球半径，与折线 `_refineClampedMidpoints` 的段长同一定义）
    * > minTriangleMetres → 红色一分为四，邻居按既有红—绿机制补切。不用三维弦长当尺寸：
-   * 贴地点的高差会把它撑大，150 米的下限应按地面范围算。
+   * 贴地点的高差会把它撑大，尺寸下限应按地面范围算。
    *
    * 大白话：固定间距的最长边细分只管三角形多大，不管地形起伏；一块平面片跨过
    * 山脊时整个面都在地形之下或之上。这里只在平面片离地形太远的地方继续切。
    *
-   * **后置条件：采样预算未触顶时，收敛后每个地面尺寸 > 下限的叶三角形，4 个探针处的
-   * 偏差都 ≤ 阈值。** 红三角形的子三角形在递归里已判定过，但绿补切切出来的子三角形没有
-   * ——所以一轮「红判定 + 绿补切」之后，只要有绿切出的叶子，就从当前索引表出发
-   * （新的中点缓存）再跑一轮，直到没有叶三角形变红或没有绿切出为止（见轮询）。
+   * **后置条件：采样预算 / 墙钟时间未触顶时，收敛后每个地面尺寸 > 下限的叶三角形，4 个探针处的
+   * 偏差都 ≤ 阈值。** 红三角形的子三角形与绿补切切出来的子三角形在下一轮都要判定
+   * ——所以每轮之后只要还有叶子变红，就从当前索引表出发（新的中点缓存）再跑一轮，
+   * 直到没有叶三角形变红（见轮询）。
+   *
+   * **按层推进（2026-12-06 起；原为深度优先切到底）**：每轮里每个红叶子只切一刀
+   * （`_subdivideWith` 的深度上限 = 1），整个面逐层一起变细。原实现让一个红三角形一路切到
+   * 收敛才轮到下一个：大面上预算 / 时间先到，索引表靠后的三角形一片都没细化——14 页
+   * 57×44 公里的贴地面（预算 60000 次采样）实测约四分之一面积切到 60 米、其余仍是 5 公里的
+   * 平面片，整片整片沉在丘陵地形之下（像素覆盖率 76%）；按层推进后同样的预算花在整个面上，
+   * 各处粗细一致。判过「不红」的叶子顶点不再变、以后也不红，记进 `greenKeys` 不再探针；
+   * 绿补切切出的子三角形不在其中，照常判定。
+   *
+   * 阈值与 {@link CLAMP_TRIANGLE_DEVIATION_METRES} / 下限与 {@link CLAMP_MIN_TRIANGLE_METRES}
+   * 的取值依据见 `src/math/GeodeticHeight.ts`：平面片比地形低的部分只有不超过地表图元的
+   * 深度偏置才赢得过深度测试，阈值必须低于偏置；下限要低于地形网格的格距，平面片才大多
+   * 落在同一个地形三角形内（共面 → 偏置一定赢）。
    *
    * 预算（第三轮起按采样次数计、单遍不重采）：采样走 `budget`（记忆化 + 调用计数，
    * 见 {@link createClampSampleBudget}）；红判定要求剩余预算 ≥ 4 个探针 + 最多 3 个
@@ -1381,9 +1425,21 @@ export class PolygonGeometry {
       const midHeight = radialHeightMetres(mid.x, mid.y, mid.z);
       return Math.abs(midHeight - (hp + hq) / 2) > deviationMetres;
     };
+    // 判过「不红」的叶三角形（顶点不再变 → 以后也不红）：键 = a·2³⁴ + b·2¹⁷ + c（三个下标都
+    // < 2¹⁷ 时是精确的 f64 整数；下标更大就不缓存，只是多探几针）。按层推进后每轮都要
+    // 过一遍全部叶子，没有这份记录就是每轮把整个面重探一遍（都走记忆化缓存，但 CPU 照花）。
+    const greenKeys = new Set<number>();
+    const triKey = (a: number, b: number, c: number): number =>
+      a < TRIANGLE_KEY_LIMIT && b < TRIANGLE_KEY_LIMIT && c < TRIANGLE_KEY_LIMIT
+        ? (a * TRIANGLE_KEY_LIMIT + b) * TRIANGLE_KEY_LIMIT + c
+        : -1;
     const isRed = (a: number, b: number, c: number): boolean => {
       // 墙钟时间用完：按不细分处理（剩余叶三角形保持原样）。
       if (timeExceeded()) {
+        return false;
+      }
+      const key = triKey(a, b, c);
+      if (key >= 0 && greenKeys.has(key)) {
         return false;
       }
       // 地面尺寸 = 最长边的地面长度。非有限（退化顶点）比较为假 = 不细分。
@@ -1391,6 +1447,7 @@ export class PolygonGeometry {
         groundEdgeMetres(a, b), groundEdgeMetres(b, c), groundEdgeMetres(c, a),
       );
       if (!(groundSize > minSizeMetres)) {
+        if (key >= 0) greenKeys.add(key);
         return false;
       }
       // 采样预算：剩余不够「4 个探针 + 最多 3 个切点」就不再采样，按不细分处理
@@ -1412,18 +1469,20 @@ export class PolygonGeometry {
         return true;
       }
       // 探针 2–4：三条边的中点 vs 两端高程平均；相邻三角形共享同一条边，第二次走缓存。
-      return (
+      const exceeds =
         edgeMidpointExceeds(a, b, ha, hb) ||
         edgeMidpointExceeds(b, c, hb, hc) ||
-        edgeMidpointExceeds(c, a, hc, ha)
-      );
+        edgeMidpointExceeds(c, a, hc, ha);
+      if (!exceeds && key >= 0) {
+        greenKeys.add(key);
+      }
+      return exceeds;
     };
 
-    // ── 轮询：对当前全部叶三角形（含上一轮绿切出的）做红判定 + 绿补切 ──
-    // 停止条件：本轮没有叶三角形变红，或没有绿切出的叶子（全部叶子都是红三角形的
-    // 后代，递归里已判定过）；或采样预算 / 墙钟时间 / 三角形数触顶（剩余叶子保持）。
-    // 轮数上限是安全阀：每轮变红的叶子一分为四、子三角形地面尺寸减半，尺寸下限保证
-    // 有限轮内必收敛。
+    // ── 轮询（按层推进）：每轮对当前全部叶三角形做红判定，红叶子只切一刀 ──
+    // 停止条件：本轮没有叶三角形变红（收敛）；或采样预算 / 墙钟时间 / 三角形数触顶
+    // （剩余叶子保持）。轮数上限是安全阀：每轮变红的叶子尺寸减半，尺寸下限保证有限轮内
+    // 必收敛（5 公里切到 60 米 6 轮，50 公里 10 轮，再加绿补切子三角形的补判轮数）。
     let current = triangles;
     for (let round = 0; round < CLAMP_TRIANGLE_MAX_ROUNDS; round++) {
       if (current.length >= budgetEntries || budget.exhausted() || timeExceeded()) {
@@ -1431,14 +1490,14 @@ export class PolygonGeometry {
       }
       const input = current;
       const result = PolygonGeometry._subdivideWith(
-        current, verts, isRed, midpointOf, maxTriangleCount,
+        current, verts, isRed, midpointOf, maxTriangleCount, 1,
       );
       current = result.indices;
       if (result.budgetExceeded) {
         break; // 三角形数触顶：剩余叶子不再细分。
       }
-      if (current === input || result.greenCuts === 0) {
-        break; // 收敛。
+      if (current === input) {
+        break; // 本轮没有任何叶子变红：收敛。
       }
     }
     return current;

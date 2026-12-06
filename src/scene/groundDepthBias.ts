@@ -70,6 +70,12 @@ export const GROUND_DEPTH_BIAS_QUANTA = 4;
  * 50 公里缺省加密时子段中点沉到地表下 17～49 m，偏置盖不住，整条线只在顶点两侧
  * 约 430 m 内可见；更早的 0.6 m 是裁剪还粗时的估计，真机 3 km / 30 km 正俯视时
  * 贴地线整条被影像吃掉。
+ *
+ * 反向约束（2026-12-06，贴地多边形）：`PolygonGeometry` 探针偏差细分的阈值
+ * `CLAMP_TRIANGLE_DEVIATION_METRES`（1 m）必须低于本值——贴地面的平面片比地形低的
+ * 部分只有落后不超过偏置才赢得过深度测试；3 m 的旧阈值让地形从面里戳出空洞
+ * （真机像素覆盖率 0.76–0.90）。改本值时要同步复核那边（tests/geometry/
+ * clampOverTerrainRefinement.spec.ts 钉住「阈值 + 0.5 m 余量 ≤ 偏置」）。
  */
 export const GROUND_DEPTH_BIAS_MIN_METRES = 1.5;
 /** depth32float 在 [0.5, 1) 的最小刻度（ULP）：2⁻²⁴，[0, 1) 内最大的刻度。 */

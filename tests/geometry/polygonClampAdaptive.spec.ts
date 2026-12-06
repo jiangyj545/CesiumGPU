@@ -8,12 +8,18 @@
  * 修复：最长边细分之后做**探针偏差驱动**的红—绿细分（`PolygonGeometry._refineByClampDeviation`）：
  * 对每个贴地叶三角形 (a, b, c)（高程 ha / hb / hc 由贴地点反推，不重复采样）在 4 处探针
  * 采样（第三轮起；原只测质心）：质心方向处的 hc' 与 (ha + hb + hc) / 3 比，三条边中点处
- * 的 h 与两端高程平均比；任一偏差 > CLAMP_TRIANGLE_DEVIATION_METRES（3 米）且三角形地面
- * 尺寸（最长边的地面长度）> CLAMP_MIN_TRIANGLE_METRES（150 米）且预算未用完 → 红色一分为四，
- * 邻居按既有红—绿机制补切（无 T 形接缝）。一轮之后只要有绿切出的叶子，就从当前索引表
+ * 的 h 与两端高程平均比；任一偏差 > CLAMP_TRIANGLE_DEVIATION_METRES 且三角形地面
+ * 尺寸（最长边的地面长度）> CLAMP_MIN_TRIANGLE_METRES 且预算未用完 → 红色一分为四，
+ * 邻居按既有红—绿机制补切（无 T 形接缝）。之后只要还有叶子变红，就从当前索引表
  * 出发再跑一轮红判定 + 绿补切，直到没有叶三角形变红（轮数上限 CLAMP_TRIANGLE_MAX_ROUNDS
- * = 16，尺寸下限保证收敛）——后置条件：收敛后每个 > 150 米 的叶三角形 4 处探针偏差 ≤ 阈值。
+ * = 16，尺寸下限保证收敛）——后置条件：收敛后每个大于下限的叶三角形 4 处探针偏差 ≤ 阈值。
  * 边中点与切点同一位置、相邻三角形共享，经记忆化平均每个三角形只多约 1.5 次采样。
+ *
+ * 缺省值第六轮（2026-12-06）起：探针偏差 3 → **1 米**、最小三角形 150 → **60 米**（与地表
+ * 图元深度偏置 1.5 米 / z12 地形网格格距约 130 米挂钩，依据见 src/math/GeodeticHeight.ts），
+ * 细分改成**按层推进**（每轮每个红叶子只切一刀，预算用完时各处粗细一致）——这两条由
+ * tests/geometry/clampOverTerrainRefinement.spec.ts 钉住。本 spec 的公共接口用例跟着新缺省
+ * 走；白盒用例的阈值 / 下限是显式输入，仍用第三轮的数字（3 米 / 150 米，预算按它设计）。
  *
  * 预算（第三轮起）：建几何期间采样器走 `createClampSampleBudget`——按经纬度量化（1e-7°）
  * 记忆化 + 调用计数，每个多边形最多 CLAMP_MAX_POLYGON_SAMPLES（60000）次采样器调用；
@@ -60,9 +66,15 @@ import {
 const EARTH = Measure.EARTH_SCALE;             // 1 归一化单位 = 6378137 米
 const STRIDE = GeometryPipeline.VERTEX_STRIDE; // p3 n3 uv2 = 8 float
 const E2 = 1 - Measure.POLAR_RATIO * Measure.POLAR_RATIO;
-/** 探针偏差阈值（米，质心 + 三条边中点任一）——写死数字，不从实现常量抄。 */
+/** 缺省的探针偏差阈值（米）——写死数字，不从实现常量抄。第六轮起 1 米（低于深度偏置 1.5 米）。 */
+const DEFAULT_DEVIATION = 1.0;
+/** 缺省的不再细分的三角形地面尺寸下限（米，最长边的地面长度）。第六轮起 60 米。 */
+const DEFAULT_MIN_TRIANGLE = 60;
+/**
+ * 白盒用例的显式输入：探针偏差阈值 / 最小三角形（米）。任何合法值都行，这里沿用第三轮的
+ * 数字（3 米 / 150 米）——白盒用例的采样预算（40 / 4096）是按它设计的。
+ */
 const DEVIATION = 3.0;
-/** 不再细分的三角形地面尺寸下限（米，最长边的地面长度）。 */
 const MIN_TRIANGLE = 150;
 /** 每个多边形每次建几何的采样器调用上限。 */
 const MAX_POLYGON_SAMPLES = 60_000;
@@ -339,10 +351,13 @@ function expectVerticesClamped(m: Mesh, sampler: (lon: number, lat: number) => n
  * 后置条件（独立复算）：每个地面尺寸 > 下限 + 1 米的叶三角形，4 个探针（质心 + 三条边
  * 中点）的偏差都 ≤ 阈值。1 米是 f32 顶点方向的舍入余量；容差 0.3 米 = 经纬度舍入
  * ~5e-6° × 采样器最大坡度（400·2π/0.15 ≈ 16700 米/度）≈ 0.1 米，各探针处取平均再留余量。
+ * 阈值 / 下限缺省取实现的缺省值（公共接口的用例）；白盒用例传它们自己的显式输入。
  */
 function expectLeavesWithinDeviation(
   m: Mesh,
   sampler: (lon: number, lat: number) => number,
+  deviation: number = DEFAULT_DEVIATION,
+  minTriangle: number = DEFAULT_MIN_TRIANGLE,
 ): { checked: number; worst: number } {
   const triCount = m.buffers.indexCount / 3;
   let checked = 0;
@@ -350,7 +365,7 @@ function expectLeavesWithinDeviation(
   for (let t = 0; t < triCount; t++) {
     const tri = triIndices(m, t);
     const size = groundSizeMetres(m, tri);
-    if (size <= MIN_TRIANGLE + 1) continue;
+    if (size <= minTriangle + 1) continue;
     const deviations = probeDeviations(m, tri, sampler);
     const names = ['质心', '边 ab 中点', '边 bc 中点', '边 ca 中点'];
     for (let p = 0; p < deviations.length; p++) {
@@ -358,7 +373,7 @@ function expectLeavesWithinDeviation(
       expect(
         deviations[p],
         `三角形 ${t}（地面尺寸 ${size.toFixed(0)} 米）${names[p]}的偏差`,
-      ).toBeLessThanOrEqual(DEVIATION + 0.3);
+      ).toBeLessThanOrEqual(deviation + 0.3);
     }
     checked++;
   }
@@ -446,10 +461,10 @@ function meshFromAttributes(verts: VertexAttributes, indices: Uint32Array): Mesh
 
 // ── 常量口径 ─────────────────────────────────────────────────────────────────
 
-describe('常量：缺省值与任务书口径一致', () => {
-  it('探针偏差 3 米 / 最小三角形 150 米 / 采样预算 60000 次 / 三角形硬上限 120000 / 轮数上限 16 / 时间上限 80 毫秒', () => {
-    expect(CLAMP_TRIANGLE_DEVIATION_METRES).toBe(DEVIATION);
-    expect(CLAMP_MIN_TRIANGLE_METRES).toBe(MIN_TRIANGLE);
+describe('常量：缺省值与第六轮口径一致', () => {
+  it('探针偏差 1 米 / 最小三角形 60 米 / 采样预算 60000 次 / 三角形硬上限 120000 / 轮数上限 16 / 时间上限 80 毫秒', () => {
+    expect(CLAMP_TRIANGLE_DEVIATION_METRES).toBe(DEFAULT_DEVIATION);
+    expect(CLAMP_MIN_TRIANGLE_METRES).toBe(DEFAULT_MIN_TRIANGLE);
     expect(CLAMP_MAX_POLYGON_SAMPLES).toBe(MAX_POLYGON_SAMPLES);
     expect(CLAMP_MAX_TRIANGLES).toBe(MAX_TRIANGLES);
     expect(CLAMP_TRIANGLE_MAX_ROUNDS).toBe(MAX_ROUNDS);
@@ -459,13 +474,12 @@ describe('常量：缺省值与任务书口径一致', () => {
 
 // ── (a) 起伏采样器 ───────────────────────────────────────────────────────────
 
-describe('(a) 起伏采样器：三角形数增加、每个 > 150 米的叶子 4 处探针偏差 ≤ 阈值、网格连续', () => {
+describe('(a) 起伏采样器：三角形数增加、每个 > 60 米的叶子 4 处探针偏差 ≤ 1 米（缺省值）、网格连续', () => {
   /**
    * 约 10 公里见方（边 0.1°）：贴地缺省最长边 = 下限 5 公里，对角线 ~15 公里 →
-   * 最长边细分 2 层 = 32 个三角形（每条边 2.4–3.7 公里）。起伏采样器下再切 3 层
-   * （2.4–3.7 公里 → 0.3–0.46 公里，偏差才降到 3 米以下），约 2000 个叶子 / 几千次
-   * 采样，远在 60000 预算之内——所以本组用例不该撞预算、也不该有任何告警，阈值始终
-   * 是 3 米、后置条件成立。
+   * 最长边细分 2 层 = 32 个三角形（每条边 2.4–3.7 公里）。起伏采样器（曲率 ~5.7×10⁻⁵ / 米）
+   * 下再切到约 0.3–0.4 公里（偏差才降到 1 米以下），几千个叶子，远在 60000 预算之内——
+   * 所以本组用例不该撞预算、也不该有任何告警，阈值始终是缺省的 1 米、后置条件成立。
    */
   const RING = squareRing(110, 30, 0.05);
 
@@ -476,7 +490,7 @@ describe('(a) 起伏采样器：三角形数增加、每个 > 150 米的叶子 4
     expect(flat.indexCount / 3).toBe(32);
   });
 
-  it('后置条件：每个 > 150 米的叶三角形 4 处探针（质心 + 三边中点）偏差 ≤ 3 米（含绿补切切出的叶子），且不告警', () => {
+  it('后置条件：每个 > 60 米的叶三角形 4 处探针（质心 + 三边中点）偏差 ≤ 1 米（含绿补切切出的叶子），且不告警', () => {
     const { mesh, warned } = buildClamped(RING, { sampleHeight: bumpy });
     const triCount = mesh.buffers.indexCount / 3;
     expect(warned, '不该有任何告警').toBe(0);
@@ -814,7 +828,7 @@ describe('(c) 预算：按采样器调用次数计，单遍不重采', () => {
       const triCount = result.length / 3;
       expect(triCount).toBeGreaterThan(2);
       expect(triCount).toBeLessThanOrEqual(4096);
-      const { checked, worst } = expectLeavesWithinDeviation(mesh, bumpy);
+      const { checked, worst } = expectLeavesWithinDeviation(mesh, bumpy, DEVIATION, MIN_TRIANGLE);
       expect(checked).toBeGreaterThan(0);
       expect(worst).toBeGreaterThan(0.5);
     } finally {
