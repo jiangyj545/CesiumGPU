@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 126：云台摄像机地面覆盖范围 - CesiumGPU</title>
+  <script src="./js/demo-utils.js"></script>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:360px;max-width:440px;
+      padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);
+      font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 8px;color:#9fd0ff}
+    .cg-panel label{display:flex;align-items:center;gap:8px;margin:4px 0}
+    .cg-panel input[type=range]{flex:1}
+    .cg-panel .val{min-width:56px;text-align:right;color:#8fc7ff;font-variant-numeric:tabular-nums}
+    .cg-panel .metrics{margin-top:8px;padding:8px;background:rgba(20,38,62,.65);border-radius:6px;font-size:12px;white-space:pre-line}
+    .cg-panel .legend{display:flex;flex-wrap:wrap;gap:4px 12px;margin-top:4px;font-size:11px;color:#b8cce6}
+    .cg-panel .legend i{display:inline-block;width:22px;height:3px;vertical-align:middle;margin:0 5px 0 10px;border-radius:2px}
+  </style>
+</head>
+<body style="margin:0;background:#000">
+  <div id="cesiumContainer" style="position:absolute;inset:0"></div>
+  <div class="cg-panel">
+    <h1>126 摄像机覆盖范围 · 视锥足迹 · 多机位并集</h1>
+    <label>基础俯仰(°)<input type="range" id="pitchSlider" min="-90" max="-30" step="1" value="-55" /><span class="val" id="pitchVal">-55</span></label>
+    <label>视场角 fov(°)<input type="range" id="fovSlider" min="30" max="90" step="1" value="60" /><span class="val" id="fovVal">60</span></label>
+    <label>宽高比<input type="range" id="aspectSlider" min="1" max="2.5" step="0.05" value="1.78" /><span class="val" id="aspectVal">1.78</span></label>
+    <label>航高(m)<input type="range" id="altSlider" min="500" max="6000" step="100" value="3000" /><span class="val" id="altVal">3000</span></label>
+    <div class="legend"><span><i style="background:#35e0a0"></i>A 东望</span><span><i style="background:#35a0ff"></i>B 西望</span><span><i style="background:#ff6fd8"></i>C 北望俯视</span></div>
+    <div class="metrics" id="metrics">初始化中…</div>
+  </div>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+    import { frustumFootprintRays, footprintOnSphere, footprintOnTerrain, coverageUnion } from '/src/analysis/CameraCoverage.ts';
+
+    // 武汉 3 km 高三个云台机位：不同航向 / 俯仰偏置（度）
+    const POSES = [
+      { id: 'A', name: '东望', lon: 114.285, lat: 30.548, headingDeg: 90, pitchOffset: 0, color: [0.21, 0.88, 0.63, 1], labelDx: -70, labelDy: 0 },
+      { id: 'B', name: '西望', lon: 114.315, lat: 30.548, headingDeg: 270, pitchOffset: 0, color: [0.21, 0.63, 1.0, 1], labelDx: 70, labelDy: 0 },
+      { id: 'C', name: '北望', lon: 114.300, lat: 30.522, headingDeg: 0, pitchOffset: -15, color: [1.0, 0.44, 0.85, 1], labelDx: 0, labelDy: 96 },
+    ];
+    const D2R = Math.PI / 180;
+
+    function toEcef(lon, lat, h) {
+      const o = [0, 0, 0];
+      engine.ecefFromLonLatHeight(lon, lat, h, o);
+      return new engine.Cartesian3(o[0], o[1], o[2]);
+    }
+
+    async function demo(viewer) {
+      const $ = (id) => document.getElementById(id);
+      const scene = viewer.scene;
+      viewer.camera.setView({
+        // 从南侧 18 km 高俯视：屏心落在 30.55°N 附近，三个机位（30.52–30.55°N）及足迹（±3 km）全在画面内
+        destination: { lon: 114.300, lat: 30.485, height: 18_000 },
+        orientation: { heading: 0, pitch: -68 * D2R, roll: 0 },
+      });
+      let ents = [];
+      let prims = [];
+      let last = null;
+
+      function clearAll() {
+        for (const e of ents) scene.entities.remove(e);
+        for (const p of prims) scene.primitives.remove(p);
+        ents = []; prims = [];
+      }
+      const addLine = (pts, color, width) => {
+        const e = scene.entities.add({ polyline: { positions: pts, width, color: new engine.Color(...color) } });
+        ents.push(e);
+        return e;
+      };
+
+      /** 地面足迹扇面（中心 + 八边形边界），绝对顶点 + addTransparentPrimitive + unlit，抬离地表 3 m + 深度偏置。 */
+      function footprintPrimitive(fp, color, alpha, liftM) {
+        const ring = fp.boundary;
+        const n = ring.length;
+        if (n < 3 || !fp.center) return null;
+        // 中心用边界顶点均值（经纬度）以免用 null
+        let clon = 0, clat = 0;
+        for (const p of ring) { clon += p.lon / n; clat += p.lat / n; }
+        const vertices = new Float32Array(new ArrayBuffer((n + 1) * 8 * 4));
+        const indices = new Uint32Array(new ArrayBuffer(n * 3 * 4));
+        const o = [0, 0, 0];
+        const write = (k, p) => {
+          engine.ecefFromLonLatHeight(p.lon, p.lat, p.heightM + liftM, o);
+          const len = Math.hypot(o[0], o[1], o[2]) || 1;
+          const i8 = k * 8;
+          vertices[i8] = o[0]; vertices[i8 + 1] = o[1]; vertices[i8 + 2] = o[2];
+          vertices[i8 + 3] = o[0] / len; vertices[i8 + 4] = o[1] / len; vertices[i8 + 5] = o[2] / len;
+          vertices[i8 + 6] = 0.5; vertices[i8 + 7] = 0.5;
+        };
+        write(0, { lon: clon, lat: clat, heightM: fp.center.heightM });
+        for (let i = 0; i < n; i++) write(i + 1, ring[i]);
+        for (let i = 0; i < n; i++) { indices[i * 3] = 0; indices[i * 3 + 1] = i + 1; indices[i * 3 + 2] = (i + 1) % n + 1; }
+        const prim = new engine.Primitive(viewer.context, {
+          vertices, indices, color: new engine.Color(...color), translucent: true, unlit: true, alpha, groundDepthBias: true,
+        });
+        scene.addTransparentPrimitive(prim);
+        prims.push(prim);
+        return prim;
+      }
+
+      function rebuild() {
+        clearAll();
+        const basePitch = Number($('pitchSlider').value);
+        const fovDeg = Number($('fovSlider').value);
+        const aspect = Number($('aspectSlider').value);
+        const heightM = Number($('altSlider').value);
+        const t0 = performance.now();
+        const poses = POSES.map((p) => ({ ...p, pose: { lon: p.lon, lat: p.lat, heightM, headingDeg: p.headingDeg, pitchDeg: Math.max(-90, basePitch + p.pitchOffset) } }));
+        const frustums = poses.map((p) => frustumFootprintRays(p.pose, fovDeg, aspect));
+        const footprints = frustums.map((fr, i) => {
+          const fp = footprintOnSphere(poses[i].pose, fovDeg, aspect);
+          return Object.assign(fp, { id: poses[i].id, color: poses[i].color });
+        });
+        const union = coverageUnion(footprints, 25);
+        const ms = performance.now() - t0;
+
+        poses.forEach((p, i) => {
+          const fr = frustums[i];
+          const fp = footprints[i];
+          const cam = new engine.Cartesian3(fr.center.origin[0] / 6378137, fr.center.origin[1] / 6378137, fr.center.origin[2] / 6378137);
+          const cornerPts = fp.corners.map((c) => (c ? toEcef(c.lon, c.lat, c.heightM) : null));
+          // 视锥线框：相机 → 四角 + 地面四边形轮廓（未命中为 null 的角跳过）
+          for (const k of [0, 1, 2, 3]) {
+            if (cornerPts[k]) addLine([cam, cornerPts[k]], p.color, 1.6);
+            const nk = (k + 1) % 4;
+            if (cornerPts[k] && cornerPts[nk]) addLine([cornerPts[k], cornerPts[nk]], p.color, 2.4);
+          }
+          // 中心视线（细）
+          if (fp.center) addLine([cam, toEcef(fp.center.lon, fp.center.lat, fp.center.heightM)], [...p.color.slice(0, 3), 0.55], 1);
+          footprintPrimitive(fp, p.color, 0.42, 3);
+          const lab = scene.entities.add({
+            position: cam,
+            point: { pixelSize: 10, color: new engine.Color(...p.color) },
+            // 引擎标签字号固定 24px（label.font 被忽略）→ 文字只留「编号 + 朝向」，A / B 各向外偏 70 px；
+            // C 的机位点落在 A / B 足迹的重叠面里，标签下移到足迹下沿之外。
+            // 【引擎契约】pixelOffset 是 {x, y} 对象（y 正 = 向下），传数组会被静默忽略。
+            label: { text: `${p.id} ${p.name}`, pixelOffset: { x: p.labelDx, y: p.labelDy ?? 0 }, fillColor: new engine.Color(...p.color), disableDepthTestDistance: Number.POSITIVE_INFINITY },
+          });
+          ents.push(lab);
+        });
+
+        for (const [id, vId] of [['pitchSlider', 'pitchVal'], ['fovSlider', 'fovVal'], ['aspectSlider', 'aspectVal'], ['altSlider', 'altVal']]) $(vId).textContent = $(id).value;
+        const rows = footprints.map((f) => `${f.id} 覆盖 ${(f.areaM2 / 1e6).toFixed(3)} km²（栅格 ${(union.perFootprintM2[poses.findIndex((p) => p.id === f.id)] / 1e6).toFixed(3)}）· 斜距 ${(f.slantRangeM / 1000).toFixed(2)} km · 地面距离 ${(f.groundRangeM / 1000).toFixed(2)} km${f.valid ? '' : ' · 部分越出地平线'}`).join('\n');
+        $('metrics').textContent =
+          `fov ${fovDeg}°（宽边）→ fovy ${frustums[0].fovyDeg.toFixed(1)}° · aspect ${aspect.toFixed(2)} · 航高 ${heightM} m · 格 25 m（${union.nx}×${union.ny}）· ${ms.toFixed(0)} ms\n` +
+          `${rows}\n` +
+          `单机位合计 ${(union.perFootprintM2.reduce((s, v) => s + v, 0) / 1e6).toFixed(3)} km² · 并集 ${(union.areaM2 / 1e6).toFixed(3)} km² · 重叠 ${(union.overlapM2 / 1e6).toFixed(3)} km²`;
+        last = { poses: poses.map((p) => p.pose), frustums, footprints, union, fovDeg, aspect, ms };
+      }
+
+      for (const id of ['pitchSlider', 'fovSlider', 'aspectSlider', 'altSlider']) $(id).oninput = rebuild;
+      rebuild();
+
+      window.__coverage = {
+        get poses() { return last.poses; },
+        get footprints() { return last.footprints; },
+        get union() { return last.union; },
+        get params() { return { fovDeg: last.fovDeg, aspect: last.aspect }; },
+        rebuild,
+        setPitch: (v) => { $('pitchSlider').value = String(v); rebuild(); },
+        setFov: (v) => { $('fovSlider').value = String(v); rebuild(); },
+        setAlt: (v) => { $('altSlider').value = String(v); rebuild(); },
+        setAspect: (v) => { $('aspectSlider').value = String(v); rebuild(); },
+        /** 地形版足迹（注入高程采样）：合成山体 DEM，供探针对比。 */
+        terrainFootprint: (i, sampleHeight = (lon, lat) => engine.syntheticMountainDem(lon, lat)) => footprintOnTerrain(last.poses[i], last.fovDeg, last.aspect, sampleHeight),
+        entityCount: () => ents.length,
+        primitiveCount: () => prims.length,
+      };
+    }
+
+    // ── 标准启动模板 ──
+    (async () => {
+      let viewer;
+      window.viewer = null;
+      try {
+        ({ viewer } = await DemoUtils.startup({ engine, view: [114.30, 30.54, 20_000], imagery: 'tianditu', title: '126 · 摄像机覆盖范围' }));
+      } catch (err) { window.__DEMO_OK = false; return; }
+      try {
+        window.viewer = viewer;
+        await demo(viewer);
+        DemoUtils.showCode(demo, '126 · 摄像机覆盖范围 · 核心代码');
+        window.__DEMO_OK = true;
+      } catch (err) { window.__DEMO_OK = false; DemoUtils.showError('示例逻辑执行失败', err); }
+    })();
+  </script>
+</body>
+</html>

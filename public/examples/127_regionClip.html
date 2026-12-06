@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 127：研究区裁剪（GeoJSON） - CesiumGPU</title>
+  <script src="./js/demo-utils.js"></script>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:360px;max-width:440px;
+      padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);
+      font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 8px;color:#9fd0ff}
+    .cg-panel label{display:flex;align-items:center;gap:8px;margin:4px 0}
+    .cg-panel input[type=range]{flex:1}
+    .cg-panel select{background:#12233a;color:#d8e8ff;border:1px solid rgba(120,180,255,.3);border-radius:4px;padding:2px 6px}
+    .cg-panel .val{min-width:72px;text-align:right;color:#8fc7ff;font-variant-numeric:tabular-nums}
+    .cg-panel .metrics{margin-top:8px;padding:8px;background:rgba(20,38,62,.65);border-radius:6px;font-size:12px;white-space:pre-line}
+    .cg-panel .legend{display:flex;flex-wrap:wrap;gap:4px 12px;margin-top:4px;font-size:11px;color:#b8cce6}
+    .cg-panel .legend i{display:inline-block;width:22px;height:3px;vertical-align:middle;margin:0 5px 0 10px;border-radius:2px}
+  </style>
+</head>
+<body style="margin:0;background:#000">
+  <div id="cesiumContainer" style="position:absolute;inset:0"></div>
+  <div class="cg-panel">
+    <h1>127 研究区裁剪 · 折线 / 多边形 / GeoJSON</h1>
+    <label>数据
+      <select id="dataSel">
+        <option value="china">china.geojson（中国边界 MultiPolygon）</option>
+        <option value="buildings">buildings.geojson（重庆 27012 栋建筑）</option>
+      </select>
+    </label>
+    <label>西界<input type="range" id="west" /><span class="val" id="westVal"></span></label>
+    <label>东界<input type="range" id="east" /><span class="val" id="eastVal"></span></label>
+    <label>南界<input type="range" id="south" /><span class="val" id="southVal"></span></label>
+    <label>北界<input type="range" id="north" /><span class="val" id="northVal"></span></label>
+    <label><input type="checkbox" id="dimChk" /> 区外要素淡显（灰）</label>
+    <div class="legend"><span><i style="background:#ff7a2f"></i>研究区内（裁剪结果）</span><span><i style="background:#ffe14d"></i>研究区框</span><span><i style="background:#9aa4b0"></i>区外（淡显）</span></div>
+    <div class="metrics" id="metrics">加载数据…</div>
+  </div>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+    import { clipGeoJson } from '/src/analysis/RegionClip.ts';
+
+    const DATASETS = {
+      china: {
+        url: '/data/china.geojson', name: '中国边界', view: [105, 36, 7_500_000],
+        range: { west: 73, east: 135, south: 18, north: 54 }, step: 0.1,
+        box: { west: 110, south: 25, east: 122, north: 41 }, render: 'entity',
+      },
+      buildings: {
+        url: '/data/buildings.geojson', name: '重庆建筑物', view: [106.51, 29.54, 22_000],
+        range: { west: 106.43, east: 106.61, south: 29.40, north: 29.63 }, step: 0.001,
+        box: { west: 106.47, south: 29.50, east: 106.55, north: 29.58 }, render: 'merged',
+      },
+    };
+
+    function toEcef(lon, lat, h) {
+      const o = [0, 0, 0];
+      engine.ecefFromLonLatHeight(lon, lat, h, o);
+      return new engine.Cartesian3(o[0], o[1], o[2]);
+    }
+
+    async function demo(viewer) {
+      const $ = (id) => document.getElementById(id);
+      const scene = viewer.scene;
+      const cache = {};
+      async function load(key) {
+        if (cache[key]) return cache[key];
+        const t0 = performance.now();
+        const resp = await fetch(DATASETS[key].url);
+        if (!resp.ok) throw new Error(`${DATASETS[key].url} 加载失败: HTTP ${resp.status}`);
+        const gj = await resp.json();
+        cache[key] = { gj, loadMs: performance.now() - t0 };
+        return cache[key];
+      }
+
+      let ents = [];
+      let prims = [];
+      let dimPrim = null;
+      let last = null;
+
+      function clearAll() {
+        for (const e of ents) scene.entities.remove(e);
+        for (const p of prims) scene.primitives.remove(p);
+        ents = []; prims = []; dimPrim = null;
+      }
+
+      /** 合并网格：多边形环 → earcut 三角化 → 绝对顶点 [pos3, nrm3, uv2]（不透明 unlit + 地表深度偏置）。 */
+      function mergedPrimitive(polys, color, liftM, translucent, alpha) {
+        const pos = [];
+        const idx = [];
+        const o = [0, 0, 0];
+        let base = 0;
+        for (const ring of polys) {
+          if (ring.length < 3) continue;
+          const tris = engine.triangulatePolygon2D(ring);
+          if (!tris || tris.length < 3) continue;
+          for (const [lon, lat] of ring) {
+            engine.ecefFromLonLatHeight(lon, lat, liftM, o);
+            const len = Math.hypot(o[0], o[1], o[2]) || 1;
+            pos.push(o[0], o[1], o[2], o[0] / len, o[1] / len, o[2] / len, 0, 0);
+          }
+          for (const t of tris) idx.push(base + t);
+          base += ring.length;
+        }
+        if (idx.length === 0) return null;
+        const prim = new engine.Primitive(viewer.context, {
+          vertices: new Float32Array(pos), indices: new Uint32Array(idx), color: new engine.Color(...color),
+          translucent, unlit: true, alpha, groundDepthBias: true,
+        });
+        if (translucent) scene.addTransparentPrimitive(prim); else scene.addPrimitive(prim);
+        prims.push(prim);
+        return prim;
+      }
+
+      function outlinePolys(geometry) {
+        const g = geometry;
+        if (g.type === 'Polygon') return [g.coordinates];
+        if (g.type === 'MultiPolygon') return g.coordinates;
+        return [];
+      }
+
+      function rebuild() {
+        clearAll();
+        const key = $('dataSel').value;
+        const ds = DATASETS[key];
+        const { gj } = cache[key];
+        const box = { west: Number($('west').value), south: Number($('south').value), east: Number($('east').value), north: Number($('north').value) };
+        if (box.west >= box.east || box.south >= box.north) {
+          $('metrics').textContent = '研究区退化（西 ≥ 东 或 南 ≥ 北）';
+          last = { stats: null, box, dataset: key };
+          return;
+        }
+        const t0 = performance.now();
+        const { clipped, stats } = clipGeoJson(gj, box);
+        const clipMs = performance.now() - t0;
+        const t1 = performance.now();
+        const showDim = $('dimChk').checked;
+
+        if (ds.render === 'entity') {
+          // 大范围多边形：区内 = 实体 polygon 贴地（引擎做长边细分）；区外「淡显」= 原边界描边
+          //（贴地折线，引擎按 maxEdgeLength 加密；实体 polygon 的 alpha 在大陆尺度卫星影像上几乎看不出）
+          if (showDim) {
+            for (const f of gj.features) {
+              for (const poly of outlinePolys(f.geometry)) {
+                const ring = poly[0];
+                ents.push(scene.entities.add({ polyline: { positions: ring.map(([lon, lat]) => toEcef(lon, lat, 0)), width: 2.5, color: new engine.Color(0.95, 0.96, 1.0, 0.95), heightReference: 'clampToGround', sampleHeight: () => 0 } }));
+              }
+            }
+          }
+          for (const f of clipped.features) {
+            for (const poly of outlinePolys(f.geometry)) {
+              ents.push(scene.entities.add({ polygon: { hierarchy: { positions: poly[0].map(([lon, lat]) => toEcef(lon, lat, 0)) }, color: new engine.Color(1.0, 0.48, 0.18, 0.55), heightReference: 'clampToGround', sampleHeight: () => 0 } }));
+            }
+          }
+        } else {
+          // 海量小面：合并网格（裁剪结果不透明原色；区外淡显合并为半透明灰）
+          const inPolys = clipped.features.flatMap((f) => outlinePolys(f.geometry).map((p) => p[0]));
+          mergedPrimitive(inPolys, [1.0, 0.48, 0.18, 1], 6, false, 1);
+          if (showDim) {
+            const allPolys = gj.features.flatMap((f) => outlinePolys(f.geometry).map((p) => p[0]));
+            dimPrim = mergedPrimitive(allPolys, [0.78, 0.82, 0.9, 1], 3, true, 0.55);
+          }
+        }
+        // 研究区框：贴地折线（引擎加密）+ 四角标签
+        const frame = [[box.west, box.south], [box.east, box.south], [box.east, box.north], [box.west, box.north], [box.west, box.south]];
+        ents.push(scene.entities.add({ polyline: { positions: frame.map(([lon, lat]) => toEcef(lon, lat, 0)), width: 3, color: new engine.Color(1.0, 0.88, 0.3, 1), heightReference: 'clampToGround', sampleHeight: () => 0 } }));
+        // 角点标签只留方位词：引擎标签字号固定 24px（label.font 被忽略），带经纬度会占半个屏幕；数值在面板里
+        for (const [lon, lat, txt] of [[box.west, box.south, '西南'], [box.east, box.north, '东北']]) {
+          ents.push(scene.entities.add({ position: toEcef(lon, lat, 0), label: { text: txt, fillColor: new engine.Color(1.0, 0.88, 0.3, 1), disableDepthTestDistance: Number.POSITIVE_INFINITY } }));
+        }
+        const renderMs = performance.now() - t1;
+        for (const id of ['west', 'east', 'south', 'north']) $(id + 'Val').textContent = Number($(id).value).toFixed(3);
+        $('metrics').textContent =
+          `${ds.name} · ${ds.render === 'entity' ? '实体贴地面' : '合并网格'} · 加载 ${cache[key].loadMs.toFixed(0)} ms · 裁剪 ${clipMs.toFixed(1)} ms · 建图 ${renderMs.toFixed(0)} ms\n` +
+          `要素 ${stats.featuresBefore} → ${stats.featuresAfter} · 部件 ${stats.partsBefore} → ${stats.partsAfter} · 顶点 ${stats.verticesBefore} → ${stats.verticesAfter}\n` +
+          `研究区 ${box.west.toFixed(3)}–${box.east.toFixed(3)}°E / ${box.south.toFixed(3)}–${box.north.toFixed(3)}°N`;
+        last = { stats, clipped, box, dataset: key, clipMs, renderMs };
+      }
+
+      async function switchDataset(fly) {
+        const key = $('dataSel').value;
+        const ds = DATASETS[key];
+        $('metrics').textContent = `加载 ${ds.name}…`;
+        await load(key);
+        for (const [id, v, lo, hi] of [['west', ds.box.west, ds.range.west, ds.range.east], ['east', ds.box.east, ds.range.west, ds.range.east], ['south', ds.box.south, ds.range.south, ds.range.north], ['north', ds.box.north, ds.range.south, ds.range.north]]) {
+          const el = $(id);
+          el.min = String(lo); el.max = String(hi); el.step = String(ds.step); el.value = String(v);
+        }
+        if (fly) viewer.camera.setView({ destination: { lon: ds.view[0], lat: ds.view[1], height: ds.view[2] } });
+        rebuild();
+      }
+
+      $('dataSel').onchange = () => { switchDataset(true).catch((err) => { window.__DEMO_OK = false; DemoUtils.showError('切换数据失败', err); }); };
+      for (const id of ['west', 'east', 'south', 'north']) $(id).oninput = rebuild;
+      $('dimChk').onchange = rebuild;
+      await switchDataset(true);
+
+      window.__clip = {
+        get stats() { return last && last.stats; },
+        get clipped() { return last && last.clipped; },
+        get box() { return last && last.box; },
+        get dataset() { return last && last.dataset; },
+        get timing() { return last && { clipMs: last.clipMs, renderMs: last.renderMs, loadMs: cache[last.dataset].loadMs }; },
+        setBox: (b) => { for (const id of ['west', 'east', 'south', 'north']) $(id).value = String(b[id]); rebuild(); },
+        setDataset: (k) => { $('dataSel').value = k; return switchDataset(true); },
+        setDim: (on) => { $('dimChk').checked = !!on; rebuild(); },
+        rebuild,
+        entityCount: () => ents.length,
+        primitiveCount: () => prims.length,
+      };
+    }
+
+    // ── 标准启动模板 ──
+    (async () => {
+      let viewer;
+      window.viewer = null;
+      try {
+        ({ viewer } = await DemoUtils.startup({ engine, view: [105, 36, 7_500_000], imagery: 'tianditu', title: '127 · 研究区裁剪' }));
+      } catch (err) { window.__DEMO_OK = false; return; }
+      try {
+        window.viewer = viewer;
+        await demo(viewer);
+        DemoUtils.showCode(demo, '127 · 研究区裁剪 · 核心代码');
+        window.__DEMO_OK = true;
+      } catch (err) { window.__DEMO_OK = false; DemoUtils.showError('示例逻辑执行失败', err); }
+    })();
+  </script>
+</body>
+</html>

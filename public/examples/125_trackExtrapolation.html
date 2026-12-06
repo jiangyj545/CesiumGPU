@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 125：航班航迹外推与不确定锥 - CesiumGPU</title>
+  <script src="./js/demo-utils.js"></script>
+  <style>
+    /* 面板放左下：缺省高位俯视机位下外推弧末端落在左上，放左上会压住「+Ns」标注与虚线起点 */
+    .cg-panel{position:absolute;bottom:12px;left:12px;z-index:9000;min-width:340px;max-width:400px;
+      padding:12px 14px;background:rgba(10,18,30,.80);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);
+      font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 8px;color:#9fd0ff}
+    .cg-panel label{display:flex;align-items:center;gap:8px;margin:4px 0}
+    .cg-panel input[type=range]{flex:1}
+    .cg-panel select{background:#12233a;color:#d8e8ff;border:1px solid rgba(120,180,255,.3);border-radius:4px;padding:2px 6px}
+    .cg-panel .val{min-width:56px;text-align:right;color:#8fc7ff;font-variant-numeric:tabular-nums}
+    .cg-panel .metrics{margin-top:8px;padding:8px;background:rgba(20,38,62,.65);border-radius:6px;font-size:12px;white-space:pre-line}
+    .cg-panel .legend{display:flex;flex-wrap:wrap;gap:4px 12px;margin-top:4px;font-size:11px;color:#b8cce6}
+    .cg-panel .legend i{display:inline-block;width:22px;height:3px;vertical-align:middle;margin:0 5px 0 10px;border-radius:2px}
+  </style>
+</head>
+<body style="margin:0;background:#000">
+  <div id="cesiumContainer" style="position:absolute;inset:0"></div>
+  <div class="cg-panel">
+    <h1>125 航迹外推 · 末段运动学估计 · 不确定锥</h1>
+    <label>航迹
+      <select id="trackSel"></select>
+    </label>
+    <label>拟合窗口(点)<input type="range" id="winSlider" min="5" max="20" step="1" value="8" /><span class="val" id="winVal">8</span></label>
+    <label>外推时长(s)<input type="range" id="horizonSlider" min="30" max="600" step="10" value="180" /><span class="val" id="horizonVal">180</span></label>
+    <label>采样步长(s)<input type="range" id="stepSlider" min="2" max="30" step="1" value="5" /><span class="val" id="stepVal">5</span></label>
+    <div class="legend"><span><i style="background:#35a0ff"></i>已飞航迹</span><span><i style="background:#ffd54a"></i>拟合窗口</span><span><i style="background:#ff7a2f"></i>外推（虚线）</span><span><i style="background:rgba(255,170,60,.55)"></i>横向不确定锥</span></div>
+    <div class="metrics" id="metrics">加载航迹数据…</div>
+  </div>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+    import { estimateKinematics, extrapolate, buildUncertaintyBand } from '/src/analysis/TrackExtrapolation.ts';
+
+    const D2R = Math.PI / 180;
+
+    async function demo(viewer) {
+      const $ = (id) => document.getElementById(id);
+      const resp = await fetch('/data/trakline.json');
+      if (!resp.ok) throw new Error(`trakline.json 加载失败: HTTP ${resp.status}`);
+      const data = await resp.json();
+      const tracks = data.map((d, i) => ({
+        name: `航迹 ${i + 1}（${(d.trackline ?? []).length} 点）`,
+        samples: (d.trackline ?? []).map((p) => ({ time: p.time, lon: p.lon, lat: p.lat, alt: p.alt ?? 100 })),
+      })).filter((t) => t.samples.length >= 5);
+      if (tracks.length === 0) throw new Error('trakline.json 无有效航迹');
+      for (const t of tracks) {
+        const opt = document.createElement('option');
+        opt.textContent = t.name;
+        $('trackSel').appendChild(opt);
+      }
+
+      function toEcef(lon, lat, h) {
+        const o = [0, 0, 0];
+        engine.ecefFromLonLatHeight(lon, lat, h, o);
+        return new engine.Cartesian3(o[0], o[1], o[2]);
+      }
+      const scene = viewer.scene;
+      let prims = [];
+      let ents = [];
+      let last = null;
+
+      function clearAll() {
+        for (const e of ents) scene.entities.remove(e);
+        for (const p of prims) scene.primitives.remove(p);
+        ents = []; prims = [];
+      }
+      const addLine = (pts, color, width) => {
+        const e = scene.entities.add({ polyline: { positions: pts, width, color: new engine.Color(...color) } });
+        ents.push(e);
+        return e;
+      };
+
+      /** 半透明锥面：左边界正向 + 右边界反向 → 三角带，绝对顶点走 addTransparentPrimitive（不传 origin）。 */
+      function bandPrimitive(band, color, alpha) {
+        const L = band.left, R = band.right, n = L.length;
+        const vertices = new Float32Array(new ArrayBuffer(n * 2 * 8 * 4));
+        const indices = new Uint32Array(new ArrayBuffer((n - 1) * 6 * 4));
+        const o = [0, 0, 0];
+        const write = (k, p) => {
+          engine.ecefFromLonLatHeight(p.lon, p.lat, p.alt, o);
+          const len = Math.hypot(o[0], o[1], o[2]) || 1;
+          const i8 = k * 8;
+          vertices[i8] = o[0]; vertices[i8 + 1] = o[1]; vertices[i8 + 2] = o[2];
+          vertices[i8 + 3] = o[0] / len; vertices[i8 + 4] = o[1] / len; vertices[i8 + 5] = o[2] / len;
+          vertices[i8 + 6] = k % 2; vertices[i8 + 7] = k / (2 * n);
+        };
+        for (let i = 0; i < n; i++) { write(2 * i, L[i]); write(2 * i + 1, R[i]); }
+        let ii = 0;
+        for (let i = 0; i < n - 1; i++) {
+          const a = 2 * i, b = a + 1, c = a + 2, d = a + 3;
+          indices[ii++] = a; indices[ii++] = b; indices[ii++] = c;
+          indices[ii++] = b; indices[ii++] = d; indices[ii++] = c;
+        }
+        const prim = new engine.Primitive(viewer.context, {
+          vertices, indices, color: new engine.Color(...color), translucent: true, unlit: true, alpha,
+        });
+        scene.addTransparentPrimitive(prim);
+        prims.push(prim);
+        return prim;
+      }
+
+      function rebuild(fly = false) {
+        clearAll();
+        const t = tracks[$('trackSel').selectedIndex];
+        const windowSize = Number($('winSlider').value);
+        const horizonSec = Number($('horizonSlider').value);
+        const stepSec = Number($('stepSlider').value);
+        const t0 = performance.now();
+        const state = estimateKinematics(t.samples, { windowSize });
+        const result = extrapolate(state, horizonSec, stepSec);
+        const band = buildUncertaintyBand(state, horizonSec, stepSec);
+        const ms = performance.now() - t0;
+
+        // 已飞航迹（全段青蓝）+ 拟合窗口（黄）
+        addLine(t.samples.map((p) => toEcef(p.lon, p.lat, p.alt)), [0.21, 0.63, 1.0, 0.9], 2);
+        const win = t.samples.slice(-windowSize);
+        addLine(win.map((p) => toEcef(p.lon, p.lat, p.alt)), [1.0, 0.84, 0.29, 1.0], 3.5);
+        // 外推：奇数段画 / 偶数段空 → 虚线
+        const pts = result.points.map((p) => toEcef(p.lon, p.lat, p.alt));
+        for (let i = 0; i < pts.length - 1; i += 2) addLine([pts[i], pts[i + 1]], [1.0, 0.48, 0.18, 1.0], 3.5);
+        bandPrimitive(band, [1.0, 0.66, 0.24, 1.0], 0.28);
+        // 当前位置 + 末点标签（俯视时标签会被地形深度截断 → disableDepthTestDistance: Infinity）
+        const head = scene.entities.add({
+          position: toEcef(state.lon0, state.lat0, state.alt0),
+          point: { pixelSize: 10, color: new engine.Color(1, 0.3, 0.25, 1) },
+          label: { text: '当前', pixelOffset: { x: 0, y: -4 }, font: '13px system-ui', fillColor: new engine.Color(1, 0.5, 0.45, 1), disableDepthTestDistance: Number.POSITIVE_INFINITY },
+        });
+        ents.push(head);
+        const end = result.points[result.points.length - 1];
+        const endEnt = scene.entities.add({
+          position: toEcef(end.lon, end.lat, end.alt),
+          point: { pixelSize: 7, color: new engine.Color(1, 0.48, 0.18, 1) },
+          label: { text: `+${horizonSec}s`, pixelOffset: { x: 0, y: -4 }, font: '12px system-ui', fillColor: new engine.Color(1, 0.62, 0.35, 1), disableDepthTestDistance: Number.POSITIVE_INFINITY },
+        });
+        ents.push(endEnt);
+
+        if (fly) {
+          // 高位俯视机位：沿反航向后退 6 km（复用 extrapolate 的反向外推）、离地 24 km、俯仰 −72°，
+          // 视场约 29 km × 17 km：已飞航迹（大回头弯）与 180 s 外推弧同框（低位追尾机位会把已飞段留在相机身后）。
+          const back = extrapolate({ ...state, headingRad: state.headingRad + Math.PI, turnRateRadPerSec: -state.turnRateRadPerSec, climbRateMps: 0 }, 6000 / state.speedMps, 6000 / state.speedMps).points[1];
+          viewer.camera.setView({
+            destination: { lon: back.lon, lat: back.lat, height: 24_000 },
+            orientation: { heading: state.headingRad, pitch: -72 * D2R, roll: 0 },
+          });
+        }
+
+        for (const [id, vId] of [['winSlider', 'winVal'], ['horizonSlider', 'horizonVal'], ['stepSlider', 'stepVal']]) $(vId).textContent = $(id).value;
+        $('metrics').textContent =
+          `样本 ${t.samples.length} 点 · 窗口 ${state.sampleCount} 点 / ${state.windowSpanSec.toFixed(0)} s · 计算 ${ms.toFixed(1)} ms\n` +
+          `地速 ${state.speedMps.toFixed(1)} m/s · 航向 ${state.headingDeg.toFixed(1)}° · 转向 ${state.turnRateDegPerSec.toFixed(3)}°/s · 爬升 ${state.climbRateMps.toFixed(2)} m/s\n` +
+          `拟合残差 ${state.fitRmseM.toFixed(2)} m · 外推 ${result.points.length} 点 · 路径 ${(result.pathLengthM / 1000).toFixed(2)} km · 末点位移 ${(result.endDisplacementM / 1000).toFixed(2)} km\n` +
+          `横向不确定半径：60 s ${band.radiiM[Math.min(12, band.radiiM.length - 1)].toFixed(0)} m · 末点 ±${band.radiiM[band.radiiM.length - 1].toFixed(0)} m（√t 增长）`;
+        last = { state, result, band, samples: t.samples, windowSize, horizonSec, stepSec };
+      }
+
+      $('trackSel').onchange = () => rebuild(true);
+      for (const id of ['winSlider', 'horizonSlider', 'stepSlider']) $(id).oninput = () => rebuild(false);
+      rebuild(true);
+
+      window.__track = {
+        get state() { return last.state; },
+        get result() { return last.result; },
+        get band() { return last.band; },
+        get samples() { return last.samples; },
+        get params() { return { windowSize: last.windowSize, horizonSec: last.horizonSec, stepSec: last.stepSec }; },
+        rebuild,
+        setHorizon: (sec) => { $('horizonSlider').value = String(sec); rebuild(false); },
+        setWindow: (n) => { $('winSlider').value = String(n); rebuild(false); },
+        setTrack: (i) => { $('trackSel').selectedIndex = i; rebuild(true); },
+        entityCount: () => ents.length,
+        primitiveCount: () => prims.length,
+      };
+    }
+
+    // ── 标准启动模板 ──
+    (async () => {
+      let viewer;
+      window.viewer = null;
+      try {
+        ({ viewer } = await DemoUtils.startup({ engine, view: [131.43, 31.80, 60_000], imagery: 'tianditu', title: '125 · 航迹外推 / 不确定锥' }));
+      } catch (err) { window.__DEMO_OK = false; return; }
+      try {
+        window.viewer = viewer;
+        await demo(viewer);
+        DemoUtils.showCode(demo, '125 · 航迹外推 · 核心代码');
+        window.__DEMO_OK = true;
+      } catch (err) { window.__DEMO_OK = false; DemoUtils.showError('示例逻辑执行失败', err); }
+    })();
+  </script>
+</body>
+</html>
