@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 133：施工机械 RigidBodyWorld 组合 MachineryRigidBody - CesiumGPU</title>
+  <script src="./js/demo-utils.js"></script>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:380px;max-width:460px;
+      padding:12px 14px;background:rgba(10,18,30,.88);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);
+      font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 8px;color:#9fd0ff}
+    .cg-panel .desc{font-size:12px;line-height:1.6;color:#9db4d0;margin:0 0 6px}
+    .cg-panel #controls{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
+    .cg-panel #controls button{padding:5px 10px;font-size:12px;cursor:pointer;color:#cfe4ff;
+      background:rgba(40,80,140,.55);border:1px solid rgba(120,180,255,.35);border-radius:5px}
+    .cg-panel #controls button:hover{background:rgba(60,110,180,.75)}
+    .cg-panel #controls button.active{background:rgba(30,140,90,.85);border-color:#4ade80}
+    .cg-panel .metrics{margin-top:8px;padding:8px;background:rgba(20,38,62,.65);border-radius:6px;font-size:12px;white-space:pre-line}
+    .cg-panel .status{margin-top:6px;font-size:11px;color:#8fa8c8;white-space:pre-line}
+  </style>
+</head>
+<body style="margin:0;background:#000">
+  <div id="cesiumContainer" style="position:absolute;inset:0"></div>
+  <div class="cg-panel">
+    <h1>133 施工机械 · RigidBodyWorld 组合场景</h1>
+    <p class="desc">确定性刚体世界（局部 ENU 米制）上的四个组合场景：<b>塔吊吊装</b>（吊索距离约束摆振）、
+      <b>挖掘机铲斗—土堆</b>（密堆积颗粒散体近似）、<b>盾构掘进 + 皮带出渣</b>、<b>车队过桥</b>（一阶模态挠度）。
+      物理步进 → 图元同步（矩阵 RTC，米级部件不被 f32 网格打碎）。武汉附近平地，不挂地形。</p>
+    <div id="controls">
+      <button data-mode="crane" class="active">塔吊吊装</button>
+      <button data-mode="excavator">挖掘机铲斗</button>
+      <button data-mode="tbm">盾构出渣</button>
+      <button data-mode="convoy">车队过桥</button>
+      <button id="playBtn">暂停</button>
+      <button id="resetBtn">重置</button>
+      <button id="viewBtn">回到默认机位</button>
+    </div>
+    <div class="metrics" id="metrics">初始化中…</div>
+    <div class="status" id="status"></div>
+  </div>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+    import { MACHINERY_SCENARIOS, basisFromAxis } from '/src/analysis/MachineryScenarios.ts';
+
+    const SITE = { lon: 114.32, lat: 30.48 };            // 武汉江南平地（场地原点，h = 0）
+    const RE = 6378137;
+    const D2R = Math.PI / 180;
+    /** 场地整体抬升（米）：影像瓦片顶点在归一化 ECEF 里是 f32 绝对坐标（ULP ≈ 0.38–0.76 m），真机实测
+     *  会从只高出椭球 6 cm 的场地坪里戳出「风车」状三角。整体抬高 0.6 m（含物理 z=0 的所有物体）做填方平台。 */
+    const SITE_LIFT_M = 0.6;
+    /** 各场景默认机位：目标点（ENU 米）、距离、航向 / 俯仰（度）。 */
+    const PRESETS = {
+      crane: { target: [8, 0, 22], dist: 82, headingDeg: 15, pitchDeg: -12 },          // 从南偏西看：起重臂（东向）侧视
+      excavator: { target: [4.5, 0, 1.6], dist: 46, headingDeg: 32, pitchDeg: -27 },
+      tbm: { target: [-2, 0, 1.6], dist: 62, headingDeg: 38, pitchDeg: -24 },
+      convoy: { target: [0, 0, 3], dist: 230, headingDeg: 8, pitchDeg: -30 },           // 从正南看：桥跨（东西向）侧视全跨
+    };
+    const TAG_COLORS = {
+      load: [0.95, 0.5, 0.15], grain: [0.6, 0.42, 0.24], muck: [0.42, 0.34, 0.27], 'muck-delivered': [0.36, 0.3, 0.25],
+    };
+    const TRUCK_COLORS = [[0.2, 0.45, 0.85], [0.85, 0.3, 0.25], [0.25, 0.7, 0.4], [0.9, 0.7, 0.2], [0.6, 0.35, 0.8], [0.3, 0.75, 0.8]];
+
+    async function demo(viewer) {
+      const $ = (id) => document.getElementById(id);
+      const C3 = engine.Cartesian3;
+      const cam = viewer.camera;
+      const scene = viewer.scene;
+
+      // ── 局部 ENU（米）→ ECEF：真椭球原点 + 东 / 北 / 天基向量 ──────────────
+      const lonR = SITE.lon * D2R, latR = SITE.lat * D2R;
+      const E = [-Math.sin(lonR), Math.cos(lonR), 0];
+      const N = [-Math.sin(latR) * Math.cos(lonR), -Math.sin(latR) * Math.sin(lonR), Math.cos(latR)];
+      const U = [Math.cos(latR) * Math.cos(lonR), Math.cos(latR) * Math.sin(lonR), Math.sin(latR)];
+      const originM = C3.fromDegrees(SITE.lon, SITE.lat, 0);              // 米
+      const O = C3.fromDegreesNormalized(SITE.lon, SITE.lat, 0);          // 归一化（图元平移用）
+      const enuM = (x, y, z) => new C3(originM.x + E[0] * x + N[0] * y + U[0] * z,
+        originM.y + E[1] * x + N[1] * y + U[1] * z, originM.z + E[2] * x + N[2] * y + U[2] * z);
+      const enuDir = (x, y, z) => { const l = Math.hypot(x, y, z); return [(E[0] * x + N[0] * y + U[0] * z) / l, (E[1] * x + N[1] * y + U[1] * z) / l, (E[2] * x + N[2] * y + U[2] * z) / l]; };
+
+      // ── 固定光照（不随真实昼夜：机位在夜面时机械也不会漆黑）──────────────
+      const sun = scene.lights[0];
+      if (sun) {
+        sun.direction = enuDir(-0.45, 0.35, -0.82);     // 光指向场景：来自西南偏东、仰角 55°
+        sun.intensity = 1.2;
+        sun.ambientIntensity = 0.3;
+      }
+
+      // ── 单位几何（局部米制，矩阵里 × 尺寸 / RE）────────────────────────────
+      const interleave = (g) => {
+        const n = g.vertexCount;
+        const verts = new Float32Array(n * 9);          // px py pz nx ny nz u v
+        for (let i = 0; i < n; i++) {
+          verts.set([g.positions[i * 3], g.positions[i * 3 + 1], g.positions[i * 3 + 2],
+            g.normals[i * 3], g.normals[i * 3 + 1], g.normals[i * 3 + 2], g.uvs[i * 2], g.uvs[i * 2 + 1]], i * 9);
+        }
+        return { vertices: verts, indices: g.indices };
+      };
+      const GEO = {
+        box: (() => {
+          const faces = [
+            { n: [0, 0, 1], v: [[-.5, -.5, .5], [.5, -.5, .5], [.5, .5, .5], [-.5, .5, .5]] },
+            { n: [0, 0, -1], v: [[.5, -.5, -.5], [-.5, -.5, -.5], [-.5, .5, -.5], [.5, .5, -.5]] },
+            { n: [1, 0, 0], v: [[.5, -.5, .5], [.5, -.5, -.5], [.5, .5, -.5], [.5, -.5, .5]] },
+            { n: [-1, 0, 0], v: [[-.5, -.5, -.5], [-.5, -.5, .5], [-.5, .5, .5], [-.5, .5, -.5]] },
+            { n: [0, 1, 0], v: [[-.5, .5, .5], [.5, .5, .5], [.5, .5, -.5], [-.5, .5, -.5]] },
+            { n: [0, -1, 0], v: [[-.5, -.5, -.5], [.5, -.5, -.5], [.5, -.5, .5], [-.5, -.5, .5]] },
+          ];
+          const uv = [[0, 0], [1, 0], [1, 1], [0, 1]];
+          const verts = [], idx = [];
+          faces.forEach((fc, fi) => {
+            fc.v.forEach((p, i) => verts.push(...p, ...fc.n, uv[i][0], uv[i][1]));
+            const b = fi * 4;
+            idx.push(b, b + 1, b + 2, b, b + 2, b + 3);
+          });
+          return { vertices: new Float32Array(verts), indices: new Uint32Array(idx) };
+        })(),
+        sphere: interleave(new engine.EllipsoidGeometry({ radii: new C3(1, 1, 1), stackPartitions: 10, slicePartitions: 14 }).createGeometry()),
+        // CylinderGeometry 把米 ÷ EARTH_SCALE：给一圈赤道半径得单位圆柱（半径 1、高 1、轴向 = 局部 Z）
+        cylinder: engine.CylinderGeometry.createGeometry({ length: RE, topRadius: RE, bottomRadius: RE, slices: 16 }),
+      };
+      const IDENTITY_BASIS = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+
+      /** 把「中心（ENU 米）+ 尺寸 + 局部基」写进图元自己的矩阵（列 = 基向量 × 尺寸 / RE；平移 f64 旁车）。 */
+      function writeMatrix(m, center, size, basis) {
+        const [u, v, a] = basis || IDENTITY_BASIS;
+        const w = m.values;
+        const putCol = (i, axis, s) => {
+          const k = s / RE;
+          w[i] = (E[0] * axis[0] + N[0] * axis[1] + U[0] * axis[2]) * k;
+          w[i + 1] = (E[1] * axis[0] + N[1] * axis[1] + U[1] * axis[2]) * k;
+          w[i + 2] = (E[2] * axis[0] + N[2] * axis[1] + U[2] * axis[2]) * k;
+          w[i + 3] = 0;
+        };
+        putCol(0, u, size[0]);
+        putCol(4, v, size[1]);
+        putCol(8, a, size[2]);
+        const cx = center[0], cy = center[1], cz = center[2] + SITE_LIFT_M;   // 整体抬升：物理 z=0 的物体落在场地坪顶面
+        const tx = O.x + (E[0] * cx + N[0] * cy + U[0] * cz) / RE;
+        const ty = O.y + (E[1] * cx + N[1] * cy + U[1] * cz) / RE;
+        const tz = O.z + (E[2] * cx + N[2] * cy + U[2] * cz) / RE;
+        w[12] = tx; w[13] = ty; w[14] = tz; w[15] = 1;
+        m.setExactTranslation([tx, ty, tz]);           // 直接写 values 必须交出 f64 原值，矩阵 RTC 才能做 hi/lo 拆分
+      }
+      const makePrim = (shape, color) => {
+        const g = GEO[shape];
+        // transSplit（矩阵 RTC）：米级部件 @ ECEF 归一化世界，非 RTC 路径会被 0.76 m 的 f32 网格打碎
+        const p = new engine.Primitive(viewer.context, {
+          vertices: g.vertices, indices: g.indices,
+          color: new engine.Color(color[0], color[1], color[2], 1), transSplit: true,
+        });
+        scene.addPrimitive(p);                           // 必须走 addPrimitive（自动 buildOpaqueBindGroup）
+        return p;
+      };
+      const place = (prim, center, size, basis) => writeMatrix(prim.modelMatrix, center, size, basis);
+      const placePart = (prim, part) => place(prim, part.center, part.size, part.basis);
+
+      // ── 场景生命周期 ───────────────────────────────────────────────────
+      let mode = 'crane';
+      let scenario = null;
+      let partPrims = new Map();        // part.id → prim
+      let bodyPrims = new Map();        // RigidBody → prim
+      let linkPrims = [];
+      let slabPrim = null;
+      let playing = true;
+      let lastMs = performance.now();
+      const stepMsRing = new Float64Array(60);
+      let stepMsCount = 0, stepMsIdx = 0;
+
+      const remove = (p) => { if (p) scene.primitives.remove(p); };
+      function clearAll() {
+        for (const p of partPrims.values()) remove(p);
+        for (const p of bodyPrims.values()) remove(p);
+        for (const p of linkPrims) remove(p);
+        partPrims = new Map(); bodyPrims = new Map(); linkPrims = [];
+        remove(slabPrim); slabPrim = null;
+      }
+      function switchMode(next) {
+        mode = next;
+        clearAll();
+        scenario = MACHINERY_SCENARIOS[next]();
+        const [x0, y0, x1, y1] = scenario.extent;
+        // 场地坪（填方平台）：顶面 = SITE_LIFT_M，厚 1.2 m；物理地面 z = 0 的物体都落在顶面上
+        slabPrim = makePrim('box', [0.5, 0.5, 0.48]);
+        place(slabPrim, [(x0 + x1) / 2, (y0 + y1) / 2, -0.6], [x1 - x0 + 24, y1 - y0 + 24, 1.2]);
+        for (const p of document.querySelectorAll('#controls button[data-mode]')) p.classList.toggle('active', p.dataset.mode === next);
+        syncVisuals(true);
+        placeCamera(next);
+        stepMsCount = 0; stepMsIdx = 0;
+        refresh();
+      }
+      function placeCamera(id) {
+        const P = PRESETS[id];
+        const h = P.headingDeg * D2R, p = P.pitchDeg * D2R;
+        const f = [Math.sin(h) * Math.cos(p), Math.cos(h) * Math.cos(p), Math.sin(p)];
+        cam.setView({
+          destination: enuM(P.target[0] - f[0] * P.dist, P.target[1] - f[1] * P.dist, P.target[2] + SITE_LIFT_M - f[2] * P.dist),
+          orientation: { heading: h, pitch: p, roll: 0 },
+        });
+      }
+      const bodyColor = (b, i) => (b.tag === 'truck' ? TRUCK_COLORS[i % TRUCK_COLORS.length] : (TAG_COLORS[b.tag] || [0.8, 0.8, 0.8]));
+      const bodyVisual = (b) => {
+        if (b.shape === 'sphere') return { shape: 'sphere', center: [b.x, b.y, b.z], size: [b.radius, b.radius, b.radius] };
+        const he = b.halfExtents || [b.radius, b.radius, b.radius];
+        return { shape: 'box', center: [b.x, b.y, b.z], size: [he[0] * 2, he[1] * 2, he[2] * 2] };
+      };
+      /** 每帧同步：结构部件位姿、刚体 → 图元（增删）、吊索连线。 */
+      function syncVisuals(full) {
+        if (!scenario) return;
+        const parts = scenario.parts();
+        const seen = new Set();
+        for (const part of parts) {
+          seen.add(part.id);
+          let prim = partPrims.get(part.id);
+          if (!prim) {
+            prim = makePrim(part.shape, part.color);   // 半透明部件（驾驶室）按不透明画：切场景时走统一的 remove/destroy
+            partPrims.set(part.id, prim);
+          }
+          placePart(prim, part);
+        }
+        for (const [id, prim] of partPrims) {
+          if (!seen.has(id)) { remove(prim); partPrims.delete(id); }   // 只在够不着时才出现的连杆等
+        }
+        const bodies = scenario.world.bodies;
+        const alive = new Set(bodies);
+        let i = 0;
+        for (const b of bodies) {
+          const idx = i++;
+          if (b.tag === 'bucket') continue;             // 铲斗由结构部件 exc-bucket 画
+          let prim = bodyPrims.get(b);
+          if (!prim) {
+            const vis = bodyVisual(b);
+            prim = makePrim(vis.shape, bodyColor(b, idx));
+            bodyPrims.set(b, prim);
+          }
+          placePart(prim, bodyVisual(b));
+        }
+        for (const [b, prim] of bodyPrims) {
+          if (!alive.has(b)) { remove(prim); bodyPrims.delete(b); }    // 盾构回收的渣土
+        }
+        const links = scenario.links();
+        while (linkPrims.length < links.length) linkPrims.push(makePrim('cylinder', links[0].color));
+        for (let k = 0; k < linkPrims.length; k++) {
+          const prim = linkPrims[k];
+          if (k >= links.length) { prim.show = false; continue; }
+          prim.show = true;
+          const l = links[k];
+          const d = [l.to[0] - l.from[0], l.to[1] - l.from[1], l.to[2] - l.from[2]];
+          const len = Math.hypot(d[0], d[1], d[2]);
+          if (len < 1e-6) { prim.show = false; continue; }
+          place(prim, [(l.from[0] + l.to[0]) / 2, (l.from[1] + l.to[1]) / 2, (l.from[2] + l.to[2]) / 2], [l.radiusM, l.radiusM, len], basisFromAxis(d));
+        }
+        void full;
+      }
+
+      // ── 帧循环：物理步进 → 同步 ────────────────────────────────────────
+      let frame = 0;
+      viewer.preRender = () => {
+        const now = performance.now();
+        const dt = Math.min(0.05, (now - lastMs) / 1000);
+        lastMs = now;
+        if (scenario && playing && dt > 0) {
+          const t0 = performance.now();
+          scenario.step(dt);
+          const ms = performance.now() - t0;
+          stepMsRing[stepMsIdx] = ms; stepMsIdx = (stepMsIdx + 1) % stepMsRing.length;
+          if (stepMsCount < stepMsRing.length) stepMsCount++;
+          syncVisuals(false);
+        }
+        if (++frame % 10 === 0) refresh();
+      };
+      const medianStepMs = () => {
+        if (!stepMsCount) return 0;
+        const arr = Array.from(stepMsRing.subarray(0, stepMsCount)).sort((a, b) => a - b);
+        return arr[Math.floor((arr.length - 1) / 2)];
+      };
+
+      // ── 面板 ───────────────────────────────────────────────────────────
+      const f = (v, n = 2) => v.toFixed(n);
+      const MODE_TEXT = { crane: '塔吊吊装', excavator: '挖掘机铲斗—土堆', tbm: '盾构掘进 + 皮带出渣', convoy: '车队过桥' };
+      function refresh() {
+        if (!scenario) return;
+        const st = scenario.world.getStats();
+        const m = scenario.metrics();
+        let text =
+          `场景 ${MODE_TEXT[mode]}   模拟时间 ${f(scenario.timeSec, 1)} s\n` +
+          `刚体 ${st.bodyCount}（活动 ${st.activeCount} / 休眠 ${st.sleepingCount} / 静态 ${st.bodyCount - st.activeCount - st.sleepingCount}）` +
+          `   动能 ${f(st.totalKineticEnergyJ / 1000, 1)} kJ   最大速度 ${f(st.maxSpeedMs)} m/s\n` +
+          `步耗时 ${f(medianStepMs(), 3)} ms（中位）   结构部件 ${scenario.parts().length}   ${playing ? '播放中' : '已暂停'}`;
+        if (mode === 'crane') {
+          text += `\n小车 ${f(m.trolleyX)} m   回转 ${f(m.slewDeg, 1)}°   主吊摆角 ${f(m.swingMainDeg)}°   副吊摆角 ${f(m.swingAuxDeg)}°` +
+            `\n吊索张力 ${f(m.ropeTensionN / 1000, 1)} kN   单摆理论周期 2π√(L/g) = ${f(m.naturalPeriodSec)} s`;
+        } else if (mode === 'excavator') {
+          text += `\n颗粒 ${m.grainCount}   活动 ${m.awakeGrains}   位移 > 0.25 m ${m.displacedGrains}   堆均高 ${f(m.pileMeanHeightM)} m` +
+            `\n铲斗周期 ${m.bucketCycles}   铲斗 x ${f(m.bucketX)} m / z ${f(m.bucketZ)} m   翻角 ${f(m.bucketCurlDeg, 0)}°`;
+        } else if (mode === 'tbm') {
+          text += `\n盾构 x ${f(m.tbmX)} m（${m.advancing ? '掘进中' : '到站停机'}）第 ${m.drives + 1} 程   刀盘 ${f(m.cutterheadTurns, 1)} 圈` +
+            `\n渣土 ${m.muckCount}（带上 ${m.muckOnBelt} / 已送达 ${m.muckDelivered}）   生成 ${m.muckSpawned}   回收 ${m.muckRecycled}`;
+        } else {
+          text += `\n跨中挠度 ${f(m.midspanDeflectionMm)} mm   峰值 ${f(m.peakDeflectionMm)} mm   单车静力估计 ${f(m.staticEstimateMm)} mm` +
+            `\n桥上车辆 ${m.vehiclesOnBridge} / ${m.vehicleCount}   一阶固有频率 ${f(m.naturalFreqHz)} Hz`;
+        }
+        $('metrics').textContent = text;
+        $('status').textContent = '局部 ENU 米制 → ENU→ECEF → 矩阵 RTC 图元；固定步长 1/60 s 子步、种子随机 → 逐位可复现';
+      }
+      for (const btn of document.querySelectorAll('#controls button[data-mode]')) {
+        btn.addEventListener('click', () => switchMode(btn.dataset.mode));
+      }
+      $('playBtn').addEventListener('click', () => {
+        playing = !playing;
+        $('playBtn').textContent = playing ? '暂停' : '播放';
+        $('playBtn').classList.toggle('active', !playing);
+        refresh();
+      });
+      $('resetBtn').addEventListener('click', () => {
+        if (!scenario) return;
+        scenario.reset();                                // world 换新实例：全部图元按新刚体表重建
+        for (const p of bodyPrims.values()) remove(p);
+        bodyPrims = new Map();
+        syncVisuals(true);
+        stepMsCount = 0; stepMsIdx = 0;
+        refresh();
+      });
+      $('viewBtn').addEventListener('click', () => placeCamera(mode));
+
+      switchMode('crane');
+
+      // ── 探针 ───────────────────────────────────────────────────────────
+      const allFinite = () => {
+        if (!scenario) return false;
+        for (const b of scenario.world.bodies) for (const k of ['x', 'y', 'z', 'vx', 'vy', 'vz']) if (!Number.isFinite(b[k])) return false;
+        return true;
+      };
+      window.__machine = {
+        get mode() { return mode; },
+        get playing() { return playing; },
+        get scenario() { return scenario; },
+        get stats() { return scenario ? scenario.world.getStats() : null; },
+        get metrics() { return scenario ? scenario.metrics() : null; },
+        get stepMsMedian() { return medianStepMs(); },
+        get simTimeSec() { return scenario ? scenario.timeSec : 0; },
+        get bodyCount() { return scenario ? scenario.world.bodies.length : 0; },
+        get partsCount() { return scenario ? scenario.parts().length : 0; },
+        get bodyPrimCount() { return bodyPrims.size; },
+        get partPrimCount() { return partPrims.size; },
+        allFinite,
+        setMode: (id) => { if (MACHINERY_SCENARIOS[id]) switchMode(id); },
+        play: (v) => { if (!!v !== playing) $('playBtn').click(); },
+        reset: () => $('resetBtn').click(),
+        placeCamera: () => placeCamera(mode),
+        enuToEcefMeters: enuM,
+      };
+    }
+
+    // ── 标准启动模板 ──
+    (async () => {
+      let viewer;
+      window.viewer = null;
+      try {
+        ({ viewer } = await DemoUtils.startup({ engine, view: null, imagery: 'tianditu', title: '133 · 施工机械 RigidBodyWorld' }));
+      } catch (err) { window.__DEMO_OK = false; return; }
+      try {
+        window.viewer = viewer;
+        await demo(viewer);
+        DemoUtils.showCode(demo, '133 · 施工机械 · 核心代码');
+        window.__DEMO_OK = true;
+      } catch (err) { window.__DEMO_OK = false; DemoUtils.showError('示例逻辑执行失败', err); }
+    })();
+  </script>
+</body>
+</html>

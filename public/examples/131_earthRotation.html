@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 131：地球自转 EarthRotation - CesiumGPU</title>
+  <script src="./js/demo-utils.js"></script>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:360px;max-width:440px;
+      padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);
+      font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 8px;color:#9fd0ff}
+    .cg-panel h2{font-size:13px;margin:10px 0 4px;color:#7fb8ff;font-weight:600}
+    .cg-panel label{display:flex;align-items:center;gap:8px;margin:4px 0}
+    .cg-panel input[type=range]{flex:1}
+    .cg-panel .val{min-width:120px;text-align:right;color:#8fc7ff;font-variant-numeric:tabular-nums}
+    .cg-panel .metrics{margin-top:8px;padding:8px;background:rgba(20,38,62,.65);border-radius:6px;font-size:12px;white-space:pre-line}
+    .cg-panel .status{margin-top:6px;font-size:11px;color:#8fa8c8;white-space:pre-line}
+    .cg-panel #controls{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+    .cg-panel #controls button{padding:5px 10px;font-size:12px;cursor:pointer;color:#cfe4ff;
+      background:rgba(40,80,140,.55);border:1px solid rgba(120,180,255,.35);border-radius:5px}
+    .cg-panel #controls button:hover{background:rgba(60,110,180,.75)}
+    .cg-panel #controls button.active{background:rgba(30,140,90,.85);border-color:#4ade80}
+    .cg-panel .desc{font-size:12px;line-height:1.6;color:#9db4d0;margin:0 0 6px}
+  </style>
+</head>
+<body style="margin:0;background:#000">
+  <div id="cesiumContainer" style="position:absolute;inset:0"></div>
+  <div class="cg-panel">
+    <h1>131 地球自转 · 地固视角 / 惯性保持</h1>
+    <p class="desc">引擎世界是地心固连系（影像固定、地球本身不转），太阳方向由 <code>SunPosition</code> 按时间绕地轴向西转。
+      <b>地固视角</b>：相机不动 → 地表目标不动、晨昏线扫过；<b>惯性保持</b>：地球自转多少，相机就绕地轴反向转多少
+      （<code>inertialHoldCamera</code>）→ 太阳 / 星空在画面里不动、地表向东转。</p>
+    <label>时间倍率<input type="range" id="rate" min="0" max="4" step="1" value="2" /><span class="val" id="rateVal"></span></label>
+    <label><input type="checkbox" id="hold" /> 惯性保持（惯性系视角：星空不动、地球转）</label>
+    <div id="controls">
+      <button id="playBtn">暂停</button>
+      <button id="resetBtn">重置时间与机位</button>
+    </div>
+    <div class="metrics" id="metrics">初始化中…</div>
+    <div class="status" id="status"></div>
+  </div>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+    import {
+      SIDEREAL_DAY_SEC, SOLAR_DAY_SEC,
+      angularOffsetDeg, geographicDeg, inertialHoldCamera, rotationAngle,
+    } from '/src/analysis/EarthRotationDemo.ts';
+
+    const RATES = [1, 60, 600, 3600, 10800];
+    const RATE_LABELS = ['1×（真实速率）', '60×（1 秒 = 1 分）', '600×（1 秒 = 10 分）', '3600×（1 秒 = 1 小时）', '10800×（1 秒 = 3 小时）'];
+    const TARGET_LON = 114.30, TARGET_LAT = 30.52;            // 地表目标：武汉
+    // 2026-03-20 09:00 UTC（春分）：直射点在 45°E 附近，昏线 at 135°E 落在以 104°E 为中心的可见半球里
+    const START_UTC = Date.UTC(2026, 2, 20, 9, 0, 0);
+    const VIEW = { lon: 104, lat: 24, height: 22_000_000 };
+    const RE = 6378137;
+    const D2R = Math.PI / 180;
+    const MARKER_R = 1.004;
+
+    async function demo(viewer) {
+      const $ = (id) => document.getElementById(id);
+      const C3 = engine.Cartesian3;
+      const cam = viewer.camera;
+      const sun = viewer.scene.lights[0];
+      if (!sun) throw new Error('scene.lights[0] 不存在（默认太阳光缺失）');
+
+      const clock = new engine.Clock({
+        multiplier: RATES[Number($('rate').value)],
+        shouldAnimate: true,
+        currentTime: engine.JulianDate.fromDate(new Date(START_UTC)),
+      });
+      let hold = false;
+      let prevT = clock.currentTime;
+      let frame = 0;
+
+      // ── 标记：太阳直射点 / 子夜点 / 地表目标 / 地轴 ──
+      const startSun = engine.SunPosition.computeSunDirection(clock.currentTime);
+      const marker = (d) => new C3(d[0] * MARKER_R, d[1] * MARKER_R, d[2] * MARKER_R);
+      const subsolar = viewer.scene.entities.add({
+        name: 'subsolar', position: marker([-startSun[0], -startSun[1], -startSun[2]]),
+        point: { color: new engine.Color(1.0, 0.9, 0.3, 1.0), pixelSize: 11 },
+        label: { text: '太阳直射点', font: '13px sans-serif', fillColor: new engine.Color(1.0, 0.95, 0.6, 1.0), pixelOffset: [0, -16], disableDepthTestDistance: Number.POSITIVE_INFINITY },
+      });
+      const midnight = viewer.scene.entities.add({
+        name: 'midnight', position: marker([startSun[0], startSun[1], startSun[2]]),
+        point: { color: new engine.Color(0.4, 0.5, 0.9, 0.9), pixelSize: 8 },
+        label: { text: '子夜点', font: '12px sans-serif', fillColor: new engine.Color(0.7, 0.8, 1.0, 0.9), pixelOffset: [0, -14], disableDepthTestDistance: Number.POSITIVE_INFINITY },
+      });
+      const targetPos = C3.fromDegreesNormalized(TARGET_LON, TARGET_LAT, 0);
+      viewer.scene.entities.add({
+        name: 'groundTarget', position: targetPos,
+        point: { color: new engine.Color(0.2, 0.95, 0.5, 1), pixelSize: 9 },
+        label: { text: '地表目标 · 武汉', font: '13px sans-serif', fillColor: new engine.Color(0.75, 1, 0.82, 1), pixelOffset: [0, -16], disableDepthTestDistance: Number.POSITIVE_INFINITY },
+      });
+      viewer.scene.entities.add({
+        name: 'earthAxis',
+        polyline: { positions: [new C3(0, 0, -1.35), new C3(0, 0, 1.35)], width: 1.5, color: new engine.Color(1, 1, 1, 0.6) },
+      });
+      // 北极 / 南极小标
+      viewer.scene.entities.add({ name: 'north', position: new C3(0, 0, 1.02), label: { text: 'N', font: 'bold 15px sans-serif', fillColor: new engine.Color(1, 1, 1, 0.9), disableDepthTestDistance: Number.POSITIVE_INFINITY } });
+
+      const setView = () => cam.setView({ destination: { lon: VIEW.lon, lat: VIEW.lat, height: VIEW.height } });
+      setView();
+
+      // ── 每帧：推进时间 → 惯性保持 → 太阳方向 → 标记 ──
+      const applyFrame = (next) => {
+        cam.position.x = next.position.x; cam.position.y = next.position.y; cam.position.z = next.position.z;
+        cam.direction.x = next.direction.x; cam.direction.y = next.direction.y; cam.direction.z = next.direction.z;
+        cam.up.x = next.up.x; cam.up.y = next.up.y; cam.up.z = next.up.z;
+        cam.right.x = next.right.x; cam.right.y = next.right.y; cam.right.z = next.right.z;
+        cam.setView({});                                  // 无 destination：只把视图矩阵标脏
+      };
+      viewer.preRender = () => {
+        clock.tick();
+        const now = clock.currentTime;
+        const dtSim = now.secondsDifference(prevT);
+        if (dtSim > 0 && hold) applyFrame(inertialHoldCamera(cam, rotationAngle(dtSim)));
+        prevT = now;
+        const d = engine.SunPosition.computeSunDirection(now);
+        sun.direction = d;                                // DirectionalLight.direction = 光指向场景（太阳 → 地球）
+        sun.ambientIntensity = 0.12;                      // 夜半球保留少量环境光
+        subsolar.position = marker([-d[0], -d[1], -d[2]]);
+        midnight.position = marker([d[0], d[1], d[2]]);
+        if (++frame % 10 === 0) refresh();
+      };
+
+      // ── 面板 ──
+      const p2 = (n) => String(n).padStart(2, '0');
+      const fmtUtc8 = (jd) => {
+        const t = new Date(jd.toDate().getTime() + 8 * 3600_000);
+        return `${t.getUTCFullYear()}-${p2(t.getUTCMonth() + 1)}-${p2(t.getUTCDate())} ${p2(t.getUTCHours())}:${p2(t.getUTCMinutes())}:${p2(t.getUTCSeconds())}`;
+      };
+      const simElapsed = () => clock.currentTime.secondsDifference(engine.JulianDate.fromDate(new Date(START_UTC)));
+      function refresh() {
+        const tSec = simElapsed();
+        const rotDeg = (rotationAngle(tSec) * 180) / Math.PI;
+        const sweepDeg = (rotationAngle(tSec, SOLAR_DAY_SEC) * 180) / Math.PI;
+        const g = geographicDeg(cam.position);
+        const d = sun.direction;
+        const sub = engine.SunPosition.computeSubSolarPoint(clock.currentTime);
+        $('metrics').textContent =
+          `模拟时间（UTC+8）${fmtUtc8(clock.currentTime)}   倍率 ${clock.multiplier}×\n` +
+          `已模拟 ${(tSec / 3600).toFixed(2)} h → 自转角（恒星日）${rotDeg.toFixed(3)}°   晨昏线扫过（太阳日）${sweepDeg.toFixed(3)}°\n` +
+          `相机 经 ${g.lonDeg.toFixed(3)}° / 纬 ${g.latDeg.toFixed(3)}° / 高 ${((g.radius - 1) * RE / 1000).toFixed(0)} km\n` +
+          `太阳直射点 经 ${sub.longitude.toFixed(2)}° / 纬 ${sub.latitude.toFixed(2)}°\n` +
+          `地表目标偏离画面中心 ${angularOffsetDeg(cam, targetPos).toFixed(3)}°   太阳方向偏离 ${angularOffsetDeg(cam, { x: -d[0], y: -d[1], z: -d[2] }).toFixed(3)}°`;
+        $('status').textContent =
+          `视角：${hold ? '惯性保持（相机绕地轴反向转 → 星空 / 太阳不动、地表向东转）' : '地固视角（相机不动 → 地表目标不动、晨昏线扫过）'}\n` +
+          `恒星日 ${SIDEREAL_DAY_SEC} s = 自转 360°；太阳日 ${SOLAR_DAY_SEC} s = 晨昏线扫 360°`;
+      }
+      const refreshRate = () => {
+        const i = Number($('rate').value);
+        clock.multiplier = RATES[i];
+        $('rateVal').textContent = RATE_LABELS[i];
+      };
+      $('rate').addEventListener('input', refreshRate);
+      $('hold').addEventListener('change', () => { hold = $('hold').checked; refresh(); });
+      $('playBtn').addEventListener('click', () => {
+        clock.shouldAnimate = !clock.shouldAnimate;
+        $('playBtn').textContent = clock.shouldAnimate ? '暂停' : '播放';
+        $('playBtn').classList.toggle('active', !clock.shouldAnimate);
+      });
+      const reset = () => {
+        clock.currentTime = engine.JulianDate.fromDate(new Date(START_UTC));
+        prevT = clock.currentTime;
+        setView();
+        refresh();
+      };
+      $('resetBtn').addEventListener('click', reset);
+      refreshRate();
+      refresh();
+
+      // ── 探针 ──
+      const deg = (rad) => (rad * 180) / Math.PI;
+      window.__spin = {
+        get mode() { return hold ? 'inertial' : 'earth-fixed'; },
+        get multiplier() { return clock.multiplier; },
+        get paused() { return !clock.shouldAnimate; },
+        get simElapsedSec() { return simElapsed(); },
+        rotationDeg: (tSec) => deg(rotationAngle(tSec)),
+        sweepDeg: (tSec) => deg(rotationAngle(tSec, SOLAR_DAY_SEC)),
+        get rotationDegNow() { return deg(rotationAngle(simElapsed())); },
+        get sweepDegNow() { return deg(rotationAngle(simElapsed(), SOLAR_DAY_SEC)); },
+        get camera() {
+          const g = geographicDeg(cam.position);
+          return { lonDeg: g.lonDeg, latDeg: g.latDeg, heightM: (g.radius - 1) * RE, position: { x: cam.position.x, y: cam.position.y, z: cam.position.z } };
+        },
+        get sunDirection() { return [sun.direction[0], sun.direction[1], sun.direction[2]]; },
+        get subsolar() { return engine.SunPosition.computeSubSolarPoint(clock.currentTime); },
+        get targetOffsetDeg() { return angularOffsetDeg(cam, targetPos); },
+        get sunOffsetDeg() { const d = sun.direction; return angularOffsetDeg(cam, { x: -d[0], y: -d[1], z: -d[2] }); },
+        setRateIndex: (i) => { $('rate').value = String(i); refreshRate(); },
+        setHold: (v) => { hold = !!v; $('hold').checked = hold; refresh(); },
+        pause: (v) => { clock.shouldAnimate = !v; $('playBtn').textContent = clock.shouldAnimate ? '暂停' : '播放'; },
+        reset,
+        rotationAngle, inertialHoldCamera, SOLAR_DAY_SEC, SIDEREAL_DAY_SEC,
+      };
+    }
+
+    // ── 标准启动模板 ──
+    (async () => {
+      let viewer;
+      window.viewer = null;
+      try {
+        ({ viewer } = await DemoUtils.startup({ engine, view: null, imagery: 'tianditu', title: '131 · 地球自转 EarthRotation' }));
+      } catch (err) { window.__DEMO_OK = false; return; }
+      try {
+        window.viewer = viewer;
+        await demo(viewer);
+        DemoUtils.showCode(demo, '131 · 地球自转 · 核心代码');
+        window.__DEMO_OK = true;
+      } catch (err) { window.__DEMO_OK = false; DemoUtils.showError('示例逻辑执行失败', err); }
+    })();
+  </script>
+</body>
+</html>
