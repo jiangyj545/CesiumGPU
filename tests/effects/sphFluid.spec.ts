@@ -684,13 +684,16 @@ describe('SphFluid：物理行为', () => {
     const after = Math.min(samples.length - 1, peakIdx + 90);
     expect(samples[after]).toBeLessThan(0.6 * peak);
     expect(samples[299]).toBeLessThan(0.1 * peak);
-    // 峰值动能不超过初始可释放势能的 1.5 倍（位置修正是非保守的，允许一定伪能量）：
-    // 初始势能 ≈ m g Σ(z − z_final)，z_final = 672/288 = 2.333 m（最终均匀水位）
+    // 峰值动能不超过初始可释放势能的 1.8 倍（位置修正是非保守的，允许一定伪能量）：
+    // 初始势能 ≈ m g Σ(z − z_final)，z_final = 672/288 = 2.333 m（最终均匀水位）。
+    // 2026-12-06 起缺省开启镜像边界粒子：壁面从「欠密度 → λ = 0 → 只靠钳回吸能」变成有压力回推的弹性壁，
+    // 前锋撞到 x = 24 端壁时不再被钳回吃掉动能（峰值恰在撞墙时刻），实测 2000 粒子峰值 1.72×PE（关镜像 1.47×PE，
+    // 关镜像的 1.5 倍上限见「镜像边界粒子」组的对照用例）。
     const g = new SphFluid({ count: 2000 });
     const m = g.particleMass;
     let pe = 0;
     for (let i = 0; i < g.count; i++) pe += m * 9.81 * (g.positions64[i * 3 + 2] - 672 / 288);
-    expect(peak).toBeLessThan(1.5 * pe);
+    expect(peak).toBeLessThan(1.8 * pe);
     expect(peak).toBeGreaterThan(0.3 * pe);
   });
 
@@ -822,9 +825,228 @@ describe('SphFluid：性能', () => {
     }
     times.sort((a, b) => a - b);
     const median = times[times.length >> 1];
-    console.info(`[sphFluid] 8000 粒子步耗时 median=${median.toFixed(2)} ms min=${times[0].toFixed(2)} max=${times[times.length - 1].toFixed(2)}`);
+    console.info(`[sphFluid] 8000 粒子步耗时 median=${median.toFixed(2)} ms min=${times[0].toFixed(2)} max=${times[times.length - 1].toFixed(2)}（缺省开镜像，镜像数 ${f.boundaryMirrorCount}，对数 ${f.neighborPairCount}）`);
     expect(median).toBeLessThan(40);
     expect(times[0]).toBeGreaterThan(0);
+  });
+});
+
+// ── 3b. 镜像边界粒子 ────────────────────────────────────────────────────────
+
+/** 近壁判定：到五个箱壁（x = 0 / sx、y = 0 / sy、z = 0；顶面开口）的最小距离 < h。 */
+function wallDistance(f: SphFluid, i: number): number {
+  const p = f.positions64;
+  const [sx, sy] = f.boxSize;
+  const x = p[i * 3], y = p[i * 3 + 1], z = p[i * 3 + 2];
+  return Math.min(x, sx - x, y, sy - y, z);
+}
+
+describe('SphFluid：镜像边界粒子（近壁密度亏缺修复）', () => {
+  it('开关与计数：缺省开；boundaryMirrors: false → 镜像 0、条目 = count；entryCount = count + 镜像数；stats 同步；非法选项抛错', () => {
+    const on = new SphFluid({ count: 2000 });
+    on.reset('rest');
+    expect(on.boundaryMirrors).toBe(true);
+    expect(on.boundaryMirrorCount).toBeGreaterThan(0);
+    expect(on.entryCount).toBe(on.count + on.boundaryMirrorCount);
+    expect(on.stats().boundaryMirrors).toBe(on.boundaryMirrorCount);
+    expect(on.positions.length).toBe(on.count * 3);
+    expect(on.densities.length).toBe(on.count);
+    on.stepSeconds(0.5);
+    expect(on.entryCount).toBe(on.count + on.boundaryMirrorCount);
+    expect(on.stats().boundaryMirrors).toBe(on.boundaryMirrorCount);
+    const off = new SphFluid({ count: 2000, boundaryMirrors: false });
+    expect(off.boundaryMirrors).toBe(false);
+    off.reset('rest');
+    expect(off.boundaryMirrorCount).toBe(0);
+    expect(off.entryCount).toBe(off.count);
+    off.stepSeconds(0.5);
+    expect(off.boundaryMirrorCount).toBe(0);
+    expect(off.stats().boundaryMirrors).toBe(0);
+    expect(() => new SphFluid({ boundaryMirrors: 1 as unknown as boolean })).toThrow(/boundaryMirrors/);
+  });
+
+  it('t = 0 镜像位置 = 源粒子关于近壁的反射：每个镜像都能反推到唯一的 < h 近壁源粒子；源粒子恰好生成 2^k − 1 个（棱 3 / 角 7）', () => {
+    const f = new SphFluid({ count: 4000 });
+    f.reset('rest');
+    const p = f.positions64;
+    const n = f.count;
+    const h = f.h;
+    const [sx, sy] = f.boxSize;
+    const key = (x: number, y: number, z: number): string => `${x.toFixed(9)},${y.toFixed(9)},${z.toFixed(9)}`;
+    const byPos = new Map<string, number>();
+    const nearWalls = new Map<number, number>();   // 源粒子 → 近壁轴数
+    for (let i = 0; i < n; i++) {
+      const x = p[i * 3], y = p[i * 3 + 1], z = p[i * 3 + 2];
+      byPos.set(key(x, y, z), i);
+      let k = 0;
+      if (x < h || x > sx - h) k++;
+      if (y < h || y > sy - h) k++;
+      if (z < h) k++;
+      if (k > 0) nearWalls.set(i, k);
+    }
+    expect(nearWalls.size).toBeGreaterThan(n * 0.2);
+    const g = f.grid!;
+    const perSource = new Map<number, number>();
+    let mirrors = 0;
+    const edgeSrc = new Set<number>();
+    const cornerSrc = new Set<number>();
+    for (let s = 0; s < f.entryCount; s++) {
+      const e = g.sorted[s];
+      if (e < n) continue;
+      mirrors++;
+      expect(g.slotReal[s]).toBe(0);
+      const mx = g.sortedPos[s * 3], my = g.sortedPos[s * 3 + 1], mz = g.sortedPos[s * 3 + 2];
+      // 反推：箱外的轴取反射
+      const rx = mx < 0 || mx > sx, ry = my < 0 || my > sy, rz = mz < 0;
+      expect(rx || ry || rz).toBe(true);
+      expect(mz).toBeLessThanOrEqual(0.7 * f.boxSize[2]);   // 顶面开口：镜像只在侧壁 / 底面之外
+      const x = rx ? (mx < 0 ? -mx : 2 * sx - mx) : mx;
+      const y = ry ? (my < 0 ? -my : 2 * sy - my) : my;
+      const z = rz ? -mz : mz;
+      const src = byPos.get(key(x, y, z));
+      expect(src).toBeDefined();
+      // 镜像反射的轴数 k ≤ 源粒子近壁轴数（近 k_s 面墙的源粒子生成全部 2^k_s − 1 种非空反射组合）
+      const k = (rx ? 1 : 0) + (ry ? 1 : 0) + (rz ? 1 : 0);
+      const ks = nearWalls.get(src)!;
+      expect(ks).toBeGreaterThanOrEqual(k);
+      expect(k).toBeGreaterThanOrEqual(1);
+      if (ks === 2) edgeSrc.add(src!);
+      if (ks === 3) cornerSrc.add(src!);
+      // 源粒子到每个被反射墙面的距离 < h
+      if (rx) expect(Math.min(p[src! * 3], sx - p[src! * 3])).toBeLessThan(h);
+      if (ry) expect(Math.min(p[src! * 3 + 1], sy - p[src! * 3 + 1])).toBeLessThan(h);
+      if (rz) expect(p[src! * 3 + 2]).toBeLessThan(h);
+      perSource.set(src!, (perSource.get(src!) ?? 0) + 1);
+    }
+    expect(mirrors).toBe(f.boundaryMirrorCount);
+    expect(edgeSrc.size).toBeGreaterThan(0);     // 棱：3 个镜像
+    expect(cornerSrc.size).toBeGreaterThan(0);   // 角：7 个镜像
+    // 每个近壁源粒子恰好 2^k − 1 个镜像，且没有非近壁粒子生成镜像
+    expect(perSource.size).toBe(nearWalls.size);
+    for (const [src, cnt] of perSource) expect(cnt).toBe(2 ** nearWalls.get(src)! - 1);
+    // 对表里没有「镜像 × 镜像」的对；镜像槽位只与真实粒子配对
+    let rm = 0;
+    for (let k = 0; k < g.pairCount; k++) {
+      const a = g.sorted[g.pairI[k]] >= n, b = g.sorted[g.pairJ[k]] >= n;
+      expect(a && b).toBe(false);
+      if (a || b) rm++;
+    }
+    expect(rm).toBeGreaterThan(0);
+  });
+
+  it('静水 rest 3 s：全箱平均密度 ρ0 ± 3%，靠墙 (< h) 粒子平均密度 ≥ 0.97 ρ0（含 / 不含自由面带），平均速率 ≤ 0.3 m/s，无 NaN、全在箱内', () => {
+    const f = new SphFluid({ count: 4000 });
+    f.reset('rest');
+    const s3 = f.stepSeconds(3);
+    const rho0 = f.rho0;
+    expect(Math.abs(s3.meanRho / rho0 - 1)).toBeLessThan(0.03);
+    const h = f.h;
+    const p = f.positions64;
+    const zMax = Math.max(...Array.from({ length: f.count }, (_, i) => p[i * 3 + 2]));
+    const nearAll: number[] = [];
+    const nearBulk: number[] = [];
+    const off = new SphFluid({ count: 4000, boundaryMirrors: false });
+    off.reset('rest');
+    const firstLayerOn: number[] = [];
+    const firstLayerOff: number[] = [];
+    const po = off.positions64;
+    for (let i = 0; i < f.count; i++) {
+      const dw = wallDistance(f, i);
+      if (dw < h) {
+        nearAll.push(f.densities[i] / rho0);
+        if (p[i * 3 + 2] < zMax - 2 * h) nearBulk.push(f.densities[i] / rho0);
+      }
+      // t = 0 对照：第一层（到壁 < Δ）的平均密度，镜像应明显更高
+      if (Math.min(p[i * 3], f.boxSize[0] - p[i * 3], p[i * 3 + 1], f.boxSize[1] - p[i * 3 + 1], p[i * 3 + 2]) < 0.75 * f.restSpacing) firstLayerOn.push(f.densities[i] / rho0);
+      if (Math.min(po[i * 3], off.boxSize[0] - po[i * 3], po[i * 3 + 1], off.boxSize[1] - po[i * 3 + 1], po[i * 3 + 2]) < 0.75 * off.restSpacing) firstLayerOff.push(off.densities[i] / rho0);
+    }
+    const mean = (a: number[]): number => a.reduce((s, v) => s + v, 0) / a.length;
+    expect(nearAll.length).toBeGreaterThan(400);
+    expect(nearBulk.length).toBeGreaterThan(200);
+    expect(mean(nearAll)).toBeGreaterThanOrEqual(0.97);
+    expect(mean(nearBulk)).toBeGreaterThanOrEqual(0.97);
+    // t = 0 第一层：有镜像 ≥ 0.95，且比无镜像高 ≥ 0.08（K 包记录无镜像时 0.8–0.95）
+    expect(mean(firstLayerOn)).toBeGreaterThanOrEqual(0.95);
+    expect(mean(firstLayerOn) - mean(firstLayerOff)).toBeGreaterThanOrEqual(0.08);
+    expect(s3.meanSpeed).toBeLessThanOrEqual(0.3);
+    expect(f.positions64.every(Number.isFinite)).toBe(true);
+    expect(f.velocities64.every(Number.isFinite)).toBe(true);
+    expect(f.densities.every(Number.isFinite)).toBe(true);
+    expect(f.maxBoundaryViolation()).toBeLessThanOrEqual(1e-3);
+    // 持续变安静
+    const s5 = f.stepSeconds(2);
+    expect(s5.meanSpeed).toBeLessThan(s3.meanSpeed);
+  });
+
+  it('镜像速度法向取反 → XSPH 耗散近壁法向速度、切向不变（自由滑移）：零初速 + 重力一步，底层 |vz| 有镜像 < 无镜像；只近底面的粒子 vx 不变', () => {
+    const run = (boundaryMirrors: boolean): { bottomVz: number; floorVx: number; topVz: number } => {
+      const f = new SphFluid({ count: 2000, gravity: [-2, 0, -9.81], viscosity: 0.5, boundaryMirrors });
+      f.reset('rest');
+      f.step();
+      const h = f.h;
+      const [sx, sy] = f.boxSize;
+      const p = f.positions64;
+      const v = f.velocities64;
+      let bz = 0, bn = 0, fx = 0, fn = 0, tz = 0, tn = 0, zMax = 0;
+      for (let i = 0; i < f.count; i++) zMax = Math.max(zMax, p[i * 3 + 2]);
+      for (let i = 0; i < f.count; i++) {
+        const x = p[i * 3], y = p[i * 3 + 1], z = p[i * 3 + 2];
+        if (z < h) {
+          bz += Math.abs(v[i * 3 + 2]);
+          bn++;
+          // 只近底面、不近侧壁：vx 对底面镜像是切向分量
+          if (x >= h && x <= sx - h && y >= h && y <= sy - h) { fx += v[i * 3]; fn++; }
+        } else if (z > zMax - h && wallDistance(f, i) >= h) { tz += Math.abs(v[i * 3 + 2]); tn++; }
+      }
+      return { bottomVz: bz / bn, floorVx: fx / fn, topVz: tz / tn };
+    };
+    const off = run(false);
+    const on = run(true);
+    expect(off.bottomVz).toBeGreaterThan(0.02);           // 重力一步后（钳回 + 压力修正后）底层仍向下
+    expect(on.bottomVz).toBeLessThan(0.8 * off.bottomVz); // 自己的镜像给出 (0, −2v_n) 的粘度项
+    // 远离壁面的顶层粒子不直接与镜像配对，只通过压力场间接受影响（< 15%）
+    expect(Math.abs(on.topVz - off.topVz)).toBeLessThan(0.15 * off.topVz);
+    // 底面镜像只反射 z 分量：只近底面的粒子 vx（切向）与无镜像一致（实测差 16%，来自压力场的间接耦合；
+    // 直接的粘度项只作用于法向 —— 对照：|vz| 被耗散到无镜像的 48%）
+    expect(Math.abs(off.floorVx)).toBeGreaterThan(0.005);
+    expect(Math.abs(on.floorVx - off.floorVx)).toBeLessThan(0.25 * Math.abs(off.floorVx));
+  });
+
+  it('确定性（开镜像）：两个实例 stepSeconds(0.5) 逐位相同；stepSeconds 与逐步逐位相同；reset 回到同一初态', () => {
+    const a = new SphFluid({ count: 2000 });
+    const b = new SphFluid({ count: 2000 });
+    a.reset('doubleDam');
+    b.reset('doubleDam');
+    a.stepSeconds(0.5);
+    b.stepSeconds(0.5);
+    expect(a.boundaryMirrorCount).toBe(b.boundaryMirrorCount);
+    expect(sameBytes(a.positions64, b.positions64)).toBe(true);
+    expect(sameBytes(a.velocities64, b.velocities64)).toBe(true);
+    expect(sameBytes(a.densities, b.densities)).toBe(true);
+    const c = new SphFluid({ count: 2000 });
+    c.reset('doubleDam');
+    for (let i = 0; i < 30; i++) c.step();
+    expect(sameBytes(a.positions64, c.positions64)).toBe(true);
+    const snap = Float64Array.from(a.positions64);
+    a.reset('doubleDam');
+    a.stepSeconds(0.5);
+    expect(sameBytes(a.positions64, snap)).toBe(true);
+  });
+
+  it('关镜像（boundaryMirrors: false）时轨迹与无镜像实现一致：溃坝峰值动能 ≤ 1.5 × 可释放势能（K 包原口径），开镜像 ≤ 1.8 ×', () => {
+    const g = new SphFluid({ count: 2000 });
+    const m = g.particleMass;
+    let pe = 0;
+    for (let i = 0; i < g.count; i++) pe += m * 9.81 * (g.positions64[i * 3 + 2] - 672 / 288);
+    const peakOf = (boundaryMirrors: boolean): number => {
+      const f = new SphFluid({ count: 2000, boundaryMirrors });
+      let peak = 0;
+      for (let k = 0; k < 200; k++) peak = Math.max(peak, f.step().kineticE);
+      return peak;
+    };
+    expect(peakOf(false) / pe).toBeLessThan(1.5);
+    expect(peakOf(true) / pe).toBeLessThan(1.8);
+    expect(peakOf(true)).toBeGreaterThan(peakOf(false));   // 弹性壁不再靠钳回吸能
   });
 });
 
