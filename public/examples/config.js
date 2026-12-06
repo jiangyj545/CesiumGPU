@@ -31,6 +31,7 @@ window.EXAMPLES_CONFIG = {
         { name: '绕点环绕飞行', fileName: '41_aroundPointFly.html' },
         { name: '路径漫游（进度控制）', fileName: '42_flyRoam.html' },
         { name: '街景式地面漫游', fileName: '43_googleRoam.html' },
+        { name: '双筒望远镜：倍率 / 视场 / 出瞳', fileName: '132_binoculars.html' },
         { name: '定点旋转', fileName: '44_spotRotation.html' },
         { name: '地下视角', fileName: '45_undergroundCamera.html' },
         { name: '视角历史与书签', fileName: '46_cameraHistory.html' },
@@ -89,6 +90,9 @@ window.EXAMPLES_CONFIG = {
         { name: '卫星轨道/星下点推演与过境预报', fileName: '116_satelliteOrbit.html' },
         { name: '水文 D8/山脊山谷/GNSS 位移预警/加权叠加', fileName: '119_hydroGnssOverlay.html' },
         { name: 'H3 六边形层级索引（原创实现）与点聚合', fileName: '122_h3Grid.html' },
+        { name: '航班航迹外推（末段运动学 + 大地线外推 + 不确定锥）', fileName: '125_trackExtrapolation.html' },
+        { name: '摄像机覆盖范围（视锥地面足迹 + 多机位并集）', fileName: '126_cameraCoverage.html' },
+        { name: '研究区裁剪（折线 / 多边形 / GeoJSON）', fileName: '127_regionClip.html' },
       ],
     },
     {
@@ -102,6 +106,7 @@ window.EXAMPLES_CONFIG = {
         { name: '低空指挥大屏', fileName: '97_dashboard.html' },
         { name: '演示漫游工作台与 GIS 控件套件', fileName: '113_presentationStudioAndWidgets.html' },
         { name: 'Widgets 扩展：罗盘/比例尺/卷帘/鹰眼/导览录制', fileName: '118_widgetsExt.html' },
+        { name: '地球自转：地固视角 / 惯性保持', fileName: '131_earthRotation.html' },
       ],
     },
     {
@@ -114,6 +119,9 @@ window.EXAMPLES_CONFIG = {
         { name: 'WebGPU CFD 绕流与工程物理仿真', fileName: '112_cfdAndPhysicsSim.html' },
         { name: 'GPU 泥石流侵蚀仿真（WebGPU compute）', fileName: '123_debrisFlow.html' },
         { name: 'SPH 流体仿真（PBF 溃坝）', fileName: '124_sphFluid.html' },
+        { name: '堰塞湖 / 泥石流演示（楔形库容 + 宽顶堰溃口 + GPU 泥石流）', fileName: '128_barrierLakeDebris.html' },
+        { name: '火箭发射弹道（推力—重力—阻力）', fileName: '130_rocketLaunch.html' },
+        { name: '施工机械 RigidBodyWorld 组合（塔吊 / 挖掘机 / 盾构 / 车队过桥）', fileName: '133_machineryRigidBody.html' },
       ],
     },
     {
@@ -146,6 +154,7 @@ window.EXAMPLES_CONFIG = {
         { name: '离线 DEM 地形加载', fileName: '18_dem.html' },
         { name: '高程分层设色', fileName: '63_elevation.html' },
         { name: '彩色地形', fileName: '64_colorTerrain.html' },
+        { name: '钻孔地层（逐层拉伸体 · 剖切显示）', fileName: '129_boreholeStrata.html' },
       ],
     },
     {

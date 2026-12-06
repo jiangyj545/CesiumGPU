@@ -1205,3 +1205,47 @@ export type {
 export { DEBRIS_FLOW_CFL_WGSL, DEBRIS_FLOW_FLUX_WGSL, DEBRIS_FLOW_UPDATE_WGSL, DEBRIS_FLOW_UNIFORM_BYTES, DEBRIS_FLOW_UNIFORM_VECS, DEBRIS_FLOW_MAX_HYDRO_POINTS } from './shaders/DebrisFlowShader';
 // H3 六边形层级索引（原创实现，与官方 H3 v4 编号兼容；含公开规范常量表，122 页）
 export * from './analysis/H3Grid';
+
+// ── 第六轮（F 清单，2026-12-06）─────────────────────────────────────────────
+// 场景背景色：只在没有几何的像素画（缺省黑 = 关闭）；124 / 121 页
+export {
+  BackgroundPass, BACKGROUND_SHADER, BACKGROUND_UNIFORM_BYTES, BACKGROUND_UNIFORM_OFFSETS,
+  isLinearColorTarget, sanitizeBackgroundColor,
+} from './scene/passes/BackgroundPass';
+// 后处理曝光（曲线前的线性乘子，缺省 1）与色调映射 CPU 参考；地表旁路见 PostProcessManager.bypassGlobeSurface
+export { DEFAULT_EXPOSURE, EXPOSURE_MIN, EXPOSURE_MAX, sanitizeExposure } from './postprocessing/PostProcessConfig';
+export { toneMapScalar } from './postprocessing/ToneMapping';
+// 堰塞湖 / 钻孔地层 / 火箭发射弹道（128–130 页）
+export {
+  BROAD_CRESTED_WEIR_COEFFICIENT, STANDARD_GRAVITY as LAKE_STANDARD_GRAVITY, triangularWedgeStorage, riseCurve, breachOutflow,
+  breachWidthAt, routeBreach, fitHydrographBreakpoints, hydrographVolume, sampleSeries, validateHydrograph,
+} from './analysis/BarrierLakeScenario';
+export type {
+  Hydrograph, HydrographPoints, WedgeStorageParams, WedgeStorage, WedgeStorageTable, RiseCurveOptions, TimeSeries,
+  RiseCurve, BreachGrowthOptions, BreachParams, ResolvedBreachParams, BreachRouting,
+} from './analysis/BarrierLakeScenario';
+export {
+  DEFAULT_SEGMENTS as BOREHOLE_DEFAULT_SEGMENTS, M_PER_DEG_LAT as BOREHOLE_M_PER_DEG_LAT,
+  M_PER_DEG_LON_EQUATOR as BOREHOLE_M_PER_DEG_LON_EQUATOR, CASING_EMBED_M,
+  metersPerDegLon, boreholeRing, validateBoreholes, boreholesCentroid, boreholeLocalOffset, buildStrataColumns,
+  buildCasingColumns, strataLegend, nearestBorehole,
+} from './analysis/BoreholeStrata';
+export type {
+  LonLatPoint as BoreholeLonLatPoint, Stratum, Borehole, StrataColumnOptions, StrataColumn, CasingColumn, StrataLegendItem,
+} from './analysis/BoreholeStrata';
+export {
+  STANDARD_GRAVITY as ROCKET_STANDARD_GRAVITY, EARTH_RADIUS_M as ROCKET_EARTH_RADIUS_M, APOGEE_SEARCH_MAX_S,
+  resolveRocketSpec, standardAtmosphere, pitchAngleDeg, launchAscent, burnoutState, downrange, sampleTrajectory,
+  apogee, ascentSummary, ascentPointOnSphere,
+} from './analysis/RocketTrajectory';
+export type {
+  PitchProgram, RocketSpec, ResolvedRocketSpec, FlightPhase, AscentState, AtmosphereState, TrajectorySamples, AscentSummary,
+} from './analysis/RocketTrajectory';
+// 地球自转几何 / 双筒望远镜光学 / 施工机械 RigidBodyWorld 组合场景（131–133 页）
+export * from './analysis/EarthRotationDemo';
+export * from './analysis/BinocularOptics';
+export * from './analysis/MachineryScenarios';
+// 航迹外推 / 摄像机覆盖 / 研究区裁剪——确定性纯函数模块（125–127 页）
+export * from './analysis/TrackExtrapolation';
+export * from './analysis/CameraCoverage';
+export * from './analysis/RegionClip';
