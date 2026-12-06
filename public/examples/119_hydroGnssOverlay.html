@@ -129,8 +129,13 @@
 
       // ── 图层：每模式一组实体/图元，切模式只切显隐 ──
       const layers = { hydro: { ents: [], prims: [] }, rv: { ents: [], prims: [] }, gnss: { ents: [], prims: [] }, overlay: { ents: [], prims: [] } };
+      // 矢量线一律 blendOnTop（压顶混合）：不进半透明加权平均（WBOIT），在集水区 / 影响圈等半透明
+      // 面填充合成之后以本色压顶。此前河流线压在 α 0.5 的集水区上被加权平均冲淡
+      //（线色掺了约 22% 填充色：本色 (53,158,246) → (95,163,212)，肉眼即「被填充盖住」）。
+      // 山脊山谷模式没有面填充，但白色子流域边界线全走在红色山脊线上：重叠处由「两色按 α²
+      // 平均成粉红」变成「后画的白线压顶」（独立检查实测 547 px，区外 0）。
       const addLine = (L, pts, color, width) => {
-        const e = viewer.scene.entities.add({ polyline: { positions: pts.map(([lon, lat, h]) => toEcef(lon, lat, h)), width, color: new engine.Color(...color) } });
+        const e = viewer.scene.entities.add({ polyline: { positions: pts.map(([lon, lat, h]) => toEcef(lon, lat, h)), width, color: new engine.Color(...color), blendOnTop: true } });
         L.ents.push(e);
         return e;
       };
