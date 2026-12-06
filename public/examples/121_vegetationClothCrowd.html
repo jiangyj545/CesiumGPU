@@ -145,6 +145,12 @@
     async function demo(viewer) {
       const $ = (id) => document.getElementById(id);
       const device = viewer.context.device;
+      // ── 0. 天空：布料机位（旗杆南偏东 30°、离地 22 m、pitch −0.22 rad）画面上边缘在地平线以上约 +5°，
+      //    地平线以上没有任何几何——引擎缺省那里是光照 pass 的清屏色（近黑），实测画面顶部一条黑带
+      //    （约占顶部 60 行的 24%）。scene.backgroundColor 只画在没有几何的像素上（引擎 2026-12-06 新增）；
+      //    植被 / 人群两个机位俯角更大、看不到地平线，设了也不出画面。颜色为 sRGB 显示色
+      //    （postProcess 开时 pass 内转线性，再由色调映射压回显示域）。
+      viewer.scene.backgroundColor = new engine.Color(0.53, 0.71, 0.92, 1);
       const state = { mode: 'vegetation', playing: true, simTime: 0, acc: 0, frames: 0, fpsWindowStart: performance.now(), fps: 0, frameMs: 0, lastFrameMs: 0 };
 
       // ── 1. 合成地形（三模式共用）：预载后 heightAt 不依赖流送时序 ──

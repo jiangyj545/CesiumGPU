@@ -5,6 +5,8 @@ import { DirectionalLight } from './DirectionalLight';
 import { GBufferPass } from './passes/GBufferPass';
 import { LightingPass } from './passes/LightingPass';
 import { TransparentPass } from './passes/TransparentPass';
+import { BackgroundPass } from './passes/BackgroundPass';
+import { Color } from '../math/Color';
 import {
   Primitive,
   PrimitiveCollection,
@@ -35,6 +37,8 @@ import { SsaoPass, createDefaultSsaoSettings, type SsaoSettings } from './passes
  * Rendering pipeline (render() walks the {@link IPass} array in order):
  *  1. GBufferPass     → writes albedo / normal / worldPos for all opaque prims
  *  2. LightingPass    → reads G-Buffer, outputs lit opaque scene
+ *     BackgroundPass  → paints scene.backgroundColor on pixels with no geometry
+ *                      (depth == clear value); skipped entirely when the color is black
  *  3. OverlayPass     → entity billboards (before transparent so WBOIT blends
  *     over the billboards)
  *  4. TransparentPass → WBOIT accumulation + composite over the opaque result
@@ -115,6 +119,20 @@ export class Scene {
   aerialPerspective: { strength: number; distM: number } = { strength: 0.6, distM: 25000 };
 
   /**
+   * 场景背景色（F 清单包 D，2026-12-06）：**没有任何几何的像素**（地平线以上的天空）
+   * 填充的颜色，经 {@link BackgroundPass} 在光照之后、半透明合成之前画上去。
+   *
+   * 颜色域：sRGB **显示色**（与 `Color.fromCssColorString` / 实体材质颜色同口径）。
+   * postProcess 关 → 原样写入交换链；postProcess 开 → pass 内转线性写入 rgba16float 场景
+   * RT，再由后处理色调映射（缺省 ACES）+ gamma 压回显示域。alpha = 覆盖度（1 完全替换
+   * 光照 pass 的清屏色，0 保留）。
+   *
+   * 缺省 `{0,0,0,1}` 黑 = **关闭**：RGB 全 0 时 pass 不编码任何命令，画面与引入前逐字节
+   * 一致。可原地修改（`scene.backgroundColor.red = …`）或整体替换。
+   */
+  backgroundColor: Color = new Color(0, 0, 0, 1);
+
+  /**
    * 局部光源管理器（点 / 聚光 / 矩形面 + 半球光；惰性创建，访问不碰 GPU）。
    * 配合 {@link localLightingEnabled} 使用：开启后 render 每帧 `packUniformBuffer`
    * 上传（脏时）并以组 3 binding 8 喂 LightingPass。
@@ -189,10 +207,12 @@ export class Scene {
   private _gbufferPass: GBufferPass | null = null;
   private _lightingPass: LightingPass | null = null;
   private _transparentPass: TransparentPass | null = null;
+  /** 背景色 pass（{@link backgroundColor}；缺省黑时 execute 早退，不分配任何 GPU 资源）。 */
+  private _backgroundPass: BackgroundPass | null = null;
 
   /**
    * Frame pipeline: render()/resize()/destroy() walk this array in order
-   * (gbuffer → lighting → overlay → transparent).  Populated in initialize().
+   * (gbuffer → lighting → [background] → overlay → transparent).  Populated in initialize().
    */
   private _renderPasses: IPass[] = [];
 
@@ -360,6 +380,11 @@ export class Scene {
       );
       this._lightingPass.prepare();
 
+      // 背景色 pass（包 D）：光照之后、Overlay / Transparent 之前，只在没有几何的像素
+      // （GBuffer 深度 == 清屏值 1.0）画 scene.backgroundColor。懒创建——这里不 prepare：
+      // 缺省黑时它永远不编码命令、也不建管线 / UBO。目标格式由 render 每帧下发。
+      this._backgroundPass = new BackgroundPass(this._context, this._gbufferPass);
+
       // Transparent pass (accumulation + composite encapsulated in execute)
       // 第 6 参 = _sceneColorFormat（composite 目标）；accum/reveal 是内部
       // 纹理（rgba16float / r8unorm）不受影响。LDR 切换经 setTargetFormat。
@@ -397,6 +422,7 @@ export class Scene {
       this._renderPasses = [
         this._gbufferPass,
         this._lightingPass,
+        this._backgroundPass,
         this._overlayPass,
         this._transparentPass,
       ];
@@ -574,6 +600,15 @@ export class Scene {
     // 目标是内部纹理，不随场景目标变，仅 composite 管线跟随。
     this._transparentPass?.setTargetFormat(effectTargetFormat);
     this._overlayPass?.setTargetFormat(effectTargetFormat);
+    // 背景色 pass（包 D）：每帧同步颜色引用与目标格式（同格式幂等早退）。缺省黑 →
+    // execute 首行早退，不编码任何命令（缺省路径逐字节不变）。
+    this._backgroundPass?.setColor(this.backgroundColor);
+    this._backgroundPass?.setTargetFormat(effectTargetFormat);
+    // 后处理开且 toneMapping = 'none' 时 ToneMappingPass 直通（不做 gamma）→ 背景色按显示色
+    // 直写，不做 pow(2.2)（否则天空是设定值的 2.2 次方；独立检查 2026-12-06 W1-1）。
+    this._backgroundPass?.setToneMapped(
+      !(this.postProcess.enabled && this.postProcess.toneMapping === 'none'),
+    );
 
     for (const pass of this._renderPasses) {
       pass.updateCamera?.(this.camera);
@@ -641,6 +676,7 @@ export class Scene {
     this._lightingPass    = null;
     this._overlayPass     = null;
     this._transparentPass = null;
+    this._backgroundPass  = null;
     this.globe.destroy();
     this.primitives.removeAll();
     this._cameraUniformBuffer?.destroy();
