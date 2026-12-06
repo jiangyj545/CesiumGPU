@@ -23,8 +23,8 @@
   <div id="cesiumContainer"></div>
   <div class="cg-panel">
     <h1>05 绘制交互 DrawHandler</h1>
-    <p class="desc">点 / 折线 / 多边形 / 矩形四种绘制模式。
-      左键取点，右键或双击结束；绘制完成后可继续连画。</p>
+    <p class="desc">点 / 折线 / 多边形 / 矩形 / 自由手绘五种绘制模式。
+      前四种左键取点，右键或双击结束；自由手绘按住左键拖动即画、松开成线；绘制完成后可继续连画。</p>
     <div id="controls"></div>
     <div id="result">初始化中…</div>
   </div>
@@ -72,7 +72,8 @@
         }
       }
 
-      const MODE_LABELS = { point: '画点', polyline: '画线', polygon: '画面', rectangle: '画矩形' };
+      const MODE_LABELS = { point: '画点', polyline: '画线', polygon: '画面', rectangle: '画矩形', freehand: '自由手绘' };
+      const MODE_HINTS = { freehand: '按住左键拖动画线，松开结束' };
       for (const type of Object.keys(MODE_LABELS)) {
         addBtn(MODE_LABELS[type], () => draw.start(type)).dataset.type = type;
       }
@@ -91,7 +92,7 @@
       });
 
       draw.drawStart.addListener((type) => {
-        mode = `${MODE_LABELS[type]}（绘制中… 左键取点，右键/双击结束）`;
+        mode = `${MODE_LABELS[type]}（绘制中… ${MODE_HINTS[type] ?? '左键取点，右键/双击结束'}）`;
         setActive(type);
         refresh();
       });

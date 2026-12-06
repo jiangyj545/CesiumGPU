@@ -23,6 +23,15 @@ const MODE_LABELS: Record<DrawType, string> = {
   polyline: '画线',
   polygon: '画面',
   rectangle: '画矩形',
+  freehand: '自由手绘',
+};
+/** 各模式的操作提示（drawStart 时显示）。 */
+const MODE_HINTS: Record<DrawType, string> = {
+  point: '左键取点',
+  polyline: '左键取点，右键/双击结束',
+  polygon: '左键取点，右键/双击结束',
+  rectangle: '左键点两个对角',
+  freehand: '按住左键拖动画线，松开结束',
 };
 
 function toLonLat(p: Cartesian3): string {
@@ -74,7 +83,7 @@ async function main(): Promise<void> {
   };
 
   draw.drawStart.addListener((type) => {
-    updatePanel(`${MODE_LABELS[type]}（绘制中…）`, '左键取点，右键/双击结束');
+    updatePanel(`${MODE_LABELS[type]}（绘制中…）`, MODE_HINTS[type]);
     for (const btn of document.querySelectorAll<HTMLButtonElement>('#toolbar button[data-type]')) {
       btn.classList.toggle('active', btn.dataset.type === type);
     }

@@ -7,12 +7,14 @@ import { Cartesian3 } from '../math/Cartesian3';
 import { Cartographic } from '../math/Cartographic';
 import { Color } from '../math/Color';
 import { Measure } from '../analysis/Measure';
+import { geodeticHeightMetres } from '../math/GeodeticHeight';
 import { Camera } from '../scene/Camera';
 
 /**
  * Supported draw types (semantically aligned with EV-Globe's `EV_DrawHandler`).
+ * `freehand`（2026-12-06）：按住左键拖动即画，松开成线。
  */
-export type DrawType = 'point' | 'polyline' | 'polygon' | 'rectangle';
+export type DrawType = 'point' | 'polyline' | 'polygon' | 'rectangle' | 'freehand';
 
 /** Payload raised by {@link DrawHandler.drawEnd}. */
 export interface DrawEndEvent {
@@ -34,6 +36,13 @@ const PREVIEW_NAME = 'draw-preview';
 const PREVIEW_WIDTH = 2;
 /** Two vertices closer than this (normalised units, ~6 mm) count as coincident. */
 const COINCIDENT_EPSILON = 1e-9;
+/**
+ * 自由手绘相邻顶点的最小地面间距（米）：`max(FREEHAND_MIN_SEGMENT_M, 相机大地高 ×
+ * FREEHAND_SEGMENT_PER_HEIGHT)`——近景细、远景粗。1 km 高 → 2 m，100 km 高 → 200 m；
+ * 顶点数可控（10 km 的笔画在 100 km 高只有 ~50 个顶点）。
+ */
+const FREEHAND_MIN_SEGMENT_M = 2;
+const FREEHAND_SEGMENT_PER_HEIGHT = 0.002;
 
 /**
  * DrawHandler - interactive shape drawing on the globe (T2.5), semantically
@@ -47,6 +56,11 @@ const COINCIDENT_EPSILON = 1e-9;
  *                 requires >= 3 vertices.
  * - `rectangle` : two LEFT_CLICKs (opposite corners) → a 4-corner polygon with
  *                 lat/lon aligned edges.
+ * - `freehand`  : LEFT_DOWN starts the stroke, MOUSE_MOVE while the button is
+ *                 held appends ground vertices (spaced ≥ the adaptive minimum
+ *                 segment), LEFT_UP finishes → `draw-freehand` polyline with
+ *                 >= 2 vertices (a click without travel cancels the draft and
+ *                 stays in the mode).
  *
  * While drawing, `viewer.drawMode` is set so the Viewer suppresses its
  * orbit/tilt/zoom-drag camera handlers; wheel and pinch zoom stay active.
@@ -79,6 +93,8 @@ export class DrawHandler {
   private _preview: Entity | null = null;
   /** First corner of the rectangle being drawn. */
   private _firstCorner: Cartographic | null = null;
+  /** `freehand`：左键按住拖动中（LEFT_DOWN 起笔、LEFT_UP 收笔）。 */
+  private _stroking = false;
   /**
    * Draft generation, bumped by {@link _resetDraft}. The ground pick in
    * `_onLeftClick` is async, so the click records the generation before
@@ -118,9 +134,13 @@ export class DrawHandler {
     this._viewer.drawMode = true;
 
     this._input.setInputAction((pos) => { void this._onLeftClick(pos); }, 'LEFT_CLICK');
+    this._input.setInputAction((pos) => { void this._onLeftDown(pos); }, 'LEFT_DOWN');
+    this._input.setInputAction((pos) => { this._onLeftUp(pos); }, 'LEFT_UP');
     this._input.setInputAction((pos) => this._onMouseMove(pos), 'MOUSE_MOVE');
-    this._input.setInputAction(() => this._finish(), 'RIGHT_CLICK');
-    this._input.setInputAction(() => this._finish(), 'LEFT_DOUBLE_CLICK');
+    // RIGHT_CLICK / double-click：成线或取消草稿；freehand 拖动中触发则同时收笔
+    //（其后仍按着左键移动不再出点，直到下一次 LEFT_DOWN）。
+    this._input.setInputAction(() => { this._stroking = false; this._finish(); }, 'RIGHT_CLICK');
+    this._input.setInputAction(() => { this._stroking = false; this._finish(); }, 'LEFT_DOUBLE_CLICK');
 
     this.drawStart.raiseEvent(type);
   }
@@ -129,9 +149,12 @@ export class DrawHandler {
   stop(): void {
     if (this._type === null) return;
     this._input.removeInputAction('LEFT_CLICK');
+    this._input.removeInputAction('LEFT_DOWN');
+    this._input.removeInputAction('LEFT_UP');
     this._input.removeInputAction('MOUSE_MOVE');
     this._input.removeInputAction('RIGHT_CLICK');
     this._input.removeInputAction('LEFT_DOUBLE_CLICK');
+    this._stroking = false;
     this._removePreview();
     this._resetDraft();
     this._viewer.drawMode = false;
@@ -159,6 +182,8 @@ export class DrawHandler {
   private async _onLeftClick(pos: ScreenSpacePosition): Promise<void> {
     const type = this._type;
     if (type === null) return;
+    // freehand 的顶点来自 LEFT_DOWN / MOUSE_MOVE / LEFT_UP，点击不落点
+    if (type === 'freehand') return;
 
     const epoch = this._draftEpoch;
     const picked = await this._pickSurface(pos);
@@ -195,6 +220,12 @@ export class DrawHandler {
     const cursor = this._rayGlobe(pos);
     if (cursor === null) return;
 
+    if (type === 'freehand') {
+      // 拖动中：离上一个顶点够远才追加（同步求交，无 GPU 回读），预览线跟着长
+      if (this._stroking) this._appendFreehandVertex(cursor);
+      return;
+    }
+
     if (type === 'polyline') {
       if (this._positions.length === 0) return;
       const preview = this._ensurePreview();
@@ -223,7 +254,7 @@ export class DrawHandler {
   /** RIGHT_CLICK / double-click: finish polyline / polygon (or cancel if too few vertices). */
   private _finish(): void {
     const type = this._type;
-    if (type !== 'polyline' && type !== 'polygon') return;
+    if (type !== 'polyline' && type !== 'polygon' && type !== 'freehand') return;
 
     const positions = this._dedupeTrailing(this._positions);
     const required = type === 'polygon' ? 3 : 2;
@@ -234,10 +265,57 @@ export class DrawHandler {
       return;
     }
 
-    const entity = type === 'polyline'
-      ? this._createPolylineEntity(positions)
-      : this._createPolygonEntity(positions);
+    const entity = type === 'polygon'
+      ? this._createPolygonEntity(positions)
+      : this._createPolylineEntity(positions, type === 'freehand' ? 'draw-freehand' : 'draw-polyline');
     this._complete(positions, entity);
+  }
+
+  // ── Freehand（按住左键拖动成线）────────────────────────────────────────────
+
+  /** LEFT_DOWN：起笔。首个顶点走精确 GPU 拾取（异步）；期间松手 / 停止 / 切模式则丢弃。 */
+  private async _onLeftDown(pos: ScreenSpacePosition): Promise<void> {
+    if (this._type !== 'freehand') return;
+    const epoch = this._draftEpoch;
+    this._stroking = true;
+    const picked = await this._pickSurface(pos);
+    if (picked === null || this._type !== 'freehand' || !this._stroking || this._draftEpoch !== epoch) return;
+    this._positions.push(picked);
+    this._updateFreehandPreview();
+  }
+
+  /** LEFT_UP：收笔——松手处的地面点（够远才收）追加后立即成线。 */
+  private _onLeftUp(pos: ScreenSpacePosition): void {
+    if (this._type !== 'freehand') return;
+    this._stroking = false;
+    const cursor = this._rayGlobe(pos);
+    if (cursor !== null && this._positions.length > 0) this._appendFreehandVertex(cursor);
+    this._finish();
+  }
+
+  /** 追加一个拖动顶点：离上一个顶点不足最小间距则忽略（原地抖动不出点）。 */
+  private _appendFreehandVertex(cursor: Cartesian3): void {
+    const last = this._positions[this._positions.length - 1];
+    if (last !== undefined && Cartesian3.distance(cursor, last) < this._freehandMinSegment()) return;
+    this._positions.push(cursor);
+    this._updateFreehandPreview();
+  }
+
+  private _updateFreehandPreview(): void {
+    if (this._positions.length === 0) return;
+    const preview = this._ensurePreview();
+    preview.polyline = { positions: [...this._positions], width: PREVIEW_WIDTH, color: PREVIEW_LINE_COLOR };
+  }
+
+  /**
+   * 最小顶点间距（归一化单位）：`max(2 m, 相机大地高 × 0.002)`。相机高度取不到
+   * （非有限）时按 2 m。
+   */
+  private _freehandMinSegment(): number {
+    const p = this._viewer.camera.position;
+    const heightM = geodeticHeightMetres(p.x, p.y, p.z);
+    const metres = Math.max(FREEHAND_MIN_SEGMENT_M, (Number.isFinite(heightM) ? Math.abs(heightM) : 0) * FREEHAND_SEGMENT_PER_HEIGHT);
+    return metres / Measure.EARTH_SCALE;
   }
 
   // ── Completion ────────────────────────────────────────────────────────────
@@ -291,9 +369,9 @@ export class DrawHandler {
     });
   }
 
-  private _createPolylineEntity(positions: Cartesian3[]): Entity {
+  private _createPolylineEntity(positions: Cartesian3[], name: string = 'draw-polyline'): Entity {
     return new Entity({
-      name: 'draw-polyline',
+      name,
       polyline: { positions, width: PREVIEW_WIDTH, color: FINAL_LINE_COLOR },
     });
   }
