@@ -105,6 +105,16 @@ export interface PolygonGraphics {
    * 地形起伏，面越大越粗；不贴地缺省 50000 米），0 关闭加密。
    */
   maxEdgeLength?: number;
+  /**
+   * 逐顶点保留各自的半径（Cesium `perPositionHeight` 语义，2026-12-06）：多边形跟随
+   * 顶点自身携带的高度，不再被放回 `1 + height` 的平壳（`height` 被忽略）。
+   * 缺省 `false`（旧契约不变）。顶点本来就在真椭球面上（`Cartesian3.fromDegrees` /
+   * 地形拾取）而没写 `height` / `heightReference` 的多边形，缺省会被抬到半径 `1`——
+   * 纬度 30.5° 处高出地表约 5.5 km、斜视时整片悬空；写 `perPositionHeight: true` 即贴回
+   * 顶点所在面（输出顶点贴着地表时可视化器自动开 `groundDepthBias`）。
+   * `heightReference: 'clampToGround'` 且有采样器时本项被忽略。
+   */
+  perPositionHeight?: boolean;
 }
 
 /** Label graphics rendered by the render layer (T2.2). `text` may be a dynamic Property. */

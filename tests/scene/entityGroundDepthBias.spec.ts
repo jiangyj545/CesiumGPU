@@ -303,6 +303,68 @@ describe('② 多边形：非贴地多边形的输出顶点在半径 1 + height 
   });
 });
 
+// ── ②b perPositionHeight（Cesium 同名语义，2026-12-06）────────────────────
+
+describe('②b polygon.perPositionHeight：逐顶点保留输入半径，贴着地表时判地表 → 1', () => {
+  // 背景（2026-12-05 第四轮独立检查，119 页）：顶点在真椭球面上的非贴地多边形被放回
+  // 半径 1 + height 的球面——30°N 处高出地表约 5.5 km，整片悬空。perPositionHeight
+  // 让可视化器把开关透传给 PolygonGeometry，输出顶点留在输入半径上；判定仍走
+  // geometryHugsGround（按输出顶点的大地高）。
+  it('真椭球面输入（30°N，大地高 0）→ 输出顶点贴着椭球面（不再是 1 + height 球面）→ 1', () => {
+    const { live, writes } = setup([
+      new Entity({ polygon: { hierarchy: { positions: squareRing(110, 30, 0.1, onEllipsoid) }, perPositionHeight: true } }),
+    ]);
+    const prim = polygonOf(live());
+    const positions = vertexPositions(prim, writes);
+    expect(positions).toHaveLength(4);
+    for (const p of positions) {
+      expect(Math.abs(Cartesian3.magnitude(p) - 1), '输出顶点不在单位球面上').toBeGreaterThan(5e-4);
+      expect(Math.abs(heightOf(p)), '输出顶点大地高（米）').toBeLessThan(1);
+    }
+    expect(biasFlag(writes, prim)).toBe(1);
+  });
+
+  it('输入抬到 500 m → 输出顶点大地高 ≈ 500 m（超出判定上限）→ 0', () => {
+    const { live, writes } = setup([
+      new Entity({ polygon: { hierarchy: { positions: squareRing(110, 30, 0.1, (lo, la) => onEllipsoid(lo, la, 500)) }, perPositionHeight: true } }),
+    ]);
+    const prim = polygonOf(live());
+    for (const p of vertexPositions(prim, writes)) {
+      expect(heightOf(p)).toBeGreaterThan(499);
+      expect(heightOf(p)).toBeLessThan(501);
+    }
+    expect(biasFlag(writes, prim)).toBe(0);
+  });
+
+  it('height 被忽略；缺省与显式 false 逐位相同（旧契约不变）', () => {
+    const ring = squareRing(110, 30, 0.1, onEllipsoid);
+    const { live, writes } = setup([
+      new Entity({ polygon: { hierarchy: { positions: ring }, perPositionHeight: true, height: 0.01 } }),
+      new Entity({ polygon: { hierarchy: { positions: ring }, perPositionHeight: false } }),
+      new Entity({ polygon: { hierarchy: { positions: ring } } }),
+    ]);
+    const [withHeight, explicitFalse, byDefault] = live();
+    if (!withHeight || !explicitFalse || !byDefault) throw new Error('场上应有三个多边形');
+    for (const p of vertexPositions(withHeight, writes)) expect(Math.abs(heightOf(p)), 'height 被忽略').toBeLessThan(1);
+    expect(vertexPositions(explicitFalse, writes).map((p) => [p.x, p.y, p.z]))
+      .toEqual(vertexPositions(byDefault, writes).map((p) => [p.x, p.y, p.z]));
+    for (const p of vertexPositions(byDefault, writes)) expect(Math.abs(Cartesian3.magnitude(p) - 1)).toBeLessThan(1e-6);
+    expect(biasFlag(writes, explicitFalse)).toBe(biasFlag(writes, byDefault));
+  });
+
+  it("与 heightReference: 'clampToGround' 同时给出：贴地优先（顶点贴到地形上，判定 → 1）", () => {
+    const { live, writes } = setup(
+      [new Entity({
+        polygon: { hierarchy: { positions: squareRing(110, 30, 0.1, onEllipsoid) }, perPositionHeight: true, heightReference: 'clampToGround' },
+      })],
+      () => 1500,
+    );
+    const prim = polygonOf(live());
+    for (const p of vertexPositions(prim, writes)) expect(heightOf(p), '贴地顶点大地高').toBeGreaterThan(1400);
+    expect(biasFlag(writes, prim)).toBe(1);
+  });
+});
+
 // ── ③ 贴地模式 ──────────────────────────────────────────────────────────────
 
 describe("③ 贴地模式（heightReference: 'clampToGround'）", () => {

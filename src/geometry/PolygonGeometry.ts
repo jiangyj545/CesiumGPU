@@ -47,6 +47,22 @@ export interface PolygonGeometryOptions {
    */
   heightReference?: 'none' | 'clampToGround';
   /**
+   * 逐顶点保留各自的半径（Cesium `perPositionHeight` 语义，2026-12-06）：多边形跟随
+   * 各顶点自身携带的高度，而不是被放回 `1 + height` 的平壳；{@link height} 被忽略。
+   * 缺省 `false`（旧契约不变：非贴地多边形的顶点一律落在 `1 + height` 球面上）。
+   *
+   * 用途：顶点本来就在真椭球面上（`Cartesian3.fromDegrees` / `clampToEllipsoid` /
+   * 地形拾取的结果）的多边形。缺省契约下这些顶点会被抬到半径 `1 + height`——在
+   * 纬度 30.5° 处比真椭球面高约 5.5 km，从斜视机位看整片面悬在地表上空
+   * （2026-12-05 第四轮独立检查在 119 页实证）。开启后面贴回顶点所在的真椭球面；
+   * 实体多边形（`entity.polygon`）的输出顶点贴着地表时，EntityVisualizer 会自动
+   * 开 `groundDepthBias` 压住与影像壳的深度冲突。
+   *
+   * 最长边细分的中点半径 = 两端半径的平均值（两端半径可以不同）。
+   * `heightReference: 'clampToGround'` 且有采样器时本项被忽略（顶点贴地形优先）。
+   */
+  perPositionHeight?: boolean;
+  /**
    * Terrain height sampler `(lonDeg, latDeg) => heightMetres`, typically
    * bound to `globe.terrainLayer.sampleHeight` by the caller. The geometry
    * module never imports the terrain stack — the callback keeps layering
@@ -838,7 +854,8 @@ function fixSphericalWinding(
  * The polygon is projected onto the local east-north plane built at the first
  * vertex (inverse of `Transforms.eastNorthUpToFixedFrame`), triangulated in
  * 2D with a self-implemented earcut, then the vertices are restored on the
- * sphere (radius `1 + height`, `height` in normalized units). Output normals
+ * sphere (radius `1 + height`, `height` in normalized units; or on their own
+ * radii with `perPositionHeight`). Output normals
  * face outward from the globe; triangles wind CCW when seen from outside.
  *
  * 三角化之后按 {@link PolygonGeometryOptions.maxEdgeLength} 做最长边中点细分：
@@ -858,7 +875,7 @@ export class PolygonGeometry {
    *
    * @param positions - outer ring in normalized ECEF (Earth radius = 1),
    *                    either winding; output is winding-normalized.
-   * @param options   - height / holes / maxEdgeLength 等
+   * @param options   - height / holes / maxEdgeLength / heightReference / perPositionHeight 等
    */
   static fromCartesianPositions(
     positions: Cartesian3[],
@@ -870,6 +887,7 @@ export class PolygonGeometry {
 
     const height = options.height ?? 0.0;
     const holes = options.holes ?? [];
+    const keepRadius = options.perPositionHeight === true;
 
     // Terrain clamping pass: snap every ring vertex onto the terrain surface
     // before triangulation. No-op unless heightReference === 'clampToGround'
@@ -943,7 +961,9 @@ export class PolygonGeometry {
 
       // Terrain-clamped vertices carry their own radius (magnitude of the
       // clamped point, polar squash included); dir * len reproduces src.
-      const radius = terrainClamped ? len : 1.0 + height;
+      // perPositionHeight: 同样保留顶点自身的半径（顶点落在真椭球面上时不再被抬到
+      // 1 + height 的球面）；其余情况放回 1 + height 平壳（旧契约）。
+      const radius = terrainClamped || keepRadius ? len : 1.0 + height;
 
       verts.x.push(dir.x * radius);
       verts.y.push(dir.y * radius);
