@@ -5,8 +5,10 @@ import { GBufferPass } from './GBufferPass';
 import { Primitive, PrimitiveCollection } from '../Primitive';
 import type { IPass } from './IPass';
 import {
+  TRANSPARENT_ACCUMULATION_ENTRY_POINT,
   TRANSPARENT_ACCUMULATION_SHADER,
   TRANSPARENT_COMPOSITE_SHADER,
+  TRANSPARENT_UNLIT_ENTRY_POINT,
 } from '../../shaders/TransparentShader';
 import {
   CAMERA_UBO_SIZE,
@@ -42,6 +44,16 @@ export class TransparentPass implements IPass {
   private _accumPipeline:     GPURenderPipeline | null = null;
   /** Same layout, depthCompare 'always' — P2-4 穿深可见透明图元。 */
   private _accumPipelineAlways: GPURenderPipeline | null = null;
+  /**
+   * unlit 累积管线（2026-12-06，F 清单包 A）：`Primitive.unlit === true` 的半透明图元走它们——
+   * 片段入口 {@link TRANSPARENT_UNLIT_ENTRY_POINT} 原色输出，与不透明通道的 unlit 契约一致。
+   * 此前透明通道对普通网格无条件乘固定光向 (0.5, 1.0, 0.3) 的 Lambert（武汉正俯视系数 0.7255）
+   * 且无视 `unlit`：贴地细线 (159, 208, 255) 被画成 (115, 151, 185)，被当成「不出片元」。
+   * 四条累积管线（lit / unlit × less / always）共用同一个显式 GPUPipelineLayout 对象，
+   * 图元的绑定组对任意一条都有效。lit 两条管线的着色器入口与状态逐项不变（缺省路径零回归）。
+   */
+  private _accumPipelineUnlit: GPURenderPipeline | null = null;
+  private _accumPipelineUnlitAlways: GPURenderPipeline | null = null;
   private _compositePipeline: GPURenderPipeline | null = null;
 
   private _compositeBindGroup: GPUBindGroup | null = null;
@@ -247,7 +259,8 @@ export class TransparentPass implements IPass {
     let pipeline: GPURenderPipeline | null = null;
     for (const prim of transparents) {
       // P2-4：alwaysPassDepth 图元走「深度恒过」管线（同布局，bind group 兼容）。
-      const target = prim.alwaysPassDepth ? this._accumPipelineAlways : this._accumPipeline;
+      // 2026-12-06：unlit 图元走 unlit 累积管线（原色输出，同布局 / 同混合状态）。
+      const target = this._accumPipelineFor(prim);
       if (!target) continue;
       if (pipeline !== target) {
         pass.setPipeline(target);
@@ -256,6 +269,17 @@ export class TransparentPass implements IPass {
       prim.drawTransparent(pass);
     }
     pass.end();
+  }
+
+  /**
+   * 半透明图元对应的累积管线：`unlit` × `alwaysPassDepth` 四选一。四条管线同布局，
+   * 图元的绑定组无需重建。管线未就绪（pass 未 prepare）时返回 null（调用方跳过）。
+   */
+  private _accumPipelineFor(prim: Primitive): GPURenderPipeline | null {
+    if (prim.unlit) {
+      return prim.alwaysPassDepth ? this._accumPipelineUnlitAlways : this._accumPipelineUnlit;
+    }
+    return prim.alwaysPassDepth ? this._accumPipelineAlways : this._accumPipeline;
   }
 
   /**
@@ -325,9 +349,13 @@ export class TransparentPass implements IPass {
       ],
     });
 
+    // 四条累积管线（lit / unlit × less / always）共用同一个显式 layout 对象：图元的绑定组按
+    // accumulationPipeline 的 BGL 建，对另外三条同样有效（管线切换不重建绑定组）。
+    const layout = device.createPipelineLayout({ bindGroupLayouts: [this._cameraBindGroupLayout, modelBGL] });
+
     const descriptor: GPURenderPipelineDescriptor = {
       label:  'TransparentAccumPipeline',
-      layout: device.createPipelineLayout({ bindGroupLayouts: [this._cameraBindGroupLayout, modelBGL] }),
+      layout,
       vertex: {
         module:     shader,
         entryPoint: 'vs_main',
@@ -342,7 +370,7 @@ export class TransparentPass implements IPass {
       },
       fragment: {
         module:     shader,
-        entryPoint: 'fs_accum',
+        entryPoint: TRANSPARENT_ACCUMULATION_ENTRY_POINT,
         targets: [
           // Accum: additive blending
           {
@@ -374,6 +402,20 @@ export class TransparentPass implements IPass {
     this._accumPipelineAlways = device.createRenderPipeline({
       ...descriptor,
       label: 'TransparentAccumPipelineAlways',
+      depthStencil: { format: this._depthFormat, depthWriteEnabled: false, depthCompare: 'always' },
+    });
+
+    // unlit 两条：与 lit 逐项相同（顶点阶段 / 混合状态 / 深度状态 / 图元状态 / layout），
+    // 只有片段入口不同（原色输出）。
+    const unlitDescriptor: GPURenderPipelineDescriptor = {
+      ...descriptor,
+      label: 'TransparentUnlitAccumPipeline',
+      fragment: { ...descriptor.fragment!, entryPoint: TRANSPARENT_UNLIT_ENTRY_POINT },
+    };
+    this._accumPipelineUnlit = device.createRenderPipeline(unlitDescriptor);
+    this._accumPipelineUnlitAlways = device.createRenderPipeline({
+      ...unlitDescriptor,
+      label: 'TransparentUnlitAccumPipelineAlways',
       depthStencil: { format: this._depthFormat, depthWriteEnabled: false, depthCompare: 'always' },
     });
   }

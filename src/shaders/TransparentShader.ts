@@ -178,6 +178,31 @@ fn fs_accum(in: VSOut) -> FSOut {
 
   return out;
 }
+
+// unlit 累积入口（2026-12-06，F 清单包 A）：Primitive.unlit === true 的半透明图元走
+// TransparentPass 的 unlit 累积管线（同顶点阶段、同输出结构、同混合状态，只有片段入口不同）。
+// 契约与不透明通道的 unlit 一致——「原色输出、不做任何明暗」。
+// 根因（基线真机实测，122 页贴地细四边形）：上面的 fs_accum 对所有普通网格无条件乘一个
+// Lambert 项，光向 L 是写死在 ECEF 世界系里的常量 (0.5, 1.0, 0.3)、与场景太阳无关，且完全
+// 无视 Primitive.unlit——武汉正俯视的贴地图元（法线 = 径向）系数 = 0.7255，线色
+// (159, 208, 255) 被画成 (115, 151, 185)、半透明填充的有效混合色同样只剩 72.55%（「白色
+// 50%」实际是 184.5 而不是 255）。片元一个没丢（透明 / 不透明两条路径像素集合逐点相同），
+// 但暗 27% 的细线在亮影像上肉眼与像素分类器都判成「没画」。本入口不读法线、不读光向。
+@fragment
+fn fs_accum_unlit(in: VSOut) -> FSOut {
+  var out: FSOut;
+
+  let alpha  = material.baseColor.a;
+  let color  = material.baseColor.rgb;
+
+  let depth  = in.clipPos.z / in.clipPos.w;
+  let weight = wboitWeight(depth, alpha);
+
+  out.accum  = vec4<f32>(color * alpha * weight, alpha * weight);
+  out.reveal = alpha;
+
+  return out;
+}
 `;
 
 // ── Composite Pass ────────────────────────────────────────────────────────────
@@ -224,5 +249,15 @@ fn fs_composite(in: VSOut) -> @location(0) vec4<f32> {
   return vec4<f32>(avgColor, backgroundVisibility);
 }
 `;
+
+/** lit 累积片段入口（普通网格乘固定光向 Lambert、屏幕空间 ribbon 原色）。 */
+export const TRANSPARENT_ACCUMULATION_ENTRY_POINT = 'fs_accum';
+
+/**
+ * unlit 累积片段入口（`Primitive.unlit === true` 的半透明图元）：原色输出，与不透明通道的
+ * unlit 契约一致。TransparentPass 按图元的 `unlit` 选管线（见 TRANSPARENT_UNLIT_ENTRY_POINT
+ * 的消费处 `_accumPipelineFor`）。
+ */
+export const TRANSPARENT_UNLIT_ENTRY_POINT = 'fs_accum_unlit';
 
 export default TRANSPARENT_ACCUMULATION_SHADER;
