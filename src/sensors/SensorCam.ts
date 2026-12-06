@@ -33,6 +33,29 @@
  *    `PICK_INSTANCE_FLAG`），`instanceSegIds` 承载逐像素实例段 id；其余
  *    图元仍为 Primitive 级语义（pickIdToSemantic 查表）；
  *  - near/far 受引擎动态 near/far 策略约束，params.nearM/farM 仅记录。
+ *
+ * ## 分辨率校验（P2-20）
+ *
+ * 传感器尺寸在构造时固定（`params.width/height`）。每次采集渲染前校验「传感器 =
+ * 主画布 drawingBuffer（drawImage 实际读的那块）= G-Buffer 渲染目标」，不一致直接
+ * 抛 `SensorCamSizeMismatchError`——不做裁剪 / 补边（画布变大 → 帧被裁、变小 → 补
+ * 透明边，帧尺寸 / 内参 / 深度长度与画面不一致）。SensorRecorder 把采集抛错按丢帧
+ * 计，并经 `status().failedFrames / lastCaptureError` 透出（自动化可见，不进 episode）。
+ *
+ * ## 运动模糊（P2-17，opt-in）
+ *
+ * `motionBlur: { shutterS, samples }`：以名义采集时刻 t 为收片时刻的快门窗口
+ * (t−T, t] 内取 K 个等间隔子位姿（t_k = t − T·k/K，k = 0..K−1，含名义时刻），各
+ * 渲染一次读回 RGB，在编码 Worker 内逐像素等权平均（口径 = dataset-tools/
+ * motion-blur.mjs 的 averageFrames：f64 累加 + Math.round）。depth / seg / normal
+ * 与帧内参、位姿真值取**名义位姿 t** 那一次。与离线工具的出入：离线是「已录制帧
+ * 里落在窗口内的那些」平均（帧距 = 1/hz，受门禁 hz ≥ 2/T 约束），引擎是窗口内 K
+ * 个合成子帧（任意 K，不受录制帧率限制）；两者窗口同为尾随窗、同为等权。位姿源须
+ * 是 t 的函数（SensorRecorder.poseAt，经 captureDeferred 的 snapPose(dtS) 索取）；
+ * `capture(pose)` 直接调用位姿恒定 → 无模糊效果；pose=sse（取最新帧）同理。
+ * **能力边界**：子样本只对**相机位姿**做时间偏移——`scene.render()` 内的动态实体 /
+ * 特效按墙钟 time 推进，快门窗口内运动的物体不会跟着「倒放」（各子样本里它们是同一
+ * 时刻的样子，只有相机自身的拖影）。
  */
 
 import { Cartesian3 } from '../math/Cartesian3';
@@ -106,6 +129,55 @@ export interface SensorPose {
    * （W-A 深度残差收尾，2026-10-18）。与 sim-kernel 帧 pos_ecef 同约定。
    */
   posEcefM?: [number, number, number];
+}
+
+/** 运动模糊选项（P2-17，opt-in；缺省不传 = 现有采集路径逐位不变）。 */
+export interface MotionBlurOptions {
+  /**
+   * 快门窗口 T（秒，有限正数）。口径对齐 dataset-tools/motion-blur.mjs：以名义采集
+   * 时刻 t 为收片时刻的**尾随窗** (t−T, t]——相机在窗口内曝光、t 时刻收片。
+   */
+  shutterS: number;
+  /**
+   * 子样本数 K（整数 ≥ 1，含名义位姿那一次）。窗口内等间隔取样 t_k = t − T·k/K
+   * （k = 0..K−1；右端点规则：含名义时刻、不含窗口起点——等价于对一段
+   * 「K/T fps 虚拟录制」套用离线工具的窗口选择），等权 1/K。K = 1 等价关闭
+   * （只有名义位姿，不多渲染、不求平均）。
+   */
+  samples: number;
+}
+
+/**
+ * 运动模糊子样本数上限。每个子样本 = 一次整幅渲染 + 一次同步读回，都在主线程的 GPU
+ * 阶段互斥锁内完成——K 越大单帧占锁越久、主循环越卡；64 已远超任何实际快门口径需要的
+ * 采样密度。超限在选项解析时抛 RangeError（不静默钳制到上限）。
+ */
+export const MOTION_BLUR_MAX_SAMPLES = 64;
+
+/**
+ * P2-17 运动模糊选项校验 / 归一（纯函数，单测锚点）：undefined / null → null（关闭）；
+ * 合法 → 只含 shutterS / samples 两个数值的副本；shutterS 非有限正数、samples 非整数、
+ * < 1 或 > {@link MOTION_BLUR_MAX_SAMPLES} → 抛 RangeError（构造即失败，不静默降级为
+ * 「不模糊」、也不静默钳制）。
+ */
+export function resolveMotionBlurOptions(mb: MotionBlurOptions | undefined): MotionBlurOptions | null {
+  if (mb == null) return null;
+  if (!Number.isFinite(mb.shutterS) || mb.shutterS <= 0) {
+    throw new RangeError(`SensorCam.motionBlur.shutterS 须为有限正数（秒，实际 ${mb.shutterS}）`);
+  }
+  if (!Number.isInteger(mb.samples) || mb.samples < 1 || mb.samples > MOTION_BLUR_MAX_SAMPLES) {
+    throw new RangeError(
+      `SensorCam.motionBlur.samples 须为 1..${MOTION_BLUR_MAX_SAMPLES} 的整数（实际 ${mb.samples}）`);
+  }
+  return { shutterS: mb.shutterS, samples: mb.samples };
+}
+
+/**
+ * 第 k 个运动模糊子样本相对名义采集时刻 t 的时间偏移（秒）：t_k − t = −T·k/K。
+ * k = 0 → 名义时刻（偏移 0，不另渲染）；k 越大越早（窗口内更旧）。纯函数（单测锚点）。
+ */
+export function motionBlurSubSampleOffsetS(shutterS: number, samples: number, k: number): number {
+  return k === 0 ? 0 : -(shutterS * k) / samples;
 }
 
 /**
@@ -301,6 +373,18 @@ export interface SensorCamOptions extends SensorCamParams {
   pngFilter?: PngFilterType;
   /** Worker PNG 编码后端（'auto' 缺省：紧凑 RGBA 优先 OffscreenCanvas.convertToBlob；'deflate' 强制纯 CompressionStream）。 */
   pngCodec?: 'auto' | 'deflate';
+  /**
+   * 运动模糊（P2-17，可选；缺省不传 = 现有采集路径逐位不变）。开启后每次采集在快门
+   * 窗口 (t−T, t] 内对 K 个子位姿各渲染一次读回 RGB，Worker 内逐像素等权平均；
+   * depth / seg / normal 与帧内参、位姿真值取名义位姿那一次。子位姿经 captureDeferred
+   * 的 `snapPose(dtS)` 向位姿源索取（须是 t 的函数，如 SensorRecorder.poseAt）。
+   * 与 dataset-tools/motion-blur.mjs 同口径（尾随窗）：窗口 (t−T, t]、等权、f64 累加 + Math.round。
+   * 能力边界：只对**相机位姿**做时间偏移——`scene.render()` 内的动态实体 / 特效按墙钟
+   * time 推进，快门窗口内运动的物体不会跟着「倒放」。
+   * 取值非法（shutterS ≤ 0 / samples 不在 1..MOTION_BLUR_MAX_SAMPLES）构造即抛
+   * RangeError；samples > 1 需要 OffscreenCanvas（子样本读回）。
+   */
+  motionBlur?: MotionBlurOptions;
 }
 
 /**
@@ -364,6 +448,86 @@ export function stereoRightEyeEcefM(
   ];
 }
 
+/** 相机位姿快照：米制 ECEF 光心 + body(FLU)→ECEF 四元数（同 SensorFrameMeta 字段约定）。 */
+export interface CameraSensorSnapshot {
+  camPosEcefM: [number, number, number];
+  camQuat: [number, number, number, number];
+}
+
+/**
+ * 当前场景相机 → 传感器位姿快照（「渲染用什么记什么」）。纯函数（单测锚点）：
+ * {@link SensorFrameMeta.camPosEcefM / camQuat} 与运动模糊子样本右目位姿同源。
+ * 入参用结构类型（只用 x / y / z）：引擎 Cartesian3 与任意同形向量都能传。
+ */
+export function cameraSensorSnapshot(cam: {
+  position: { x: number; y: number; z: number };
+  direction: { x: number; y: number; z: number };
+  up: { x: number; y: number; z: number };
+}): CameraSensorSnapshot {
+  const toC = (v: { x: number; y: number; z: number }) => new Cartesian3(v.x, v.y, v.z);
+  const fwd = Cartesian3.normalize(toC(cam.direction), new Cartesian3());
+  const upW = Cartesian3.normalize(toC(cam.up), new Cartesian3());
+  const left = Cartesian3.normalize(Cartesian3.cross(upW, fwd, new Cartesian3()), new Cartesian3());
+  const pos = cam.position;
+  return {
+    camPosEcefM: [pos.x * EARTH_SCALE, pos.y * EARTH_SCALE, pos.z * EARTH_SCALE],
+    camQuat: quatFromFLU(fwd, left, upW),
+  };
+}
+
+/** P2-20 分辨率不一致错误的 `name`（自动化按它判定；message 含三处尺寸与处置建议）。 */
+export const SENSOR_CAM_SIZE_MISMATCH_ERROR = 'SensorCamSizeMismatchError';
+
+/** P2-20 分辨率不一致的结构化信息（挂在 Error.info 上，供自动化判读）。 */
+export interface SensorSizeMismatchInfo {
+  /** 构造时固定的传感器尺寸（SensorCamParams.width/height）。 */
+  sensor: { width: number; height: number };
+  /** 本次采集读回时主画布 drawingBuffer（context.canvas.width/height）——drawImage 实际读的那块。 */
+  canvas: { width: number; height: number };
+  /** 本次采集的 G-Buffer 渲染目标尺寸（depth 纹理；帧 width/height、内参与深度长度的来源）。 */
+  renderTarget: { width: number; height: number };
+}
+
+/**
+ * P2-20 分辨率校验（纯函数，单测锚点）：采集渲染前确认「传感器 = 主画布 = G-Buffer
+ * 渲染目标」三者同尺寸。RGB 读回是 `drawImage(主画布, 0, 0)` 到 w×h 的离屏画布：
+ * 主画布比 w×h 大则帧被静默裁剪、小则补透明边——帧尺寸 / 内参 / 深度长度与画面
+ * 不一致却没有任何报错。本函数不做任何裁剪 / 补边，只负责给出可抛出的错误。
+ *
+ * @returns 三者一致 → null；否则 → Error（`name` = {@link SENSOR_CAM_SIZE_MISMATCH_ERROR}，
+ *   `info` 带三处尺寸，message 写明尺寸与最可能的原因），调用方直接 throw。
+ */
+export function sensorSizeMismatchError(
+  sensor: { width: number; height: number },
+  canvas: { width: number; height: number },
+  renderTarget: { width: number; height: number },
+): Error | null {
+  const same = (a: { width: number; height: number }, b: { width: number; height: number }): boolean =>
+    a.width === b.width && a.height === b.height;
+  if (same(sensor, canvas) && same(sensor, renderTarget)) return null;
+
+  const fmt = (s: { width: number; height: number }): string => `${s.width}×${s.height}`;
+  const detail = same(canvas, renderTarget)
+    ? '主画布与 G-Buffer 渲染目标尺寸相同、但都与构造时固定的传感器尺寸不同（画布在 SensorCam 构造后被整体改了尺寸）。'
+    : '主画布与 G-Buffer 渲染目标尺寸不同（画布 width/height 被直接改动而没走 scene.resize，或恰在 resize 中途）。';
+  const info: SensorSizeMismatchInfo = {
+    sensor: { width: sensor.width, height: sensor.height },
+    canvas: { width: canvas.width, height: canvas.height },
+    renderTarget: { width: renderTarget.width, height: renderTarget.height },
+  };
+  const err = new Error(
+    `SensorCam.capture: 分辨率与传感器不一致，已中止本次采集（不裁剪 / 不补边）。` +
+    `传感器 ${fmt(sensor)}（构造时固定）；当前主画布 drawingBuffer ${fmt(canvas)}；` +
+    `G-Buffer 渲染目标 ${fmt(renderTarget)}。${detail}` +
+    `最可能的原因：页面布局 / 容器尺寸变化使主画布在 SensorCam 构造后改了尺寸；` +
+    `或自动化 / 无头环境在不同标签页、设备度量下打开页面，drawingBuffer 尺寸与构造时不同。` +
+    `处置：按当前 drawingBuffer 重建 SensorCam，或把画布恢复到构造时的尺寸后重试。`,
+  );
+  err.name = SENSOR_CAM_SIZE_MISMATCH_ERROR;
+  (err as Error & { info: SensorSizeMismatchInfo }).info = info;
+  return err;
+}
+
 /** pickId（24bit，RGBA 低 3 字节）→ 语义 id → 调色板查色。纯函数（单测锚点）。 */
 export function decodeSegPixel(
   r: number, g: number, b: number,
@@ -397,6 +561,18 @@ interface RawEyeReadback {
     gpuWait: number;
     bufferCopy: number;
   };
+  /**
+   * P2-17 运动模糊：其余 K−1 个子样本的 RGB（k = 1..K−1，新 → 旧；名义样本 = rgbBuffer）。
+   * 未开启或缺省路径不出现该键。
+   */
+  rgbSubSamples?: ArrayBuffer[];
+  /**
+   * P2-17 运动模糊：各子样本的位姿与渲染时刻相机快照（与 rgbSubSamples 同序，k = 1..K−1）。
+   * 右目同 k 子位姿 = 该位姿（朝向随 t_k 变）沿 body-left 反向平移 baseline 得到。
+   */
+  blurSubPoses?: Array<{ pose: SensorPose; snapshot: CameraSensorSnapshot }>;
+  /** P2-17 运动模糊：子样本渲染 / 读回累计耗时（ms）；未开启时不出现该键。 */
+  blurTiming?: { render: number; readback: number };
 }
 
 /**
@@ -421,6 +597,8 @@ export class SensorCam {
   private readonly _pngFilter: PngFilterType;
   private readonly _pngCodec: 'auto' | 'deflate';
   private readonly _workerPool: SensorEncodeWorkerPool;
+  /** P2-17：运动模糊（null = 关闭 → 缺省路径逐位不变）。 */
+  private readonly _motionBlur: MotionBlurOptions | null;
 
   /** 复用的 OffscreenCanvas（路径 A：WebGPU canvas → 2D drawImage → getImageData）。 */
   private _rgbCanvas: OffscreenCanvas | null = null;
@@ -448,11 +626,19 @@ export class SensorCam {
     // filter=0(None) 在 CompressionStream('deflate') 下仅 ~49ms vs filter=1 ~115ms（实测快 2.3×）
     this._pngFilter = options.pngFilter ?? 0;
     this._pngCodec = options.pngCodec ?? 'auto';
+    // P2-17：取值非法即构造失败（不静默降级为「不模糊」）；多子样本依赖 OffscreenCanvas 读回
+    this._motionBlur = resolveMotionBlurOptions(options.motionBlur);
+    if (this._motionBlur && this._motionBlur.samples > 1 && typeof OffscreenCanvas === 'undefined') {
+      throw new Error('SensorCam.motionBlur: samples > 1 需要 OffscreenCanvas 读回子样本，当前环境不支持');
+    }
     this._workerPool = new SensorEncodeWorkerPool(options.workerPoolSize);
     this._workerPool.warmup();
   }
 
   get params(): Readonly<SensorCamParams> { return this._params; }
+
+  /** P2-17：生效中的运动模糊参数（null = 关闭）。 */
+  get motionBlur(): Readonly<MotionBlurOptions> | null { return this._motionBlur; }
 
   /** 场景是否已初始化（G-Buffer 就绪，可 capture）。 */
   isReady(): boolean {
@@ -481,9 +667,15 @@ export class SensorCam {
    * 流水线专用入口：拿到 GPU 阶段互斥锁后再同步调用 `snapPose()` 获取当刻位姿与
    * `tCaptureSim`，随即零 await 同步执行 `scene.render()`，确保位姿快照与渲染帧
    * 之间无异步间隙；GPU 读回结束后立即释放 GPU 锁，后台 Worker 并行完成编码。
+   *
+   * P2-17：`snapPose` 可带一个相对名义时刻的时间偏移 `dtS`（秒，≤ 0）。缺省路径与
+   * 名义位姿恒以 `snapPose()`（无参）调用；仅运动模糊 samples > 1 时，在名义位姿读回
+   * 之后以 `snapPose(−T·k/K)`（k = 1..K−1）同步索取快门窗口内的子位姿——位姿源是 t
+   * 的函数时各子样本即该时刻的位姿；忽略参数的位姿源（如 `capture` 的常量位姿）
+   * 各子样本同位姿，平均结果与不模糊逐位相同。
    */
   async captureDeferred(
-    snapPose: () => { pose: SensorPose; tCaptureSim: number },
+    snapPose: (dtS?: number) => { pose: SensorPose; tCaptureSim: number },
   ): Promise<SensorFrame> {
     const scene = this._scene;
     if (!this.isReady()) throw new Error('SensorCam.capture: scene 尚未 initialize（G-Buffer 不存在）');
@@ -515,12 +707,22 @@ export class SensorCam {
       const { pose, tCaptureSim: tSim } = snapPose();
 
       // ── 左目 GPU 阶段 ──
+      // P2-17：samples > 1 才带 blur（缺省 / samples=1 的入参与键集逐位不变）
+      const mb = this._motionBlur;
+      const blurPlan = mb && mb.samples > 1
+        ? {
+            samples: mb.samples,
+            poseAt: (k: number): SensorPose =>
+              snapPose(motionBlurSubSampleOffsetS(mb.shutterS, mb.samples, k)).pose,
+          }
+        : undefined;
       leftRaw = await this.renderEyeGpu({
         pose,
         tCaptureSim: tSim,
         wantDepth: true,
         wantSeg: true,
         wantNormal: this._exportNormal,
+        ...(blurPlan ? { blur: blurPlan } : {}),
       });
 
       // ── 右目 GPU 阶段（stereo 开启时）──
@@ -529,6 +731,22 @@ export class SensorCam {
           ...pose,
           posEcefM: stereoRightEyeEcefM(leftRaw.meta.camPosEcefM, leftRaw.meta.camQuat, st.baselineM),
         };
+        // P2-17：右目各子样本 = 左目**同 k 子样本位姿**（朝向随 t_k 变）沿 body-left 反向平移
+        // （平行光轴）。朝向不能取名义 pose：机头在转时会让右目子样本光轴偏离左目 ~1°。
+        const subPoses = leftRaw.blurSubPoses;
+        const rightBlur = blurPlan && subPoses
+          ? {
+              samples: blurPlan.samples,
+              poseAt: (k: number): SensorPose => {
+                const sub = subPoses[k - 1]!;
+                return {
+                  ...sub.pose,
+                  posEcefM: stereoRightEyeEcefM(
+                    sub.snapshot.camPosEcefM, sub.snapshot.camQuat, st.baselineM),
+                };
+              },
+            }
+          : undefined;
         rightRaw = await this.renderEyeGpu({
           pose: rightPose,
           tCaptureSim: tSim,
@@ -536,6 +754,7 @@ export class SensorCam {
           wantSeg: false,
           lockNearNorm: leftRaw.nearNorm,
           lockFarNorm: leftRaw.farNorm,
+          ...(rightBlur ? { blur: rightBlur } : {}),
         });
       }
     } finally {
@@ -572,6 +791,10 @@ export class SensorCam {
               pixelFormat: 'rgba' as const,
               filter: this._pngFilter,
               codec: this._pngCodec,
+              // P2-17：其余子样本按时间升序（最旧在前）交 Worker 平均，名义样本（buffer）最新
+              ...(leftRaw.rgbSubSamples?.length
+                ? { motionBlurSamples: leftRaw.rgbSubSamples.slice().reverse() }
+                : {}),
             },
           }
         : {}),
@@ -603,6 +826,9 @@ export class SensorCam {
               pixelFormat: 'rgba' as const,
               filter: this._pngFilter,
               codec: this._pngCodec,
+              ...(rightRaw.rgbSubSamples?.length
+                ? { motionBlurSamples: rightRaw.rgbSubSamples.slice().reverse() }
+                : {}),
             },
           }
         : {}),
@@ -662,6 +888,12 @@ export class SensorCam {
     if (leftRaw.normalBuffer) {
       timing.normalDecode = encoded.timing.normalDecode;
     }
+    // P2-17（仅运动模糊开启时出现这些键；缺省 timing 键集不变）
+    if (leftRaw.blurTiming) {
+      timing.motionBlurRender = leftRaw.blurTiming.render + (rightRaw?.blurTiming?.render ?? 0);
+      timing.motionBlurReadback = leftRaw.blurTiming.readback + (rightRaw?.blurTiming?.readback ?? 0);
+      timing.rgbAccumulate = encoded.timing.rgbAccumulate;
+    }
 
     return {
       width: leftRaw.w,
@@ -702,6 +934,58 @@ export class SensorCam {
       this._rgbCtx = this._rgbCanvas.getContext('2d');
     }
     return this._rgbCtx;
+  }
+
+  /**
+   * 把采集位姿装到场景相机上（与名义位姿 / 运动模糊子位姿共用）：传感器纵向视场角 +
+   * 按 w/h 的宽高比；双目右目可锁定左目的 near/far（平行光轴下深度线性化口径一致）。
+   * 调用方负责在 finally 还原相机。
+   */
+  private _applySensorPose(
+    cam: Camera,
+    pose: SensorPose,
+    w: number,
+    h: number,
+    lockNearNorm?: number,
+    lockFarNorm?: number,
+  ): void {
+    cam.setView({
+      destination: sensorCamEcefDestination(pose),
+      orientation: {
+        heading: pose.headingRad,
+        pitch: pose.pitchRad,
+        roll: pose.rollRad,
+      },
+    });
+    cam.setAspectRatio(w / h);
+    cam.frustum.fov = Camera.fovFromVerticalFov(
+      CesiumMath.toRadians(this._params.fovYDeg), w / h);
+    if (lockNearNorm != null && lockFarNorm != null) {
+      cam.frustum.near = lockNearNorm;
+      cam.frustum.far = lockFarNorm;
+      (cam as unknown as { _projDirty: boolean })._projDirty = false;
+      const projPos = (cam as unknown as { _projPos: Cartesian3 })._projPos;
+      projPos.x = cam.position.x;
+      projPos.y = cam.position.y;
+      projPos.z = cam.position.z;
+    }
+  }
+
+  /**
+   * drawImage 主画布到复用的 OffscreenCanvas 并读回 w×h RGBA（紧凑 ArrayBuffer）。
+   * 名义位姿与运动模糊子样本同一读回路径（调用方已校验画布尺寸 = w×h）。
+   */
+  private _readCanvasRgba(
+    rgbCtx: OffscreenCanvasRenderingContext2D,
+    sourceCanvas: CanvasImageSource,
+    w: number,
+    h: number,
+  ): ArrayBuffer {
+    rgbCtx.drawImage(sourceCanvas, 0, 0);
+    const d = rgbCtx.getImageData(0, 0, w, h).data;
+    return (d.byteOffset === 0 && d.byteLength === d.buffer.byteLength)
+      ? d.buffer
+      : d.slice().buffer;
   }
 
   /**
@@ -807,6 +1091,10 @@ export class SensorCam {
 
   /**
    * 单目 GPU 渲染 + 并行异步读回阶段（不执行 PNG/深度/法向 CPU 编码）。
+   * P2-17：`blur` 给定时，在名义位姿读回之后对快门窗口内其余 K−1 个子位姿各渲染一次并
+   * 读回 RGB——只读 RGB：depth / normal 帧钩子在名义渲染后已立即摘除、pick 作业已编码
+   * （PickPass 只在有未编码作业时重画 id 平面），子样本渲染不会改动名义位姿那次的
+   * 深度 / 分割 / 法向读回内容。
    */
   private async renderEyeGpu(opts: {
     pose: SensorPose;
@@ -816,13 +1104,24 @@ export class SensorCam {
     wantNormal?: boolean;
     lockNearNorm?: number;
     lockFarNorm?: number;
+    /** P2-17 运动模糊子样本计划（仅 samples ≥ 2 时传入）。 */
+    blur?: { samples: number; poseAt: (k: number) => SensorPose };
   }): Promise<RawEyeReadback> {
     const scene = this._scene;
     const cam = scene.camera;
     const context = scene.context;
 
-    const pickPass = opts.wantSeg ? scene.createPickPass() : null;
     const depthTex = scene.getDepthTexture()!;
+    // ── P2-20 分辨率校验：渲染前确认「传感器 = 主画布 drawingBuffer = G-Buffer 渲染目标」──
+    // 不一致直接抛错（在创建拾取 pass / 读回缓冲、移动相机之前），绝不裁剪 / 补边出坏帧。
+    const sizeErr = sensorSizeMismatchError(
+      this._params,
+      { width: context.canvas.width, height: context.canvas.height },
+      { width: depthTex.width, height: depthTex.height },
+    );
+    if (sizeErr) throw sizeErr;
+
+    const pickPass = opts.wantSeg ? scene.createPickPass() : null;
     const w = depthTex.width;
     const h = depthTex.height;
     const device = context.device;
@@ -874,26 +1173,7 @@ export class SensorCam {
     if (pickPass) pickPass.debugFullViewport = true;
 
     try {
-      cam.setView({
-        destination: sensorCamEcefDestination(opts.pose),
-        orientation: {
-          heading: opts.pose.headingRad,
-          pitch: opts.pose.pitchRad,
-          roll: opts.pose.rollRad,
-        },
-      });
-      cam.setAspectRatio(w / h);
-      cam.frustum.fov = Camera.fovFromVerticalFov(
-        CesiumMath.toRadians(this._params.fovYDeg), w / h);
-      if (opts.lockNearNorm != null && opts.lockFarNorm != null) {
-        cam.frustum.near = opts.lockNearNorm;
-        cam.frustum.far = opts.lockFarNorm;
-        (cam as unknown as { _projDirty: boolean })._projDirty = false;
-        const projPos = (cam as unknown as { _projPos: Cartesian3 })._projPos;
-        projPos.x = cam.position.x;
-        projPos.y = cam.position.y;
-        projPos.z = cam.position.z;
-      }
+      this._applySensorPose(cam, opts.pose, w, h, opts.lockNearNorm, opts.lockFarNorm);
 
       const tRender0 = performance.now();
       const pickPromise = opts.wantSeg ? scene.pick(0, 0) : null;
@@ -939,16 +1219,37 @@ export class SensorCam {
       let fallbackRgbDataUrl: string | null = null;
       const rgbCtx = this._ensureRgbCanvas(w, h);
       if (rgbCtx) {
-        rgbCtx.drawImage(context.canvas, 0, 0);
-        const imgData = rgbCtx.getImageData(0, 0, w, h);
-        const d = imgData.data;
-        rgbBuffer = (d.byteOffset === 0 && d.byteLength === d.buffer.byteLength)
-          ? d.buffer
-          : d.slice().buffer;
+        rgbBuffer = this._readCanvasRgba(rgbCtx, context.canvas, w, h);
       } else {
         fallbackRgbDataUrl = context.canvas.toDataURL('image/png');
       }
       const rgbReadbackMs = performance.now() - tRgb0;
+
+      // ── P2-17 运动模糊：快门窗口内其余 K−1 个子位姿各渲染一次并读回 RGB ──
+      // 名义位姿的 depth / normal 帧钩子已摘除、pick 作业已编码（见函数注释），下面的
+      // 子样本渲染只影响主画布颜色；全部同步完成、不插入 await（子位姿在同一个同步块
+      // 里向位姿源索取，grid 时钟下逐位确定）。RGB 累加平均在编码 Worker 内做。
+      const blur = opts.blur;
+      const rgbSubSamples: ArrayBuffer[] = [];        // k = 1..K−1（新 → 旧）
+      const blurSubPoses: Array<{ pose: SensorPose; snapshot: CameraSensorSnapshot }> = [];
+      let blurRenderMs = 0;
+      let blurReadbackMs = 0;
+      if (blur && blur.samples > 1) {
+        if (!rgbCtx) {
+          throw new Error('SensorCam.motionBlur: 子样本读回需要 OffscreenCanvas 2D 上下文，当前环境不可用');
+        }
+        for (let k = 1; k < blur.samples; k++) {
+          const poseK = blur.poseAt(k);
+          this._applySensorPose(cam, poseK, w, h, opts.lockNearNorm, opts.lockFarNorm);
+          const tSubRender0 = performance.now();
+          scene.render();
+          blurRenderMs += performance.now() - tSubRender0;
+          const tSubRb0 = performance.now();
+          rgbSubSamples.push(this._readCanvasRgba(rgbCtx, context.canvas, w, h));
+          blurReadbackMs += performance.now() - tSubRb0;
+          blurSubPoses.push({ pose: poseK, snapshot: cameraSensorSnapshot(cam) });
+        }
+      }
 
       // ── pick / depth / normal 并行 GPU readback（同轮 await，不再串行往返）──
       const tGpuWait0 = performance.now();
@@ -981,11 +1282,8 @@ export class SensorCam {
       // ── meta：内参 / 位姿真值（全部取 render 时刻快照）──
       const fx = (h / 2) / Math.tan(camSnap.fov / 2);
       const hfovRad = 2 * Math.atan((w / 2) / fx);
-      const fwd = Cartesian3.normalize(camSnap.dir, new Cartesian3());
-      const upW = Cartesian3.normalize(camSnap.up, new Cartesian3());
-      const left = Cartesian3.normalize(Cartesian3.cross(upW, fwd, new Cartesian3()), new Cartesian3());
-      const quat = quatFromFLU(fwd, left, upW);
-      const pos = camSnap.pos;
+      // P2-17：内参与位姿真值恒取名义位姿 t 的快照（运动模糊只平均 RGB）
+      const poseSnap = cameraSensorSnapshot({ position: camSnap.pos, direction: camSnap.dir, up: camSnap.up });
 
       return {
         w,
@@ -1002,8 +1300,8 @@ export class SensorCam {
           intrinsics: { fx, fy: fx, cx: w / 2, cy: h / 2 },
           hfovDeg: CesiumMath.toDegrees(hfovRad),
           tCaptureSim: opts.tCaptureSim,
-          camPosEcefM: [pos.x * EARTH_SCALE, pos.y * EARTH_SCALE, pos.z * EARTH_SCALE],
-          camQuat: quat,
+          camPosEcefM: poseSnap.camPosEcefM,
+          camQuat: poseSnap.camQuat,
           nearM: camSnap.near * EARTH_SCALE,
           farM: camSnap.far * EARTH_SCALE,
           requestedNearM: this._params.nearM,
@@ -1020,6 +1318,13 @@ export class SensorCam {
           gpuWait: gpuWaitMs,
           bufferCopy: bufferCopyMs,
         },
+        ...(rgbSubSamples.length > 0
+          ? {
+              rgbSubSamples,
+              blurSubPoses,
+              blurTiming: { render: blurRenderMs, readback: blurReadbackMs },
+            }
+          : {}),
       };
     } finally {
       if (depthHook) {
@@ -1387,6 +1692,20 @@ interface ReadyCommitEntry {
   base64FallbackMs: number;
 }
 
+/** 一次采集失败（capture 抛错）的摘要：SensorRecorder.status().lastCaptureError。 */
+export interface SensorCaptureError {
+  /**
+   * 失败帧的序号（grid 时钟 = 网格槽号）。位姿快照**之前**就抛错时为 −1——那时还没消费
+   * 网格槽（如 scene 未 initialize：captureDeferred 入口即抛，或位姿源 snapPose() 自身抛错）。
+   */
+  stepIndex: number;
+  /** 该帧的采集时刻 tSim（位姿快照时取）；快照前抛错时为 0，无意义（看 stepIndex 是否为 −1）。 */
+  tSim: number;
+  /** 错误名（如 `SensorCamSizeMismatchError`）。 */
+  name: string;
+  message: string;
+}
+
 /**
  * SensorRecorder —— 按 hz 定时采样（setInterval 驱动，显式调 scene.render()，
  * 不依赖 rAF 回调；后台标签页也能持续出帧）。
@@ -1413,6 +1732,9 @@ export class SensorRecorder {
   private _droppedMs = 0;
   private _recording = false;
   private readonly _timing = new SensorTimingAccumulator();
+  /** P2-20：本次录制内 capture 抛错的帧数与最近一次错误（经 status() 透出，不进 episode）。 */
+  private _failedFrames = 0;
+  private _lastCaptureError: SensorCaptureError | null = null;
 
   constructor(cam: SensorCam, opts: SensorRecorderOptions) {
     this._cam = cam;
@@ -1451,6 +1773,8 @@ export class SensorRecorder {
     this._ready.clear();
     this._pending.clear();
     this._timing.reset();
+    this._failedFrames = 0;
+    this._lastCaptureError = null;
     if (this._opts.maxInFlight != null) {
       this._maxInFlight = Math.max(1, Math.floor(this._opts.maxInFlight));
     }
@@ -1491,6 +1815,14 @@ export class SensorRecorder {
      * additive 字段：既有消费者不受影响。
      */
     tSim: number | null;
+    /**
+     * P2-20：本次录制内 capture 抛错（按丢帧计）的帧数。持久性错误（如分辨率与传感器
+     * 不一致）会逐帧累加——nFrames 不涨而它在涨，说明不是「慢」而是「采不到」。
+     * additive 字段，不进 EpisodeResult。
+     */
+    failedFrames: number;
+    /** P2-20：最近一次采集失败的摘要（无失败为 null）。additive 字段。 */
+    lastCaptureError: SensorCaptureError | null;
   } {
     return {
       recording: this._recording,
@@ -1501,6 +1833,8 @@ export class SensorRecorder {
       queueDepth: this._ready.size,
       timing: this._timing.snapshot(),
       tSim: (this._opts.clockMode ?? 'wall') === 'grid' ? this._stepIndex / this._opts.hz : null,
+      failedFrames: this._failedFrames,
+      lastCaptureError: this._lastCaptureError,
     };
   }
 
@@ -1549,7 +1883,7 @@ export class SensorRecorder {
     try {
       const deferredCam = this._cam as unknown as {
         captureDeferred?: (
-          snapPose: () => { pose: SensorPose; tCaptureSim: number },
+          snapPose: (dtS?: number) => { pose: SensorPose; tCaptureSim: number },
         ) => Promise<SensorFrame>;
       };
 
@@ -1558,11 +1892,20 @@ export class SensorRecorder {
         // 位姿与 tSim 快照渲染前同步取（任何 await 之前）。'grid' 时钟：
         // tSim = stepIndex/hz 精确网格（两次独立运行逐位一致，P2-15 v2 探针用）；
         // 'wall'（缺省）保持原墙钟差表达式原位求值——历史行为逐位不变。
-        frame = await deferredCam.captureDeferred(() => {
-          snappedTSim = this._snapTSim(performance.now() / 1000 - this._tStartSim);
-          snappedMock = this._opts.poseAt(snappedTSim);
-          snappedStep = this._stepIndex++;
-          return { pose: snappedMock.pose, tCaptureSim: snappedTSim };
+        // P2-17：SensorCam 仅在运动模糊 samples > 1 时以 dtS ≠ 0 追加索取快门窗口内的
+        // 子时刻位姿（poseAt 是 t 的函数 → 直接求 t + dtS）；dtS = 0 / 无参 = 名义位姿，
+        // 只有名义位姿消费网格槽、作为帧记录的指令 / 真值来源。
+        frame = await deferredCam.captureDeferred((dtS = 0) => {
+          // 名义时刻只在 dtS = 0 的那次索取里取（网格槽此后才会 +1，子样本必须相对它）
+          if (dtS === 0) {
+            snappedTSim = this._snapTSim(performance.now() / 1000 - this._tStartSim);
+          }
+          const mock = this._opts.poseAt(snappedTSim + dtS);
+          if (dtS === 0) {
+            snappedMock = mock;
+            snappedStep = this._stepIndex++;
+          }
+          return { pose: mock.pose, tCaptureSim: snappedTSim };
         });
       } else {
         // 兼容无 captureDeferred 的 mock SensorCam（单测）；grid 时钟同样生效
@@ -1614,6 +1957,14 @@ export class SensorRecorder {
     } catch (err) {
       // 采集中失败按丢帧计，放入 null 哨兵防止队头阻塞后续序号
       console.warn('[SensorRecorder] capture 失败，本帧丢弃:', err);
+      // P2-20：错误摘要留在 status() 里供自动化判读（不只是控制台告警）
+      this._failedFrames += 1;
+      this._lastCaptureError = {
+        stepIndex: snappedStep,
+        tSim: snappedTSim,
+        name: err instanceof Error ? err.name : typeof err,
+        message: err instanceof Error ? err.message : String(err),
+      };
       this._ready.set(seq, null);
     } finally {
       // 先归还在飞槽位再排空：即使消费方 onFrame 回调抛异常，槽位也不会泄漏

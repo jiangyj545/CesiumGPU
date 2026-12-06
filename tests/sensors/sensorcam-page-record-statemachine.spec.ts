@@ -18,6 +18,12 @@ import { join } from 'node:path';
  *   d. wall 缺省不预飞：start 立即开录、不碰相机；
  *   e. 预飞准备阶段抛错 → 回滚后再抛出（running false、按钮复位、自动化可见）；
  *   f. 页面级 settled 读的是 completeness（imagery.failed > 0 时 running 仍为 true，预飞继续等）。
+ *
+ * P2-20（采集失败上屏，状态栏 = 基础文本 + 失败提示）：
+ *   g. start() 复位失败提示——第二段录制再次失败会重新提示；录制期间失败计数与最近错误持续显示；
+ *   h. 失败后又一帧成功，失败提示仍在（onFrame 的 renderPreview 整体重写状态栏也不冲掉）；
+ *   i. 收窗期间在飞帧的失败也上屏（stop() 之后补一次同步，看门狗已清也不丢）。
+ * 为此夹具把页面里 onFrame 写状态栏的 renderPreview 也原样抽出、与状态机段放进同一个函数体执行。
  */
 
 const PAGE = readFileSync(join(__dirname, '../../public/examples/90_sensorCam.html'), 'utf8');
@@ -30,9 +36,11 @@ function extractBlock(src: string, startMarker: string, endMarker: string): stri
   return src.slice(s, e);
 }
 
-// 从「主视角跟随」到 btnStart.onclick 之前：跟随定时器 + toJsonSafe + beginFinalize +
-// tileLoadState + window.__SENSOR_RECORD = {start, stop, status, nFrames, take}
+// 从「主视角跟随」到 btnStart.onclick 之前：跟随定时器 + 状态栏合成 + toJsonSafe +
+// beginFinalize + tileLoadState + window.__SENSOR_RECORD = {start, stop, status, nFrames, take}
 const SRC = extractBlock(PAGE, '// 主视角跟随（独立低频 setInterval', "document.getElementById('btnStart').onclick");
+// onFrame 的预览回调（每帧整体重写状态栏的那一段）：函数体含带花括号的模板串，按行首标记截取
+const RENDER_SRC = extractBlock(PAGE, 'function renderPreview(record, frame) {', 'const recorder = new SensorRecorder(sensorCam, {');
 
 interface FakeTimer { fn: () => void; ms: number }
 function fakeTimers() {
@@ -48,17 +56,36 @@ function fakeTimers() {
 }
 
 type ViewArg = { destination: { x: number; y: number; z: number }; orientation: unknown };
+/** 一次采集失败的摘要（引擎 SensorRecorder.status().lastCaptureError 的形状）。 */
+interface CaptureFailure {
+  failedFrames: number;
+  lastCaptureError: { name: string; message: string } | null;
+}
 interface Harness {
   record: { start: (o?: Record<string, unknown>) => void; stop: () => Promise<unknown>; status: () => Record<string, unknown>; nFrames: () => number; take: (a: number, b: number) => unknown[] };
-  recorder: { started: number; stopped: number; recording: boolean; _opts: Record<string, unknown>; inFlight: boolean };
+  /** 页面 renderPreview（抽出源码执行）：onFrame 每帧整体重写状态栏的那条路径。 */
+  renderPreview: (record: { step_index: number; sim_time_s: number }, frame: unknown) => void;
+  recorder: {
+    started: number; stopped: number; recording: boolean; inFlight: boolean; maxInFlight: number;
+    _opts: Record<string, unknown>;
+    status: () => Record<string, unknown>;
+    stop: () => Promise<unknown>;
+  };
   views: ViewArg[];
   timers: ReturnType<typeof fakeTimers>;
   elements: Record<string, { disabled: boolean; value: string; textContent: string }>;
   statusEl: { textContent: string };
   completeness: Record<string, unknown>;
-  /** 推进假墙钟（预飞放行要求至少观察 500ms） */
+  /** 推进假墙钟（预飞放行要求至少观察 500ms；renderPreview 节流 200ms） */
   advance: (ms: number) => void;
 }
+
+/** renderPreview 需要的最小帧（SensorFrame 的子集）。 */
+const previewFrame = () => ({
+  rgb: 'data:image/png;base64,PREVIEW', width: 4, height: 3,
+  depth: new Float32Array(12).fill(120), seg: new Uint8Array(48),
+  meta: { nearM: 12, farM: 145000, intrinsics: { fx: 857 }, hfovDeg: 84.9 },
+});
 
 afterEach(() => { vi.restoreAllMocks(); });
 
@@ -112,13 +139,27 @@ function boot(opts: { clockMode?: string; brokenLayer?: boolean } = {}): Harness
     statusEl,
     episode: null, recording: false, pendingSseQueue: [], watchHandle: null, watchT0: 0, durationCapS: 0, DR: null,
     setInterval: timers.setInterval, clearInterval: timers.clearInterval,
+    // renderPreview 的依赖：预览画布替身（只需 createImageData / putImageData）与伪彩
+    depthCv: previewCanvas(4, 3), segCv: previewCanvas(4, 3),
+    turbo: () => [1, 2, 3, 255], DEPTH_DISPLAY_MAX: 400, lastPreviewMs: 0,
   };
   deps.window = win;   // 页面源码里写的是 `window.…`：注入一个名为 window 的参数遮蔽全局
   const names = Object.keys(deps);
-  // eslint-disable-next-line @typescript-eslint/no-implied-eval -- 被测对象就是页面里的这段源码
-  const factory = new Function(...names, `${SRC}\nreturn window.__SENSOR_RECORD;`) as (...args: unknown[]) => Harness['record'];
-  const record = factory(...names.map((n) => deps[n]));
-  return { record, recorder, views, timers, elements, statusEl, completeness, advance: (ms) => { now += ms; } };
+  // eslint-disable-next-line @typescript-eslint/no-implied-eval -- 被测对象就是页面里的这两段源码
+  const factory = new Function(...names, `${RENDER_SRC}\n${SRC}\nreturn { record: window.__SENSOR_RECORD, renderPreview };`) as (...args: unknown[]) => Pick<Harness, 'record' | 'renderPreview'>;
+  const { record, renderPreview } = factory(...names.map((n) => deps[n]));
+  return { record, renderPreview, recorder, views, timers, elements, statusEl, completeness, advance: (ms: number) => { now += ms; } };
+}
+
+/** 预览画布替身：renderPreview 只用到 width / height 与 2D 上下文的 createImageData / putImageData。 */
+function previewCanvas(width: number, height: number): { width: number; height: number; getContext(): object } {
+  return {
+    width, height,
+    getContext: () => ({
+      createImageData: (w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+      putImageData: () => {},
+    }),
+  };
 }
 
 const finiteView = (v: ViewArg) => [v.destination.x, v.destination.y, v.destination.z].every((n) => Number.isFinite(n));
@@ -197,5 +238,89 @@ describe('90 页录制状态机（P2-18，抽出页面源码执行）', () => {
     h.completeness.failed = 0;
     h.timers.tick(50);
     expect(h.recorder.started).toBe(1);
+  });
+
+  it('g. 第二段录制再次失败会再提示（P2-20）：start() 复位失败提示；录制期间失败计数与最近错误持续显示', async () => {
+    const h = boot({ clockMode: 'wall' });
+    const baseStatus = h.recorder.status.bind(h.recorder);
+    let failure: CaptureFailure = { failedFrames: 0, lastCaptureError: null };
+    h.recorder.status = () => ({ ...baseStatus(), ...failure });
+
+    // 第一段
+    h.record.start({ hz: 5, durationS: 3, seed: 42 });        // wall：立即开录，收窗看门狗在跑
+    expect(h.statusEl.textContent).toContain('录制中（5Hz）');
+    h.timers.tick(100);                                        // 无失败：状态栏原样
+    expect(h.statusEl.textContent).not.toContain('采集失败');
+
+    failure = { failedFrames: 1, lastCaptureError: { name: 'SensorCamSizeMismatchError', message: '第一段：分辨率与传感器不一致' } };
+    h.timers.tick(100);
+    expect(h.statusEl.textContent).toContain('录制中（5Hz）');                       // 基础状态仍在
+    expect(h.statusEl.textContent).toContain('采集失败 1 帧（最近一次）：第一段：分辨率与传感器不一致');
+    // 失败计数增长 → 状态栏跟着更新，且始终只有一行提示（不是逐帧刷屏）
+    failure = { failedFrames: 5, lastCaptureError: { name: 'SensorCamSizeMismatchError', message: '第一段：分辨率与传感器不一致' } };
+    h.timers.tick(100);
+    h.timers.tick(100);
+    expect(h.statusEl.textContent).toContain('采集失败 5 帧（最近一次）');
+    expect(h.statusEl.textContent.match(/采集失败/g)).toHaveLength(1);
+    await h.record.stop();
+    // 收窗后提示仍带在「收窗完成」后面（原因不因收窗而消失）
+    expect(h.statusEl.textContent).toContain('收窗完成');
+    expect(h.statusEl.textContent).toContain('采集失败 5 帧');
+
+    // 第二段：start() 复位 → 开头不带上一段的提示；再次失败会重新提示
+    failure = { failedFrames: 0, lastCaptureError: null };
+    h.record.start({ hz: 5, durationS: 3, seed: 42 });
+    expect(h.statusEl.textContent).toContain('录制中（5Hz）');
+    expect(h.statusEl.textContent).not.toContain('采集失败');
+    failure = { failedFrames: 1, lastCaptureError: { name: 'SensorCamSizeMismatchError', message: '第二段：又失败了' } };
+    h.timers.tick(100);
+    expect(h.statusEl.textContent).toContain('采集失败 1 帧（最近一次）：第二段：又失败了');
+  });
+
+  it('h. 失败后又一帧成功，失败提示仍在（P2-20）：onFrame 重写状态栏不冲掉；全部成功才回到原样', async () => {
+    const h = boot({ clockMode: 'wall' });
+    const baseStatus = h.recorder.status.bind(h.recorder);
+    let failure: CaptureFailure = { failedFrames: 0, lastCaptureError: null };
+    h.recorder.status = () => ({ ...baseStatus(), ...failure });
+    h.record.start({ hz: 5, durationS: 3, seed: 42 });
+
+    // 全部成功：状态栏只有帧状态
+    h.renderPreview({ step_index: 0, sim_time_s: 0 }, previewFrame());
+    expect(h.statusEl.textContent).toContain('帧 0');
+    expect(h.statusEl.textContent).not.toContain('采集失败');
+
+    // 一帧失败 → 看门狗把失败计数与原因同步到状态栏
+    failure = { failedFrames: 1, lastCaptureError: { name: 'SensorCamSizeMismatchError', message: '分辨率与传感器不一致' } };
+    h.timers.tick(100);
+    expect(h.statusEl.textContent).toContain('采集失败 1 帧');
+
+    // 之后又一帧成功：帧状态整体更新（帧号 0 → 2），失败提示与原因仍在
+    h.advance(250);                                            // renderPreview 节流 200ms
+    h.renderPreview({ step_index: 2, sim_time_s: 0.4 }, previewFrame());
+    expect(h.statusEl.textContent).toContain('帧 2');
+    expect(h.statusEl.textContent).not.toContain('帧 0');
+    expect(h.statusEl.textContent).toContain('采集失败 1 帧');
+    expect(h.statusEl.textContent).toContain('分辨率与传感器不一致');
+    await h.record.stop();
+  });
+
+  it('i. 收窗期间在飞帧的失败也上屏：stop() 之后 failedFrames 才增长，状态栏计数跟着更新（看门狗已清也不丢）', async () => {
+    const h = boot({ clockMode: 'wall' });
+    const baseStatus = h.recorder.status.bind(h.recorder);
+    let failure: CaptureFailure = { failedFrames: 0, lastCaptureError: null };
+    h.recorder.status = () => ({ ...baseStatus(), ...failure });
+    // 收窗期间才落地的在飞帧失败：此时看门狗已清，只能靠 stop() 之后的那次同步
+    const realStop = h.recorder.stop.bind(h.recorder);
+    h.recorder.stop = async () => {
+      const res = await realStop();
+      failure = { failedFrames: 2, lastCaptureError: { name: 'SensorCamSizeMismatchError', message: '收窗时才失败的在飞帧' } };
+      return res;
+    };
+    h.record.start({ hz: 5, durationS: 3, seed: 42 });
+    h.timers.tick(100);
+    expect(h.statusEl.textContent).not.toContain('采集失败');
+    await h.record.stop();
+    expect(h.statusEl.textContent).toContain('收窗完成');
+    expect(h.statusEl.textContent).toContain('采集失败 2 帧（最近一次）：收窗时才失败的在飞帧');
   });
 });

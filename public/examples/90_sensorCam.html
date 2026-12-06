@@ -101,6 +101,13 @@
     // F74：?normal=1 开启表面法向导出（G-Buffer normal 附件读回 → xyz f32，
     // ECEF 单位向量、天空=零向量；vision.normal inline b64 随 take() 分块）。
     const NORMAL_ON = urlQ.get('normal') === '1';
+    // P2-17：?motionBlur=<shutterS>:<samples>（如 0.0167:6 = 快门 1/60s、6 子样本）开启
+    // 引擎内运动模糊——SensorCam 在快门窗口 (t−T, t] 内对 K 个子位姿各渲染一次读回 RGB，
+    // 逐像素等权平均（口径同 dataset-tools/motion-blur.mjs）；depth / seg 取名义位姿。
+    // 缺省不传 = 关，采集路径逐位不变。解析在 demo() 内做：格式 / 取值非法向外抛错
+    // （错误面板 + __DEMO_OK=false），不静默降级为「不模糊」——否则采出的数据会被
+    // 当成已模糊。
+    const MOTION_BLUR_RAW = urlQ.get('motionBlur');
     // URL hz → 录制采样初始值(此前仅注释声称支持、从未实现——手工点"开始录制"
     // 恒为下拉默认 5,桌面端 capture 全帧开销大导致卡顿;farm 走 start({hz}) 不受影响)
     {
@@ -111,6 +118,41 @@
           sel.value = String(urlHz);
         }
       }
+    }
+
+    /** `?motionBlur=<shutterS>:<samples>` → SensorCamOptions.motionBlur；格式 / 取值非法即抛错。
+     *  maxSamples = 引擎的 MOTION_BLUR_MAX_SAMPLES：超限在解析步就抛（否则要等到建相机才报错，
+     *  且 window.__MOTION_BLUR 会先记下非法值）；不传则只查下限。
+     *  （函数体内不用带花括号的模板串：页面函数抽取式测试按花括号计数截取源码。） */
+    function parseMotionBlurParam(raw, maxSamples) {
+      const parts = raw.split(':');
+      if (parts.length !== 2) {
+        throw new Error('motionBlur 参数格式须为 <shutterS>:<samples>（实际 "' + raw + '"）');
+      }
+      const shutterS = Number(parts[0]);
+      const samples = Number(parts[1]);
+      if (!Number.isFinite(shutterS) || shutterS <= 0) {
+        throw new Error('motionBlur 快门 shutterS 须为有限正数（秒，实际 "' + parts[0] + '"）');
+      }
+      const max = Number.isInteger(maxSamples) && maxSamples > 0 ? maxSamples : null;
+      if (!Number.isInteger(samples) || samples < 1 || (max !== null && samples > max)) {
+        throw new Error('motionBlur 子样本数 samples 须为 ≥1 的整数' + (max !== null ? '且 ≤ ' + max : '') +
+          '（实际 "' + parts[1] + '"）');
+      }
+      return { shutterS, samples };
+    }
+
+    /**
+     * 面板「运动模糊」状态行。pose=sse 的位姿源取最新帧、不随采集时刻变化——各子样本
+     * 同位姿，运动模糊没有效果，只剩 K 倍渲染开销，这里明确提示。
+     * （函数体内不用带花括号的模板串：页面函数抽取式测试按花括号计数截取源码。）
+     */
+    function motionBlurStatusLines(mb, poseSse) {
+      if (!mb) return '运动模糊: 关';
+      const head = '运动模糊: 快门 ' + (mb.shutterS * 1000).toFixed(3) + 'ms × ' + mb.samples +
+        ' 子样本（窗口 (t−T, t]，逐像素平均）';
+      if (!poseSse) return head;
+      return head + '\n          提示: pose=sse 位姿源不随采集时刻变化，运动模糊无效果，只有 K 倍渲染开销';
     }
 
     // ── ENU 锚点：SSE 模式跟随 scenario origin，mock 模式保持页面常量 ──
@@ -449,6 +491,11 @@
       const result = document.getElementById('result');
       const { CityBlockBuilder, CesiumMath, SensorCam, SensorRecorder } = engineApi;
 
+      // P2-17 运动模糊参数（?motionBlur=…）：先解析——非法即向外抛 → __DEMO_OK=false +
+      // 错误面板（不静默降级为「不模糊」）；null = 未传 = 关。
+      const motionBlur = MOTION_BLUR_RAW === null ? null : parseMotionBlurParam(MOTION_BLUR_RAW, engineApi.MOTION_BLUR_MAX_SAMPLES);
+      window.__MOTION_BLUR = motionBlur;   // 诊断出口：自动化核对参数是否生效（null = 关）
+
       // ── 1) 底图：8890 离线瓦片探测 → 不可达走在线底图（引擎程序纹理兜底）──
       let imageryNote = 'gaode-sat 在线底图（8890 不可达）';
       try {
@@ -618,6 +665,8 @@
         // F74：?normal=1 开启表面法向导出（缺省关——不建读回缓冲/不推帧钩子，
         // 录制路径与性能与历史版本逐位一致）
         ...(NORMAL_ON ? { exportNormal: true } : {}),
+        // P2-17：?motionBlur=… 开启运动模糊（缺省 null = 不传该键，采集路径逐位不变）
+        ...(motionBlur ? { motionBlur } : {}),
         pickIdToSemantic: (id) => {
           if (id & INSTANCE_FLAG) {
             return (id & 0x400000) !== 0 ? 5 : 1;
@@ -707,15 +756,15 @@
           }
         }
         sctx.putImageData(simg, 0, 0);
-        // 状态文字
+        // 状态文字（经 setStatusBase 写：本次录制有过采集失败时，失败提示要留在状态栏，见其定义处）
         const m = frame.meta;
         const nowPose = (POSE_SSE ? poseAtSse : poseAt)(record.sim_time_s).pose;
-        statusEl.textContent =
+        setStatusBase(
           `帧 ${record.step_index}  t=${record.sim_time_s.toFixed(2)}s\n` +
           `位姿 lon=${nowPose.lonDeg.toFixed(6)} lat=${nowPose.latDeg.toFixed(6)} ` +
           `H=${nowPose.heightM.toFixed(1)}m\n` +
           `near=${m.nearM.toFixed(1)}m far=${(m.farM / 1000).toFixed(1)}km\n` +
-          `fx=${m.intrinsics.fx.toFixed(1)}px hfov=${m.hfovDeg.toFixed(1)}°`;
+          `fx=${m.intrinsics.fx.toFixed(1)}px hfov=${m.hfovDeg.toFixed(1)}°`);
       }
 
       const recorder = new SensorRecorder(sensorCam, {
@@ -830,6 +879,29 @@
       });
       let preparing = false;   // 首帧前「预飞」期间为 true
       let prepHandle = null;   // 预飞定时器句柄：stop() 要能取消预飞（见 __SENSOR_RECORD.stop）
+
+      // ── 状态栏 = 基础文本 + 采集失败提示 ──
+      // P2-20：采集抛错（如分辨率与传感器不一致）在引擎里按丢帧计并留在
+      // recorder.status().failedFrames / lastCaptureError。只要本次录制有过失败，状态栏就
+      // 持续带着失败计数与最近一次错误——onFrame 每帧整体重写状态栏也不冲掉；全部成功、
+      // 没有失败时才是原样。start() 开头复位（第二段录制再次失败会重新提示）。
+      // 否则手动用户只看到「录制完成: 0 帧」，原因只在控制台。
+      let statusBaseText = statusEl.textContent;   // 录制状态 / 最近一帧的状态文字
+      let captureFailNote = '';                    // 当前采集失败提示（'' = 无失败）
+      function setStatusBase(text) {
+        statusBaseText = text;
+        statusEl.textContent = text + captureFailNote;
+      }
+      function syncCaptureFailNote() {
+        const st = recorder.status();
+        const note = st.failedFrames > 0
+          ? `\n采集失败 ${st.failedFrames} 帧（最近一次）：${st.lastCaptureError?.message ?? '(无错误信息)'}`
+          : '';
+        if (note !== captureFailNote) {
+          captureFailNote = note;
+          statusEl.textContent = statusBaseText + note;
+        }
+      }
       setInterval(() => {
         if (recorder.inFlight || preparing) return;   // capture 窗口互斥 / 预飞期间让路
         const st = recorder.status();
@@ -869,6 +941,9 @@
           recording = false;
           finalizing = (async () => {
             const res = await recorder.stop();
+            // 收窗期间在飞帧若失败，status() 里的计数已更新，但看门狗在 stop 前就清了——补一次同步，
+            // 状态栏的「失败 N 帧」不留到最后一次轮询的旧值
+            syncCaptureFailNote();
             // W9：不再整集 JSON.stringify（100 帧 RGB dataURL + 全分辨率 RLE 在
             // 白模入画后超 V8 字符串上限 RangeError: Invalid string length——
             // 老基线单集已 397MB 贴顶）。episode 保内存对象，仅深拷贝把
@@ -878,7 +953,7 @@
             document.getElementById('btnStart').disabled = false;
             document.getElementById('btnStop').disabled = true;
             document.getElementById('btnDownload').disabled = false;
-            statusEl.textContent += `\n收窗完成：${res.stats.nFrames} 帧`;
+            setStatusBase(statusBaseText + `\n收窗完成：${res.stats.nFrames} 帧`);
             return episode;
           })();
         }
@@ -935,6 +1010,8 @@
           episode = null;
           finalizing = null;
           pendingSseQueue.length = 0;
+          // P2-20：每段录制从干净的状态栏开始——上一段的采集失败提示不带到这一段
+          captureFailNote = '';
           durationCapS = Number(opts.durationS ?? 0) || 0;
           if (opts.seed != null && String(opts.seed) !== '') {
             recorder._opts.seed = BigInt(opts.seed);
@@ -951,13 +1028,16 @@
           document.getElementById('btnStart').disabled = true;
           document.getElementById('btnStop').disabled = false;
           document.getElementById('btnDownload').disabled = true;
-          statusEl.textContent =
-            `录制中（${recorder._opts.hz}Hz${POSE_SSE ? `，SSE ${SIM_URL}` : ''}）…`;
+          setStatusBase(
+            `录制中（${recorder._opts.hz}Hz${POSE_SSE ? `，SSE ${SIM_URL}` : ''}）…`);
           const beginRecording = () => {
             recorder.start();
             watchT0 = performance.now();
             watchHandle = setInterval(() => {
               const elapsedS = (performance.now() - watchT0) / 1000;
+              // P2-20：把引擎留下的采集失败（recorder.status().failedFrames / lastCaptureError）
+              // 同步到状态栏——计数变化就更新；没有失败时状态栏保持原样
+              syncCaptureFailNote();
               const hitDone = POSE_SSE && window.__POSE_DONE === true;
               const hitCap = durationCapS > 0 && elapsedS >= durationCapS;
               if (hitDone || hitCap) {
@@ -986,13 +1066,13 @@
               // 回滚后重抛：不吞错——探针 / farm 经 CDP 调 start() 能直接看到异常，
               // 而不是只拿到 running:false + 0 帧去猜（页面按钮路径只是控制台报错）
               recording = false;
-              statusEl.textContent += `\n预飞准备失败：${(err && err.message) || err}`;
+              setStatusBase(statusBaseText + `\n预飞准备失败：${(err && err.message) || err}`);
               document.getElementById('btnStart').disabled = false;
               document.getElementById('btnStop').disabled = true;
               throw err;
             }
             preparing = true;
-            statusEl.textContent += '\n首帧前预飞航线起点（等影像瓦片完成）…';
+            setStatusBase(statusBaseText + '\n首帧前预飞航线起点（等影像瓦片完成）…');
             const tPrep = performance.now();
             prepHandle = setInterval(() => {
               if (!recording || !preparing) return;   // stop() 已取消预飞
@@ -1102,6 +1182,7 @@
           : `航线:     矩形 500m×200m @ ${ALT_M}m，5 航点，${SPEED_MS}m/s\n`) +
         `传感器:   fovY 45°，canvas ${viewer.context.drawingBufferWidth}×` +
         `${viewer.context.drawingBufferHeight}\n` +
+        motionBlurStatusLines(motionBlur, POSE_SSE) + '\n' +
         (drApplied ? `DR:       ${JSON.stringify(drApplied)}\n` : '') +
         `API:      window.__SENSOR_RECORD.{start,stop,status}`;
     }
