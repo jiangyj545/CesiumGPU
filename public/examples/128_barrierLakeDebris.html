@@ -1,0 +1,567 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 128：堰塞湖 / 泥石流演示 - CesiumGPU</title>
+  <script src="./js/demo-utils.js"></script>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:360px;max-width:450px;
+      padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);
+      font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 8px;color:#9fd0ff}
+    .cg-panel h2{font-size:13px;margin:10px 0 4px;color:#7fb8ff;font-weight:600}
+    .cg-panel label{display:flex;align-items:center;gap:8px;margin:4px 0}
+    .cg-panel input[type=range]{flex:1}
+    .cg-panel .val{min-width:64px;text-align:right;color:#8fc7ff;font-variant-numeric:tabular-nums}
+    .cg-panel .metrics{margin-top:8px;padding:8px;background:rgba(20,38,62,.65);border-radius:6px;font-size:12px;white-space:pre-line}
+    .cg-panel .status{margin-top:6px;font-size:11px;color:#8fa8c8;white-space:pre-line}
+    .cg-panel .legend{display:flex;flex-wrap:wrap;gap:4px 12px;margin-top:4px;font-size:11px;color:#b8cce6}
+    .cg-panel .legend i{display:inline-block;width:12px;height:12px;vertical-align:middle;margin:0 5px 0 2px;border-radius:2px}
+    .cg-panel .btns{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+    .cg-panel button{background:#1d3a5c;color:#d8e8ff;border:1px solid rgba(120,180,255,.35);border-radius:4px;padding:3px 10px;font:12px system-ui,sans-serif;cursor:pointer}
+    .cg-panel button:hover{background:#27507c}
+    .cg-panel canvas{display:block;width:100%;height:96px;margin-top:6px;background:rgba(8,16,28,.9);border-radius:4px}
+  </style>
+</head>
+<body style="margin:0;background:#000">
+  <div id="cesiumContainer" style="position:absolute;inset:0"></div>
+  <div class="cg-panel">
+    <h1>128 堰塞湖 / 泥石流（楔形库容 + 宽顶堰溃口 + GPU 泥石流）</h1>
+    <label>上游入流 (m³/s)<input type="range" id="qRange" min="30" max="200" step="5" value="80" /><span class="val" id="qVal">80</span></label>
+    <label>蓄水阶段时间加速 (×)<input type="range" id="warpRange" min="100" max="2000" step="100" value="1200" /><span class="val" id="warpVal">1200</span></label>
+    <label>溃口阶段 步/帧<input type="range" id="spfRange" min="1" max="12" step="1" value="4" /><span class="val" id="spfVal">4</span></label>
+    <div class="btns">
+      <button id="playBtn">开始</button><button id="resetBtn">重置</button>
+      <button id="jumpBtn">跳到溃口</button><button id="viewBtn">视角：概览（点换）</button>
+    </div>
+    <div class="legend"><span><i style="background:#2f7fd6"></i>堰塞湖水面</span><span><i style="background:#7a6a55"></i>滑坡坝</span><span><i style="background:#0d47f2"></i>浅水</span><span><i style="background:#ffffff"></i>深水</span><span><i style="background:#ff381f"></i>侵蚀</span><span><i style="background:#40f259"></i>淤积</span></div>
+    <div class="metrics" id="metrics">初始化中…</div>
+    <canvas id="chart" width="410" height="96"></canvas>
+    <div class="status" id="status"></div>
+  </div>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+    import {
+      DebrisFlowGpu, createValleyDem, sampleDemRaster, createDebrisFlow, summarizeDebrisFlow,
+    } from '/src/analysis/DebrisFlowErosion.ts';
+    import {
+      triangularWedgeStorage, riseCurve, routeBreach, fitHydrographBreakpoints, hydrographVolume, sampleSeries,
+    } from '/src/analysis/BarrierLakeScenario.ts';
+
+    // ── 场景常量 ──
+    const TERRAIN_LEVEL = 16;
+    const LIFT_M = 2.5;
+    const GRID_N = 128;
+    const DAM_Y_M = 300;             // 坝轴线局部北向坐标（沟道段，沟床 ≈ 229 m）
+    const DAM_HEIGHT_M = 50;         // 坝高（坝顶 = 河床 + 50）
+    const BREACH_DEPTH_M = 25;       // 溃口底 = 坝顶 − 25
+    const BREACH_FINAL_WIDTH_M = 15; // 溃口终宽
+    const BREACH_FORM_TIME_S = 1200; // 溃口从 0 宽线性发展到终宽的历时
+    const BREACH_DURATION_S = 3600;  // 溃口阶段模拟时长（出流此时已回落到 ≈ 入流）
+    const RISE_DURATION_S = 6 * 3600;
+    const TAN_BED = Math.tan(9 * Math.PI / 180);
+    const TAN_FLANK = Math.tan(22 * Math.PI / 180);
+    const INFLOW_CELLS = 3;          // 入流窗宽度（格）
+
+    const dem = createValleyDem();
+    const BOUNDS = dem.bounds;
+    const DEG = Math.PI / 180;
+    const channelX = (yM) => 90 * Math.sin(yM / 520) + 40 * Math.sin(yM / 210 + 0.7);
+    const DAM_X_M = channelX(DAM_Y_M);
+    const DAM_LON = dem.centerLon + DAM_X_M / dem.mPerDegLon;
+    const DAM_LAT = dem.centerLat + DAM_Y_M / dem.mPerDegLat;
+    const lonAt = (xM) => dem.centerLon + xM / dem.mPerDegLon;
+    const latAt = (yM) => dem.centerLat + yM / dem.mPerDegLat;
+
+    const VIEWS = {
+      // Overview: 2.3 km high SE of the dam (near clip = 0.1 x ellipsoid height = 230 m), looking NW;
+      // lake (N of dam) -> dam -> downstream debris flow (towards the camera) all in frame, top edge stays inside the apron
+      overview: { destination: { lon: lonAt(DAM_X_M + 900), lat: latAt(DAM_Y_M - 1500), height: 1700 }, orientation: { heading: -0.606, pitch: -0.822, roll: 0 } },
+      // Close-up: 400 m high, 600 m S of the dam (near clip 40 m), looking N up the valley:
+      // lake surface (8-11 deg below horizon) behind the dam (23 deg) and the downstream reach towards the camera
+      close: { destination: { lon: lonAt(DAM_X_M + 150), lat: latAt(DAM_Y_M - 600), height: 400 }, orientation: { heading: -0.245, pitch: -0.42, roll: 0 } },
+      // Side: due east 2 km, 1.2 km high looking west: valley cross-section (N = right of frame)
+      side: { destination: { lon: lonAt(DAM_X_M + 2000), lat: latAt(DAM_Y_M + 100), height: 1200 }, orientation: { heading: -Math.PI / 2, pitch: -0.54, roll: 0 } },
+    };
+    const VIEW_ORDER = ['overview', 'close', 'side'];
+    const VIEW_LABEL = { overview: '\u6982\u89c8', close: '\u8fd1\u666f', side: '\u4e1c\u4fa7' };
+
+    function toCart(lon, lat, hM) {
+      const o = [0, 0, 0];
+      engine.ecefFromLonLatHeight(lon, lat, hM, o);
+      return new engine.Cartesian3(o[0], o[1], o[2]);
+    }
+
+    /**
+     * 滑坡坝网格：横跨河谷的一组测站（X，地面高于坝顶的测站整站跳过 = 坝体嵌在岸坡里），每站四点剖面
+     *（上游坡脚 → 上游坝肩 → 下游坝肩 → 下游坡脚），上游坡 1V:3H、下游坡 1V:2.5H、坝顶宽 24 m，
+     * 坝顶水平 = crestLevelM，坡脚埋入地面 4 m，两端端面封口。RTC：顶点相对坝心（法线用世界坐标叉积定向）。
+     * breachWidthM > 0 时 |X − xc| < b/2 的测站坝顶降到 breachLevelM（溃口）。
+     */
+    function buildDamMesh(crestLevelM, breachLevelM, breachWidthM) {
+      const NS = 56;
+      const halfSpan = 30 + DAM_HEIGHT_M / TAN_FLANK + 40; // 到坝顶高程与岸坡交线以外 40 m
+      const crestHalfWidth = 12;
+      const origin = [0, 0, 0];
+      engine.ecefFromLonLatHeight(DAM_LON, DAM_LAT, 0, origin);
+      const phi = DAM_LAT * DEG, lam = DAM_LON * DEG;
+      const sL = Math.sin(lam), cL = Math.cos(lam), sP = Math.sin(phi), cP = Math.cos(phi);
+      const EAST = [-sL, cL, 0], WEST = [sL, -cL, 0], UP = [cP * cL, cP * sL, sP];
+      const groups = [0, 1, 2].map(() => ({ pos: [], nrm: [], uv: [], idx: [] }));
+      const toWorld = (xM, yM, z) => {
+        const p = [0, 0, 0];
+        engine.ecefFromLonLatHeight(lonAt(xM), latAt(yM), z, p);
+        return [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
+      };
+      const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+      const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+      const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+      /** 三角形 a-b-c（世界相对坐标）；`want` 给定期望的外法线方向（'up' / 'east' / 'west'），不符则交换 b / c。 */
+      let cur = groups[0];
+      const pushTri = (a, b, c, want) => {
+        const ref = want === 'up' ? UP : want === 'east' ? EAST : WEST;
+        let g = cross(sub(b, a), sub(c, a));
+        let bb = b, cc = c;
+        if (dot(g, ref) < 0) { bb = c; cc = b; g = [-g[0], -g[1], -g[2]]; }
+        const len = Math.hypot(g[0], g[1], g[2]);
+        if (len < 1e-18) return; // 退化三角
+        const n = [g[0] / len, g[1] / len, g[2] / len];
+        const base = cur.pos.length / 3;
+        for (const p of [a, bb, cc]) { cur.pos.push(p[0], p[1], p[2]); cur.nrm.push(n[0], n[1], n[2]); }
+        cur.uv.push(0, 0, 1, 0, 0.5, 1);
+        cur.idx.push(base, base + 1, base + 2);
+      };
+      const pushQuad = (a, b, c, d, want) => { pushTri(a, b, c, want); pushTri(a, c, d, want); };
+      const stations = [];
+      for (let i = 0; i <= NS; i++) {
+        const xM = DAM_X_M - halfSpan + (2 * halfSpan * i) / NS;
+        const zt = dem.heightAt(lonAt(xM), DAM_LAT);
+        if (zt >= crestLevelM) { stations.push(null); continue; }
+        const inNotch = breachWidthM > 0 && Math.abs(xM - DAM_X_M) < breachWidthM / 2;
+        const zc = inNotch ? Math.min(crestLevelM, breachLevelM) : crestLevelM;
+        const hd = Math.max(0.5, zc - zt);
+        stations.push({
+          xM,
+          pts: [
+            [DAM_Y_M + crestHalfWidth + 3.0 * hd, zt - 4],
+            [DAM_Y_M + crestHalfWidth, zc],
+            [DAM_Y_M - crestHalfWidth, zc],
+            [DAM_Y_M - crestHalfWidth - 2.5 * hd, zt - 4],
+          ],
+        });
+      }
+      for (let i = 0; i < NS; i++) {
+        const s0 = stations[i], s1 = stations[i + 1];
+        if (!s0 || !s1) continue;
+        for (let j = 0; j < 3; j++) {
+          cur = groups[j];
+          pushQuad(
+            toWorld(s0.xM, s0.pts[j][0], s0.pts[j][1]),
+            toWorld(s1.xM, s1.pts[j][0], s1.pts[j][1]),
+            toWorld(s1.xM, s1.pts[j + 1][0], s1.pts[j + 1][1]),
+            toWorld(s0.xM, s0.pts[j + 1][0], s0.pts[j + 1][1]),
+            'up',
+          );
+        }
+      }
+      // 两端端面（西端朝西、东端朝东）：剖面 4 点 + 地面下 6 m 的两点围成的凸多边形，自 P0 扇形三角化
+      for (const i of [0, NS]) {
+        const s = stations[i];
+        if (!s) continue;
+        const want = i === 0 ? 'west' : 'east';
+        cur = groups[2];
+        const ring = [
+          s.pts[0], s.pts[1], s.pts[2], s.pts[3],
+          [s.pts[3][0], s.pts[3][1] - 6],
+          [s.pts[0][0], s.pts[0][1] - 6],
+        ].map(([yM, z]) => toWorld(s.xM, yM, z));
+        for (let k = 1; k + 1 < ring.length; k++) pushTri(ring[0], ring[k], ring[k + 1], want);
+      }
+      return {
+        origin,
+        meshes: groups.map((g) => ({ vertices: new Float32Array(g.pos), normals: new Float32Array(g.nrm), uvs: new Float32Array(g.uv), indices: new Uint32Array(g.idx) })),
+        stationCount: stations.filter(Boolean).length,
+      };
+    }
+
+    function interleave(m) {
+      const n = m.vertices.length / 3;
+      const out = new Float32Array(n * 8);
+      for (let i = 0; i < n; i++) {
+        out[i * 8] = m.vertices[i * 3]; out[i * 8 + 1] = m.vertices[i * 3 + 1]; out[i * 8 + 2] = m.vertices[i * 3 + 2];
+        out[i * 8 + 3] = m.normals[i * 3]; out[i * 8 + 4] = m.normals[i * 3 + 1]; out[i * 8 + 5] = m.normals[i * 3 + 2];
+        out[i * 8 + 6] = m.uvs[i * 2]; out[i * 8 + 7] = m.uvs[i * 2 + 1];
+      }
+      return out;
+    }
+
+    async function demo(viewer) {
+      const $ = (id) => document.getElementById(id);
+      viewer.camera.setView(VIEWS.overview);
+
+      // ── 地形（与 123 页同法：解析 DEM 喂合成地形源 + 定点预载）──
+      viewer.globe.setTerrainProvider(new engine.SyntheticTerrainProvider({ heightFunction: dem.heightAt, maximumLevel: TERRAIN_LEVEL }));
+      const terrain = viewer.globe.terrainLayer;
+      try { await terrain.ensureRegion(BOUNDS, TERRAIN_LEVEL); } catch (err) { console.warn('[128] 地形预载部分失败', err); }
+
+      // ── 堰塞湖模型（楔形库容）：坝址河床高程取 DEM 沟心 ──
+      const BED_LEVEL = dem.heightAt(DAM_LON, DAM_LAT);
+      const CREST_LEVEL = BED_LEVEL + DAM_HEIGHT_M;
+      const BREACH_CREST_LEVEL = CREST_LEVEL - BREACH_DEPTH_M;
+      const INITIAL_LEVEL = BED_LEVEL + 2;
+      const storage = triangularWedgeStorage({ bedLevelM: BED_LEVEL, bedSlope: TAN_BED, bottomWidthM: 60, sideSlopeHPerV: 1 / TAN_FLANK });
+      const LAKE_BOUNDS = { west: BOUNDS.west, east: BOUNDS.east, north: BOUNDS.north, south: latAt(DAM_Y_M + 12 + 3 * DAM_HEIGHT_M + 6) }; // 水面只画坝上游（自上游坡脚以北 6 m 起，水体不伸到坝体下面）
+      const flood = new engine.FloodAnalysis(terrain, { heightSampler: dem.heightAt, gridN: 160 });
+      const UPSTREAM = { west: BOUNDS.west, east: BOUNDS.east, north: BOUNDS.north, south: latAt(DAM_Y_M) };
+
+      const dx = (2 * dem.halfSizeM) / GRID_N;
+      const raster = sampleDemRaster(dem, GRID_N, GRID_N);
+      const inflowRow = Math.max(1, Math.min(GRID_N - 2, Math.round((DAM_Y_M - 160 + dem.halfSizeM) / dx - 0.5)));
+      const rowY = (inflowRow + 0.5) * dx - dem.halfSizeM;
+      const cx = Math.round((channelX(rowY) + dem.halfSizeM) / dx - 0.5);
+      const inflowX0 = cx - (INFLOW_CELLS - 1) / 2;
+      const windowWidthM = INFLOW_CELLS * dx;
+
+      const state = { phase: 'fill', playing: false, tSim: 0, warp: 1200, stepsPerFrame: 4, frame: 0, view: 'overview', q: 80 };
+      let rise = null, routed = null, fitPoints = [], fitVolume = 0;
+      let scenario = null, gpu = null, prim = null, sampler = null, water = null;
+      let lastSnap = null, lastSummary = null, readbackBusy = false;
+      let demAreaKm2 = 0, demPolygons = 0, lastDamB = -1, lastDemFrame = -1, apronPrim = null;
+      const damPrims = [];
+
+      /** 按当前入流重算蓄水曲线与溃坝调洪，并把出流过程线压成 ≤ 8 折点给 GPU。 */
+      function recomputeHydrology() {
+        rise = riseCurve(state.q, storage, 0, RISE_DURATION_S, 30, { initialLevelM: INITIAL_LEVEL, maxLevelM: CREST_LEVEL });
+        routed = routeBreach(state.q, storage, { crestLevelM: BREACH_CREST_LEVEL, finalWidthM: BREACH_FINAL_WIDTH_M, formationTimeS: BREACH_FORM_TIME_S }, CREST_LEVEL, BREACH_DURATION_S, 2);
+        const pts = fitHydrographBreakpoints(routed.tS, routed.outflowM3s, 8);
+        fitPoints = pts.map(([t, q]) => [t, q / windowWidthM]); // m³/s → 单宽 m²/s（入流窗宽）
+        fitVolume = hydrographVolume(pts);
+      }
+
+      /** 坝体 = 上游坡 / 坝顶 / 下游坡三组面各一个 unlit 图元（同一土色三种明暗，代替高光把颜色洗白的 lit 管线）。 */
+      function buildDam(breachWidthM) {
+        for (const p of damPrims) viewer.scene.primitives.remove(p);
+        damPrims.length = 0;
+        const m = buildDamMesh(CREST_LEVEL, BREACH_CREST_LEVEL, breachWidthM);
+        const base = [0.42, 0.34, 0.26];
+        const shade = [0.78, 1.0, 0.6]; // 上游坡背光 / 坝顶受光 / 下游坡侧光
+        m.meshes.forEach((g, i) => {
+          if (g.indices.length === 0) return;
+          const p = new engine.Primitive(viewer.context, {
+            vertices: interleave(g), indices: g.indices, origin: m.origin, unlit: true,
+            color: new engine.Color(base[0] * shade[i], base[1] * shade[i], base[2] * shade[i], 1),
+          });
+          viewer.scene.addPrimitive(p);
+          damPrims.push(p);
+        });
+      }
+
+      function rebuildFlowPrimitive() {
+        if (prim) { viewer.scene.primitives.remove(prim); prim = null; }
+        const mesh = engine.buildGroundTextureMesh({ nx: GRID_N, ny: GRID_N, cellSizeM: dx, bounds: BOUNDS }, dem.heightAt, { liftM: LIFT_M });
+        const p = new engine.Primitive(viewer.context, { vertices: mesh.vertices, indices: mesh.indices, origin: mesh.origin, unlit: true, groundDepthBias: true });
+        p.setTexture(gpu.colorTexture, sampler);
+        viewer.scene.addPrimitive(p);
+        prim = p;
+      }
+
+      /** 泥石流初态：干沟床 + 坝下游入流窗（过程线 = 溃口出流 / 窗宽）。 */
+      function buildFlowScenario() {
+        return createDebrisFlow(raster, GRID_N, GRID_N, dx, {
+          boundary: 'open',
+          source: { kind: 'inflow', x0: inflowX0, x1: inflowX0 + INFLOW_CELLS - 1, y: inflowRow, qM2s: fitPoints },
+          erosionK: Number($('kRange') ? $('kRange').value : 1),
+        });
+      }
+
+      /**
+       * 周边围裙网格：以模型域为中心 3 倍范围的粗网格（96²，格距 90 m），贴一张 CPU 按 GPU 干床面同一公式
+       *（法线·固定光 (−0.7, 0, 0.71) 的立方响应 0.14 + 0.82·lam³ × 高程土色）生成的山体阴影纹理，
+       * 让模型域外的谷地看起来是同一种地形而不是披着影像的城市。unlit + 抬 1.5 m（主网格抬 2.5 m 盖在上面）。
+       */
+      function buildApron() {
+        const N = 96;
+        const K = 3;
+        const spanLon = BOUNDS.east - BOUNDS.west, spanLat = BOUNDS.north - BOUNDS.south;
+        const bounds = { west: dem.centerLon - (K * spanLon) / 2, east: dem.centerLon + (K * spanLon) / 2, south: dem.centerLat - (K * spanLat) / 2, north: dem.centerLat + (K * spanLat) / 2 };
+        const cell = (K * 2 * dem.halfSizeM) / N;
+        const mesh = engine.buildGroundTextureMesh({ nx: N, ny: N, cellSizeM: cell, bounds }, dem.heightAt, { liftM: 1.5 });
+        const dLon = (bounds.east - bounds.west) / N, dLat = (bounds.north - bounds.south) / N;
+        const data = new Uint8Array(N * N * 4);
+        const L = [-0.7, 0, 0.71];
+        const ll = Math.hypot(L[0], L[1], L[2]);
+        L[0] /= ll; L[2] /= ll;
+        for (let j = 0; j < N; j++) {
+          const lat = bounds.south + (j + 0.5) * dLat;
+          for (let i = 0; i < N; i++) {
+            const lon = bounds.west + (i + 0.5) * dLon;
+            const z = dem.heightAt(lon, lat);
+            const gx = (dem.heightAt(lon + dLon, lat) - dem.heightAt(lon - dLon, lat)) / (2 * cell);
+            const gy = (dem.heightAt(lon, lat + dLat) - dem.heightAt(lon, lat - dLat)) / (2 * cell);
+            const nl = Math.hypot(gx, gy, 1);
+            const lam = Math.max(0, Math.min(1, (-gx * L[0] - gy * L[1] + L[2]) / nl));
+            const hi = Math.max(0, Math.min(1, (z - 60) / 450));
+            const k = 0.14 + 0.82 * lam * lam * lam;
+            const o = (j * N + i) * 4;
+            data[o] = Math.round(255 * Math.min(1, (0.55 + (0.72 - 0.55) * hi) * k));
+            data[o + 1] = Math.round(255 * Math.min(1, (0.45 + (0.70 - 0.45) * hi) * k));
+            data[o + 2] = Math.round(255 * Math.min(1, (0.33 + (0.66 - 0.33) * hi) * k));
+            data[o + 3] = 255;
+          }
+        }
+        const tex = device.createTexture({ label: 'apron128.shade', size: { width: N, height: N }, format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+        device.queue.writeTexture({ texture: tex }, data, { bytesPerRow: N * 4 }, { width: N, height: N });
+        const lin = device.createSampler({ label: 'apron128.linear', magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
+        const p = new engine.Primitive(viewer.context, { vertices: mesh.vertices, indices: mesh.indices, origin: mesh.origin, unlit: true, groundDepthBias: true });
+        p.setTexture(tex, lin);
+        viewer.scene.addPrimitive(p);
+        apronPrim = p;
+      }
+
+      function resetAll() {
+        state.q = Number($('qRange').value);
+        recomputeHydrology();
+        state.phase = 'fill';
+        state.tSim = 0;
+        lastSnap = null;
+        lastSummary = null;
+        lastDamB = -1;
+        scenario = buildFlowScenario();
+        gpu.reset(scenario);
+        if (!prim) rebuildFlowPrimitive(); else prim.setTexture(gpu.colorTexture, sampler);
+        gpu.step();
+        buildDam(0);
+        water.setWaterLevel(INITIAL_LEVEL);
+        updateDemArea(INITIAL_LEVEL);
+        updateMetrics();
+      }
+
+      function updateDemArea(level) {
+        const r = flood.computeFlooded(UPSTREAM, level);
+        demAreaKm2 = r.areaKm2;
+        demPolygons = r.polygons.length;
+      }
+
+      function currentLake() {
+        if (state.phase === 'fill') return { level: sampleSeries(rise.tS, rise.levelM, state.tSim), outflow: 0, breachWidth: 0 };
+        const t = lastSnap ? lastSnap.time : 0;
+        return {
+          level: sampleSeries(routed.tS, routed.levelM, t),
+          outflow: sampleSeries(routed.tS, routed.outflowM3s, t),
+          breachWidth: sampleSeries(routed.tS, routed.breachWidthM, t),
+        };
+      }
+
+      function enterBreach() {
+        state.phase = 'breach';
+        state.tSim = rise.timeToMaxLevelS ?? rise.tS[rise.tS.length - 1];
+        lastSnap = null;
+        lastSummary = null;
+        lastDamB = -1;
+        scenario = buildFlowScenario();
+        gpu.reset(scenario);
+        prim.setTexture(gpu.colorTexture, sampler);
+        gpu.step();
+        updateMetrics();
+      }
+
+      function updateMetrics() {
+        const lake = currentLake();
+        const v = storage.storageAtLevel(lake.level);
+        const a = storage.areaAtLevel(lake.level);
+        const sum = lastSummary;
+        const tSim = state.phase === 'fill' ? state.tSim : (rise.timeToMaxLevelS ?? 0) + (lastSnap ? lastSnap.time : 0);
+        let text = `阶段：${state.phase === 'fill' ? '蓄水（坝体挡水，dV/dt = 入流）' : '溃口（宽顶堰出流 → GPU 泥石流）'} · 模拟时间 ${(tSim / 3600).toFixed(2)} h\n`;
+        text += `水位 ${lake.level.toFixed(2)} m（河床 ${BED_LEVEL.toFixed(1)} / 溃口底 ${BREACH_CREST_LEVEL.toFixed(1)} / 坝顶 ${CREST_LEVEL.toFixed(1)}）\n`;
+        text += `库容 ${(v / 1e3).toFixed(1)} ×10³ m³ · 楔形面积 ${(a / 1e3).toFixed(1)} ×10³ m² · DEM 淹没面积 ${demAreaKm2.toFixed(3)} km²（${demPolygons} 块）\n`;
+        text += `入流 ${state.q} m³/s · 溃口出流 ${lake.outflow.toFixed(0)} m³/s（峰值 ${routed.peakOutflowM3s.toFixed(0)} @ ${routed.timeToPeakS.toFixed(0)} s）· 溃口宽 ${lake.breachWidth.toFixed(1)} m\n`;
+        text += `蓄满用时 ${((rise.timeToMaxLevelS ?? 0) / 3600).toFixed(2)} h · 溃口出流总量 ${(routed.outflowVolumeM3 / 1e3).toFixed(0)} ×10³ m³（8 折点拟合 ${(fitVolume / 1e3).toFixed(0)}）\n`;
+        if (state.phase === 'breach') {
+          const t = lastSnap ? lastSnap.time : 0;
+          text += `泥石流：步数 ${gpu.steps} · 模拟 ${t.toFixed(1)} s · 网格 ${GRID_N}²（${dx.toFixed(1)} m）`;
+          if (sum) text += `\n最大流深 ${sum.maxDepth.toFixed(2)} m · 湿润格 ${sum.wetCells} · 平均浓度 ${sum.meanConcentration.toFixed(3)} · 侵蚀 ${(sum.erodedVolume / 1e3).toFixed(1)} ×10³ m³ · 淤积 ${(sum.depositedVolume / 1e3).toFixed(1)} ×10³ m³`;
+          text += '\n' + (lake.outflow < state.q * 1.05 ? '出流已回落到 ≈ 入流，溃口过程结束' : '运行中');
+        }
+        $('metrics').textContent = text;
+        drawChart(lake);
+      }
+
+      function drawChart(lake) {
+        const cv = $('chart');
+        const ctx = cv.getContext('2d');
+        const w = cv.width, h = cv.height;
+        ctx.clearRect(0, 0, w, h);
+        // 蓄水段：水位（蓝，左 40%）+ 溃口段：出流过程线（橙，右 60%）
+        const xSplit = w * 0.4;
+        const lvMin = INITIAL_LEVEL, lvMax = CREST_LEVEL;
+        ctx.strokeStyle = 'rgba(120,180,255,.25)';
+        ctx.beginPath(); ctx.moveTo(xSplit, 0); ctx.lineTo(xSplit, h); ctx.stroke();
+        ctx.strokeStyle = '#2f7fd6'; ctx.lineWidth = 1.5; ctx.beginPath();
+        const nR = rise.tS.length;
+        for (let i = 0; i < nR; i += 4) {
+          const x = (rise.tS[i] / rise.tS[nR - 1]) * xSplit;
+          const y = h - 4 - ((rise.levelM[i] - lvMin) / (lvMax - lvMin)) * (h - 8);
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+        ctx.strokeStyle = '#ff9a3c'; ctx.beginPath();
+        const nB = routed.tS.length;
+        for (let i = 0; i < nB; i += 4) {
+          const x = xSplit + (routed.tS[i] / routed.tS[nB - 1]) * (w - xSplit);
+          const y = h - 4 - (routed.outflowM3s[i] / routed.peakOutflowM3s) * (h - 8);
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+        ctx.lineWidth = 1;
+        ctx.fillStyle = '#8fc7ff'; ctx.font = '10px system-ui';
+        ctx.fillText('水位 (蓄水)', 4, 10); ctx.fillText('溃口出流 (m³/s)', xSplit + 4, 10);
+        // 当前时刻游标
+        ctx.fillStyle = '#ffffff';
+        if (state.phase === 'fill') {
+          const x = Math.min(1, state.tSim / rise.tS[nR - 1]) * xSplit;
+          ctx.fillRect(x, 0, 1, h);
+        } else {
+          const t = lastSnap ? lastSnap.time : 0;
+          const x = xSplit + Math.min(1, t / routed.tS[nB - 1]) * (w - xSplit);
+          ctx.fillRect(x, 0, 1, h);
+        }
+      }
+
+      // ── 控件 ──
+      const syncControls = () => {
+        $('qVal').textContent = $('qRange').value;
+        $('warpVal').textContent = $('warpRange').value;
+        $('spfVal').textContent = $('spfRange').value;
+        state.warp = Number($('warpRange').value);
+        state.stepsPerFrame = Number($('spfRange').value);
+      };
+      const setPlaying = (p) => { state.playing = !!p; $('playBtn').textContent = state.playing ? '暂停' : (state.phase === 'breach' && lastSnap && lastSnap.time >= BREACH_DURATION_S ? '重新开始（或点重置）' : '继续'); };
+      $('playBtn').onclick = () => setPlaying(!state.playing);
+      $('resetBtn').onclick = () => { resetAll(); setPlaying(false); $('playBtn').textContent = '开始'; };
+      $('jumpBtn').onclick = () => { enterBreach(); setPlaying(true); };
+      const applyView = (v) => {
+        state.view = v;
+        viewer.camera.setView(VIEWS[v]);
+        $('viewBtn').textContent = `\u89c6\u89d2\uff1a${VIEW_LABEL[v]}\uff08\u70b9\u6362\uff09`;
+      };
+      $('viewBtn').onclick = () => applyView(VIEW_ORDER[(VIEW_ORDER.indexOf(state.view) + 1) % VIEW_ORDER.length]);
+      $('qRange').oninput = () => { syncControls(); resetAll(); setPlaying(false); $('playBtn').textContent = '开始'; };
+      for (const id of ['warpRange', 'spfRange']) $(id).oninput = syncControls;
+
+      // ── GPU 资源 / 水面 / 图元 ──
+      const device = viewer.context.device;
+      gpu = new DebrisFlowGpu(viewer.context);
+      sampler = device.createSampler({ label: 'debris128.nearest', magFilter: 'nearest', minFilter: 'nearest', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
+      water = viewer.scene.effects.add(new engine.FloodWater(viewer.context, {
+        camera: viewer.scene.camera, bounds: LAKE_BOUNDS, heightSampler: dem.heightAt, waterLevel: INITIAL_LEVEL,
+        gridNX: 128, gridNY: 96, color: [0.12, 0.42, 0.72, 0.78], waveScale: 0.25,
+      }));
+      buildApron();
+      syncControls();
+      resetAll();
+      setPlaying(false);
+      applyView('overview');
+      viewer.scene.entities.add({
+        position: toCart(lonAt(DAM_X_M), latAt(DAM_Y_M + 150), CREST_LEVEL + 40),
+        label: { text: '堰塞湖（坝上游）', font: '13px system-ui', fillColor: new engine.Color(0.55, 0.8, 1, 1), disableDepthTestDistance: Number.POSITIVE_INFINITY, pixelOffset: [0, -14] },
+      });
+      viewer.scene.entities.add({
+        position: toCart(DAM_LON, DAM_LAT, CREST_LEVEL + 14),
+        label: { text: '滑坡坝', font: '13px system-ui', fillColor: new engine.Color(1, 0.85, 0.6, 1), disableDepthTestDistance: Number.POSITIVE_INFINITY, pixelOffset: [0, -12] },
+      });
+      viewer.scene.entities.add({
+        position: toCart(lonAt(channelX(DAM_Y_M - 1400)), latAt(DAM_Y_M - 1400), dem.heightAt(lonAt(channelX(DAM_Y_M - 1400)), latAt(DAM_Y_M - 1400)) + 12),
+        label: { text: '下游泥石流 / 淹没', font: '13px system-ui', fillColor: new engine.Color(1, 0.6, 0.45, 1), disableDepthTestDistance: Number.POSITIVE_INFINITY, pixelOffset: [0, -12] },
+      });
+
+      // ── 帧循环 ──
+      let lastMs = performance.now();
+      viewer.preRender = () => {
+        const now = performance.now();
+        const dtReal = Math.min(0.1, (now - lastMs) / 1000);
+        lastMs = now;
+        state.frame++;
+        if (!gpu.ready) return;
+        if (state.playing && state.phase === 'fill') {
+          state.tSim = Math.min(rise.tS[rise.tS.length - 1], state.tSim + state.warp * dtReal);
+          if (rise.timeToMaxLevelS !== null && state.tSim >= rise.timeToMaxLevelS) enterBreach();
+        } else if (state.playing && state.phase === 'breach') {
+          const t = lastSnap ? lastSnap.time : 0;
+          if (t >= BREACH_DURATION_S) { setPlaying(false); }
+          else for (let i = 0; i < state.stepsPerFrame; i++) gpu.step();
+        }
+        const lake = currentLake();
+        water.setWaterLevel(lake.level);
+        if (state.phase === 'breach') {
+          // 溃口宽度变了（> 0.5 m）就重建坝体网格（带溃口）
+          const b = lake.breachWidth;
+          if (Math.abs(b - lastDamB) > 0.5) { lastDamB = b; buildDam(b); }
+        }
+        if (state.frame % 12 === 0 && !readbackBusy && state.phase === 'breach') {
+          readbackBusy = true;
+          gpu.readback()
+            .then((snap) => { lastSnap = snap; lastSummary = summarizeDebrisFlow(snap); updateMetrics(); })
+            .catch((err) => {
+              const msg = err && err.message ? err.message : String(err);
+              if (!msg.includes('资源已重建')) { $('status').textContent = `回读失败：${msg}`; console.error(err); }
+            })
+            .finally(() => { readbackBusy = false; });
+        }
+        if (state.frame % 20 === 0 && state.phase === 'fill') {
+          updateDemArea(lake.level);
+          updateMetrics();
+        }
+        if (state.frame % 30 === 0) {
+          $('status').textContent = `地形 z${TERRAIN_LEVEL} 缓存 ${terrain.stats.cachedTiles ?? '-'} 块 · ${state.playing ? '运行中' : '已暂停'} · 入流窗 行 ${inflowRow} / 列 ${inflowX0}–${inflowX0 + INFLOW_CELLS - 1}（${windowWidthM.toFixed(0)} m 宽）\n模型：楔形库容 V(h)=∫A dh · 宽顶堰 Q=1.705·b·H^1.5（b 线性发展）· RK4 调洪 · GPU 泥石流 = Bates 2010 局部惯性 + Takahashi 侵蚀`;
+        }
+      };
+
+      // ── 探针 ──
+      window.__lake = {
+        dem, storage, flood,
+        get state() { return { ...state }; },
+        get rise() { return rise; },
+        get routed() { return routed; },
+        get fitPoints() { return fitPoints; },
+        get fitVolume() { return fitVolume; },
+        get inflowWindow() { return { row: inflowRow, x0: inflowX0, x1: inflowX0 + INFLOW_CELLS - 1, widthM: windowWidthM }; },
+        dam: { lon: DAM_LON, lat: DAM_LAT, yM: DAM_Y_M, xM: DAM_X_M, bedLevel: BED_LEVEL, crestLevel: CREST_LEVEL, breachCrestLevel: BREACH_CREST_LEVEL, initialLevel: INITIAL_LEVEL },
+        gpu, get flowState() { return scenario ?? null; },
+        get primitive() { return prim; },
+        get damPrimitives() { return damPrims.slice(); },
+        get apronPrimitive() { return apronPrim; },
+        get water() { return water; },
+        get snapshot() { return lastSnap; },
+        get metrics() { const l = currentLake(); return { phase: state.phase, tSim: state.tSim, level: l.level, outflow: l.outflow, breachWidth: l.breachWidth, storageM3: storage.storageAtLevel(l.level), areaM2: storage.areaAtLevel(l.level), demAreaKm2, steps: gpu.steps, gpuTime: lastSnap ? lastSnap.time : 0, summary: lastSummary, peakOutflow: routed.peakOutflowM3s, timeToPeak: routed.timeToPeakS, timeToMaxLevel: rise.timeToMaxLevelS, outflowVolume: routed.outflowVolumeM3, fitVolume, playing: state.playing }; },
+        /** 同步推进 GPU n 步后回读（须在 breach 阶段）。 */
+        step: async (n = 1) => { for (let i = 0; i < n; i++) gpu.step(); const s = await gpu.readback(); lastSnap = s; lastSummary = summarizeDebrisFlow(s); updateMetrics(); return s; },
+        /** 推进 GPU 到溃口时刻 ≥ t 秒。 */
+        advanceTo: async (t) => { for (let i = 0; i < 200000; i++) { if (lastSnap && lastSnap.time >= t) break; gpu.step(); if (i % 50 === 49) { lastSnap = await gpu.readback(); } } const s = await gpu.readback(); lastSnap = s; lastSummary = summarizeDebrisFlow(s); updateMetrics(); return s; },
+        setPlaying,
+        reset: (opts = {}) => { if (opts.q !== undefined) $('qRange').value = String(opts.q); if (opts.warp !== undefined) $('warpRange').value = String(opts.warp); if (opts.stepsPerFrame !== undefined) $('spfRange').value = String(opts.stepsPerFrame); syncControls(); resetAll(); setPlaying(false); $('playBtn').textContent = '开始'; return window.__lake.metrics; },
+        jumpToBreach: () => { enterBreach(); },
+        setView: (v) => { if (VIEWS[v]) applyView(v); },
+        setT: (t) => { state.tSim = t; },
+        buildDamMesh: (b) => buildDamMesh(CREST_LEVEL, BREACH_CREST_LEVEL, b),
+      };
+    }
+
+    // ── 标准启动模板 ──
+    (async () => {
+      let viewer;
+      window.viewer = null;
+      try {
+        ({ viewer } = await DemoUtils.startup({ engine, view: null, imagery: 'tianditu', title: '128 · 堰塞湖 / 泥石流演示' }));
+      } catch (err) { window.__DEMO_OK = false; return; }
+      try {
+        window.viewer = viewer;
+        await demo(viewer);
+        DemoUtils.showCode(demo, '128 · 堰塞湖 / 泥石流 · 核心代码');
+        window.__DEMO_OK = true;
+      } catch (err) { window.__DEMO_OK = false; DemoUtils.showError('示例逻辑执行失败', err); }
+    })();
+  </script>
+</body>
+</html>
