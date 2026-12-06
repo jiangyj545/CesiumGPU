@@ -445,7 +445,9 @@ describe('Globe 影像抑制集合：真实路径（真 TerrainLayer + Globe.upd
     }
     // (b) 拾取清单：全部影像瓦片 + 极地填充，没有地形。
     const pick = labelsOf(globe);
-    expect(pick).toEqual([`imagery:${IMG_COVERED.key}`, `imagery:${IMG_FREE.key}`, ...FILL_LABELS]);
+    // 影像瓦片按 tile key 升序（P2-21：绘制顺序不随上传时序变化），其后是极地填充。
+    // 期望值写死：不用实现自己的比较器算期望（那样只是自证）。
+    expect(pick).toEqual(['imagery:12/1251/2419', 'imagery:12/3322/1676', ...FILL_LABELS]);
 
     const rec = recordDraws(globe);
     globe.drawTiles(rec.pass, {} as GPUBindGroup);
@@ -496,7 +498,9 @@ describe('Globe 影像抑制集合：真实路径（真 TerrainLayer + Globe.upd
       expectSuppressionCleared(g);
     }
     const pick = labelsOf(globe);
-    expect(pick).toEqual([`imagery:${IMG_COVERED.key}`, `imagery:${IMG_FREE.key}`, ...FILL_LABELS]);
+    // 影像瓦片按 tile key 升序（P2-21：绘制顺序不随上传时序变化），其后是极地填充。
+    // 期望值写死：不用实现自己的比较器算期望（那样只是自证）。
+    expect(pick).toEqual(['imagery:12/1251/2419', 'imagery:12/3322/1676', ...FILL_LABELS]);
     const rec = recordDraws(globe);
     globe.drawTiles(rec.pass, {} as GPUBindGroup);
     expect(rec.drawn).toEqual(pick);

@@ -278,7 +278,10 @@ export class EllipsoidGeometry {
     let vi = 0;
     for (let stack = 0; stack <= stacks; stack++) {
       const t   = stack / stacks;
-      const lat = north + (south - north) * t; // row 0 = north edge
+      // 边缘行直接取端点：`north + (south − north) · 1` 在浮点下未必恰等于 `south`，
+      // 而相邻瓦片的北边行是精确的 `north`——公共边两侧须逐位相同（P2-21，见
+      // tileSeamWatertight.spec.ts；f32 存储后本就相等，这里把保证显式化，不依赖舍入巧合）。
+      const lat = stack === 0 ? north : stack === stacks ? south : north + (south - north) * t; // row 0 = north edge
       // Per-row radial scale: edge rows can be pinned to a neighbour tile's
       // lift (seam continuity), ramping back to the tile's own scale over
       // `ramp` stacks (max() so a pinned edge never drops below the own lift).
@@ -312,7 +315,7 @@ export class EllipsoidGeometry {
 
       for (let slice = 0; slice <= slices; slice++) {
         const s   = slice / slices;
-        const lon = west + (east - west) * s;
+        const lon = slice === 0 ? west : slice === slices ? east : west + (east - west) * s; // 边缘列取端点，同上
         const u   = uvRect.u0 + (uvRect.u1 - uvRect.u0) * s;
 
         const nx = cosLat * Math.cos(lon);
