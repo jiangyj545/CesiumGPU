@@ -137,10 +137,15 @@ export class LightingPass implements IPass {
   private _ssaoActive = false;
 
   /**
-   * 组 2 占位（高级路径专用）：高级变体（局部光 / SSAO）声明了 `@group(3)`，而 CSSM
-   * 阴影未开时组 2 没有 BGL——显式管线布局里必须有一组占住索引 2，否则 group 3 落到
-   * 索引 2 → 管线创建验证失败、整帧作废（云影 / AP 的既有路径不在此修，零回归）。
+   * 组 2 占位：着色器声明了 `@group(3)`（云影 / AP 扩展段，或局部光 / SSAO 高级变体），
+   * 而 CSSM 阴影未开时组 2 没有 BGL——显式管线布局里必须有一组占住索引 2，否则 group 3
+   * 落到索引 2 → 管线创建验证失败（「uses bindings in group 3 but PipelineLayout
+   * doesn't have a BindGroupLayout for this index」）、LightingPipeline 无效、每帧整帧作废。
    * 空 BGL + 空 bind group，着色器不声明组 2 的任何 binding。
+   *
+   * 2026-12-06（F 清单 C1）：此前只在局部光 / SSAO 激活时才插占位，云影 / AP 的无阴影
+   * 路径保持「3 组布局 + @group(3)」的既有缺陷（14 页接 AtmosphereSky + aerialSource
+   * 即黑屏）——现在只要「着色器用到组 3 而阴影未开」一律补位。
    */
   private _placeholderShadowBGL: GPUBindGroupLayout | null = null;
   private _placeholderShadowBindGroup: GPUBindGroup | null = null;
@@ -228,8 +233,8 @@ export class LightingPass implements IPass {
    * Track A：接入 / 摘除大气透视源（Scene.render 每帧传 `aerialSource()`）。
    * 工厂每帧返回新包装对象 → 除引用同一性外再按 skyView/atmosphereParams
    * 资源身份判定（两者 getter 身份稳定 → 资源未变时仅换壳不重建管线）。
-   * 资源就绪 → 管线切到对应 AP 变体并建组 4；null 或未就绪 → 原 8 变体
-   * （零回归）。sunDir 由 writeAerialParams 每帧从最新包装对象读取。
+   * 资源就绪 → 管线切到对应 AP 变体并建组 3 扩展组（与云影合并，见 prepare()）；null 或
+   * 未就绪 → 原 8 变体（零回归）。sunDir 由 writeAerialParams 每帧从最新包装对象读取。
    */
   setAerialSource(source: AerialReceiverBinding | null): void {
     const prev = this._aerialSource;
@@ -346,7 +351,8 @@ export class LightingPass implements IPass {
       ],
     });
 
-    // 组 2 仅在阴影激活时存在（无阴影管线保持 2 组，零回归）。
+    // 组 2 仅在阴影激活时存在（无阴影且无扩展组的管线保持 2 组，零回归；无阴影但
+    // 着色器用到组 3 时由下方占位 BGL 占住索引 2）。
     let bindGroupLayout2: GPUBindGroupLayout | null = null;
     if (shadowReady && src) {
       bindGroupLayout2 = device.createBindGroupLayout({
@@ -414,11 +420,11 @@ export class LightingPass implements IPass {
     if (bindGroupLayout2) bindGroupLayouts.push(bindGroupLayout2);
     if (bindGroupLayout3) bindGroupLayouts.push(bindGroupLayout3);
 
-    // 高级路径的组 2 占位：着色器声明了 group 3 而 CSSM 阴影未开 → 显式布局里插一组
-    // 空 BGL 占住索引 2（否则 group 3 落到索引 2，管线创建即炸）。只在高级变体激活
-    // 时启用——云影 / AP 的既有无阴影路径保持原样（零回归）。
+    // 组 2 占位：着色器用到 group 3（云影 / AP 扩展段，或局部光 / SSAO 高级变体）而 CSSM
+    // 阴影未开 → 显式布局里插一组空 BGL 占住索引 2（否则 group 3 落到索引 2，管线创建即
+    // 炸、整帧作废）。着色器既不用组 2 也不用组 3（全关的缺省路径）时不插，保持 2 组零回归。
     this._placeholderShadowBound = false;
-    if (!bindGroupLayout2 && bindGroupLayout3 && advancedActive) {
+    if (!bindGroupLayout2 && bindGroupLayout3) {
       if (!this._placeholderShadowBGL) {
         this._placeholderShadowBGL = device.createBindGroupLayout({
           label: 'Lighting.BGL2Placeholder',
@@ -609,10 +615,16 @@ export class LightingPass implements IPass {
       console.warn('LightingPass.execute: not prepared yet');
       return;
     }
-    // 高级变体（局部光 / SSAO）声明了 group 3：组 3 bind group 缺失 = prepare 的 ready
-    // 并集与着色器不一致（内部不变量），显式跳过本帧并报警，不让整帧被级联作废。
-    if ((this._localLightActive || this._ssaoActive) && !this._extBindGroup) {
-      console.warn('LightingPass.execute: advanced lighting variant active without group 3 bind group — frame skipped');
+    // 扩展组（云影 / AP / 局部光 / SSAO 任一就绪）的着色器变体声明了 group 3：组 3 bind
+    // group 缺失 = prepare 的 ready 并集与着色器不一致（内部不变量），显式跳过本帧并报警，
+    // 不让整帧被级联作废。就绪条件与 prepare() 逐项一致（云影源非 null 但资源未齐时
+    // prepare 走的是无组 3 的原变体，这里不得误判）。
+    const cloudSrc = this._cloudShadowSource;
+    const extGroupReady =
+      (this._cloudShadowActive && cloudSrc !== null && !!cloudSrc.view && !!cloudSrc.ubo && !!cloudSrc.sampler) ||
+      this._aerialActive || this._localLightActive || this._ssaoActive;
+    if (extGroupReady && !this._extBindGroup) {
+      console.warn('LightingPass.execute: extended group 3 active without bind group — frame skipped');
       return;
     }
 
@@ -632,8 +644,8 @@ export class LightingPass implements IPass {
     pass.setPipeline(this._pipeline);
     pass.setBindGroup(0, this._cameraBindGroup);
     pass.setBindGroup(1, this._gbufferBindGroup);
-    // A1 CSSM：阴影激活时补组 2（管线布局已含 BGL2）。高级路径阴影未开时补空占位组 2
-    //（管线布局里它占住索引 2，group 3 才落在 3）；默认关闭路径不绑（零回归）。
+    // A1 CSSM：阴影激活时补组 2（管线布局已含 BGL2）。阴影未开而着色器用到组 3 时补空占位
+    // 组 2（管线布局里它占住索引 2，group 3 才落在 3）；全关的缺省路径不绑（零回归）。
     if (this._shadowActive && this._shadowBindGroup) {
       pass.setBindGroup(2, this._shadowBindGroup);
     } else if (this._placeholderShadowBound && this._placeholderShadowBindGroup) {

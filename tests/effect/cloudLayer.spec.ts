@@ -35,7 +35,8 @@ import type { Context } from '../../src/renderer/Context';
  *      结构与身份稳定 / setter 写 UBO（coverage/extent 布局断言）/ 风漂移推进
  *   2. LightingShader：8 变体正交组合 + 既有 4 导出零回归 + 锚点漂移抛错
  *   3. LightingPass：setCloudShadowSource(null) 零回归（2 组 + 原变体）、
- *      接入后 3 组 + 云影变体 + execute setBindGroup(3)、摘除还原
+ *      接入后 4 组（阴影未开 → 索引 2 为空占位，group 3 才落在索引 3；2026-12-06 C1
+ *      修复前是 3 组、着色器 @group(3) 越界）+ 云影变体 + execute setBindGroup(3)、摘除还原
  */
 
 const ES = Camera.EARTH_SCALE;
@@ -535,12 +536,15 @@ describe('LightingPass 云影接线', () => {
     expect(renderPasses[0].draw).toHaveBeenCalledWith(3);
   });
 
-  it('接入云影：3 组布局 + 云影变体 + execute 补绑组 3', () => {
+  it('接入云影（阴影未开）：4 组布局（索引 2 = 空占位，云影扩展组在索引 3）+ 云影变体 + execute 补绑组 2/3', () => {
     const h = makeHarness();
     const pass = new LightingPass(h.ctx, makeGBufferFake(), 'bgra8unorm');
     pass.setCloudShadowSource(CLOUD_SRC);
     expect(h.modules[h.modules.length - 1].code).toBe(LIGHTING_SHADER_CLOUD);
-    expect(h.pipelineLayouts[h.pipelineLayouts.length - 1].bindGroupLayouts).toHaveLength(3);
+    const layout = h.pipelineLayouts[h.pipelineLayouts.length - 1].bindGroupLayouts as unknown as { label?: string }[];
+    expect(layout).toHaveLength(4);
+    expect(layout[2].label).toBe('Lighting.BGL2Placeholder'); // 着色器不声明组 2，占住索引让组 3 落在 3
+    expect(layout[3].label).toBe('Lighting.BGL3');
     // 组 3 bind group：uniform + texture + sampler 三资源。
     const bg3 = h.bindGroups[h.bindGroups.length - 1];
     expect(bg3.entries).toHaveLength(3);
@@ -550,7 +554,10 @@ describe('LightingPass 云影接线', () => {
 
     const { encoder, renderPasses } = makeEncoder();
     pass.execute(encoder, {} as GPUTextureView, 1.0);
-    expect(renderPasses[0].setBindGroup).toHaveBeenCalledWith(3, expect.anything());
+    const calls = renderPasses[0].setBindGroup.mock.calls;
+    expect(calls.map((c) => c[0])).toEqual([0, 1, 2, 3]);
+    expect(calls[2][1].label).toBe('Lighting.BG2Placeholder');
+    expect(calls[3][1].label).toBe('Lighting.BG3');
 
     // 同一引用重复传入零开销早退（管线不重建）。
     const pipelinesBefore = h.renderPipelines.length;

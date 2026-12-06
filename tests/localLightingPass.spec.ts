@@ -960,11 +960,15 @@ describe('LightingPass 局部光 / SSAO 接线（mock device）', () => {
     expect(renderPasses[0].setBindGroup.mock.calls.map((c) => c[0])).toEqual([0, 1]);
   });
 
-  it('既有缺陷不带进新路径：云影单独（既有路径）保持原 3 组；云影 + 局部光、阴影未开 → 4 组（占位组 2）', () => {
+  it('云影单独（阴影未开）同样补占位组 2（2026-12-06 C1 修复：原 3 组布局让着色器的 @group(3) 越界、管线创建即炸）；云影 + 局部光、阴影未开 → 4 组（占位组 2）', () => {
     const h = makeHarness();
     const pass = new LightingPass(h.ctx, makeGBufferFake(), 'bgra8unorm');
     pass.setCloudShadowSource(CLOUD_SRC);
-    expect(lastLayout(h).bindGroupLayouts).toHaveLength(3); // 既有行为，零回归
+    const cloudOnly = lastLayout(h);
+    expect(cloudOnly.bindGroupLayouts).toHaveLength(4); // 索引 2 = 空占位，group 3 才落在索引 3
+    expect(cloudOnly.bindGroupLayouts[2].label).toBe('Lighting.BGL2Placeholder');
+    expect(cloudOnly.bindGroupLayouts[2].entries).toEqual([]);
+    expect(bglBindings(cloudOnly.bindGroupLayouts[3])).toEqual([0, 1, 2]);
     pass.setLocalLights(LOCAL_UBO);
     const layout = lastLayout(h);
     expect(layout.bindGroupLayouts).toHaveLength(4);
