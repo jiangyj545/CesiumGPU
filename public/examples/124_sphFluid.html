@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 124：SPH 流体（PBF 溃坝） - CesiumGPU</title>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:330px;max-width:350px;
+      padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);
+      font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 8px;color:#9fd0ff}
+    .cg-panel label{display:flex;align-items:center;gap:8px;margin:4px 0}
+    .cg-panel input[type=range]{flex:1;min-width:0}
+    .cg-panel select{background:#12233a;color:#d8e8ff;border:1px solid rgba(120,180,255,.3);border-radius:4px;padding:2px 6px}
+    .cg-panel .val{min-width:56px;text-align:right;color:#8fc7ff;font-variant-numeric:tabular-nums}
+    .cg-panel .metrics{margin-top:8px;padding:8px;background:rgba(20,38,62,.65);border-radius:6px;font-size:12px;white-space:pre-line}
+    .cg-panel .status{margin-top:6px;font-size:11px;color:#8fa8c8;white-space:pre-line}
+    .cg-panel .legend{display:flex;flex-wrap:wrap;gap:4px 12px;margin-top:4px;font-size:11px;color:#b8cce6}
+    .cg-panel .legend i{display:inline-block;width:14px;height:14px;margin-right:4px;vertical-align:middle;border-radius:2px}
+    .cg-panel button{background:#1d3a5c;color:#d8e8ff;border:1px solid rgba(120,180,255,.35);border-radius:4px;padding:3px 10px;margin:4px 6px 0 0;cursor:pointer}
+    .cg-panel button:hover{background:#27507c}
+  </style>
+</head>
+<body style="margin:0;background:#000">
+  <div id="cesiumContainer" style="position:absolute;inset:0"></div>
+  <div class="cg-panel">
+    <h1>124 SPH 流体 · 位置基流体（PBF）溃坝</h1>
+    <label>粒子数
+      <select id="countSel">
+        <option value="2000">2,000</option>
+        <option value="4000" selected>4,000</option>
+        <option value="8000">8,000</option>
+      </select>
+    </label>
+    <label>场景
+      <select id="scenarioSel">
+        <option value="damBreak" selected>单侧溃坝（8×12×7 m 水柱）</option>
+        <option value="doubleDam">双侧溃坝</option>
+        <option value="rest">静水（满格）</option>
+      </select>
+    </label>
+    <label>重力(m/s²)<input type="range" id="gravity" min="0" max="20" step="0.1" value="9.81" /><span class="val" id="gravityVal">9.8</span></label>
+    <label>粘度<input type="range" id="viscosity" min="0" max="0.5" step="0.01" value="0.1" /><span class="val" id="viscosityVal">0.10</span></label>
+    <label><input type="checkbox" id="obstacleChk" /> 障碍墙（x 13–15 m，高 3 m）</label>
+    <label><input type="checkbox" id="playingChk" checked /> 模拟运行</label>
+    <button id="pauseBtn">暂停</button>
+    <button id="resetBtn">重置</button>
+    <button id="viewObliqueBtn">斜视</button>
+    <button id="viewSideBtn">侧视</button>
+    <div class="metrics" id="metrics">初始化中…</div>
+    <div class="status" id="status">加载中…</div>
+    <div class="legend"><span><i style="background:#1f6fd9"></i>慢速水</span><span><i style="background:#d9f0ff"></i>高速水</span><span><i style="background:#9fd0ff"></i>水箱 24×12×10 m</span><span><i style="background:#ffa63a"></i>障碍墙</span></div>
+  </div>
+  <script src="./js/demo-utils.js"></script>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+    import { SphFluid, SphFluidPass, sphFrameFromMatrix, sphLocalToEcef, SPH_EARTH_RADIUS_M } from '/src/effect/SphFluid.ts';
+
+    const DEG = Math.PI / 180;
+    const DEG_INV = 180 / Math.PI;
+    /** 场景放置：武汉，椭球面 h=0（不挂地形——避免近裁剪坑），局部 ENU（x 东、y 北、z 天）。 */
+    const SITE = { lon: 114.305, lat: 30.535 };
+    const BOX = [24, 12, 10];                                   // 水箱 [x, y, z]（米）
+    const M_PER_DEG_LAT = 111132.95;
+    const M_PER_DEG_LON = 111319.49 * Math.cos(SITE.lat * DEG);
+    /** 水箱中心（局部 ENU 米）：取景以它为准（原点 (0,0) 只是水箱西南角）。 */
+    const TANK_CENTER = [BOX[0] / 2, BOX[1] / 2];
+    /**
+     * 机位（相对水箱中心）。斜视：东南上方、水平距 34 m（距中心 ~59 m）、高 48 m；近裁剪 ≈ 0.1×椭球高 = 4.8 m，
+     * 水箱在 48 m 外。【引擎实测 2026-12-06】pitch −0.55 rad（俯角 31.5°）时地面中心俯角 55°、整箱落到画面外
+     * （NDC y ≈ −1.33），故取 −0.92 rad（俯角 53°）让画面中心落在水体上；航向 310°（相对视线 315° 左转 5°）
+     * 让水箱偏到画面右侧，避开左侧面板。侧视：正东 52 m、高 18 m。
+     */
+    const VIEWS = {
+      oblique: { eastM: 24, northM: -24, heightM: 48, headingDeg: 310, pitch: -0.92 },
+      side: { eastM: 52, northM: 0, heightM: 18, headingDeg: 270, pitch: -0.25 },
+    };
+    const OBSTACLE = { min: [13, 0, 0], max: [15, 12, 3] };
+    const STEP = 1 / 60;
+
+    function localToCartesian(frame, x, y, z) {
+      const p = sphLocalToEcef(frame, x, y, z);
+      return new engine.Cartesian3(p[0], p[1], p[2]);
+    }
+    /** 轴对齐盒的 12 条棱 → 6 条 polyline（底面 / 顶面闭合 + 4 条竖棱）。 */
+    function addBoxEdges(entities, frame, lo, hi, color, width) {
+      const [x0, y0, z0] = lo;
+      const [x1, y1, z1] = hi;
+      const P = (x, y, z) => localToCartesian(frame, x, y, z);
+      const add = (positions) => entities.add({ polyline: { positions, width, color } });
+      add([P(x0, y0, z0), P(x1, y0, z0), P(x1, y1, z0), P(x0, y1, z0), P(x0, y0, z0)]);
+      add([P(x0, y0, z1), P(x1, y0, z1), P(x1, y1, z1), P(x0, y1, z1), P(x0, y0, z1)]);
+      add([P(x0, y0, z0), P(x0, y0, z1)]);
+      add([P(x1, y0, z0), P(x1, y0, z1)]);
+      add([P(x1, y1, z0), P(x1, y1, z1)]);
+      add([P(x0, y1, z0), P(x0, y1, z1)]);
+    }
+
+    async function demo(viewer) {
+      const $ = (id) => document.getElementById(id);
+      // ── 1. 场景参考系：椭球面归一化 ECEF 作原点，基向量取引擎 ENU 矩阵的列 ──
+      const origin = [0, 0, 0];
+      engine.ecefFromLonLatHeight(SITE.lon, SITE.lat, 0, origin);
+      const enu = engine.Transforms.eastNorthUpToFixedFrame(
+        new engine.Cartesian3(origin[0] * SPH_EARTH_RADIUS_M, origin[1] * SPH_EARTH_RADIUS_M, origin[2] * SPH_EARTH_RADIUS_M));
+      const frame = sphFrameFromMatrix(origin, enu);
+
+      // ── 2. 水箱线框 + 障碍墙线框 ──
+      const tankColor = new engine.Color(0.62, 0.82, 1.0, 0.9);
+      const tankEntities = [];
+      // 底面抬 5 cm：绝对坐标折线正好落在椭球面上会被影像吃掉
+      addBoxEdges({ add: (o) => { const e = viewer.scene.entities.add(o); tankEntities.push(e); return e; } },
+        frame, [0, 0, 0.05], BOX, tankColor, 2);
+      const obstacleEntities = [];
+      addBoxEdges({ add: (o) => { const e = viewer.scene.entities.add(o); obstacleEntities.push(e); return e; } },
+        frame, OBSTACLE.min, OBSTACLE.max, new engine.Color(1.0, 0.65, 0.23, 0.9), 2);
+      const setObstacleVisible = (v) => { for (const e of obstacleEntities) e.show = v; };
+
+      // ── 3. 求解器 + 渲染 pass ──
+      const state = { playing: true, acc: 0, frames: 0, fpsWindowStart: performance.now(), fps: 0, frameMs: 0, lastFrameMs: 0 };
+      const buildSim = () => new SphFluid({
+        count: Number($('countSel').value),
+        boxSize: BOX,
+        viscosity: Number($('viscosity').value),
+        obstacles: $('obstacleChk').checked ? [OBSTACLE] : [],
+      });
+      let sim = buildSim();
+      sim.reset($('scenarioSel').value);
+      const pass = new SphFluidPass(viewer.context, sim, frame, {
+        radiusM: 0.6 * sim.restSpacing, alpha: 0.8, speedRef: 6,
+        lightDir: [0.45, -0.35, 0.82],
+      });
+      viewer.scene.effects.add(pass);
+
+      // ── 4. 机位 ──
+      function applyView(name) {
+        const v = VIEWS[name] ?? VIEWS.oblique;
+        viewer.camera.setView({
+          destination: {
+            lon: SITE.lon + (TANK_CENTER[0] + v.eastM) / M_PER_DEG_LON,
+            lat: SITE.lat + (TANK_CENTER[1] + v.northM) / M_PER_DEG_LAT,
+            height: v.heightM,
+          },
+          orientation: { heading: v.headingDeg * DEG, pitch: v.pitch, roll: 0 },
+        });
+      }
+
+      // ── 5. UI ──
+      function updateMetrics() {
+        const s = sim.stats();
+        $('metrics').textContent =
+          `粒子 ${s.count.toLocaleString()} · 核半径 h ${sim.h.toFixed(3)} m · 间距 Δ ${sim.restSpacing.toFixed(3)} m\n` +
+          `步耗时 ${s.stepMs.toFixed(2)} ms · FPS ${state.fps.toFixed(0)} · 邻居对 ${(s.neighborPairs / 1000).toFixed(1)}k\n` +
+          `模拟 ${s.time.toFixed(2)} s（${s.steps} 步）· 最大速度 ${s.maxSpeed.toFixed(2)} m/s · 平均 ${s.meanSpeed.toFixed(2)} m/s\n` +
+          `质心高度 ${s.com[2].toFixed(2)} m · 质心 x ${s.com[0].toFixed(2)} m · 动能 ${(s.kineticE / 1e6).toFixed(2)} MJ\n` +
+          `密度 平均 ${s.meanRho.toFixed(0)} / 最小 ${s.minRho.toFixed(0)} / 最大 ${s.maxRho.toFixed(0)} kg/m³（ρ0 ${sim.rho0}）\n` +
+          `PBF：${sim.iterations} 次迭代 · XSPH 粘度 ${sim.viscosity.toFixed(2)} · 重力 ${(-sim.gravity[2]).toFixed(1)} m/s² · 步长 ${(sim.dt * 1000).toFixed(1)} ms`;
+        return s;
+      }
+      function updateButtons() {
+        $('pauseBtn').textContent = state.playing ? '暂停' : '继续';
+        $('playingChk').checked = state.playing;
+      }
+      function rebuild() {
+        const t0 = performance.now();
+        const next = buildSim();
+        next.reset($('scenarioSel').value);
+        sim = next;
+        pass.radiusM = 0.6 * sim.restSpacing;
+        pass.setFluid(sim);
+        state.acc = 0;
+        setObstacleVisible($('obstacleChk').checked);
+        const s = updateMetrics();
+        $('status').textContent = `重建 ${s.count.toLocaleString()} 粒子 ${(performance.now() - t0).toFixed(0)} ms · 场景 ${sim.scenario}\n` +
+          `站点 ${SITE.lon}°E ${SITE.lat}°N 椭球面 h=0 · 水箱 ${BOX.join('×')} m · 水柱 8×12×7 m · 单 draw call 实例化公告板球`;
+      }
+      $('countSel').onchange = rebuild;
+      $('scenarioSel').onchange = rebuild;
+      $('obstacleChk').onchange = rebuild;
+      $('gravity').oninput = () => {
+        const g = Number($('gravity').value);
+        sim.setGravity([0, 0, -g]);
+        $('gravityVal').textContent = g.toFixed(1);
+        updateMetrics();
+      };
+      $('viscosity').oninput = () => {
+        const v = Number($('viscosity').value);
+        sim.viscosity = v;
+        $('viscosityVal').textContent = v.toFixed(2);
+        updateMetrics();
+      };
+      const setPlaying = (p) => { state.playing = !!p; state.acc = 0; updateButtons(); };
+      $('pauseBtn').onclick = () => setPlaying(!state.playing);
+      $('playingChk').onchange = () => setPlaying($('playingChk').checked);
+      $('resetBtn').onclick = () => { sim.reset($('scenarioSel').value); state.acc = 0; updateMetrics(); };
+      $('viewObliqueBtn').onclick = () => applyView('oblique');
+      $('viewSideBtn').onclick = () => applyView('side');
+      applyView('oblique');
+      setObstacleVisible($('obstacleChk').checked);
+      updateButtons();
+
+      // ── 6. 帧循环：固定 1/60 步长累加器（最多 3 子步 / 帧）+ FPS ──
+      let lastMs = performance.now();
+      let lastMetricsMs = 0;
+      viewer.preRender = () => {
+        const now = performance.now();
+        const dt = Math.min(0.1, (now - lastMs) / 1000);
+        lastMs = now;
+        state.frames++;
+        state.frameMs = state.frameMs * 0.9 + (now - (state.lastFrameMs || now)) * 0.1;
+        state.lastFrameMs = now;
+        if (now - state.fpsWindowStart >= 500) {
+          state.fps = (state.frames * 1000) / (now - state.fpsWindowStart);
+          state.frames = 0;
+          state.fpsWindowStart = now;
+        }
+        if (state.playing) {
+          state.acc += dt;
+          let n = 0;
+          while (state.acc >= STEP && n < 3) {
+            state.acc -= STEP;
+            sim.step(STEP);
+            n++;
+          }
+        }
+        if (now - lastMetricsMs > 150) {
+          lastMetricsMs = now;
+          updateMetrics();
+        }
+      };
+      updateMetrics();
+      $('status').textContent = `站点 ${SITE.lon}°E ${SITE.lat}°N 椭球面 h=0 · 水箱 ${BOX.join('×')} m · 水柱 8×12×7 m · 单 draw call 实例化公告板球`;
+
+      // QA 探针（sim 为活引用：重建粒子数 / 障碍后指向新求解器）
+      window.__sph = {
+        get sim() { return sim; },
+        pass,
+        frame,
+        box: BOX,
+        obstacle: OBSTACLE,
+        views: VIEWS,
+        tankCenter: TANK_CENTER,
+        site: SITE,
+        step: (n = 1, dt = STEP) => { for (let i = 0; i < n; i++) sim.step(dt); return updateMetrics(); },
+        stats: () => sim.stats(),
+        reset: (scenario) => { $('scenarioSel').value = scenario; $('resetBtn').onclick(); },
+        setPlaying,
+        setCount: (n) => { $('countSel').value = String(n); rebuild(); },
+        setScenario: (s) => { $('scenarioSel').value = s; rebuild(); },
+        setObstacle: (on) => { $('obstacleChk').checked = !!on; rebuild(); },
+        setGravity: (g) => { $('gravity').value = String(g); $('gravity').oninput(); },
+        setViscosity: (v) => { $('viscosity').value = String(v); $('viscosity').oninput(); },
+        setView: (name) => applyView(name),
+        cameraInfo: () => {
+          // 位置 + 视线方向（换算到站点 ENU：航向 = atan2(东, 北)，俯角 = asin(−天)）
+          const c = viewer.camera;
+          const d = c.direction;
+          const p = frame;
+          const east = d.x * p.east[0] + d.y * p.east[1] + d.z * p.east[2];
+          const north = d.x * p.north[0] + d.y * p.north[1] + d.z * p.north[2];
+          const up = d.x * p.up[0] + d.y * p.up[1] + d.z * p.up[2];
+          const headingDeg = (Math.atan2(east, north) * DEG_INV + 360) % 360;
+          return {
+            position: [c.position.x, c.position.y, c.position.z], headingDeg, pitchDeg: Math.asin(-up) * DEG_INV,
+            near: c.frustum.near, fovyDeg: c.frustum.fovy * DEG_INV,
+          };
+        },
+        state,
+      };
+    }
+
+    // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return）────────
+    (async () => {
+      let viewer;
+      window.viewer = null; // debug hook for QA probes
+      try {
+        ({ viewer } = await DemoUtils.startup({
+          engine,
+          view: null, // 各示例自行 setView
+          imagery: 'tianditu',
+          title: '124 · SPH 流体（PBF 溃坝）',
+        }));
+      } catch (err) {
+        window.__DEMO_OK = false;
+        return; // 错误面板已由 DemoUtils 显示（无 WebGPU 环境属正常降级）
+      }
+      try {
+        window.viewer = viewer; // debug hook for QA probes
+        await demo(viewer);
+        DemoUtils.showCode(demo, '124 · SPH 流体（PBF）· 核心代码');
+        window.__DEMO_OK = true; // 初始化 + 求解器 + pass + UI 绑定全部成功
+      } catch (err) {
+        window.__DEMO_OK = false;
+        DemoUtils.showError('示例逻辑执行失败', err);
+      }
+    })();
+  </script>
+</body>
+</html>
