@@ -15,6 +15,7 @@ import { CallbackProperty } from '../../src/dataSource/CallbackProperty';
 import {
   DistanceDisplayCondition,
   billboardScreenOffset,
+  normalizePixelOffset,
   HorizontalOrigin,
   VerticalOrigin,
 } from '../../src/dataSource/BillboardStyle';
@@ -233,6 +234,22 @@ describe('pixelOffset 组合偏移（P2-4 附注）', () => {
     expect(typeof e.point?.pixelOffset?.getValue).toBe('function');
     expect(typeof e.label?.pixelOffset?.getValue).toBe('function');
     expect(e.label.pixelOffset?.getValue()).toEqual(new Cartesian2(0, -40));
+  });
+
+  it('`[x, y]` 数组形式的 pixelOffset 同样生效（2026-12-07 前被静默忽略——119 / 122 / 128–131 页都这么写）', () => {
+    // normalizePixelOffset：对象 / 二元组 → {x,y}；undefined / null / 非数值 → null
+    expect(normalizePixelOffset(new Cartesian2(3, -12))).toEqual({ x: 3, y: -12 });
+    expect(normalizePixelOffset([0, -18])).toEqual({ x: 0, y: -18 });
+    expect(normalizePixelOffset([5])).toBeNull();
+    expect(normalizePixelOffset(['a', 1])).toBeNull();
+    expect(normalizePixelOffset(undefined)).toBeNull();
+    expect(normalizePixelOffset(null)).toBeNull();
+    expect(normalizePixelOffset({ x: 1 })).toBeNull();
+    // billboardScreenOffset：数组与等值对象给出同一偏移
+    const viaArray = billboardScreenOffset(HorizontalOrigin.LEFT, VerticalOrigin.TOP, 100, 20, [0, -40]);
+    const viaObject = billboardScreenOffset(HorizontalOrigin.LEFT, VerticalOrigin.TOP, 100, 20, new Cartesian2(0, -40));
+    expect(viaArray).toEqual(viaObject);
+    expect(viaArray.dy).toBeCloseTo(10 - 40, 9);
   });
 });
 

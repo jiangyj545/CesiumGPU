@@ -12,6 +12,7 @@ import {
   billboardScreenOffset,
   depthTestDisabled,
   applyHeightReference,
+  normalizePixelOffset,
   type TerrainHeightSampler,
 } from '../../dataSource/BillboardStyle';
 import { Cartesian3 } from '../../math/Cartesian3';
@@ -336,8 +337,9 @@ export class OverlayPass implements IPass {
 
         // P2-4 锚点：显式 origin 时以 (px,py) 为锚做九宫偏移（+
         // pixelOffset）；未指定时保留旧行为（点上方 + LABEL_LIFT_PX），
-        // pixelOffset 仍叠加。
-        const pixelOffset = resolveProperty(label.pixelOffset);
+        // pixelOffset 仍叠加。`[x, y]` 数组写法同样生效（2026-12-07 前被静默忽略：
+        // 119 / 122 / 128–131 页的 `pixelOffset: [0, -18]` 之类的偏移此前从未起作用）。
+        const pixelOffset = normalizePixelOffset(resolveProperty(label.pixelOffset));
         const explicit =
           label.horizontalOrigin !== undefined || label.verticalOrigin !== undefined;
         const { dx, dy } = explicit
@@ -346,7 +348,7 @@ export class OverlayPass implements IPass {
               label.verticalOrigin ?? VerticalOrigin.CENTER,
               entry.width,
               entry.height,
-              pixelOffset
+              pixelOffset ?? undefined
             )
           : { dx: pixelOffset?.x ?? 0, dy: -(LABEL_LIFT_PX + entry.height / 2) + (pixelOffset?.y ?? 0) };
         const cx = px + dx;

@@ -73,21 +73,50 @@ export function billboardAnchorOffset(
 }
 
 /**
+ * `pixelOffset` 的宽松形态：`{ x, y }` 对象（`Cartesian2`）或 `[x, y]` 二元组。
+ * 示例页（119 / 122 / 128–131…）常写成数组；2026-12-07 前数组被静默忽略（Cesium 只认 Cartesian2，
+ * 但页面是 JS 没有类型检查）——现在两种写法都生效。
+ */
+export type PixelOffsetLike = { x: number; y: number } | readonly [number, number];
+
+/**
+ * 把运行时的 pixelOffset 归一成 `{ x, y }`：对象取 x / y，二元组取 [0] / [1]；undefined / null /
+ * 非数值 → null（= 没有偏移）。导出供 OverlayPass 的标签分支与页面侧复用。
+ */
+export function normalizePixelOffset(value: unknown): { x: number; y: number } | null {
+  if (value === null || value === undefined) return null;
+  if (Array.isArray(value)) {
+    const x = value[0];
+    const y = value[1];
+    return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null;
+  }
+  if (typeof value === 'object') {
+    const { x, y } = value as { x?: unknown; y?: unknown };
+    if (typeof x === 'number' && typeof y === 'number' && Number.isFinite(x) && Number.isFinite(y)) {
+      return { x, y };
+    }
+  }
+  return null;
+}
+
+/**
  * Combined screen offset (P2-4 附注 pixelOffset)：九宫锚点偏移 + 逐像素
  * 偏移（Cesium `pixelOffset: Cartesian2`，hexapod 标签 (0,-40) 用法）。
- * `pixelOffset` 为 undefined 时等价 {@link billboardAnchorOffset}。
+ * `pixelOffset` 为 undefined 时等价 {@link billboardAnchorOffset}；`[x, y]` 数组写法同样生效
+ * （见 {@link normalizePixelOffset}）。
  */
 export function billboardScreenOffset(
   horizontal: HorizontalOrigin,
   vertical: VerticalOrigin,
   width: number,
   height: number,
-  pixelOffset?: { x: number; y: number }
+  pixelOffset?: PixelOffsetLike
 ): { dx: number; dy: number } {
   const { dx, dy } = billboardAnchorOffset(horizontal, vertical, width, height);
+  const po = normalizePixelOffset(pixelOffset);
   return {
-    dx: dx + (pixelOffset?.x ?? 0),
-    dy: dy + (pixelOffset?.y ?? 0),
+    dx: dx + (po?.x ?? 0),
+    dy: dy + (po?.y ?? 0),
   };
 }
 
