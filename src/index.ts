@@ -1203,3 +1203,5 @@ export type {
   DebrisFlowSummary, DebrisFlowParity, DebrisFlowValleyDem, DebrisFlowScenarioKind, DebrisFlowScenario,
 } from './analysis/DebrisFlowErosion';
 export { DEBRIS_FLOW_CFL_WGSL, DEBRIS_FLOW_FLUX_WGSL, DEBRIS_FLOW_UPDATE_WGSL, DEBRIS_FLOW_UNIFORM_BYTES, DEBRIS_FLOW_UNIFORM_VECS, DEBRIS_FLOW_MAX_HYDRO_POINTS } from './shaders/DebrisFlowShader';
+// H3 六边形层级索引（原创实现，与官方 H3 v4 编号兼容；含公开规范常量表，122 页）
+export * from './analysis/H3Grid';
