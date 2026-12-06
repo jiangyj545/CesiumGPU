@@ -572,6 +572,17 @@ describe('H3Grid · 第三轮独立检查回归（polygonToCells 尺寸上限与
       // 跨过反子午线的那些格中心落在 −180 一侧
       expect(Math.abs(lon) > 178.8, `格 ${c} 经度 ${lon}`).toBe(true);
     }
+    // 真实的小多边形不受退化判定影响（独立检查第四轮 G-I-13：res 15 的单元只有约 0.9 m²，
+    // 官方对 2 m × 2 m 的多边形返回 6 格）——阈值必须是浮点噪声量级，不能取 m² 量级
+    const mPerDegLat = 110574;
+    const mPerDegLon = 111320 * Math.cos((30.54 * Math.PI) / 180);
+    const tiny = (sizeM: number, res: number): string[] =>
+      polygonToCells([[[114.305, 30.54], [114.305 + sizeM / mPerDegLon, 30.54], [114.305 + sizeM / mPerDegLon, 30.54 + sizeM / mPerDegLat], [114.305, 30.54 + sizeM / mPerDegLat]]], res);
+    expect(tiny(2, 15).length).toBeGreaterThanOrEqual(1);
+    expect(tiny(1, 15).length).toBeGreaterThanOrEqual(1);
+    expect(tiny(2, 15)).toEqual(expect.arrayContaining([latLngToCell(30.54 + 1 / mPerDegLat, 114.305 + 1 / mPerDegLon, 15)]));
+    // 零宽度（纬度跨度为 0）的「线状环」同样视为退化
+    expect(polygonToCells([[[110, 30], [111, 30], [111, 30]]], 9)).toEqual([]);
   });
 
   it('尺寸上限：2°×2° @res 9（半对角线约 146 km > 142 km 上限）抛 RangeError；同一多边形 @res 7 正常且是官方超集', () => {

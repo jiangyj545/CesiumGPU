@@ -1301,7 +1301,8 @@ function geoJsonToPolygons(geojson: H3GeoJsonPolygon | H3Polygon): H3Polygon[] {
  * 支持凸/凹简单多边形、洞、跨反子午线的多边形（按各顶点间的最短经度步长展开，格坐标变换到环的标架后再判定）。
  * 尺寸上限：候选集是目标分辨率的单个 k 盘，多边形半对角线 / 平均边长 > 707（约 res 8 的 374 km、
  * res 9 的 142 km、res 10 的 54 km）时抛 `RangeError`（结果会超过约 150 万格）——更大范围请降低分辨率
- * 或拆分多边形。展开后面积为 0 的退化环（如两端都是 ±180 的「零面积」环）返回空集，与官方一致。
+ * 或拆分多边形。展开后零面积（经度或纬度跨度为 0，如两端都是 ±180 的「零面积」环）的退化环返回
+ * 空集，与官方一致；真实的小多边形（哪怕只有几平方米，res 14–15 的单元尺度）不受影响。
  */
 export function polygonToCells(polygon: H3GeoJsonPolygon | H3Polygon, res: number): string[] {
   requireRes(res);
@@ -1318,16 +1319,17 @@ export function polygonToCells(polygon: H3GeoJsonPolygon | H3Polygon, res: numbe
       if (lat < minLat) minLat = lat;
       if (lat > maxLat) maxLat = lat;
     }
-    // 退化环（展开后面积为 0，例如两端都是 ±180 的「零面积」环 [[-180,55],[180,55],[180,65],[-180,65]]）
+    // 退化环（展开后零面积，例如两端都是 ±180 的「零面积」环 [[-180,55],[180,55],[180,65],[-180,65]]）
     // 返回空集，与官方一致（独立检查第三轮 G-I-11：修跨反子午线后这类环曾返回沿经线的一串格）。
-    // 阈值 1e-9 deg² ≈ 12 m²，远小于最小单元（res 15 约 905 m²）。
+    // 判定只认「经度跨度或纬度跨度为 0 / 鞋带面积为浮点噪声」——阈值不能取 m² 量级：res 14–15 的单元
+    // 只有约 0.9–6.6 m²，真实的小多边形官方会给出所在单元（独立检查第四轮 G-I-13）。
     let ringArea2 = 0;
     for (let i = 0; i < outer.length; i++) {
       const a = outer[i];
       const d = outer[(i + 1) % outer.length];
       ringArea2 += a[0] * d[1] - d[0] * a[1];
     }
-    if (Math.abs(ringArea2) < 1e-9) continue;
+    if (maxLon - minLon === 0 || maxLat - minLat === 0 || Math.abs(ringArea2) < 1e-18) continue;
     const refLon = (minLon + maxLon) / 2;
     const centerLat = (minLat + maxLat) / 2;
     // 种子经度须落在 (−180, 180]
