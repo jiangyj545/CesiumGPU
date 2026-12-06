@@ -13,6 +13,7 @@
  *   f(0) = 0；f(1) ≈ 0.807 ∈ (0.8, 1.0)；f(0.18) ≈ 0.180（感知中灰 ±10%）；
  *   全域单调递增（f′ 分子三项系数全正，无驻点）。
  */
+import { DEFAULT_EXPOSURE, sanitizeExposure } from './PostProcessConfig';
 
 /** 拟合系数（与 ToneMappingShader.ts 中 WGSL 常量保持一致）。 */
 export const ACES_FIT = {
@@ -61,4 +62,28 @@ export function toneMapFunction(mode: 'none' | 'reinhard' | 'aces'): ToneMapping
     case 'none':
     default:         return (x) => Math.max(x, 0);
   }
+}
+
+/**
+ * ToneMappingPass 片元逻辑的 CPU 标量参考（灰像素等价；不含 dither / ACES 的 chroma 提升，
+ * 灰像素的 chroma 提升是恒等）——F 清单包 E6。与 `ToneMappingShader.ts` 的 fs_main 同一约定：
+ *  1. `c = 场景值 × exposure`（exposure 经 sanitizeExposure：非有限回 1、夹到 [0, 16]）；
+ *  2. `displayDomain = true`（地表像素旁路）→ `clamp(c, 0, 1)` 直通，不过曲线、不过 gamma；
+ *  3. 否则 none → `c`；reinhard → `pow(c/(1+c), 1/2.2)`；aces → `pow(aces(c), 1/2.2)`。
+ * 「场景值」对地表像素是 sRGB 显示色（不是线性值）——把它喂给 reinhard/aces 就是重复 gamma，
+ * 这正是本函数存在的目的：把这条事实钉成可测的数（见 tests/postprocess/toneMappingDomain.spec.ts）。
+ */
+export function toneMapScalar(
+  mode: 'none' | 'reinhard' | 'aces',
+  value: number,
+  exposure: number = DEFAULT_EXPOSURE,
+  displayDomain: boolean = false,
+): number {
+  const e = sanitizeExposure(exposure);
+  const c = value * e;
+  if (displayDomain) return Math.min(1, Math.max(0, c));
+  if (!(c >= 0) || !Number.isFinite(c)) return 0; // 负值 / NaN → 0（WGSL 侧由 max + 输出格式钳位）
+  if (mode === 'reinhard') return applyGamma(reinhard(c));
+  if (mode === 'aces') return applyGamma(acesFilmic(c));
+  return c;
 }

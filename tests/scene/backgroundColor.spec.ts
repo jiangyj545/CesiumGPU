@@ -716,6 +716,35 @@ function stripWgslComments(wgsl: string): string {
   return wgsl.split('\n').map((l) => l.replace(/\/\/.*$/, '')).join('\n');
 }
 
+describe('⑧ E6 地表旁路接线：scene.postProcess.bypassGlobeSurface（缺省关 = 逐像素不变）', () => {
+  it('缺省 false：postProcess 开时每帧下发 null（globeMask 为 null）；置 true → globeMask = GBuffer 法线视图；置回 false → null', async () => {
+    const h = makeSceneHarness();
+    await h.scene.initialize();
+    const normalView = (h.scene as unknown as { _gbufferPass: { textures: { normalView: GPUTextureView } } })._gbufferPass.textures.normalView;
+    h.scene.postProcess.enabled = true;
+    h.scene.render();
+    expect(h.scene.postProcess.bypassGlobeSurface).toBe(false);
+    expect(h.scene.postProcess.globeMask).toBeNull();
+    h.scene.postProcess.bypassGlobeSurface = true;
+    h.scene.render();
+    expect(h.scene.postProcess.globeMask).toBe(normalView);
+    // 同视图再渲染不抛、不换
+    h.scene.render();
+    expect(h.scene.postProcess.globeMask).toBe(normalView);
+    h.scene.postProcess.bypassGlobeSurface = false;
+    h.scene.render();
+    expect(h.scene.postProcess.globeMask).toBeNull();
+  });
+
+  it('postProcess 关时不碰掩膜（即使开关为 true 也保持 null——后处理链不执行）', async () => {
+    const h = makeSceneHarness();
+    await h.scene.initialize();
+    h.scene.postProcess.bypassGlobeSurface = true;
+    h.scene.render();
+    expect(h.scene.postProcess.globeMask).toBeNull();
+  });
+});
+
 describe('⑦ WGSL 静态守卫（BACKGROUND_SHADER）', () => {
   it('入口点 IO 属性齐全：VS 入 @builtin(vertex_index)、出 @builtin(position)；FS 出 @location(0) + @builtin(frag_depth)', () => {
     const src = BACKGROUND_SHADER;

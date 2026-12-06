@@ -644,6 +644,11 @@ export class Scene {
 
     // ── P2 后处理链：sceneColor → bloom/flare/toneMapping → swapChain ──────
     if (this.postProcess.enabled) {
+      // E6 地表旁路：开关打开时每帧下发 GBuffer 法线视图作地表掩膜（GBuffer 随 resize 重建后
+      // 视图身份会变；setGlobeMask 对同一视图幂等早退）。缺省关 → 传 null = 旁路关闭、逐像素不变。
+      this.postProcess.setGlobeMask(
+        this.postProcess.bypassGlobeSurface ? (this._gbufferPass?.textures.normalView ?? null) : null,
+      );
       this.postProcess.execute(encoder, target, swapChainView, time, this.camera);
       this._sceneColorRT!.onFrameEnd();
     }
