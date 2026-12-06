@@ -553,3 +553,38 @@ describe('H3Grid · 第二轮独立检查回归', () => {
     expect([...uncompactCells([parent], 9)].sort()).toEqual([...kids].sort());
   });
 });
+
+// ── 第三轮独立检查（2026-12-06，裁决 PASS，三条 minor）后的收尾 ─────────────
+// G-I-10：跨反子午线修复把候选集改成目标分辨率的单个 k 盘，多边形过大时抛 RangeError（取舍已在文件头写明）；
+// G-I-11：两端都是 ±180 的零面积环曾返回沿经线的一串格（官方为空）→ 展开后面积为 0 的退化环返回空集。
+describe('H3Grid · 第三轮独立检查回归（polygonToCells 尺寸上限与退化环）', () => {
+  it('两端都是 ±180 的零面积环返回空集（官方同样为空），正反绕序都是；紧挨反子午线的窄条仍有结果', () => {
+    expect(polygonToCells([[[-180, 55], [180, 55], [180, 65], [-180, 65]]], 4)).toEqual([]);
+    expect(polygonToCells([[[180, 55], [-180, 55], [-180, 65], [180, 65]]], 1)).toEqual([]);
+    // 环未闭合（首尾不重复）的写法同样判退化
+    expect(polygonToCells({ outer: [[-180, 55], [180, 55], [180, 65], [-180, 65], [-180, 55]] }, 6)).toEqual([]);
+    // 非退化：179°→180° 的 1° 窄条（在反子午线一侧）正常出格
+    const strip = polygonToCells([[[179, 55], [180, 55], [180, 56], [179, 56]]], 4);
+    expect(strip.length).toBeGreaterThan(0);
+    for (const c of strip) {
+      const lon = cellToLatLng(c).lon;
+      // 超集语义：边与窄条相交的格也在内（中心最远离窄条约 1.5 个单元外接半径，res 4 约 0.17°）；
+      // 跨过反子午线的那些格中心落在 −180 一侧
+      expect(Math.abs(lon) > 178.8, `格 ${c} 经度 ${lon}`).toBe(true);
+    }
+  });
+
+  it('尺寸上限：2°×2° @res 9（半对角线约 146 km > 142 km 上限）抛 RangeError；同一多边形 @res 7 正常且是官方超集', () => {
+    const square = [[[110, 30], [112, 30], [112, 32], [110, 32]]];
+    expect(() => polygonToCells(square, 9)).toThrow(/多边形过大/);
+    const cells = polygonToCells(square, 7);
+    // res 7 平均六边形面积约 5.16 km²；2°×2° 在 31°N 约 222 km × 190 km → 量级 7–9 千格
+    expect(cells.length).toBeGreaterThan(6000);
+    expect(cells.length).toBeLessThan(12000);
+    // 全部格的中心落在多边形外接范围内（经度 110–112、纬度 30–32 加一个单元的余量）
+    for (const c of cells) {
+      const { lat, lon } = cellToLatLng(c);
+      expect(lat > 29.9 && lat < 32.1 && lon > 109.9 && lon < 112.1, `格 ${c} 中心 (${lat}, ${lon})`).toBe(true);
+    }
+  });
+});

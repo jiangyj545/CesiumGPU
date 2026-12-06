@@ -23,7 +23,9 @@
  *   「任一顶点在多边形内 / 单元边与多边形边相交」的格（多边形越小、周长面积比越大，多出占比越高）；
  *   中心在多边形内的格与官方逐一相同。跨反子午线的多边形按「各顶点间最短经度步长」展开，官方对这类
  *   多边形（如 [[170,20],[-170,20],[-170,30],[170,30]] @res5 的 8109 格）的结果 ⊆ 本实现；官方对某些
- *   绕序 / 很宽的跨线多边形返回空集，本实现仍给出结果。
+ *   绕序 / 很宽的跨线多边形返回空集，本实现仍给出结果（展开后面积为 0 的退化环除外，同样返回空集）。
+ * - `polygonToCells` 有尺寸上限：候选集是目标分辨率的单个 k 盘，多边形半对角线 / 平均边长 > 707
+ *   （约 res 8 的 374 km、res 9 的 142 km、res 10 的 54 km）时抛 `RangeError`（结果会超过约 150 万格）。
  * - `compactCells`：保留输入顺序与重复项、单个「祖先 + 后代」原样返回、「父单元 + 全部子单元」抛错——
  *   这三条与官方一致；**混合分辨率**输入上官方在「粗分辨率在前」等情形行为不稳定（可能把更粗的
  *   祖先并入输出），本实现只在同一分辨率内做兄弟合并，不保证与官方逐位一致。
@@ -1297,6 +1299,9 @@ function geoJsonToPolygons(geojson: H3GeoJsonPolygon | H3Polygon): H3Polygon[] {
  * 与官方的差别：官方只取「中心在内 + Bresenham 判定的边穿越格」，本实现是官方结果的超集——多边形越小、
  * 周长面积比越大，多出的边穿越格占比越高（0.02° bbox @res8 约多一倍，@res10 约多 13%）。
  * 支持凸/凹简单多边形、洞、跨反子午线的多边形（按各顶点间的最短经度步长展开，格坐标变换到环的标架后再判定）。
+ * 尺寸上限：候选集是目标分辨率的单个 k 盘，多边形半对角线 / 平均边长 > 707（约 res 8 的 374 km、
+ * res 9 的 142 km、res 10 的 54 km）时抛 `RangeError`（结果会超过约 150 万格）——更大范围请降低分辨率
+ * 或拆分多边形。展开后面积为 0 的退化环（如两端都是 ±180 的「零面积」环）返回空集，与官方一致。
  */
 export function polygonToCells(polygon: H3GeoJsonPolygon | H3Polygon, res: number): string[] {
   requireRes(res);
@@ -1313,6 +1318,16 @@ export function polygonToCells(polygon: H3GeoJsonPolygon | H3Polygon, res: numbe
       if (lat < minLat) minLat = lat;
       if (lat > maxLat) maxLat = lat;
     }
+    // 退化环（展开后面积为 0，例如两端都是 ±180 的「零面积」环 [[-180,55],[180,55],[180,65],[-180,65]]）
+    // 返回空集，与官方一致（独立检查第三轮 G-I-11：修跨反子午线后这类环曾返回沿经线的一串格）。
+    // 阈值 1e-9 deg² ≈ 12 m²，远小于最小单元（res 15 约 905 m²）。
+    let ringArea2 = 0;
+    for (let i = 0; i < outer.length; i++) {
+      const a = outer[i];
+      const d = outer[(i + 1) % outer.length];
+      ringArea2 += a[0] * d[1] - d[0] * a[1];
+    }
+    if (Math.abs(ringArea2) < 1e-9) continue;
     const refLon = (minLon + maxLon) / 2;
     const centerLat = (minLat + maxLat) / 2;
     // 种子经度须落在 (−180, 180]
