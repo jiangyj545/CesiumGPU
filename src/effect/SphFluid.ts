@@ -16,7 +16,10 @@ import type { Camera } from '../scene/Camera';
  *
  * 每步（论文 Algorithm 1）：
  *   1. v ← v + dt·g；y ← x + dt·v（预测位置；边界 = 水箱六面钳回，反弹系数 0）
- *   2. 由 y 建**均匀网格哈希**（格长 = h，计数排序每步重建）与**邻居对表**（半邻域搜索，每对只存一次，r_ij < h）
+ *   1b. **镜像边界粒子**（缺省开）：距任一箱壁 < h 的真实粒子在墙另一侧生成虚拟粒子（位置反射、速度法向
+ *       取反），与真实粒子一起进网格、算密度 / 梯度 / λ / XSPH，但不被修正、不积分、不渲染
+ *   2. 由 y 建**均匀网格哈希**（格长 = h，计数排序每步重建；镜像落在箱外一圈晕圈格里）与**邻居对表**
+ *      （半邻域搜索，每对只存一次，r_ij < h）
  *   3. 迭代 `iterations` 次：
  *      a) 每个邻居对只求值一次，成对对称累加：ρ_i、ρ_j（poly6）与梯度统计
  *         `∇C_i = Σ_j ∇w̃_ij`、`Σ_k |∇_k C_i|² = |Σ_j ∇w̃_ij|² + Σ_j |∇w̃_ij|²`（spiky）
@@ -31,7 +34,13 @@ import type { Camera } from '../scene/Camera';
  * `ε = epsilon / h²`（epsilon 无量纲），公式对长度缩放自洽。
  *
  * **确定性**：无随机数、固定遍历顺序、全部 Float64Array 运算（IEEE 754 双精度逐位可复现）；
- * 同输入同输出逐位相同。
+ * 同输入同输出逐位相同。关掉镜像（`boundaryMirrors: false`）时轨迹与无镜像版本（K 包）逐位相同
+ * （镜像槽位的累加乘 0 / 乘子 1.0 在 IEEE 下精确）。
+ *
+ * **性能布局**（8000 粒子 ≈ 8–10 万邻居对 / 步）：对表存格序槽位（邻居槽位相邻，求解全程在格序数组上做）；
+ * 邻居搜索内层无分支（命中位推进游标）；Δp 的应用、箱壁钳回、障碍推出合为一遍且只扫真实粒子；
+ * 镜像 × 镜像的对不进对表。实测（2026-12-06）交错累加器 / 按 i 分段寄存器缓存 / 每对分支判断镜像都**更慢**，
+ * 故累加器保持每槽位一个 double 的独立数组（见 `.omc/handoffs/f-list-impl-m2.md`）。
  *
  * **渲染** {@link SphFluidPass}：自持 `IPass + TargetFormatAware`（经 `scene.effects.add` 挂载），
  * 每粒子一个屏幕对齐 quad（实例化），片元由 uv 还原球面法线做 Lambert + 高光、圆外 `discard`。
@@ -41,8 +50,9 @@ import type { Camera } from '../scene/Camera';
  * 顶点存「相对场景中心的偏移（米）/ 地球半径」，VS 里加回中心（相机相对精度，照 `VegetationPlacement`
  * 的 `relCenter` 做法）。
  *
- * 已知限制：无镜像边界粒子，近壁一层密度偏低（无边界核的 PBF 通病）；alpha 混合按实例顺序叠加
- * （深度写入保证了遮挡关系，但半透明叠加顺序不排序）。
+ * 已知限制：alpha 混合按实例顺序叠加（深度写入保证了遮挡关系，但半透明叠加顺序不排序）；障碍面没有镜像粒子
+ * （障碍靠投影约束，贴障碍面的一层仍有少量密度亏缺）；镜像在每步开始时按预测位置生成、迭代期间不随真实粒子
+ * 微动（与邻居对表同样冻结）。
  *
  * ```ts
  * const fluid = new SphFluid({ count: 4000 });
@@ -108,6 +118,16 @@ export interface SphFluidOptions {
    * 表面持续沸腾（本页水箱尺度下实测静止水体平均速率 7 m/s），故缺省关闭。
    */
   allowAttraction?: boolean;
+  /**
+   * 是否启用**镜像边界粒子**（缺省 true）：对距任一箱壁（x = 0 / sx、y = 0 / sy、z = 0；顶面开口不镜像）
+   * < h 的真实粒子，在墙的另一侧生成虚拟粒子——位置关于墙面反射、速度法向分量取反（切向不变）；
+   * 同时近多条墙的粒子生成 3 / 7 个镜像（棱 / 角）。镜像参与密度 / 梯度 / λ / XSPH 计算，但不被修正、
+   * 不积分、不渲染（`count`、`positions`、`stats` 等对外视图仍只含真实粒子；`stats().boundaryMirrors`
+   * / `boundaryMirrorCount` / `entryCount` 报告数量）。没有镜像时近壁一层粒子缺少半空间的邻居，密度只有
+   * 0.8–0.95 ρ0（欠密度 → 单侧约束下 λ = 0 → 墙不回推，且贴壁处被压缩时才被箱壁钳回硬挡）；
+   * 加镜像后静止水体近壁密度 ≈ ρ0。障碍面不做镜像（障碍靠投影约束）。
+   */
+  boundaryMirrors?: boolean;
 }
 
 /** {@link SphFluid.stats} 的返回。 */
@@ -134,8 +154,10 @@ export interface SphStats {
   maxRho: number;
   /** 质心（米，局部 ENU，相对水箱原点）。 */
   com: Vec3;
-  /** 上一步的邻居对数。 */
+  /** 上一步的邻居对数（含镜像粒子参与的对）。 */
   neighborPairs: number;
+  /** 上一步（或 reset 时）的镜像边界粒子数（不含真实粒子；`boundaryMirrors: false` 时恒为 0）。 */
+  boundaryMirrors: number;
 }
 
 // ── 核函数（纯函数） ──────────────────────────────────────────────────────────
@@ -332,7 +354,11 @@ export const HALF_NEIGHBOR_OFFSETS: ReadonlyArray<number> = [
 /**
  * 均匀网格邻居搜索（计数排序）：每步 {@link build} 把粒子按格号排序，再对每个粒子扫半邻域，
  * 生成 r² < h² 的**邻居对表**（每对只存一次，存的是**格序槽位** 0..count-1，槽位 → 粒子号见
- * {@link sorted}）。对表容量 = 粒子数 × pairsPerParticle，溢出时翻倍重建。
+ * {@link sorted}）。对表容量 = maxParticles × pairsPerParticle，溢出时翻倍重建。
+ *
+ * 内层候选判定**无分支**：命中位 `r² < h²` 编译成条件传送，对表槽无条件写入、只按命中位推进游标
+ * （未命中的写入会被下一个候选覆盖）；邻居数在对表建好后按**对**累计（每对 2 次而非每候选 2 次）。
+ * 遍历顺序（槽位升序 → 自格 → 13 个前向格 → 格内槽位升序）固定，对表逐位确定。
  */
 export class UniformNeighborGrid {
   readonly dims: GridDims;
@@ -348,6 +374,8 @@ export class UniformNeighborGrid {
   readonly sorted: Int32Array;
   /** 最近一次 build 的格序位置副本（xyz 交错，槽位序；有效范围 [0, 3·count)）。 */
   readonly sortedPos: Float64Array;
+  /** 每个格序槽位是否为真实粒子（1）或幽灵粒子（0）（最近一次 build；有效范围 [0, count)）。 */
+  readonly slotReal: Uint8Array;
 
   private _capacity: number;
   private readonly _maxParticles: number;
@@ -355,6 +383,8 @@ export class UniformNeighborGrid {
   private readonly _cellStart: Int32Array;
   private readonly _cursor: Int32Array;
   private readonly _cellOf: Int32Array;
+  /** 14 个半邻域格的线性偏移（下标 0 = 自格，1..13 = 前向格），只依赖 dims。 */
+  private readonly _cellOff: Int32Array;
 
   constructor(dims: GridDims, h: number, maxParticles: number, pairsPerParticle = 32) {
     if (!Number.isFinite(h) || h <= 0) throw new RangeError(`UniformNeighborGrid: h 须为正有限数，收到 ${h}`);
@@ -374,9 +404,15 @@ export class UniformNeighborGrid {
     this.neighborCount = new Uint16Array(new ArrayBuffer(maxParticles * 2));
     this.sorted = new Int32Array(new ArrayBuffer(maxParticles * 4));
     this.sortedPos = new Float64Array(new ArrayBuffer(maxParticles * 3 * 8));
+    this.slotReal = new Uint8Array(new ArrayBuffer(maxParticles));
     this._cellStart = new Int32Array(new ArrayBuffer((dims.cells + 1) * 4));
     this._cursor = new Int32Array(new ArrayBuffer(dims.cells * 4));
     this._cellOf = new Int32Array(new ArrayBuffer(maxParticles * 4));
+    this._cellOff = new Int32Array(new ArrayBuffer(14 * 4));
+    const offs = HALF_NEIGHBOR_OFFSETS;
+    for (let q = 0; q < 14; q++) {
+      this._cellOff[q] = (offs[q * 3 + 2] * dims.sy + offs[q * 3 + 1]) * dims.sx + offs[q * 3];
+    }
   }
 
   /** 当前对表容量（可容纳的邻居对数）。 */
@@ -385,12 +421,19 @@ export class UniformNeighborGrid {
   }
 
   /**
-   * 按位置重建排序与对表；返回邻居对数。位置须在 [0, size] 内（越界钳到边缘格）。
-   * 对表溢出时容量翻倍后**整体重建**（保证对表完整，不静默截断）。
+   * 按位置重建排序与对表；返回邻居对数。
+   * 序号 < `clampUntil` 的条目（真实粒子）越界时钳到箱内边缘格 [0, g−1]；序号 ≥ `clampUntil` 的条目
+   * （幽灵 / 镜像粒子，位于箱外晕圈格）越界时钳到含晕圈的范围 [−1, g]，这样箱外 h 以内的幽灵粒子
+   * 落在晕圈格里、能被箱内粒子扫到，而晕圈之外的坐标不会越出数组。
+   * **两个端点都是幽灵的对不进对表**（它们只影响幽灵自身的统计，而幽灵的统计按对称性取自其源粒子）；
+   * 没有幽灵时对表与不带 `clampUntil` 的调用逐位相同。对表溢出时容量翻倍后**整体重建**（不静默截断）。
    */
-  build(positions: ArrayLike<number>, count: number): number {
+  build(positions: ArrayLike<number>, count: number, clampUntil = count): number {
     if (!Number.isInteger(count) || count < 0 || count > this._maxParticles) {
       throw new RangeError(`UniformNeighborGrid.build: count 须为 [0, ${this._maxParticles}] 内的整数，收到 ${count}`);
+    }
+    if (!Number.isInteger(clampUntil) || clampUntil < 0 || clampUntil > count) {
+      throw new RangeError(`UniformNeighborGrid.build: clampUntil 须为 [0, count] 内的整数，收到 ${clampUntil}`);
     }
     if (positions.length < count * 3) {
       throw new RangeError(`UniformNeighborGrid.build: positions 至少 ${count * 3} 个分量，收到 ${positions.length}`);
@@ -401,13 +444,19 @@ export class UniformNeighborGrid {
     const sorted = this.sorted;
     const sortedPos = this.sortedPos;
     const cellOf = this._cellOf;
+    const slotReal = this.slotReal;
     cellStart.fill(0);
     for (let i = 0; i < count; i++) {
       const o = i * 3;
-      const xi = Math.min(dims.gx - 1, Math.max(0, Math.floor(positions[o] * inv)));
-      const yi = Math.min(dims.gy - 1, Math.max(0, Math.floor(positions[o + 1] * inv)));
-      const zi = Math.min(dims.gz - 1, Math.max(0, Math.floor(positions[o + 2] * inv)));
-      cellOf[i] = ((zi + 1) * dims.sy + (yi + 1)) * dims.sx + (xi + 1);
+      const fx = Math.floor(positions[o] * inv);
+      const fy = Math.floor(positions[o + 1] * inv);
+      const fz = Math.floor(positions[o + 2] * inv);
+      const ghost = i >= clampUntil;
+      const lo = ghost ? -1 : 0;
+      const cx = Math.min(ghost ? dims.gx : dims.gx - 1, Math.max(lo, fx));
+      const cy = Math.min(ghost ? dims.gy : dims.gy - 1, Math.max(lo, fy));
+      const cz = Math.min(ghost ? dims.gz : dims.gz - 1, Math.max(lo, fz));
+      cellOf[i] = ((cz + 1) * dims.sy + (cy + 1)) * dims.sx + (cx + 1);
       cellStart[cellOf[i] + 1] += 1;
     }
     for (let k = 1; k <= dims.cells; k++) cellStart[k] += cellStart[k - 1];
@@ -417,6 +466,7 @@ export class UniformNeighborGrid {
     for (let i = 0; i < count; i++) {
       const dst = cursor[cellOf[i]]++;
       sorted[dst] = i;
+      slotReal[dst] = i < clampUntil ? 1 : 0;
       const o = i * 3;
       const d = dst * 3;
       sortedPos[d] = positions[o];
@@ -428,38 +478,45 @@ export class UniformNeighborGrid {
     const pairJ = this.pairJ;
     const cap = this._capacity;
     const h2 = this._h2;
-    const neighborCount = this.neighborCount;
-    neighborCount.fill(0, 0, count);
+    const cellOff = this._cellOff;
     let np = 0;
     let overflow = false;
-    // 半邻域：只扫自格 + 14 个「前向」格（对称邻居对只从一个方向找到），候选数减半；
-    // 晕圈保证 ±1 偏移的线性索引恒在 [0, cells) 内，内层免边界判断。对表存格序槽位（0..count-1）。
-    const sx = dims.sx;
-    const sxy = dims.sx * dims.sy;
-    const offs = HALF_NEIGHBOR_OFFSETS;
+    // 半邻域：只扫自格（槽位更大的那一半）+ 13 个「前向格」（对称邻居对只从一个方向找到），候选数减半；
+    // 晕圈保证 ±1 偏移的线性索引恒在 [0, cells) 内（幽灵粒子在晕圈格时越出数组的偏移读出 undefined → 跳过）。
+    // 内层无分支：命中位 = 距离命中 且（本槽位是真实粒子 或 候选是真实粒子）——两个幽灵的对被丢弃。
     search: for (let s = 0; s < count; s++) {
+      if (np >= cap) { overflow = true; break search; }
       const so = s * 3;
       const xi = sortedPos[so];
       const yi = sortedPos[so + 1];
       const zi = sortedPos[so + 2];
       const base = cellOf[sorted[s]];
-      for (let q = 0; q < 14; q++) {
-        const c2 = base + offs[q * 3 + 2] * sxy + offs[q * 3 + 1] * sx + offs[q * 3];
+      const realS = slotReal[s];
+      const selfEnd = cellStart[base + 1];
+      for (let k = s + 1; k < selfEnd; k++) {
+        const kj = k * 3;
+        const ddx = xi - sortedPos[kj];
+        const ddy = yi - sortedPos[kj + 1];
+        const ddz = zi - sortedPos[kj + 2];
+        const hit = (ddx * ddx + ddy * ddy + ddz * ddz < h2 ? 1 : 0) & (realS | slotReal[k]);
+        pairI[np] = s;
+        pairJ[np] = k;
+        np += hit;
+      }
+      for (let q = 1; q < 14; q++) {
+        const c2 = base + cellOff[q];
         const start = cellStart[c2];
         const end = cellStart[c2 + 1];
+        if (start === undefined || end === undefined) continue;
         for (let k = start; k < end; k++) {
-          if (q === 0 && k <= s) continue;   // 自格内按槽位去重
           const kj = k * 3;
           const ddx = xi - sortedPos[kj];
           const ddy = yi - sortedPos[kj + 1];
           const ddz = zi - sortedPos[kj + 2];
-          if (ddx * ddx + ddy * ddy + ddz * ddz >= h2) continue;
-          if (np >= cap) { overflow = true; break search; }
+          const hit = (ddx * ddx + ddy * ddy + ddz * ddz < h2 ? 1 : 0) & (realS | slotReal[k]);
           pairI[np] = s;
           pairJ[np] = k;
-          np++;
-          neighborCount[s] += 1;
-          neighborCount[k] += 1;
+          np += hit;
         }
       }
     }
@@ -467,7 +524,14 @@ export class UniformNeighborGrid {
       this._capacity *= 2;
       this.pairI = new Uint32Array(new ArrayBuffer(this._capacity * 4));
       this.pairJ = new Uint32Array(new ArrayBuffer(this._capacity * 4));
-      return this.build(positions, count);
+      return this.build(positions, count, clampUntil);
+    }
+    // 邻居数：按对累计（每对两次，而非每候选两次）
+    const neighborCount = this.neighborCount;
+    neighborCount.fill(0, 0, count);
+    for (let k = 0; k < np; k++) {
+      neighborCount[pairI[k]] += 1;
+      neighborCount[pairJ[k]] += 1;
     }
     this.pairCount = np;
     return np;
@@ -484,8 +548,18 @@ function isVec3(v: unknown): v is Vec3 {
   return Array.isArray(v) && v.length === 3 && v.every((c) => typeof c === 'number' && Number.isFinite(c));
 }
 
+function f64(n: number): Float64Array {
+  return new Float64Array(new ArrayBuffer(n * 8));
+}
+
 /**
  * 位置基流体（PBF）确定性 CPU 求解器。全部状态为 typed array（Float64 内部、Float32 镜像对外）。
+ *
+ * **条目（entry）** = 真实粒子 + 镜像边界粒子：真实粒子序号 0..count−1（对外视图只用这一段），
+ * 镜像粒子序号 count..entryCount−1（见 {@link SphFluidOptions.boundaryMirrors}）。每步把全部条目按格号
+ * 排序成槽位（slot），密度 / 梯度 / λ / Δp / XSPH 全部在槽位序上做；镜像粒子参与这些计算但不被修正、
+ * 不积分、不渲染。两个镜像之间的邻居对不进对表；镜像的 λ 直接取其源粒子的 λ（反射对称性：
+ * ρ(镜像) ≡ ρ(源)、梯度统计相同，格点上严格成立，一般位形只差核半径边缘的微小项）。
  */
 export class SphFluid {
   /** 粒子数（构造后不变）。 */
@@ -505,6 +579,7 @@ export class SphFluid {
   private readonly _sc: number;
   private readonly _maxCorrectionH: number;
   private readonly _attract: boolean;
+  private readonly _mirrorsOn: boolean;
 
   private _h = 1;
   private _restSpacing = 1;
@@ -521,25 +596,50 @@ export class SphFluid {
   private _maxDp = Infinity;
   private _scenario: SphScenario = 'damBreak';
 
+  /** 条目上限：每个真实粒子最多 7 个镜像（三条轴同时近壁），条目 = 真实 + 镜像。 */
+  private readonly _maxEntries: number;
+  /** 最近一步（或 reset 时）的条目总数 = count + 镜像数。 */
+  private _nTot: number;
+  /** 最近一步（或 reset 时）的镜像粒子数。 */
+  private _mirrorCount = 0;
+
+  // 粒子序数组（真实粒子）
   private readonly _pos: Float64Array;
-  private readonly _pred: Float64Array;
   private readonly _vel: Float64Array;
   private readonly _rho: Float64Array;
   private readonly _pos32: Float32Array;
   private readonly _vel32: Float32Array;
+  // 条目序数组（真实在前 [0, count)，镜像在后 [count, entryCount)）；`_mirrorVel` 只用 [count, entryCount) 段
+  private readonly _pred: Float64Array;
+  private readonly _mirrorVel: Float64Array;
 
   // 格序工作数组（下标 = UniformNeighborGrid 的槽位）：邻居在槽位上相邻，对表遍历的读写局部性好
   private readonly _sPred: Float64Array;
   private readonly _sVel: Float64Array;
+  // 累加器（每槽位一个 double，各自独立数组——交错进一条缓存行的布局实测在只读写其中一两个的 pass 里更慢）
   private readonly _sRho: Float64Array;
-  private readonly _sLambda: Float64Array;
   private readonly _sGX: Float64Array;
   private readonly _sGY: Float64Array;
   private readonly _sGZ: Float64Array;
   private readonly _sG2: Float64Array;
+  private readonly _sLambda: Float64Array;
+  /** Δp（xyz 交错，槽位序）。 */
   private readonly _sDp: Float64Array;
+  /** 条目 → 槽位（真实与镜像都有；每步 gather 时刷新）。 */
+  private readonly _slotOf: Int32Array;
+  /** 槽位累加乘子：真实 1 / 镜像 0（镜像槽位的累加无分支地乘 0；乘 1.0 精确）。 */
+  private readonly _slotMul: Float64Array;
+  /**
+   * 镜像条目 → 源真实条目。镜像坐标 = `_mirrorOff + _mirrorSign · 源坐标`（逐轴）：未反射的轴
+   * off = 0、sign = +1；关于低侧墙反射 off = 0、sign = −1；关于高侧墙反射 off = 2·S、sign = −1。
+   * 速度只乘 sign。
+   */
+  private readonly _mirrorSrc: Int32Array;
+  private readonly _mirrorSign: Int8Array;
+  private readonly _mirrorOff: Float64Array;
 
   private _grid: UniformNeighborGrid | null = null;
+  /** 对表：每对的 ∇_i w̃_ij 分量与 r_ij（各自独立数组；r = −1 表示迭代中已超出核半径）。 */
   private _pairGX: Float64Array = new Float64Array(0);
   private _pairGY: Float64Array = new Float64Array(0);
   private _pairGZ: Float64Array = new Float64Array(0);
@@ -610,6 +710,8 @@ export class SphFluid {
     }
     const allowAttraction = o.allowAttraction ?? false;
     if (typeof allowAttraction !== 'boolean') throw new TypeError('SphFluid: allowAttraction 须为布尔值');
+    const boundaryMirrors = o.boundaryMirrors ?? true;
+    if (typeof boundaryMirrors !== 'boolean') throw new TypeError('SphFluid: boundaryMirrors 须为布尔值');
     // 校验全部通过后才写状态
     this.count = count;
     this._box = [box[0], box[1], box[2]];
@@ -626,21 +728,32 @@ export class SphFluid {
     this._sc = artificialPressure;
     this._maxCorrectionH = maxCorrectionH;
     this._attract = allowAttraction;
+    this._mirrorsOn = boundaryMirrors;
+    const maxEntries = 8 * count;
+    this._maxEntries = maxEntries;
+    this._nTot = count;
     const n3 = count * 3;
-    this._pos = new Float64Array(new ArrayBuffer(n3 * 8));
-    this._pred = new Float64Array(new ArrayBuffer(n3 * 8));
-    this._vel = new Float64Array(new ArrayBuffer(n3 * 8));
-    const n1 = (): Float64Array => new Float64Array(new ArrayBuffer(count * 8));
-    this._rho = n1();
-    this._sPred = new Float64Array(new ArrayBuffer(n3 * 8));
-    this._sVel = new Float64Array(new ArrayBuffer(n3 * 8));
+    const m3 = maxEntries * 3;
+    const n1 = (): Float64Array => f64(maxEntries);
+    this._pos = f64(n3);
+    this._vel = f64(n3);
+    this._rho = f64(count);
+    this._pred = f64(m3);
+    this._mirrorVel = f64(m3);
+    this._sPred = f64(m3);
+    this._sVel = f64(m3);
     this._sRho = n1();
-    this._sLambda = n1();
     this._sGX = n1();
     this._sGY = n1();
     this._sGZ = n1();
     this._sG2 = n1();
-    this._sDp = new Float64Array(new ArrayBuffer(n3 * 8));
+    this._sLambda = n1();
+    this._sDp = f64(m3);
+    this._slotOf = new Int32Array(new ArrayBuffer(maxEntries * 4));
+    this._slotMul = f64(maxEntries);
+    this._mirrorSrc = new Int32Array(new ArrayBuffer(maxEntries * 4));
+    this._mirrorSign = new Int8Array(new ArrayBuffer(m3));
+    this._mirrorOff = f64(m3);
     this._pos32 = new Float32Array(new ArrayBuffer(n3 * 4));
     this._vel32 = new Float32Array(new ArrayBuffer(n3 * 4));
     this.reset('damBreak');
@@ -721,6 +834,21 @@ export class SphFluid {
     return this._scenario;
   }
 
+  /** 是否启用镜像边界粒子（构造选项 `boundaryMirrors`）。 */
+  get boundaryMirrors(): boolean {
+    return this._mirrorsOn;
+  }
+
+  /** 最近一步（或 reset 时）的镜像边界粒子数（不含真实粒子）。 */
+  get boundaryMirrorCount(): number {
+    return this._mirrorCount;
+  }
+
+  /** 最近一步（或 reset 时）参与密度 / 梯度计算的条目总数 = count + 镜像数。 */
+  get entryCount(): number {
+    return this._nTot;
+  }
+
   /** 模拟时间（秒）。 */
   get time(): number {
     return this._time;
@@ -763,12 +891,15 @@ export class SphFluid {
     return this._rho;
   }
 
-  /** 上一步（或 reset 时）的邻居对表。 */
+  /**
+   * 上一步（或 reset 时）的邻居对表。排序含镜像条目：`sorted[槽位] ≥ count` 的槽位是镜像粒子
+   * （`slotReal[槽位] = 0`；其位置在 `sortedPos` 里）。两个镜像之间的对不在对表里。
+   */
   get grid(): UniformNeighborGrid | null {
     return this._grid;
   }
 
-  /** 邻居对数量（最近一次 build）。 */
+  /** 邻居对数量（最近一次 build；含真实粒子与镜像之间的对，不含镜像之间的对）。 */
   get neighborPairCount(): number {
     return this._pairs;
   }
@@ -827,20 +958,22 @@ export class SphFluid {
     this._invRestSpacing = 1 / spacing;
     this._maxDp = this._maxCorrectionH * h;
 
-    const grid = new UniformNeighborGrid(gridDims(this._box, h), h, n);
+    // 对表初始容量 = 8·count × 4 = 32·count（与无镜像时相同），溢出翻倍
+    const grid = new UniformNeighborGrid(gridDims(this._box, h), h, this._maxEntries, 4);
     this._grid = grid;
-    this._pairGX = new Float64Array(new ArrayBuffer(grid.capacity * 8));
-    this._pairGY = new Float64Array(new ArrayBuffer(grid.capacity * 8));
-    this._pairGZ = new Float64Array(new ArrayBuffer(grid.capacity * 8));
-    this._pairR = new Float64Array(new ArrayBuffer(grid.capacity * 8));
+    this._pairGX = f64(grid.capacity);
+    this._pairGY = f64(grid.capacity);
+    this._pairGZ = f64(grid.capacity);
+    this._pairR = f64(grid.capacity);
 
     this._vel.fill(0);
     this._pred.set(pos);
     this._time = 0;
     this._steps = 0;
     this._stepMs = 0;
-    // t = 0 的密度快照（邻居 + 密度 pass，不动粒子；速度全零 → 粘度项为 0）
-    const pairs = grid.build(this._pred, n);
+    // t = 0 的密度快照（镜像 + 邻居 + 密度 pass，不动粒子；速度全零 → 粘度项为 0）
+    this._buildMirrors();
+    const pairs = grid.build(this._pred, this._nTot, n);
     this._pairs = pairs;
     this._gatherPred();
     this._gatherVel();
@@ -871,7 +1004,7 @@ export class SphFluid {
     const by = this._box[1] - m;
     const bz = this._box[2] - m;
     const end = n * 3;
-    // 1. 外力 + 预测 + 边界钳回（粒子序）
+    // 1. 外力 + 预测 + 边界钳回（真实粒子，粒子序）
     for (let o = 0; o < end; o += 3) {
       const vx = vel[o] + gx * dt;
       const vy = vel[o + 1] + gy * dt;
@@ -886,39 +1019,34 @@ export class SphFluid {
       pred[o + 1] = py < m ? m : py > by ? by : py;
       pred[o + 2] = pz < m ? m : pz > bz ? bz : pz;
     }
-    // 2. 邻居（对表扩容时成对数组跟着扩）+ 转格序
-    const pairs = grid.build(pred, n);
+    // 2. 镜像边界粒子（位置 = 预测位置关于近壁的反射、速度法向取反）→ 邻居（对表扩容时成对数组跟着扩）+ 转格序
+    this._buildMirrors();
+    const nTot = this._nTot;
+    const pairs = grid.build(pred, nTot, n);
     this._syncPairArrays();
     this._gatherPred();
-    // 3. 约束迭代（格序）
+    // 3. 约束迭代（格序；镜像粒子参与密度 / 梯度 / λ，但不被修正，每次迭代后跟随源粒子重新反射）
     for (let it = 0; it < this._iterations; it++) {
       this._passGradient(pairs);
-      const rho = this._sRho;
-      const lam = this._sLambda;
-      const gX = this._sGX;
-      const gY = this._sGY;
-      const gZ = this._sGZ;
-      const gs = this._sG2;
-      const eps = this._eps;
-      // λ_i = −C_i / (Σ_k|∇_k C_i|² + ε)，Σ_k|∇_k C_i|² = |Σ_j ∇w̃_ij|² + Σ_j |∇w̃_ij|²；
-      // c = 1 − ρ_i/ρ0 = −C_i：c < 0（超密度）→ λ < 0 推开；单侧约束下 c > 0（欠密度）λ = 0，自由面不受吸附
-      const attract = this._attract;
-      for (let i = 0; i < n; i++) {
-        const c = 1 - rho[i];
-        lam[i] = c < 0 || attract ? c / (gX[i] * gX[i] + gY[i] * gY[i] + gZ[i] * gZ[i] + gs[i] + eps) : 0;
-      }
+      this._solveLambda();
       this._applyDeltaP(pairs);
-      this._constrain();
+      this._syncMirrorPred();
     }
-    this._scatterPred();
-    // 4. 速度 = 位移 / dt（限幅，粒子序）
+    // 4. 速度 = 位移 / dt（限幅，真实粒子，粒子序；直接读格序预测位置并就地提交为新位置）
     const invDt = 1 / dt;
     const vmax = this._vclamp;
     const vmax2 = vmax * vmax;
-    for (let o = 0; o < end; o += 3) {
-      let vx = (pred[o] - pos[o]) * invDt;
-      let vy = (pred[o + 1] - pos[o + 1]) * invDt;
-      let vz = (pred[o + 2] - pos[o + 2]) * invDt;
+    const sPred = this._sPred;
+    const slotOf = this._slotOf;
+    for (let e = 0; e < n; e++) {
+      const o = e * 3;
+      const so = slotOf[e] * 3;
+      const px = sPred[so];
+      const py = sPred[so + 1];
+      const pz = sPred[so + 2];
+      let vx = (px - pos[o]) * invDt;
+      let vy = (py - pos[o + 1]) * invDt;
+      let vz = (pz - pos[o + 2]) * invDt;
       const s2 = vx * vx + vy * vy + vz * vz;
       if (s2 > vmax2) {
         const k = vmax / Math.sqrt(s2);
@@ -929,13 +1057,16 @@ export class SphFluid {
       vel[o] = vx;
       vel[o + 1] = vy;
       vel[o + 2] = vz;
+      pos[o] = px;
+      pos[o + 1] = py;
+      pos[o + 2] = pz;
     }
-    // 5. 末态密度 + XSPH 粘度（同一遍对表，格序），提交
+    // 5. 末态密度 + XSPH 粘度（同一遍对表，格序；镜像速度按新速度刷新后参与）
+    this._refreshMirrorVelocities();
     this._gatherVel();
     this._measureAndViscosity(pairs);
     this._scatterVel();
     this._scatterRho();
-    pos.set(pred);
     this._syncMirrors();
     this._time += dt;
     this._steps++;
@@ -1004,6 +1135,7 @@ export class SphFluid {
       maxRho: n > 0 ? rMax : 0,
       com,
       neighborPairs: this._pairs,
+      boundaryMirrors: this._mirrorCount,
     };
   }
 
@@ -1043,55 +1175,49 @@ export class SphFluid {
   private _syncPairArrays(): void {
     const cap = this._grid!.capacity;
     if (this._pairR.length === cap) return;
-    this._pairGX = new Float64Array(new ArrayBuffer(cap * 8));
-    this._pairGY = new Float64Array(new ArrayBuffer(cap * 8));
-    this._pairGZ = new Float64Array(new ArrayBuffer(cap * 8));
-    this._pairR = new Float64Array(new ArrayBuffer(cap * 8));
+    this._pairGX = f64(cap);
+    this._pairGY = f64(cap);
+    this._pairGZ = f64(cap);
+    this._pairR = f64(cap);
   }
 
-  // 粒子序 ↔ 格序（槽位 s 对应粒子 sorted[s]；邻居在槽位上相邻，求解全程在格序上做）
+  // 粒子序 ↔ 格序（槽位 s 对应条目 sorted[s]；邻居在槽位上相邻，求解全程在格序上做）
 
   private _gatherPred(): void {
     const sorted = this._grid!.sorted;
     const src = this._pred;
     const dst = this._sPred;
+    const slotOf = this._slotOf;
+    const mul = this._slotMul;
     const n = this.count;
-    for (let s = 0; s < n; s++) {
-      const i = sorted[s];
-      const o = i * 3;
+    const nTot = this._nTot;
+    for (let s = 0; s < nTot; s++) {
+      const e = sorted[s];
+      const o = e * 3;
       const d = s * 3;
       dst[d] = src[o];
       dst[d + 1] = src[o + 1];
       dst[d + 2] = src[o + 2];
-    }
-  }
-
-  private _scatterPred(): void {
-    const sorted = this._grid!.sorted;
-    const src = this._sPred;
-    const dst = this._pred;
-    const n = this.count;
-    for (let s = 0; s < n; s++) {
-      const i = sorted[s];
-      const o = i * 3;
-      const d = s * 3;
-      dst[o] = src[d];
-      dst[o + 1] = src[d + 1];
-      dst[o + 2] = src[d + 2];
+      slotOf[e] = s;
+      mul[s] = e < n ? 1 : 0;
     }
   }
 
   private _gatherVel(): void {
     const sorted = this._grid!.sorted;
-    const src = this._vel;
+    const vel = this._vel;
+    const mvel = this._mirrorVel;
     const dst = this._sVel;
     const n = this.count;
-    for (let s = 0; s < n; s++) {
-      const o = sorted[s] * 3;
+    const nTot = this._nTot;
+    for (let s = 0; s < nTot; s++) {
+      const e = sorted[s];
+      const o = e * 3;
       const d = s * 3;
-      dst[d] = src[o];
-      dst[d + 1] = src[o + 1];
-      dst[d + 2] = src[o + 2];
+      const v = e < n ? vel : mvel;
+      dst[d] = v[o];
+      dst[d + 1] = v[o + 1];
+      dst[d + 2] = v[o + 2];
     }
   }
 
@@ -1100,8 +1226,11 @@ export class SphFluid {
     const src = this._sVel;
     const dst = this._vel;
     const n = this.count;
-    for (let s = 0; s < n; s++) {
-      const o = sorted[s] * 3;
+    const nTot = this._nTot;
+    for (let s = 0; s < nTot; s++) {
+      const e = sorted[s];
+      if (e >= n) continue;
+      const o = e * 3;
       const d = s * 3;
       dst[o] = src[d];
       dst[o + 1] = src[d + 1];
@@ -1109,19 +1238,143 @@ export class SphFluid {
     }
   }
 
-  /** 格序密度比 → 粒子序 kg/m³（对外 `densities` 视图）。 */
+  /** 格序密度比 → 粒子序 kg/m³（对外 `densities` 视图，只写真实粒子）。 */
   private _scatterRho(): void {
     const sorted = this._grid!.sorted;
     const src = this._sRho;
     const dst = this._rho;
     const rho0 = this._rho0;
     const n = this.count;
-    for (let s = 0; s < n; s++) dst[sorted[s]] = src[s] * rho0;
+    const nTot = this._nTot;
+    for (let s = 0; s < nTot; s++) {
+      const e = sorted[s];
+      if (e < n) dst[e] = src[s] * rho0;
+    }
+  }
+
+  /**
+   * 镜像边界粒子：对距任一箱壁（x = 0 / sx、y = 0 / sy、z = 0；顶面开口不镜像）< h 的真实粒子，在墙的
+   * 另一侧生成虚拟粒子——位置关于该墙面反射、速度法向分量取反（切向不变）；同时近多条墙的粒子按各轴
+   * 反射选项的笛卡尔积生成 3 / 7 个镜像（棱 / 角）。镜像只参与密度 / 梯度 / λ / XSPH 计算，不被修正、
+   * 不积分、不渲染。生成顺序：真实粒子序号升序 → x 轴反射选项 → y → z（确定）。
+   * 某轴两侧墙面同时 < h（箱宽 < 2h）时只取较近的一面。障碍面不做镜像（障碍靠投影约束）。
+   * 每个镜像记住「源条目 + 逐轴 (off, sign)」，约束迭代期间由 {@link _syncMirrorPred} 跟随源粒子重新反射。
+   */
+  private _buildMirrors(): void {
+    const n = this.count;
+    const pred = this._pred;
+    const vel = this._vel;
+    const mvel = this._mirrorVel;
+    const src = this._mirrorSrc;
+    const sign = this._mirrorSign;
+    const off = this._mirrorOff;
+    let m = n;
+    if (this._mirrorsOn) {
+      const [sx, sy] = this._box;
+      const h = this._h;
+      const maxEntries = this._maxEntries;
+      for (let e = 0; e < n; e++) {
+        const o = e * 3;
+        const x = pred[o];
+        const y = pred[o + 1];
+        const z = pred[o + 2];
+        // 每轴反射选项：0 不反射、−1 关于低侧墙、+1 关于高侧墙（z 只有底面）
+        const rx = x < h && x + x <= sx ? -1 : x > sx - h ? 1 : 0;
+        const ry = y < h && y + y <= sy ? -1 : y > sy - h ? 1 : 0;
+        const rz = z < h ? -1 : 0;
+        if (rx === 0 && ry === 0 && rz === 0) continue;
+        const nx = rx === 0 ? 1 : 2;
+        const ny = ry === 0 ? 1 : 2;
+        const nz = rz === 0 ? 1 : 2;
+        const vx = vel[o];
+        const vy = vel[o + 1];
+        const vz = vel[o + 2];
+        for (let a = 0; a < nx; a++) {
+          const mx = a === 1;
+          const ox = mx ? (rx < 0 ? 0 : 2 * sx) : 0;
+          const sX = mx ? -1 : 1;
+          for (let b = 0; b < ny; b++) {
+            const my = b === 1;
+            const oy = my ? (ry < 0 ? 0 : 2 * sy) : 0;
+            const sY = my ? -1 : 1;
+            for (let c = 0; c < nz; c++) {
+              const mz = c === 1;
+              if (!mx && !my && !mz) continue;
+              if (m >= maxEntries) {
+                throw new Error('SphFluid: 镜像粒子超过条目上限（每个真实粒子最多 7 个镜像，不应到达此处）');
+              }
+              const om = m * 3;
+              const sZ = mz ? -1 : 1;
+              pred[om] = ox + sX * x;
+              pred[om + 1] = oy + sY * y;
+              pred[om + 2] = mz ? -z : z;
+              mvel[om] = sX * vx;
+              mvel[om + 1] = sY * vy;
+              mvel[om + 2] = sZ * vz;
+              sign[om] = sX;
+              sign[om + 1] = sY;
+              sign[om + 2] = sZ;
+              off[om] = ox;
+              off[om + 1] = oy;
+              off[om + 2] = 0;
+              src[m] = e;
+              m++;
+            }
+          }
+        }
+      }
+    }
+    this._nTot = m;
+    this._mirrorCount = m - n;
+  }
+
+  /**
+   * 约束迭代期间让镜像跟随源粒子：格序预测位置 `_sPred[镜像槽位] = off + sign · _sPred[源槽位]`。
+   * 镜像若在迭代中冻结，源粒子被推离墙面后镜像的 λ 仍是上一迭代的值（作用 ≠ 反作用），
+   * 壁面粒子会逐步过冲、奇偶步交替振荡（实测 rest 场景 3 s 壁面平均速率 0.5–0.9 m/s）；
+   * 跟随后 ρ(镜像) ≡ ρ(源)、λ 相等，镜像对源粒子的力严格对称。
+   */
+  private _syncMirrorPred(): void {
+    const n = this.count;
+    const nTot = this._nTot;
+    if (nTot === n) return;
+    const p = this._sPred;
+    const slotOf = this._slotOf;
+    const src = this._mirrorSrc;
+    const sign = this._mirrorSign;
+    const off = this._mirrorOff;
+    for (let e = n; e < nTot; e++) {
+      const o = e * 3;
+      const s = slotOf[e] * 3;
+      const t = slotOf[src[e]] * 3;
+      p[s] = off[o] + sign[o] * p[t];
+      p[s + 1] = off[o + 1] + sign[o + 1] * p[t + 1];
+      p[s + 2] = sign[o + 2] * p[t + 2];
+    }
+  }
+
+  /** 速度更新后按源粒子的新速度刷新镜像速度（法向仍取反）。 */
+  private _refreshMirrorVelocities(): void {
+    const n = this.count;
+    const nTot = this._nTot;
+    if (nTot === n) return;
+    const vel = this._vel;
+    const mvel = this._mirrorVel;
+    const src = this._mirrorSrc;
+    const sign = this._mirrorSign;
+    for (let e = n; e < nTot; e++) {
+      const o = e * 3;
+      const s = src[e] * 3;
+      mvel[o] = sign[o] * vel[s];
+      mvel[o + 1] = sign[o + 1] * vel[s + 1];
+      mvel[o + 2] = sign[o + 2] * vel[s + 2];
+    }
   }
 
   /**
    * 每个邻居对一次求值：密度 + spiky 梯度统计（成对对称累加）；把 ∇_i w̃_ij 与 r_ij 存进对表
-   * （r_ij = −1 表示已超出核半径）。
+   * （r_ij = −1 表示已超出核半径）。镜像槽位的累加乘 0（`_slotMul`，无分支；乘 1.0 精确，关镜像时逐位同原路径）：
+   * 镜像的 λ 取源粒子的，自己的累加值不被使用。
    */
   private _passGradient(pairs: number): void {
     const rho = this._sRho;
@@ -1129,11 +1382,13 @@ export class SphFluid {
     const gY = this._sGY;
     const gZ = this._sGZ;
     const g2 = this._sG2;
-    rho.fill(this._selfW);
-    gX.fill(0);
-    gY.fill(0);
-    gZ.fill(0);
-    g2.fill(0);
+    // only the first nTot slots are used: partial fills (the arrays are sized to the 8n entry cap)
+    const nTot = this._nTot;
+    rho.fill(this._selfW, 0, nTot);
+    gX.fill(0, 0, nTot);
+    gY.fill(0, 0, nTot);
+    gZ.fill(0, 0, nTot);
+    g2.fill(0, 0, nTot);
     if (pairs === 0) return;
     const grid = this._grid!;
     const p = this._sPred;
@@ -1143,6 +1398,7 @@ export class SphFluid {
     const pgy = this._pairGY;
     const pgz = this._pairGZ;
     const pr = this._pairR;
+    const mul = this._slotMul;
     const h = this._h;
     const h2 = h * h;
     const kP = this._kPoly;
@@ -1166,8 +1422,6 @@ export class SphFluid {
       }
       const t = h2 - r2;
       const w = kP * t * t * t;
-      rho[i] += w;
-      rho[j] += w;
       let ax: number;
       let ay: number;
       let az: number;
@@ -1192,63 +1446,108 @@ export class SphFluid {
       pgx[k] = ax;
       pgy[k] = ay;
       pgz[k] = az;
-      gX[i] += ax;
-      gY[i] += ay;
-      gZ[i] += az;
-      gX[j] -= ax;
-      gY[j] -= ay;
-      gZ[j] -= az;
-      g2[i] += q;
-      g2[j] += q;
+      // 乘子：真实槽位 1、镜像槽位 0（乘 1.0 精确 → 关镜像时与原路径逐位相同；镜像槽位不被累加）
+      const mi = mul[i];
+      const mj = mul[j];
+      rho[i] += w * mi;
+      rho[j] += w * mj;
+      gX[i] += ax * mi;
+      gY[i] += ay * mi;
+      gZ[i] += az * mi;
+      gX[j] -= ax * mj;
+      gY[j] -= ay * mj;
+      gZ[j] -= az * mj;
+      g2[i] += q * mi;
+      g2[j] += q * mj;
     }
+  }
+
+  /**
+   * λ_i = −C_i / (Σ_k|∇_k C_i|² + ε)，Σ_k|∇_k C_i|² = |Σ_j ∇w̃_ij|² + Σ_j |∇w̃_ij|²；
+   * c = 1 − ρ_i/ρ0 = −C_i：c < 0（超密度）→ λ < 0 推开；单侧约束下 c > 0（欠密度）λ = 0，自由面不受吸附。
+   * 只对真实槽位求解；镜像槽位的 λ 取其源粒子的 λ（反射对称：ρ 与梯度统计相同）。
+   */
+  private _solveLambda(): void {
+    const rho = this._sRho;
+    const gX = this._sGX;
+    const gY = this._sGY;
+    const gZ = this._sGZ;
+    const g2 = this._sG2;
+    const lam = this._sLambda;
+    const eps = this._eps;
+    const attract = this._attract;
+    const n = this.count;
+    const nTot = this._nTot;
+    for (let i = 0; i < nTot; i++) {
+      const c = 1 - rho[i];
+      lam[i] = c < 0 || attract ? c / (gX[i] * gX[i] + gY[i] * gY[i] + gZ[i] * gZ[i] + g2[i] + eps) : 0;
+    }
+    if (nTot === n) return;
+    const slotOf = this._slotOf;
+    const src = this._mirrorSrc;
+    for (let e = n; e < nTot; e++) lam[slotOf[e]] = lam[slotOf[src[e]]];
   }
 
   /**
    * Δp_i = Σ_j (λ_i + λ_j + s_corr_ij)·∇_i w̃_ij（对表里的梯度直接乘系数和），
    * s_corr = −k·h²·max(0, 1 − r/Δ)² 为论文人工压力的短程变体（防结块）；
    * 单粒子每次迭代的修正量限幅 `maxCorrectionH·h`（牛顿步没有步长搜索，表面粒子会被一步拉太远）。
+   * 镜像槽位的 Δp 累加乘 0（无分支）；应用 + 箱壁钳回 + 障碍推出合为一遍，**只对真实粒子**。
    */
   private _applyDeltaP(pairs: number): void {
     const dp = this._sDp;
-    dp.fill(0);
-    if (pairs === 0) return;
-    const grid = this._grid!;
-    const lam = this._sLambda;
-    const pI = grid.pairI;
-    const pJ = grid.pairJ;
-    const pgx = this._pairGX;
-    const pgy = this._pairGY;
-    const pgz = this._pairGZ;
-    const pr = this._pairR;
-    const scK = this._scK;
-    const invDelta = this._invRestSpacing;
-    for (let k = 0; k < pairs; k++) {
-      const r = pr[k];
-      if (r < 0) continue;
-      const i = pI[k];
-      const j = pJ[k];
-      let s = lam[i] + lam[j];
-      if (scK > 0) {
-        const t = 1 - r * invDelta;
-        if (t > 0) s -= scK * t * t;
+    dp.fill(0, 0, this._nTot * 3);
+    if (pairs > 0) {
+      const grid = this._grid!;
+      const lam = this._sLambda;
+      const pI = grid.pairI;
+      const pJ = grid.pairJ;
+      const pgx = this._pairGX;
+      const pgy = this._pairGY;
+      const pgz = this._pairGZ;
+      const pr = this._pairR;
+      const mul = this._slotMul;
+      const scK = this._scK;
+      const invDelta = this._invRestSpacing;
+      for (let k = 0; k < pairs; k++) {
+        const r = pr[k];
+        if (r < 0) continue;
+        const i = pI[k];
+        const j = pJ[k];
+        let s = lam[i] + lam[j];
+        if (scK > 0) {
+          const t = 1 - r * invDelta;
+          if (t > 0) s -= scK * t * t;
+        }
+        const mi = mul[i];
+        const mj = mul[j];
+        const ax = pgx[k] * s * mi;
+        const ay = pgy[k] * s * mi;
+        const az = pgz[k] * s * mi;
+        const bx = pgx[k] * s * mj;
+        const by = pgy[k] * s * mj;
+        const bz = pgz[k] * s * mj;
+        const oi = i * 3;
+        const oj = j * 3;
+        dp[oi] += ax;
+        dp[oi + 1] += ay;
+        dp[oi + 2] += az;
+        dp[oj] -= bx;
+        dp[oj + 1] -= by;
+        dp[oj + 2] -= bz;
       }
-      const oi = i * 3;
-      const oj = j * 3;
-      const ax = pgx[k] * s;
-      const ay = pgy[k] * s;
-      const az = pgz[k] * s;
-      dp[oi] += ax;
-      dp[oi + 1] += ay;
-      dp[oi + 2] += az;
-      dp[oj] -= ax;
-      dp[oj + 1] -= ay;
-      dp[oj + 2] -= az;
     }
     const p = this._sPred;
+    const slotOf = this._slotOf;
+    const n = this.count;
+    const m = this._margin;
+    const bx = this._box[0] - m;
+    const by = this._box[1] - m;
+    const bz = this._box[2] - m;
     const maxDp = this._maxDp;
     const maxDp2 = maxDp * maxDp;
-    const end = this.count * 3;
-    for (let o = 0; o < end; o += 3) {
+    for (let e = 0; e < n; e++) {
+      const o = slotOf[e] * 3;
       let x = dp[o];
       let y = dp[o + 1];
       let z = dp[o + 2];
@@ -1259,83 +1558,26 @@ export class SphFluid {
         y *= k;
         z *= k;
       }
-      p[o] += x;
-      p[o + 1] += y;
-      p[o + 2] += z;
-    }
-  }
-
-  /**
-   * 末态密度 + XSPH 粘度（一遍对表，无 sqrt）：ρ_i += w̃(r_ij)（poly6）；
-   * v_i ← v_i + c Σ_j (v_j − v_i) w̃_ij（成对对称、用旧值）。reset 时速度全零 → 粘度项恒为 0。
-   */
-  private _measureAndViscosity(pairs: number): void {
-    const rho = this._sRho;
-    rho.fill(this._selfW);
-    if (pairs === 0) return;
-    const grid = this._grid!;
-    const p = this._sPred;
-    const vel = this._sVel;
-    const pI = grid.pairI;
-    const pJ = grid.pairJ;
-    const h2 = this._h * this._h;
-    const kP = this._kPoly;
-    const c = this._viscosity;
-    for (let k = 0; k < pairs; k++) {
-      const i = pI[k];
-      const j = pJ[k];
-      const oi = i * 3;
-      const oj = j * 3;
-      const dx = p[oi] - p[oj];
-      const dy = p[oi + 1] - p[oj + 1];
-      const dz = p[oi + 2] - p[oj + 2];
-      const r2 = dx * dx + dy * dy + dz * dz;
-      if (r2 >= h2) continue;
-      const t = h2 - r2;
-      const w = kP * t * t * t;
-      rho[i] += w;
-      rho[j] += w;
-      if (c === 0) continue;
-      const cw = c * w;
-      const vx = vel[oj] - vel[oi];
-      const vy = vel[oj + 1] - vel[oi + 1];
-      const vz = vel[oj + 2] - vel[oi + 2];
-      vel[oi] += cw * vx;
-      vel[oi + 1] += cw * vy;
-      vel[oi + 2] += cw * vz;
-      vel[oj] -= cw * vx;
-      vel[oj + 1] -= cw * vy;
-      vel[oj + 2] -= cw * vz;
-    }
-  }
-
-  /** 把预测位置钳回箱内（反弹系数 0）。 */
-  private _constrain(): void {
-    const m = this._margin;
-    const bx = this._box[0] - m;
-    const by = this._box[1] - m;
-    const bz = this._box[2] - m;
-    const p = this._sPred;
-    const end = this.count * 3;
-    for (let o = 0; o < end; o += 3) {
-      const x = p[o];
-      const y = p[o + 1];
-      const z = p[o + 2];
-      p[o] = x < m ? m : x > bx ? bx : x;
-      p[o + 1] = y < m ? m : y > by ? by : y;
-      p[o + 2] = z < m ? m : z > bz ? bz : z;
+      const px = p[o] + x;
+      const py = p[o + 1] + y;
+      const pz = p[o + 2] + z;
+      p[o] = px < m ? m : px > bx ? bx : px;
+      p[o + 1] = py < m ? m : py > by ? by : py;
+      p[o + 2] = pz < m ? m : pz > bz ? bz : pz;
     }
     this._projectObstacles();
   }
 
-  /** 障碍盒：进入外扩 margin 的粒子沿穿透最浅的轴推出（法向速度随位置推导归零）。 */
+  /** 障碍盒：进入外扩 margin 的粒子沿穿透最浅的轴推出（法向速度随位置推导归零）。只作用于真实粒子。 */
   private _projectObstacles(): void {
     const obs = this._obstacles;
     if (obs.length === 0) return;
     const p = this._sPred;
+    const slotOf = this._slotOf;
+    const n = this.count;
     const m = this._margin;
-    const end = this.count * 3;
-    for (let o = 0; o < end; o += 3) {
+    for (let e = 0; e < n; e++) {
+      const o = slotOf[e] * 3;
       const x = p[o];
       const y = p[o + 1];
       const z = p[o + 2];
@@ -1370,7 +1612,57 @@ export class SphFluid {
       }
     }
   }
+
+  /**
+   * 末态密度 + XSPH 粘度（一遍对表，无 sqrt）：ρ_i += w̃(r_ij)（poly6）；
+   * v_i ← v_i + c Σ_j (v_j − v_i) w̃_ij（成对对称、就地更新）。镜像粒子的速度 = 源粒子速度的法向取反，
+   * 所以自己的镜像给出 (0, −2v_n) 的粘度项 → 近壁法向速度被耗散、切向不变（自由滑移）。
+   * 镜像槽位的写入乘 0（无分支）→ 镜像速度在整遍里保持纯反射值。reset 时速度全零 → 粘度项恒为 0。
+   */
+  private _measureAndViscosity(pairs: number): void {
+    const rho = this._sRho;
+    rho.fill(this._selfW, 0, this._nTot);
+    if (pairs === 0) return;
+    const grid = this._grid!;
+    const p = this._sPred;
+    const vel = this._sVel;
+    const pI = grid.pairI;
+    const pJ = grid.pairJ;
+    const mul = this._slotMul;
+    const h2 = this._h * this._h;
+    const kP = this._kPoly;
+    const c = this._viscosity;
+    for (let k = 0; k < pairs; k++) {
+      const i = pI[k];
+      const j = pJ[k];
+      const mi = mul[i];
+      const mj = mul[j];
+      const oi = i * 3;
+      const oj = j * 3;
+      const dx = p[oi] - p[oj];
+      const dy = p[oi + 1] - p[oj + 1];
+      const dz = p[oi + 2] - p[oj + 2];
+      const r2 = dx * dx + dy * dy + dz * dz;
+      if (r2 >= h2) continue;
+      const t = h2 - r2;
+      const w = kP * t * t * t;
+      rho[i] += w * mi;
+      rho[j] += w * mj;
+      if (c === 0) continue;
+      const cw = c * w;
+      const vx = vel[oj] - vel[oi];
+      const vy = vel[oj + 1] - vel[oi + 1];
+      const vz = vel[oj + 2] - vel[oi + 2];
+      vel[oi] += cw * vx * mi;
+      vel[oi + 1] += cw * vy * mi;
+      vel[oi + 2] += cw * vz * mi;
+      vel[oj] -= cw * vx * mj;
+      vel[oj + 1] -= cw * vy * mj;
+      vel[oj + 2] -= cw * vz * mj;
+    }
+  }
 }
+
 
 // ── 场景放置：局部 ENU（米）→ 归一化 ECEF ────────────────────────────────────
 
