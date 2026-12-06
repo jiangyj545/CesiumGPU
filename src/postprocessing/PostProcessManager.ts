@@ -3,6 +3,7 @@ import type { Camera } from '../scene/Camera';
 import { SunPosition } from '../scene/SunPosition';
 import { JulianDate } from '../math/JulianDate';
 import {
+  DEFAULT_EXPOSURE,
   defaultPostProcessConfig,
   FXAA_DEFAULTS,
   sanitizeBloomParams,
@@ -52,6 +53,10 @@ export type { PostProcessConfig, ToneMappingMode };
  *   scene.postProcess.godRays.enabled = true;   // Track G：屏幕空间光柱
  *   scene.postProcess.fxaa.enabled = true;      // 2026-12-06：FXAA 抗锯齿（默认关闭零回归）
  *   scene.postProcess.toneMapping = 'aces';
+ *   scene.postProcess.exposure = 0.5;           // E6：曲线前的线性曝光乘子（1 = 现状）
+ *   // E6 地表旁路：把 GBuffer 法线纹理视图交给后处理，地表像素（显示色）不再被
+ *   //   ToneMappingPass 二次 gamma；缺省 null = 关闭（观感与引入前逐像素一致）
+ *   scene.postProcess.setGlobeMask(gbufferPass.textures.normalView);
  *
  * 太阳屏幕位置：SunPosition 方向（归一化 ECEF）经 camera.viewProjectionMatrix
  * 投 NDC；|ndc|>1.3 或 w≤0 时 flareIntensity=0 跳过 flare；godRays 用放宽的
@@ -76,11 +81,35 @@ export class PostProcessManager {
   /** 色调映射模式。 */
   toneMapping: ToneMappingMode = 'aces';
 
+  /**
+   * 曝光系数（F 清单包 E6）：曲线前的线性乘子，对全部像素生效，1 = 现状观感。
+   * NaN / 越界在写进 UBO 前由 ToneMappingPass 夹取（[EXPOSURE_MIN, EXPOSURE_MAX]，非有限值回 1）。
+   * 它调的是亮度基准，修不了地表的 gamma 域重复编码——那要用 `toneMapping: 'none'`
+   * 或 {@link setGlobeMask}（见 PostProcessConfig.DEFAULT_EXPOSURE 的说明）。
+   */
+  exposure: number = DEFAULT_EXPOSURE;
+
+  /**
+   * 地表旁路开关（F 清单包 E6，2026-12-06 主会话接线）：`true` 时 Scene 每帧把 GBuffer 法线
+   * 纹理视图经 {@link setGlobeMask} 下发，ToneMappingPass 按 GBuffer 法线 w 通道的地表标记让
+   * **地表像素跳过色调映射 + gamma、按显示色直通**（与不开后处理逐像素差 ≤ 1；模型 / 特效 /
+   * 天空仍走曲线）——修「开 postProcess 时地表偏亮」（根因 = 地表的 LDR 显示值被再 gamma 一次）。
+   *
+   * 缺省 `false` = 旁路关闭、逐像素不变。为什么不缺省开：107 页一类在地形上有局部光 / SSAO
+   * 的场景，地表的高光本来要靠 HDR 曲线压缩，直通会钳到 1；属观感取舍，由页面显式打开
+   * （`scene.postProcess.bypassGlobeSurface = true`）。页面也可以不经本开关、自己 `setGlobeMask`。
+   */
+  bypassGlobeSurface = false;
+
   private _device: GPUDevice;
   private _outputFormat: GPUTextureFormat;
 
   private _width: number;
   private _height: number;
+
+  private _globeMaskView: GPUTextureView | null = null;   // 地表掩膜（GBuffer 法线纹理视图）；null = 旁路关闭
+  private _lastGlobeMaskView: GPUTextureView | null | undefined = undefined; // 上次建 bindGroup 时的掩膜身份
+  private _blackTexView: GPUTextureView | null = null;    // _blackTex 的视图（掩膜占位，建一次）
 
   // ── 懒创建资源（首帧 execute / resize 时）────────────────────────────────
   private _passes: [BrightPass, DownsamplePass, UpsamplePass, CompositePass, ToneMappingPass, GodRaysPass] | null = null;
@@ -127,6 +156,8 @@ export class PostProcessManager {
       if (config.godRays) Object.assign(this.godRays, config.godRays);
       if (config.fxaa) Object.assign(this.fxaa, config.fxaa);
       if (config.toneMapping) this.toneMapping = config.toneMapping;
+      // exposure 是可选标量：不写保持缺省 1（不就地把 NaN 写进字段——夹取在 ToneMappingPass 写 UBO 前）
+      if (config.exposure !== undefined) this.exposure = config.exposure;
     }
   }
 
@@ -140,8 +171,29 @@ export class PostProcessManager {
       lensFlare: { ...this.lensFlare },
       godRays: { ...this.godRays, tint: [...this.godRays.tint] as [number, number, number] },
       toneMapping: this.toneMapping,
+      exposure: this.exposure,
       fxaa: { ...this.fxaa },
     };
+  }
+
+  /**
+   * 地表旁路掩膜（F 清单包 E6）：传 GBuffer 法线纹理视图（w 通道：0.5 = 地表标记，
+   * 判据与 LightingShader 的 isGlobe 一致：0.25 < w < 0.75）。接上后 ToneMappingPass 对
+   * 地表像素直通（场景 RT 里它们是 sRGB 显示色，不该再过「曲线 + gamma」），其余像素
+   * （模型 / 特效 / 天空）照常。传 null = 关闭（缺省）。
+   *
+   * 视图身份变了（GBuffer 随画布 resize 重建）才重建 bindGroup，所以 Scene 每帧调用是
+   * 廉价的（一次引用比较）。掩膜须与输出同为画布尺寸（着色器按像素坐标纹素直取）。
+   */
+  setGlobeMask(view: GPUTextureView | null): void {
+    if (view === this._globeMaskView) return;
+    this._globeMaskView = view;
+    this._bindGroupsDirty = true;
+  }
+
+  /** 当前地表掩膜视图（null = 旁路关闭）。 */
+  get globeMask(): GPUTextureView | null {
+    return this._globeMaskView;
   }
 
   /** 校验当前配置，返回告警列表（空 = 合法）。 */
@@ -245,6 +297,8 @@ export class PostProcessManager {
 
     // ── 3. ToneMapping → [FXAA 开启：中间 RT → FxaaPass] → swapChain ────────
     const mode = this.toneMapping === 'reinhard' ? 1 : this.toneMapping === 'aces' ? 2 : 0;
+    // E6：曝光 + 地表旁路（掩膜非 null 才开；着色器未开时逐像素与引入前一致）
+    const bypassGlobe = this._globeMaskView !== null;
     if (this.fxaa.enabled) {
       // FxaaPass 是「重绘整幅」（loadOp clear）→ 必须在链末：ToneMapping 先写一张与
       // swapChain 同格式的全分辨率中间 RT，FXAA 读它、写 targetView。
@@ -258,13 +312,13 @@ export class PostProcessManager {
         fxaa.setTargetFormat(this._outputFormat);
         // 视图身份随 resize 变（RenderTexture 延迟退役）：变了才 setSource（它会使 bindGroup 失效）
         if (fxaa.sourceView !== fxaaView) fxaa.setSource(fxaaView, [this._width, this._height]);
-        tone.execute(encoder, this._bgTone!, fxaaView, mode);
+        tone.execute(encoder, this._bgTone!, fxaaView, mode, this.exposure, bypassGlobe);
         fxaa.execute(encoder, targetView, time);
       } else {
-        tone.execute(encoder, this._bgTone!, targetView, mode);
+        tone.execute(encoder, this._bgTone!, targetView, mode, this.exposure, bypassGlobe);
       }
     } else {
-      tone.execute(encoder, this._bgTone!, targetView, mode);
+      tone.execute(encoder, this._bgTone!, targetView, mode, this.exposure, bypassGlobe);
     }
 
     // ── 4. 帧尾：推进延迟退役（3 帧宽限，照 OverlayPass 范式）────────────────
@@ -317,6 +371,8 @@ export class PostProcessManager {
     this._fxaaRT = null;
     this._dirtTexture = null; // 自建 dirt 由 GC/设备释放；外部注入的归调用方
     this._blackTex = null;
+    this._blackTexView = null;
+    this._globeMaskView = null;
     this._sampler = null;
     this._bindGroupsDirty = true;
   }
@@ -412,7 +468,9 @@ export class PostProcessManager {
     const sceneChanged = this._lastSceneView !== sceneColorView;
     const bloomChanged = this._lastBloomEnabled !== this.bloom.enabled;
     const godRaysChanged = this._lastGodRaysEnabled !== this.godRays.enabled;
-    if (!this._bindGroupsDirty && !sceneChanged && !bloomChanged && !godRaysChanged && this._bgComposite) return;
+    // E6：地表掩膜身份变化（接入 / 摘除 / GBuffer resize 重建）也要重建 ToneMapping 的 bindGroup
+    const globeMaskChanged = this._lastGlobeMaskView !== this._globeMaskView;
+    if (!this._bindGroupsDirty && !sceneChanged && !bloomChanged && !godRaysChanged && !globeMaskChanged && this._bgComposite) return;
 
     const device = this._device;
     const samp = this._sampler!;
@@ -491,7 +549,8 @@ export class PostProcessManager {
       ],
     });
 
-    // ToneMapping：composite → targetView
+    // ToneMapping：composite → targetView（+ E6 地表掩膜；未接 = 1×1 黑占位，bypassGlobe = 0 不读它）
+    const globeMaskView = this._globeMaskView ?? this._ensureBlackTexView();
     this._bgTone = device.createBindGroup({
       label: 'PostProcess.ToneMap.BG',
       layout: tone.bindGroupLayout,
@@ -499,12 +558,14 @@ export class PostProcessManager {
         { binding: 0, resource: this._compositeRT!.view! },
         { binding: 1, resource: samp },
         { binding: 2, resource: { buffer: tone.uniformBuffer } },
+        { binding: 3, resource: globeMaskView },
       ],
     });
 
     this._lastSceneView = sceneColorView;
     this._lastBloomEnabled = this.bloom.enabled;
     this._lastGodRaysEnabled = this.godRays.enabled;
+    this._lastGlobeMaskView = this._globeMaskView;
     this._bindGroupsDirty = false;
   }
 
@@ -528,6 +589,12 @@ export class PostProcessManager {
       });
     }
     return this._blackTex;
+  }
+
+  /** 1×1 黑纹的视图（地表掩膜未接时的占位绑定；真机 createView 每次是新对象，建一次复用）。 */
+  private _ensureBlackTexView(): GPUTextureView {
+    if (!this._blackTexView) this._blackTexView = this._ensureBlackTex().createView();
+    return this._blackTexView;
   }
 
   // ── 太阳屏幕投影 ──────────────────────────────────────────────────────────

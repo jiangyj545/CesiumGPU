@@ -68,6 +68,13 @@ export interface PostProcessConfig {
   lensFlare: LensFlareParams;
   godRays: GodRaysParams;
   toneMapping: ToneMappingMode;
+  /**
+   * 曝光系数（F 清单包 E6，2026-12-06）：色调映射前的线性乘子，对全部像素生效
+   * （`输出 = toneMap(场景色 × exposure)`）。1 = 现状。只对 reinhard / aces 的
+   * 亮度基准有意义——它调的是「曲线输入的比例」，**修不了 gamma 域不匹配**
+   * （见 {@link DEFAULT_EXPOSURE}）。可选字段：不写 = 1，老的整份配置字面量无需补它。
+   */
+  exposure?: number;
   /** FXAA 抗锯齿（可选字段：不写 = 缺省关闭，老的整份配置字面量无需补它）。 */
   fxaa?: FxaaParams;
 }
@@ -75,6 +82,23 @@ export interface PostProcessConfig {
 /** levels 合法域。 */
 export const BLOOM_LEVELS_MIN = 4;
 export const BLOOM_LEVELS_MAX = 6;
+
+/**
+ * 曝光缺省值 1（= 现状观感，缺省路径逐像素零回归）。
+ *
+ * 为什么缺省不取「让地表亮度接近关后处理」的值：开 postProcess 时地表偏亮的根因是
+ * 场景 RT 里地表像素是 **sRGB 显示色**（LDR 路径专门跳过 Reinhard/gamma），而
+ * ToneMappingPass 把它当线性值再做一次 `pow(1/2.2)`——是 gamma 域重复编码，不是曝光
+ * 偏差。实测（探针 e6-hdr，关后处理的地表灰 49/137/219）：aces 输出 121/186/220，要靠
+ * 曝光把三者同时拉回原值是做不到的（深灰对上要 ≈0.14、中灰 ≈0.48、浅灰 ≈0.98）。
+ * 想让地表与关后处理一致，用 `toneMapping: 'none'`（直通）或接地表旁路
+ * （`PostProcessManager.setGlobeMask`），而不是曝光。
+ */
+export const DEFAULT_EXPOSURE = 1.0;
+
+/** exposure 合法域（0 = 全黑；16 封顶防止 f16 中间纹理溢出成无意义的白屏）。 */
+export const EXPOSURE_MIN = 0;
+export const EXPOSURE_MAX = 16;
 
 /** 默认配置（enabled=false —— 关闭时全走旧路径）。 */
 export function defaultPostProcessConfig(): PostProcessConfig {
@@ -88,6 +112,7 @@ export function defaultPostProcessConfig(): PostProcessConfig {
     // 强度传 0 —— 90 页零回归）。threshold 1.0 同 bloom：只取 HDR 超亮光源。
     godRays: { enabled: false, intensity: 0.6, decay: 0.96, density: 0.92, weight: 0.45, threshold: 1.0, tint: [1.0, 0.93, 0.85] },
     toneMapping: 'aces',
+    exposure: DEFAULT_EXPOSURE,
     // FXAA 默认关闭：ToneMapping 直接写 swapChain（旧路径逐 pass 不变）。数值与 FxaaPass 缺省一致。
     fxaa: { enabled: false, subpixMix: 0.75, contrastThreshold: 0.06, relativeThreshold: 0.08 },
   };
@@ -95,6 +120,16 @@ export function defaultPostProcessConfig(): PostProcessConfig {
 
 function clampNum(v: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, v));
+}
+
+/**
+ * 曝光夹取到 [EXPOSURE_MIN, EXPOSURE_MAX]；NaN / 非有限值回落缺省 1（同
+ * sanitizeBloomParams 的「NaN 不穿透」约定，不就地把 NaN 写进 UBO）。返回的是数值，
+ * 不改调用方对象（exposure 是标量字段，Manager 写 UBO 前调用）。
+ */
+export function sanitizeExposure(v: number | undefined): number {
+  if (v === undefined || !Number.isFinite(v)) return DEFAULT_EXPOSURE;
+  return clampNum(v, EXPOSURE_MIN, EXPOSURE_MAX);
 }
 
 /**
@@ -158,7 +193,7 @@ export function sanitizeFxaaParams(fx: FxaaParams): FxaaParams {
 
 /**
  * 校验配置，返回告警信息列表（空数组 = 合法）。
- * 拒绝项：NaN / 负值 / levels 越界 / 未知 toneMapping / fxaa 数值越界（写了 fxaa 才查）。
+ * 拒绝项：NaN / 负值 / levels 越界 / 未知 toneMapping / exposure 越界（写了才查）/ fxaa 数值越界（写了 fxaa 才查）。
  */
 export function validatePostProcessConfig(cfg: PostProcessConfig): string[] {
   const problems: string[] = [];
@@ -202,6 +237,11 @@ export function validatePostProcessConfig(cfg: PostProcessConfig): string[] {
   }
   if (cfg.toneMapping !== 'none' && cfg.toneMapping !== 'reinhard' && cfg.toneMapping !== 'aces') {
     problems.push(`toneMapping 未知: ${String(cfg.toneMapping)}`);
+  }
+  // exposure 是可选字段（不写 = 缺省 1 合法）；写了才查有限性与 [EXPOSURE_MIN, EXPOSURE_MAX]
+  if (cfg.exposure !== undefined &&
+      (!Number.isFinite(cfg.exposure) || cfg.exposure < EXPOSURE_MIN || cfg.exposure > EXPOSURE_MAX)) {
+    problems.push(`exposure 非法: ${cfg.exposure}（合法域 [${EXPOSURE_MIN}, ${EXPOSURE_MAX}]）`);
   }
   if (cfg.fxaa) {
     for (const key of ['subpixMix', 'contrastThreshold', 'relativeThreshold'] as const) {
