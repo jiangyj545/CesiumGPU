@@ -141,11 +141,13 @@
         if (ds.render === 'entity') {
           // 大范围多边形：区内 = 实体 polygon 贴地（引擎做长边细分）；区外「淡显」= 原边界描边
           //（贴地折线，引擎按 maxEdgeLength 加密；实体 polygon 的 alpha 在大陆尺度卫星影像上几乎看不出）
+          // 描边 blendOnTop（压顶混合）：落在研究区内的边界段压在橙色填充（α 0.55）之上，声明压顶后不进
+          // 半透明加权平均（WBOIT 按 α² 平均会掺进约 23% 填充色）、合成之后以本色压顶。
           if (showDim) {
             for (const f of gj.features) {
               for (const poly of outlinePolys(f.geometry)) {
                 const ring = poly[0];
-                ents.push(scene.entities.add({ polyline: { positions: ring.map(([lon, lat]) => toEcef(lon, lat, 0)), width: 2.5, color: new engine.Color(0.95, 0.96, 1.0, 0.95), heightReference: 'clampToGround', sampleHeight: () => 0 } }));
+                ents.push(scene.entities.add({ polyline: { positions: ring.map(([lon, lat]) => toEcef(lon, lat, 0)), width: 2.5, color: new engine.Color(0.95, 0.96, 1.0, 0.95), heightReference: 'clampToGround', sampleHeight: () => 0, blendOnTop: true } }));
               }
             }
           }
@@ -163,9 +165,10 @@
             dimPrim = mergedPrimitive(allPolys, [0.78, 0.82, 0.9, 1], 3, true, 0.55);
           }
         }
-        // 研究区框：贴地折线（引擎加密）+ 四角标签
+        // 研究区框：贴地折线（引擎加密）+ 四角标签。框同样压顶：它是应当读得清的边界标注，
+        // 压在橙色填充 / 区外淡显网格（抬 3 m 的半透明面）之上。
         const frame = [[box.west, box.south], [box.east, box.south], [box.east, box.north], [box.west, box.north], [box.west, box.south]];
-        ents.push(scene.entities.add({ polyline: { positions: frame.map(([lon, lat]) => toEcef(lon, lat, 0)), width: 3, color: new engine.Color(1.0, 0.88, 0.3, 1), heightReference: 'clampToGround', sampleHeight: () => 0 } }));
+        ents.push(scene.entities.add({ polyline: { positions: frame.map(([lon, lat]) => toEcef(lon, lat, 0)), width: 3, color: new engine.Color(1.0, 0.88, 0.3, 1), heightReference: 'clampToGround', sampleHeight: () => 0, blendOnTop: true } }));
         // 角点标签只留方位词：引擎标签字号固定 24px（label.font 被忽略），带经纬度会占半个屏幕；数值在面板里
         for (const [lon, lat, txt] of [[box.west, box.south, '西南'], [box.east, box.north, '东北']]) {
           ents.push(scene.entities.add({ position: toEcef(lon, lat, 0), label: { text: txt, fillColor: new engine.Color(1.0, 0.88, 0.3, 1), disableDepthTestDistance: Number.POSITIVE_INFINITY } }));
