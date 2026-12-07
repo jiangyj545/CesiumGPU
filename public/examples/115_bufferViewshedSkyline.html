@@ -189,12 +189,17 @@
         if (part.holes.length > 0) hierarchy.holes = part.holes.map((h) => ({ positions: h.map(([lon, lat]) => toUnit(lon, lat)) }));
         addEntity(L, { polygon: { hierarchy, color, heightReference: 'clampToGround', sampleHeight: heightAt } });
       }
-      /** 贴地折线（引擎沿线自动加密贴地）。 */
+      /** 贴地折线（引擎沿线自动加密贴地）。
+       *  blendOnTop（压顶混合）：缓冲区轮廓 / 原始要素 / 融合边界 / 分析范围圈 / 视场边界线都压在同级
+       *  半透明填充（缓冲面 α 0.38–0.4、可视域网格 α 0.42–0.5）之上——声明压顶后不进半透明加权平均
+       *  （WBOIT 按 α² 平均会把线色掺进填充色）、合成之后以本色压顶。注意可视域网格是抬了 2 m 的贴地
+       *  面片（不是体积），比范围圈 / 视场边界线高——这里声明的是阅读顺序：二维边界标注应当读得清。
+       *  空间折线（addLine3D）不声明：它们与半透明楼体有真实的前后遮挡关系。 */
       function addGroundPolyline(L, ring, color, width, closed = true) {
         if (ring.length < 2) return;
         const pts = ring.map(([lon, lat]) => toUnit(lon, lat));
         if (closed) pts.push(pts[0]);
-        addEntity(L, { polyline: { positions: pts, width, color, heightReference: 'clampToGround', sampleHeight: heightAt } });
+        addEntity(L, { polyline: { positions: pts, width, color, heightReference: 'clampToGround', sampleHeight: heightAt, blendOnTop: true } });
       }
       /** 空间折线（显式三维点，不贴地）。 */
       function addLine3D(L, positions, color, width) {

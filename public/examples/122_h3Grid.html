@@ -95,12 +95,15 @@
         if (!carto || !Number.isFinite(carto.latitude)) return null;
         return { lon: engine.CesiumMath.toDegrees(carto.longitude), lat: engine.CesiumMath.toDegrees(carto.latitude) };
       };
-      /** 屏幕空间宽度的描边（polyline 实体，逐格一条闭合折线）。 */
+      /** 屏幕空间宽度的描边（polyline 实体，逐格一条闭合折线）。
+       *  blendOnTop（压顶混合）：描边浮在同级填充（hM 3.0 / 3.5）之上 2–4.5 m，声明压顶后不进半透明
+       *  加权平均（WBOIT 按 α² 平均会把 α 0.95 的描边掺进 22%–30% 填充色，随填充 α 0.5–0.62）、
+       *  合成之后以本色压顶。 */
       const addOutlineEntities = (L, cells, color, widthPx, hM) => {
         for (const c of cells) {
           const pts = cellToBoundary(c).map(([lat, lon]) => toEcef(lon, lat, hM));
           pts.push(pts[0]);
-          L.ents.push(viewer.scene.entities.add({ polyline: { positions: pts, width: widthPx, color: new engine.Color(color[0], color[1], color[2], 0.95) } }));
+          L.ents.push(viewer.scene.entities.add({ polyline: { positions: pts, width: widthPx, color: new engine.Color(color[0], color[1], color[2], 0.95), blendOnTop: true } }));
         }
       };
 
