@@ -255,14 +255,14 @@ describe('② TransparentShader 压顶混合入口 fs_blend / fs_blend_unlit', (
     expect(code.match(/struct FSOut \{/g)).toHaveLength(1);
   });
 
-  it('fs_blend 的颜色规则与 fs_accum 逐式相同（ribbon 原色 / 普通网格乘固定光向 Lambert），α 原样输出', () => {
+  it('fs_blend 的颜色规则与 fs_accum 逐式相同（ribbon 原色 / 普通网格乘场景首盏方向光的 Lambert），α 原样输出', () => {
     const code = stripComments(TRANSPARENT_ACCUMULATION_SHADER);
     const blend = bodyOf(code, TRANSPARENT_BLEND_ENTRY_POINT);
     const accum = bodyOf(code, TRANSPARENT_ACCUMULATION_ENTRY_POINT);
     const colorRules = [
       'let alpha     = material.baseColor.a;',
       'let color     = material.baseColor.rgb;',
-      'let L       = normalize(vec3<f32>(0.5, 1.0, 0.3));',
+      'let L       = transparentLightDir();',
       'let NdotL   = max(dot(normalize(in.worldNormal), L), 0.0) * 0.8 + 0.2;',
       'let litColor = select(color, color * NdotL, material.screenHalfWidthPx <= 0.0);',
     ];

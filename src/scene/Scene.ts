@@ -521,6 +521,9 @@ export class Scene {
     // ── Per-frame CPU prep: camera uniforms, lighting state, tile streaming ─
     this._uploadCameraUBO();
     this._lightingPass.updateLights(this.lights);
+    // lit 半透明图元跟随场景首盏方向光（太阳）：TransparentPass 第 3 组 UBO，与不透明通道的
+    // lights[0] 同源（2026-12-07 前透明着色器用写死的固定光向，页面调太阳时间时半透明部分不跟着变）。
+    this._transparentPass?.setLightDirection(this.lights[0]?.direction ?? null);
 
     // Imagery tile streaming: quadtree selection + per-frame texture uploads.
     // No-op while globe.layers is empty (legacy single-texture path).
