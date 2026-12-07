@@ -25,7 +25,7 @@ import { XyzImageryProvider } from './XyzImageryProvider';
 /** WGS84 长半轴（米），GCJ-02 偏移公式的输入。 */
 const GCJ_SEMI_MAJOR = 6378245.0;
 /** GCJ-02 偏移公式使用的第一偏心率平方。 */
-const GCJ_EE = 0.00669342162296594323;
+const GCJ_EE = 0.006693421622965943;
 /** GCJ-02/BD-09 扩展算法里经纬度乘 3000 转弧度的常数。 */
 const X_PI = (Math.PI * 3000.0) / 180.0;
 /** 弧度转度。 */

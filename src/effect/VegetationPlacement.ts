@@ -567,7 +567,7 @@ export function buildCrossQuads(
     // 地心径向 up（与着色器 normalize(rel) 一致）；east = ẑ × up，极点退化时取 x 轴
     const rl = Math.hypot(rx, ry, rz) || 1;
     const ux = rx / rl, uy = ry / rl, uz = rz / rl;
-    let ex = -uy, ey = ux, ez = 0;
+    let ex = -uy, ey = ux; const ez = 0;
     const el = Math.hypot(ex, ey);
     if (el < 1e-9) { ex = 1; ey = 0; }
     else { ex /= el; ey /= el; }

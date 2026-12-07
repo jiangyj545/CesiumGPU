@@ -920,7 +920,7 @@ function gridRingBySpiral(origin: bigint, k: number): bigint[] | null {
   let ring = 1;
   let step = 0;
   let side = 0;
-  while (true) {
+  for (;;) {
     if (step === 0 && side === 0) {
       if (neighborStep(cur, 4, rot, holder) !== 0) return null;
       cur = holder.cell;
@@ -1033,7 +1033,7 @@ function spiralDistance(origin: bigint, target: bigint, maxK: number): number {
   let ring = 0;
   let step = 0;
   let side = 0;
-  while (true) {
+  for (;;) {
     if (step === 0 && side === 0) {
       // 进入新一环：先沿 I 向（4）走出去一格。走出来的格是五边形时，后续方向折算全错（环游法要求环上无五边形），
       // 原始的环游法要绕一圈回到它才发现，这里立刻放弃改走广度优先
