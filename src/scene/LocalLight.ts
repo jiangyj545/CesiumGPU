@@ -163,9 +163,9 @@ export class RectAreaLight {
     // 把 right 投影到矩形平面内（去掉沿法线的分量）再归一化；与法线平行时退回参考右方向。
     const rawR = options.right ?? new Cartesian3(1, 0, 0);
     const along = rawR.x * this.direction.x + rawR.y * this.direction.y + rawR.z * this.direction.z;
-    let rx = rawR.x - this.direction.x * along;
-    let ry = rawR.y - this.direction.y * along;
-    let rz = rawR.z - this.direction.z * along;
+    const rx = rawR.x - this.direction.x * along;
+    const ry = rawR.y - this.direction.y * along;
+    const rz = rawR.z - this.direction.z * along;
     const rm = Math.hypot(rx, ry, rz);
     if (rm > 1e-9) {
       this.right = new Cartesian3(rx / rm, ry / rm, rz / rm);
