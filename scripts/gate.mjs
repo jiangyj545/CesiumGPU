@@ -1,0 +1,120 @@
+#!/usr/bin/env node
+/**
+ * gate.mjs —— 本地一键门禁：真 tsc + eslint + vitest 全量（Windows 上可把 vitest 钉在 P 核）。
+ *
+ * 为什么要有它（2026-12-07）：
+ * - 仓库的 `npm run typecheck` / `npm run build` 走的是 `node_modules/.bin/tsc`——本机那是 Bun 装的
+ *   `tsc.bunx` / 假包，打印一段横幅后退出码 0（假绿）；真编译要用 `node node_modules/typescript/bin/tsc`。
+ * - `.github/workflows/ci.yml` 是 GitHub Actions 配置，远端在 gitee 不会触发；`npm ci` 与 bun.lock 环境也冲突。
+ * - `tests/effects/sphFluid.spec.ts` 的 8000 粒子计时用例（中位 < 40 ms）在混合架构 CPU（i7-14700KF：
+ *   8 P 核 + 12 E 核）忙时会被调度到 E 核而假超时（实测 100–2600 ms）；把 vitest 钉在 P 核就稳定
+ *   （同一棵树 23 s 全绿）。
+ *
+ * 用法：node scripts/gate.mjs [--no-pin] [--affinity <hex>] [--skip-lint] [--skip-test] [--skip-tsc]
+ *   --no-pin        不钉核（非 Windows 自动不钉）
+ *   --affinity <hex> 自定义亲和掩码（缺省：Windows 且逻辑处理器 ≥ 24 时用 0xFFFF = 前 16 个逻辑核）
+ * 退出码：三步全过 0，否则 1。日志落在 .omc/tmp/gate/（仓库内被 git 忽略的临时目录）。
+ */
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const LOG_DIR = path.join(ROOT, '.omc', 'tmp', 'gate');
+fs.mkdirSync(LOG_DIR, { recursive: true });
+
+const args = process.argv.slice(2);
+const has = (flag) => args.includes(flag);
+const opt = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; };
+
+const TSC = path.join(ROOT, 'node_modules', 'typescript', 'bin', 'tsc');
+const ESLINT = path.join(ROOT, 'node_modules', 'eslint', 'bin', 'eslint.js');
+const isWin = process.platform === 'win32';
+const lp = os.cpus().length;
+const pin = isWin && !has('--no-pin');
+const affinity = opt('--affinity') ?? (lp >= 24 ? 'FFFF' : 'FF');
+
+const results = [];
+const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+
+function step(name, run) {
+  const t0 = Date.now();
+  process.stdout.write(`\n▶ ${name}\n`);
+  let code;
+  try { code = run(); } catch (err) { code = 1; process.stdout.write(`  异常：${err && err.message}\n`); }
+  const sec = ((Date.now() - t0) / 1000).toFixed(1);
+  results.push({ name, code, sec });
+  process.stdout.write(`  ${code === 0 ? '通过' : '失败'}（${sec} s）\n`);
+  return code;
+}
+
+function tail(file, lines = 12) {
+  if (!fs.existsSync(file)) return;
+  const text = fs.readFileSync(file, 'utf8').trimEnd().split('\n');
+  process.stdout.write(text.slice(-lines).map((l) => `  | ${l}`).join('\n') + '\n');
+}
+
+// ── 1. tsc（真编译器；绝不用 npx tsc）────────────────────────────────────────
+if (!has('--skip-tsc')) {
+  step('tsc --noEmit（node node_modules/typescript/bin/tsc）', () => {
+    if (!fs.existsSync(TSC)) throw new Error(`找不到 ${TSC}`);
+    const log = path.join(LOG_DIR, `tsc-${stamp}.log`);
+    const r = spawnSync(process.execPath, [TSC, '--noEmit', '-p', path.join(ROOT, 'tsconfig.json')], { cwd: ROOT, encoding: 'utf8' });
+    fs.writeFileSync(log, (r.stdout ?? '') + (r.stderr ?? ''));
+    const out = ((r.stdout ?? '') + (r.stderr ?? '')).trim();
+    if (out) tail(log, 20);
+    // 真编译器不会打「This is not the tsc command」横幅；见到横幅即判假绿
+    if (/not the tsc command/i.test(out)) { process.stdout.write('  检测到假 tsc 横幅：node_modules/.bin 里的 tsc 不是 TypeScript，改用 node 路径\n'); return 1; }
+    return r.status ?? 1;
+  });
+}
+
+// ── 2. eslint ─────────────────────────────────────────────────────────────────
+if (!has('--skip-lint')) {
+  step('eslint src --ext .ts', () => {
+    if (!fs.existsSync(ESLINT)) throw new Error(`找不到 ${ESLINT}`);
+    const log = path.join(LOG_DIR, `lint-${stamp}.log`);
+    const r = spawnSync(process.execPath, [ESLINT, 'src', '--ext', '.ts'], { cwd: ROOT, encoding: 'utf8' });
+    fs.writeFileSync(log, (r.stdout ?? '') + (r.stderr ?? ''));
+    tail(log, 16);
+    return r.status ?? 1;
+  });
+}
+
+// ── 3. vitest 全量 ────────────────────────────────────────────────────────────
+if (!has('--skip-test')) {
+  step(pin ? `vitest run（钉在 P 核，亲和掩码 0x${affinity}）` : 'vitest run（不钉核）', () => {
+    const log = path.join(LOG_DIR, `vitest-${stamp}.log`);
+    const errLog = path.join(LOG_DIR, `vitest-${stamp}.err`);
+    if (!pin) {
+      const r = spawnSync(process.execPath, [path.join(ROOT, 'node_modules', 'vitest', 'vitest.mjs'), 'run'], { cwd: ROOT, encoding: 'utf8' });
+      fs.writeFileSync(log, (r.stdout ?? '') + (r.stderr ?? ''));
+      tail(log, 8);
+      return r.status ?? 1;
+    }
+    // Windows：经 PowerShell Start-Process 起 npx，再给它设亲和掩码（子进程继承）。
+    const npx = path.join(path.dirname(process.execPath), 'npx.cmd');
+    const ps1 = path.join(LOG_DIR, 'vitest-pinned.ps1');
+    fs.writeFileSync(ps1, [
+      'param([string]$Npx, [string]$Out, [string]$Err, [string]$Mask)',
+      '$p = Start-Process -FilePath $Npx -ArgumentList "vitest","run" -NoNewWindow -PassThru -RedirectStandardOutput $Out -RedirectStandardError $Err',
+      '$null = $p.Handle   # 先缓存句柄，否则 ExitCode 读到空',
+      'try { $p.ProcessorAffinity = [IntPtr][Convert]::ToInt64($Mask, 16) } catch { Write-Host ("affinity set failed: " + $_.Exception.Message) }',
+      '$p.WaitForExit()',
+      'exit $p.ExitCode',
+    ].join('\n'), 'utf8');
+    const psArgs = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ps1, '-Npx', fs.existsSync(npx) ? npx : 'npx.cmd', '-Out', log, '-Err', errLog, '-Mask', affinity];
+    const r = spawnSync('powershell.exe', psArgs, { cwd: ROOT, encoding: 'utf8' });
+    if ((r.stdout ?? '').trim()) process.stdout.write(`  | ${r.stdout.trim()}\n`);
+    tail(log, 8);
+    return r.status ?? 1;
+  });
+}
+
+// ── 汇总 ──────────────────────────────────────────────────────────────────────
+const failed = results.filter((r) => r.code !== 0);
+process.stdout.write('\n' + results.map((r) => `${r.code === 0 ? '✔' : '✘'} ${r.name}  ${r.sec} s`).join('\n') + '\n');
+process.stdout.write(`日志：${LOG_DIR}\n`);
+process.exit(failed.length === 0 && results.length > 0 ? 0 : 1);

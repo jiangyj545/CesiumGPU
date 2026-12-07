@@ -19,6 +19,7 @@
     "lint": "eslint src --ext .ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "gate": "node scripts/gate.mjs",
     "docs:api": "typedoc",
     "build:lib": "vite build --config vite.lib.config.ts && tsc -p tsconfig.lib.json",
     "parity": "node scripts/cesium-parity/run.mjs",
