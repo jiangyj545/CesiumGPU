@@ -67,6 +67,8 @@
    ├───────────────────────────────────────────────────────────────────────────┤
    │  4. Transparent Composite Pass（透明混合）        TransparentPass          │
    │     与不透明场景混合 → swap-chain                                           │
+   │  4.5 Blend-On-Top Pass（可选：Primitive.blendOnTop）TransparentPass         │
+   │     合成之后按普通 alpha 混合压顶（深度仍只读测试 G-Buffer）                   │
    └───────────────────────────────────────────┬──────────────────────────────┘
                                                │
    ┌───────────────────────────────────────────┴──────────────────────────────┐
@@ -87,7 +89,7 @@
 | G-Buffer | `src/scene/passes/GBufferPass.ts` | 收集不透明几何的 albedo / normal / worldPos + 深度 | 3 张 MRT 颜色纹理 + depth32float；`beginRenderPass(encoder)` 由 Scene 驱动 |
 | Lighting | `src/scene/passes/LightingPass.ts` | 延迟光照（Blinn-Phong、大气边缘、tonemap/gamma），输出到 swap-chain | 读 G-Buffer 三张纹理；`updateLights(lights)` 每帧同步灯光 |
 | Overlay | `src/scene/passes/OverlayPass.ts` | Entity 的点/标注 billboard（屏幕空间），深度测试 | 读 G-Buffer 深度 + 文字图集纹理；已实现 `IPass` |
-| Transparent | `src/scene/passes/TransparentPass.ts` | WBOIT 两段式：accumulation + composite | rgba16float 加权色 + r8unorm 透明度乘积；`depthReadOnly` 只读深度 |
+| Transparent | `src/scene/passes/TransparentPass.ts` | WBOIT 两段式：accumulation + composite；可选第三段「压顶混合」（`Primitive.blendOnTop`，合成之后按普通 alpha 混合画在全部 WBOIT 层之上）；lit 半透明图元的光向 = 场景首盏方向光（`setLightDirection(lights[0].direction)`，第 3 组 UBO；未提供时回退固定光向 (0.5, 1.0, 0.3)；只用 `lights[0]`、不计 `intensity` / `color`；unlit 图元与实体折线不读光） | rgba16float 加权色 + r8unorm 透明度乘积；`depthReadOnly` 只读深度 |
 | Effects | `src/effect/EffectManager.ts` | 特效统一挂载点，composite 之后逐个 execute | `Effect = IPass & { show: boolean }` |
 | Pick | `src/picking/PickPass.ts` | id-encode 渲染 + 1×1 回读，GPU 拾取 | rgba8unorm 拾取纹理 + worldPos 回读 |
 

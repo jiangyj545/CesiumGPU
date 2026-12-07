@@ -59,6 +59,25 @@ struct MaterialUniforms {
 @group(1) @binding(0) var<uniform> model    : ModelUniforms;
 @group(1) @binding(1) var<uniform> material : MaterialUniforms;
 
+// 场景光（2026-12-07，TransparentPass 第 3 组）：场景首盏方向光（太阳）的传播方向，归一化 ECEF，
+// = DirectionalLight.direction，与不透明通道 LightingShader 的 lights[0] 同源（Scene.render 每帧下发）。
+// 此前 lit 半透明图元的光向写死为 (0.5, 1.0, 0.3)、与场景太阳无关：同一模型在地球不同位置明暗差
+// 5 倍，页面用 CelestialClock 调太阳时间时半透明部分不跟着变。w ≤ 0.5 = 未提供 → 回退旧固定光向
+//（其它 TransparentPass 使用方 / 测试桩逐像素不变）。
+struct SceneLightUniforms {
+  direction : vec4<f32>,   // xyz = 光传播方向（从光源指向被照物），w = 1 已提供 / 0 未提供
+}
+@group(2) @binding(0) var<uniform> sceneLight : SceneLightUniforms;
+
+// 半透明 lit 图元的光向（指向光源）：场景光取反；未提供 / 退化向量回退固定光向 (0.5, 1.0, 0.3)。
+fn transparentLightDir() -> vec3<f32> {
+  let d = sceneLight.direction.xyz;
+  if (sceneLight.direction.w > 0.5 && dot(d, d) > 1e-12) {
+    return normalize(-d);
+  }
+  return normalize(vec3<f32>(0.5, 1.0, 0.3));
+}
+
 ${GROUND_DEPTH_BIAS_WGSL}
 struct VSIn {
   @location(0) position : vec3<f32>,
@@ -165,7 +184,7 @@ fn fs_accum(in: VSOut) -> FSOut {
   // Screen-space ribbons (polylines) render unlit like CesiumJS Color
   // materials — their normal slot carries the side vector, not a shading
   // normal. Ordinary meshes keep the diffuse term.
-  let L       = normalize(vec3<f32>(0.5, 1.0, 0.3));
+  let L       = transparentLightDir();   // 场景首盏方向光（2026-12-07 起不再是写死的固定光向）
   let NdotL   = max(dot(normalize(in.worldNormal), L), 0.0) * 0.8 + 0.2;
   let litColor = select(color, color * NdotL, material.screenHalfWidthPx <= 0.0);
 
@@ -188,14 +207,14 @@ fn fs_accum(in: VSOut) -> FSOut {
 //（119 页河流线 (52,157,246) 被混成 (95,163,212)，真机实测 (93–97,162–165,210–214)，
 // 肉眼即「被填充盖住」）；
 // 线只比面高 1.5 m，权重函数 w(z) 在这个深度差上分不出先后，没法靠权重修。
-// 颜色规则与 fs_accum 逐式相同（屏幕空间 ribbon 原色、普通网格乘固定光向 Lambert），只是输出
+// 颜色规则与 fs_accum 逐式相同（屏幕空间 ribbon 原色、普通网格乘场景首盏方向光的 Lambert），只是输出
 // 普通 rgba 片元（α = material.baseColor.a），混合状态由管线决定。
 @fragment
 fn fs_blend(in: VSOut) -> @location(0) vec4<f32> {
   let alpha     = material.baseColor.a;
   let color     = material.baseColor.rgb;
 
-  let L       = normalize(vec3<f32>(0.5, 1.0, 0.3));
+  let L       = transparentLightDir();   // 场景首盏方向光（2026-12-07 起不再是写死的固定光向）
   let NdotL   = max(dot(normalize(in.worldNormal), L), 0.0) * 0.8 + 0.2;
   let litColor = select(color, color * NdotL, material.screenHalfWidthPx <= 0.0);
 
@@ -212,8 +231,9 @@ fn fs_blend_unlit(in: VSOut) -> @location(0) vec4<f32> {
 // unlit 累积入口（2026-12-06，F 清单包 A）：Primitive.unlit === true 的半透明图元走
 // TransparentPass 的 unlit 累积管线（同顶点阶段、同输出结构、同混合状态，只有片段入口不同）。
 // 契约与不透明通道的 unlit 一致——「原色输出、不做任何明暗」。
-// 根因（基线真机实测，122 页贴地细四边形）：上面的 fs_accum 对所有普通网格无条件乘一个
-// Lambert 项，光向 L 是写死在 ECEF 世界系里的常量 (0.5, 1.0, 0.3)、与场景太阳无关，且完全
+// 根因（基线真机实测，122 页贴地细四边形）：fs_accum 对所有普通网格无条件乘一个
+// Lambert 项，当时光向 L 是写死在 ECEF 世界系里的常量 (0.5, 1.0, 0.3)、与场景太阳无关
+//（2026-12-07 起改读场景首盏方向光，见 transparentLightDir），且完全
 // 无视 Primitive.unlit——武汉正俯视的贴地图元（法线 = 径向）系数 = 0.7255，线色
 // (159, 208, 255) 被画成 (115, 151, 185)、半透明填充的有效混合色同样只剩 72.55%（「白色
 // 50%」实际是 184.5 而不是 255）。片元一个没丢（透明 / 不透明两条路径像素集合逐点相同），
@@ -280,7 +300,7 @@ fn fs_composite(in: VSOut) -> @location(0) vec4<f32> {
 }
 `;
 
-/** lit 累积片段入口（普通网格乘固定光向 Lambert、屏幕空间 ribbon 原色）。 */
+/** lit 累积片段入口（普通网格乘场景首盏方向光的 Lambert、屏幕空间 ribbon 原色）。 */
 export const TRANSPARENT_ACCUMULATION_ENTRY_POINT = 'fs_accum';
 
 /**

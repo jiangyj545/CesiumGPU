@@ -195,10 +195,17 @@ const UNLIT_LABELS = ['TransparentUnlitAccumPipeline', 'TransparentUnlitAccumPip
 
 // ── ① 根因 ───────────────────────────────────────────────────────────────────
 
-describe('① 根因：透明累积着色器对普通网格乘固定光向 Lambert、且无视 unlit', () => {
-  it('lit 入口 fs_accum 保留固定光向 (0.5, 1.0, 0.3) 的 Lambert（lit 半透明图元的缺省像素不变）', () => {
-    const body = bodyOf(stripComments(TRANSPARENT_ACCUMULATION_SHADER), 'fs_accum');
-    expect(body).toContain('let L       = normalize(vec3<f32>(0.5, 1.0, 0.3));');
+describe('① 根因：透明累积着色器对普通网格乘 Lambert、且无视 unlit', () => {
+  it('lit 入口 fs_accum 的 Lambert 光向取 transparentLightDir()（场景首盏方向光；未提供时回退固定光向 (0.5, 1.0, 0.3)）', () => {
+    const code = stripComments(TRANSPARENT_ACCUMULATION_SHADER);
+    const body = bodyOf(code, 'fs_accum');
+    // 2026-12-07 起光向不再是写死的常量：未提供场景光（w ≤ 0.5）时回退到同一个固定光向 → 旧数值参考仍成立
+    expect(body).toContain('let L       = transparentLightDir();');
+    expect(body).not.toContain('normalize(vec3<f32>(0.5, 1.0, 0.3))');
+    const helper = functionSource(code, 'transparentLightDir');
+    expect(helper).toContain('if (sceneLight.direction.w > 0.5 && dot(d, d) > 1e-12) {');
+    expect(helper).toContain('return normalize(-d);');
+    expect(helper).toContain('return normalize(vec3<f32>(0.5, 1.0, 0.3));');
     expect(body).toContain('let NdotL   = max(dot(normalize(in.worldNormal), L), 0.0) * 0.8 + 0.2;');
     // 普通网格（screenHalfWidthPx == 0）走明暗；屏幕空间 ribbon 原色（旧契约不变）
     expect(body).toContain('let litColor = select(color, color * NdotL, material.screenHalfWidthPx <= 0.0);');

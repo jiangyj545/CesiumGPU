@@ -44,6 +44,9 @@ const TRANSPARENT_VERTEX_BUFFERS: GPUVertexBufferLayout[] = [{
  * WBOIT 加权平均，在合成之后按普通 alpha 混合画在全部 WBOIT 层之上（见
  * {@link _executeBlendOnTop}）。缺省关——没有压顶图元时三段退化为原来的两段，逐像素不变。
  *
+ * lit 半透明图元的光向 = 场景首盏方向光（{@link setLightDirection}，第 3 组 UBO；2026-12-07 前是
+ * 着色器里写死的 (0.5, 1.0, 0.3)），与不透明通道同源。
+ *
  * No-ops when the scene has no transparent primitives.
  */
 export class TransparentPass implements IPass {
@@ -90,6 +93,21 @@ export class TransparentPass implements IPass {
   private _pipelineLayout: GPUPipelineLayout | null = null;
   private _shaderModule: GPUShaderModule | null = null;
 
+  /**
+   * 场景光（2026-12-07，第 3 组）：16B UBO（vec4：xyz = 场景首盏方向光的传播方向，w = 提供标志）
+   * + 它的 BGL / 绑定组。八条管线（累积四条 + 压顶四条）的 layout 都是
+   * `[cameraBGL, modelBGL, sceneLightBGL]`；图元的绑定组只占 0 / 1 两组，不受影响。
+   * `Scene.render` 每帧用 `lights[0].direction` 调 {@link setLightDirection}（与不透明通道
+   * LightingShader 的 lights[0] 同源）；着色器在 w ≤ 0.5 时回退旧的固定光向。
+   */
+  readonly sceneLightUniformBuffer: GPUBuffer;
+  private _sceneLightBGL: GPUBindGroupLayout | null = null;
+  private _sceneLightBindGroup: GPUBindGroup | null = null;
+  /** 上次写进 UBO 的值（x, y, z, w；f64 原值，同值早退要按原值比，不能比 f32 落盘值）。 */
+  private _sceneLightWritten: number[] = [0, 0, 0, 0];
+  /** 上传用 f32 视图（同值早退，只在变化时填）。 */
+  private _sceneLightUpload = new Float32Array(4);
+
   private _compositeBindGroup: GPUBindGroup | null = null;
   private _nearestSampler: GPUSampler | null = null;
 
@@ -125,6 +143,13 @@ export class TransparentPass implements IPass {
     this.cameraUniformBuffer = context.device.createBuffer({
       label: 'TransparentPass.CameraUBO',
       size:  CAMERA_UBO_SIZE,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+
+    // 场景光 UBO（SceneLightUniforms：vec4）。初始全 0 = 未提供 → 着色器回退固定光向。
+    this.sceneLightUniformBuffer = context.device.createBuffer({
+      label: 'TransparentPass.SceneLightUBO',
+      size:  16,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
@@ -226,6 +251,27 @@ export class TransparentPass implements IPass {
   }
 
   /**
+   * 下发场景首盏方向光的传播方向（归一化 ECEF，`DirectionalLight.direction`，指向被照物）——
+   * lit 半透明图元的光向 = `-direction`，与不透明通道 LightingShader 的 `lights[0]` 同源
+   * （2026-12-07 前是写死的 (0.5, 1.0, 0.3)）。`null` = 未提供（着色器回退固定光向）。
+   * 同值早退（不产生 GPU 写入）；非有限分量按未提供处理。
+   */
+  setLightDirection(direction: readonly [number, number, number] | null): void {
+    const w = this._sceneLightWritten;
+    if (direction === null || !direction.every(Number.isFinite)) {
+      if (w[3] === 0) return;
+      w[0] = 0; w[1] = 0; w[2] = 0; w[3] = 0;
+    } else {
+      const [x, y, z] = direction;
+      if (w[3] === 1 && w[0] === x && w[1] === y && w[2] === z) return;
+      w[0] = x; w[1] = y; w[2] = z; w[3] = 1;
+    }
+    const upload = this._sceneLightUpload;
+    upload[0] = w[0]; upload[1] = w[1]; upload[2] = w[2]; upload[3] = w[3];
+    this._context.writeBuffer(this.sceneLightUniformBuffer, 0, upload);
+  }
+
+  /**
    * @inheritdoc IPass
    *
    * Encapsulates the WBOIT sub-passes: accumulation (clears accum/reveal and
@@ -274,6 +320,7 @@ export class TransparentPass implements IPass {
 
   destroy(): void {
     this.cameraUniformBuffer.destroy();
+    this.sceneLightUniformBuffer.destroy();
     this._destroyRenderTargets();
   }
 
@@ -310,6 +357,8 @@ export class TransparentPass implements IPass {
       },
     });
 
+    // 场景光（第 2 组）整段设一次：四条累积管线同 layout，切换管线不用重设。
+    if (this._sceneLightBindGroup) pass.setBindGroup(2, this._sceneLightBindGroup);
     let pipeline: GPURenderPipeline | null = null;
     for (const prim of transparents) {
       // P2-4：alwaysPassDepth 图元走「深度恒过」管线（同布局，bind group 兼容）。
@@ -384,6 +433,7 @@ export class TransparentPass implements IPass {
         depthReadOnly: true,
       },
     });
+    if (this._sceneLightBindGroup) pass.setBindGroup(2, this._sceneLightBindGroup);
     let pipeline: GPURenderPipeline | null = null;
     for (const prim of drawable) {
       const target = this._blendPipelineFor(prim)!;
@@ -454,10 +504,24 @@ export class TransparentPass implements IPass {
       ],
     });
 
+    // 场景光（第 2 组，只有片段阶段读）：BGL / 绑定组在本 pass 里建一次，所有管线的 layout 都带它；
+    // 图元的绑定组只占 0 / 1 两组，不需要重建。
+    this._sceneLightBGL = device.createBindGroupLayout({
+      label: 'Transparent.BGL2',
+      entries: [{ binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } }],
+    });
+    this._sceneLightBindGroup = device.createBindGroup({
+      label:  'Transparent.SceneLightBG',
+      layout: this._sceneLightBGL,
+      entries: [{ binding: 0, resource: { buffer: this.sceneLightUniformBuffer } }],
+    });
+
     // 四条累积管线（lit / unlit × less / always）共用同一个显式 layout 对象：图元的绑定组按
     // accumulationPipeline 的 BGL 建，对另外三条同样有效（管线切换不重建绑定组）。
     // 压顶混合四条（_createBlendPipelines）也用它。
-    const layout = device.createPipelineLayout({ bindGroupLayouts: [this._cameraBindGroupLayout, modelBGL] });
+    const layout = device.createPipelineLayout({
+      bindGroupLayouts: [this._cameraBindGroupLayout, modelBGL, this._sceneLightBGL],
+    });
     this._pipelineLayout = layout;
 
     const descriptor: GPURenderPipelineDescriptor = {
