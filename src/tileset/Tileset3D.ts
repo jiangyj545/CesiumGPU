@@ -36,7 +36,9 @@
 import { Cartesian3 } from '../math/Cartesian3';
 import { Context } from '../renderer/Context';
 import type { Scene } from '../scene/Scene';
+import type { SseScaledSource } from '../scene/SseScaledSource';
 import type { Camera } from '../scene/Camera';
+import { validateSseScale } from '../core/AutoQuality';
 import {
   fetchTilesetJson,
   parseTileset,
@@ -154,6 +156,12 @@ export class Tileset3D {
   private readonly _url: string;
   private readonly _scene: Scene;
   private readonly _maximumSseError: number;
+  /**
+   * 全局 SSE 缩放系数（自动画质用）：细分比较阈值 = `_maximumSseError × _sseScale`。
+   * 只放大比较阈值、不动 SSE 本身——系数为 1 时 `x × 1` 精确，缺省路径逐位不变；
+   * > 1 选更粗。构造时把自己登记进 Scene 的 LOD 源注册表，由自动画质运行时统一分发。
+   */
+  private _sseScale = 1;
   private readonly _maximumLevel: number;
   private readonly _requestConcurrency: number;
   private readonly _urlDecorator?: TileUrlDecorator;
@@ -202,6 +210,9 @@ export class Tileset3D {
     this._loadContent        = options._contentLoader ?? loadTileContent;
     this._cache              = new TilesetTileCache({ capacity: options.cacheCapacity ?? 64 });
     this._vertexProcessor    = options.vertexProcessor ?? null;
+    // 登记为 Scene 的 LOD 源（自动画质经注册表下发 SSE 系数）。可选调用：集成测试的
+    // 假 scene 没有这个方法，不能因此让构造失败（同 _requestRenderIfNeeded 的先例）。
+    (this._scene as Scene & { registerLodSource?: (s: SseScaledSource) => void }).registerLodSource?.(this);
   }
 
   /** 根节点（ready 前为 null）。 */
@@ -209,6 +220,20 @@ export class Tileset3D {
 
   /** 当前顶点处理钩子（null = 未设置）。 */
   get vertexProcessor(): TilesetVertexProcessor | null { return this._vertexProcessor; }
+
+  /** 全局 SSE 缩放系数（自动画质用）。只放大细分阈值：> 1 选更粗；1 = 构造期阈值（缺省）。 */
+  get sseScale(): number { return this._sseScale; }
+
+  /**
+   * 设定全局 SSE 缩放系数（自动画质用）。只放大细分阈值：> 1 选更粗；1 = 构造期阈值
+   * （缺省）。幂等——值不变不写。下一次 {@link update} 重选即生效（选层每次调用无条件
+   * 重算，不需要额外失效逻辑）。
+   * @throws RangeError 非有限或 ≤ 0。
+   */
+  setSseScale(v: number): void {
+    const s = validateSseScale(v); // 非有限或 ≤ 0 → RangeError
+    if (s !== this._sseScale) this._sseScale = s;
+  }
 
   /** 压平统计：已施加压平的驻留瓦片数（clear 后归零）。 */
   get appliedTileCount(): number { return this._appliedTileCount; }
@@ -345,6 +370,10 @@ export class Tileset3D {
     if (this._destroyed) return;
     this._destroyed = true;
 
+    // 先从 Scene 的 LOD 源注册表注销：此后自动画质不再向一个已销毁的瓦片集下发系数。
+    // 可选调用的理由同构造里的登记（假 scene 没有这个方法）。
+    (this._scene as Scene & { unregisterLodSource?: (s: SseScaledSource) => void }).unregisterLodSource?.(this);
+
     const all = this._cache.destroyAll();
     for (const entry of all) this._removeEntry(entry);
 
@@ -404,7 +433,8 @@ export class Tileset3D {
       if (
         shouldRefine(
           sse,
-          this._maximumSseError,
+          // 比较阈值乘全局系数（自动画质；缺省 1 → `x × 1` 精确不变）
+          this._maximumSseError * this._sseScale,
           node.depth,
           this._maximumLevel,
           node.children.length > 0

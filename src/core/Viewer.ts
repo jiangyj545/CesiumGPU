@@ -18,12 +18,19 @@ import { HeadingPitchRange } from '../scene/HeadingPitchRange';
 import type { Tileset3D } from '../tileset/Tileset3D';
 import type { TerrainLayer } from '../terrain/TerrainLayer';
 import { RenderScheduler } from './RenderScheduler';
+import { autoQualityFromUrl, effectiveDpr, type AutoQualityOptions } from './AutoQuality';
 
 export interface ViewerOptions {
   /** GPU power preference. Default: 'high-performance' */
   powerPreference?: GPUPowerPreference;
   /** Initial background color (space). */
   backgroundColor?: Color;
+  /**
+   * 自动画质（第三梯队第 ① 波）。缺省 undefined = 完全关闭：不申请 `timestamp-query` 特性，
+   * 设备创建与以往逐位相同。给了 truthy 值（`true` / 选项对象，含 `{ enabled: false }`）才在
+   * `initialize` 时申请该特性；`{ enabled: false }` 专供「申请特性但不开」的零回归验收。
+   */
+  autoQuality?: boolean | AutoQualityOptions;
   /**
    * P2-5 按需渲染（Cesium requestRenderMode 对齐）：场景静止时跳过
    * Scene.render 省 CPU。`scene.requestRender()` / 相机 / 实体 / 图元 /
@@ -178,6 +185,16 @@ export class Viewer {
   private _lastCameraFp = '';
   private _lastSceneFp = '';
 
+  /** 自动画质选项（构造时记下；initialize 据此决定是否申请 timestamp-query 特性）。 */
+  private _autoQualityOpt: boolean | AutoQualityOptions | undefined;
+  /**
+   * 渲染分辨率系数（自动画质经 scene.autoQuality.renderScale 下发；1 = 不缩放）。
+   * 画布 dpr = min(devicePixelRatio, _dprCap) × _renderScale——系数为 1 时乘法精确，行为逐位不变。
+   */
+  private _renderScale = 1;
+  /** 上一个 rAF 是否出了帧（自动画质的帧间隔只在连续两帧都出帧时才有效）。 */
+  private _aqPrevRendered = false;
+
   /** 显式请求渲染下一帧（等价 Cesium scene.requestRender；任何时候可用）。 */
   requestRender(): void {
     this._scheduler.requestRender();
@@ -209,6 +226,9 @@ export class Viewer {
     this._requestRenderMode = options.requestRenderMode ?? false;
     this._scheduler = new RenderScheduler(options.maximumRenderTimeChange ?? Number.POSITIVE_INFINITY);
     this._scene.setRequestRenderHook(() => this._scheduler.requestRender());
+    // 自动画质选项：ViewerOptions.autoQuality 优先；没给则看 URL（?autoq=…）；都没有 = 完全关闭
+    this._autoQualityOpt = options.autoQuality !== undefined
+      ? options.autoQuality : autoQualityFromUrl(location.search);
 
     // Look for FPS display element
     this._fpsEl = document.getElementById('fps');
@@ -235,7 +255,10 @@ export class Viewer {
     if (this._initPromise) return this._initPromise;
 
     this._initPromise = (async () => {
-      await this._context.initialize();
+      // 只有显式给了 autoQuality（truthy）才申请 GPU 时间戳特性；缺省时 Context 收到的选项与以往相同
+      await this._context.initialize({
+        optionalFeatures: this._autoQualityOpt ? ['timestamp-query'] : undefined,
+      });
 
       // Stop the render loop and surface a message as soon as the device is lost.
       this._context.onDeviceLost = () => {
@@ -246,6 +269,16 @@ export class Viewer {
 
       this._resizeCanvas();
       await this._scene.initialize();
+
+      // 自动画质：只有显式给了选项（或 URL ?autoq=…）才配置；触屏由运行环境探测（预算取 14 ms）。
+      // true → { enabled: true }；选项对象原样下发（含 { enabled: false }：只申请特性、不开启）。
+      const aq = this._autoQualityOpt;
+      if (aq) {
+        this._scene.autoQuality.configure({
+          ...(typeof aq === 'object' ? aq : { enabled: aq === true }),
+          touch: this._isTouchDevice(),
+        });
+      }
 
       // Default camera position: 3× Earth radius above equator
       this._scene.camera.position.set(0, 0, 3.0);
@@ -407,7 +440,7 @@ export class Viewer {
     if (this._autoResizePaused) return; // 录制 4K 期间禁止把画布改回容器尺寸
     const w = this._container.clientWidth  || window.innerWidth;
     const h = this._container.clientHeight || window.innerHeight;
-    const dpr = Math.min(window.devicePixelRatio || 1, this._dprCap);
+    const dpr = effectiveDpr(window.devicePixelRatio || 1, this._dprCap, this._renderScale);
     this._canvas.width  = Math.round(w * dpr);
     this._canvas.height = Math.round(h * dpr);
     this._scene.resize(this._canvas.width, this._canvas.height);
@@ -425,6 +458,28 @@ export class Viewer {
       this._dprCap = c;
       this._resizeCanvas();
     }
+  }
+
+  /**
+   * 设定渲染分辨率系数（自动画质用；范围 0.25–1，1 = 原始分辨率，不做超采样）。
+   * 与 setQualityDprCap 是两回事：dprCap 是静态档位的底座，本系数只在其上乘一个比例。
+   * 变化才重算画布；录制期间 _resizeCanvas 早退，只存值，stopRecording 时落地。
+   * @param v 非有限值忽略（防止 NaN 把画布尺寸算成 0）
+   */
+  setRenderScale(v: number): void {
+    if (!Number.isFinite(v)) return;
+    const c = Math.min(1, Math.max(0.25, v));
+    if (c !== this._renderScale) {
+      this._renderScale = c;
+      this._resizeCanvas();
+    }
+  }
+
+  /** 触屏探测（自动画质的预算档位用）：有触点或指针类型为 coarse 即算触屏。 */
+  private _isTouchDevice(): boolean {
+    const points = typeof navigator !== 'undefined' ? (navigator.maxTouchPoints ?? 0) : 0;
+    const coarse = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches === true;
+    return points > 0 || coarse;
   }
 
   /**
@@ -482,6 +537,9 @@ export class Viewer {
         return;
       }
 
+      // 主线程本帧忙碌时长的起点（自动画质的帧样本用）
+      const cpuStart = performance.now();
+
       this._animFrameId = requestAnimationFrame(loop);
 
       // Pre-render hook (clock tick, sun direction update, etc.)
@@ -505,12 +563,30 @@ export class Viewer {
 
       // P2-5 按需渲染：静止场景跳过 Scene.render（相机/实体/图元/瓦片/
       // 特效/动态 Property 任一变化 → RenderScheduler 置脏）。
+      let rendered = true;
       if (this._requestRenderMode) {
         this._pollDirtySources(now / 1000);
-        if (!this._scheduler.shouldRender(now / 1000)) return;
+        if (!this._scheduler.shouldRender(now / 1000)) rendered = false;
       }
 
-      this._scene.render();
+      if (rendered) {
+        // 自动画质（D2）：帧级测量挂在显示循环——先点名，这一次（也只有这一次）render 编码 GPU
+        // 时间戳；SensorCam 等一帧内的额外 scene.render() 拿不到点名、不计时。
+        this._scene.autoQuality.armDisplayFrame();
+        this._scene.render();
+      }
+
+      // 自动画质帧样本（出帧与否都报；跳帧 rAF 的帧间隔记 null，不会把空闲间隔当成慢帧）。
+      // 关闭时 endFrame 首行早退、renderScale 恒 1，下面的分支不会触发 resize。
+      this._scene.autoQuality.endFrame(now, {
+        rendered,
+        prevRendered: this._aqPrevRendered,
+        cpuMs: performance.now() - cpuStart,
+      });
+      this._aqPrevRendered = rendered;
+      const aqScale = this._scene.autoQuality.renderScale;
+      if (aqScale !== this._renderScale) this.setRenderScale(aqScale);
+      if (!rendered) return;
 
       // frame time ring sampling (bench percentile source)
       const dtMs = this._lastFrameNow < 0 ? 0 : now - this._lastFrameNow;

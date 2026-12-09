@@ -6,6 +6,7 @@ import { MipmapGenerator } from '../renderer/MipmapGenerator';
 import { Camera } from '../scene/Camera';
 import { Cartesian3 } from '../math/Cartesian3';
 import { Cartographic } from '../math/Cartographic';
+import { validateSseScale } from '../core/AutoQuality';
 
 /**
  * ImageryLayer - One imagery source composited onto the globe, owning the
@@ -136,9 +137,32 @@ export class ImageryLayer {
     return this._cache;
   }
 
+  /** 全局 SSE 缩放系数（自动画质用）。只放大细分阈值：> 1 选更粗；1 = 构造期阈值（缺省）。 */
+  get sseScale(): number { return this._sseScale; }
+
+  /**
+   * 设定全局 SSE 缩放系数（自动画质用）。只放大细分阈值：> 1 选更粗；1 = 构造期阈值
+   * （缺省）。幂等——值不变不写（Globe 每帧重下发，含合成层重建后的重下发）。
+   * 下一次 {@link update} 重选即生效（选层每次调用无条件重算，不需要额外失效逻辑）。
+   * 注意 {@link screenSpaceErrorLevel} 的阈值是调用方入参（地形披覆传
+   * `Globe.terrainDrapingScreenSpaceError × 本系数`），不受本字段直接影响。
+   * @throws RangeError 非有限或 ≤ 0。
+   */
+  setSseScale(v: number): void {
+    const s = validateSseScale(v); // 非有限或 ≤ 0 → RangeError
+    if (s !== this._sseScale) this._sseScale = s;
+  }
+
   private readonly _cache: TileTextureCache;
   private readonly _mipmapGenerator = new MipmapGenerator();
   private readonly _maximumScreenSpaceError: number;
+  /**
+   * 全局 SSE 缩放系数（自动画质用）：选层比较阈值 = `_maximumScreenSpaceError × _sseScale`。
+   * 只放大比较阈值、不动 SSE 本身——系数为 1 时 `x × 1` 精确，缺省路径逐位不变；
+   * > 1 选更粗。由 {@link import('../scene/Globe').Globe.sseScale} 下发（含成员层与
+   * 合成层），本层不自己决定何时变。
+   */
+  private _sseScale = 1;
   private readonly _maximumLevel: number;
   private readonly _uploadsPerFrame: number;
   private readonly _maxConcurrentRequests: number;
@@ -433,7 +457,8 @@ export class ImageryLayer {
       // 往下没有数据）→ 不再细分，自己入选；画面用它的纹理（或更上一级的祖先
       // 回退），即「占位图处保留最后一层真实影像」。
       if (
-        sse > this._maximumScreenSpaceError &&
+        // 比较阈值乘全局系数（自动画质；缺省 1 → `x × 1` 精确不变）
+        sse > this._maximumScreenSpaceError * this._sseScale &&
         tile.level < maxLevel &&
         selected.length < MAX_SELECTED_TILES &&
         !this._noDataBeyond.has(tile.key)

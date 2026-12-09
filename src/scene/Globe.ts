@@ -1,4 +1,5 @@
 import { Context } from '../renderer/Context';
+import { validateSseScale } from '../core/AutoQuality';
 import { Primitive, type TerrainPipelines } from './Primitive';
 import {
   DRAPE_PARAMS_OFFSETS,
@@ -196,6 +197,13 @@ export class Globe {
   // ── Terrain rendering state (active when a provider is attached) ──────────
   /** Terrain streaming layer (null until setTerrainProvider is called). */
   private _terrainLayer: TerrainLayer | null = null;
+  /**
+   * 全局 SSE 缩放系数（自动画质用，缺省 1）。本类是地形 + 影像 + 披覆阈值的唯一扇出点：
+   * 写入即下发到当前地形层、全部影像成员层与合成层（合成层不是集合成员，单独下发），
+   * 两处披覆阈值读点按 `terrainDrapingScreenSpaceError × _sseScale` 取值。
+   * 系数为 1 时 `x × 1` 精确——缺省路径逐位不变，且 `update` 首行的重下发不执行。
+   */
+  private _sseScale = 1;
   /** Live terrain tile primitives, keyed by rendered tile key. */
   private _terrainPrimitives = new Map<string, TilePrimitiveEntry>();
   /** 地形图元绘制顺序缓存（按 tile key 升序，见 {@link _sortedTerrain}）；取用前自校验。 */
@@ -320,6 +328,38 @@ export class Globe {
    * `Camera.pickGlobe` / `Measure.clampToTerrain` / draw handlers.
    */
   get terrainLayer(): TerrainLayer | null { return this._terrainLayer; }
+
+  /**
+   * 全局 SSE 缩放系数（自动画质用）：地形、影像（含合成层）与地形披覆选层阈值的**唯一**
+   * 扇出点。写入即下发到当前地形层、全部影像成员层与合成层；地形多纹理披覆的选层阈值
+   * 同步放大（实际阈值 = `terrainDrapingScreenSpaceError × 本系数`）。> 1 选更粗；
+   * 缺省 1 = 各层构造期阈值。幂等：值不变不下发。
+   * 3D Tiles / OSGB 不在本属性覆盖范围内——它们经 `Scene.registerLodSource` 登记，
+   * 由自动画质运行时另行分发。
+   * @throws RangeError 写入非有限或 ≤ 0 的值。
+   */
+  get sseScale(): number { return this._sseScale; }
+  set sseScale(v: number) {
+    const s = validateSseScale(v);
+    if (s === this._sseScale) return;
+    this._sseScale = s;
+    this._pushSseScale();
+  }
+
+  /**
+   * 把当前系数下发到全部选层源。{@link update} 首行在系数 ≠ 1 时每帧调一次（各源的
+   * `setSseScale` 值不变即早退，常态只是几次浮点比较）：这样换地形 provider
+   * （{@link setTerrainProvider} 会新建 TerrainLayer）、增删影像层、可见集变化导致合成层
+   * 重建之后都不需要额外钩子——新建的层在下一次 update 选层之前就拿到系数。
+   * 系数为 1 时不走这里：新层缺省就是 1，且不去访问 `layers.renderLayer`
+   * （≥2 个可见层时该 getter 会顺手创建合成层）。
+   */
+  private _pushSseScale(): void {
+    this._terrainLayer?.setSseScale(this._sseScale);
+    for (const layer of this.layers) layer.setSseScale(this._sseScale);
+    // 合成层不是集合成员，单独下发（单可见层时 renderLayer 就是那个成员，重复下发幂等）
+    this.layers.renderLayer?.setSseScale(this._sseScale);
+  }
 
   /**
    * True while the imagery quadtree owns the globe surface (any layer in the
@@ -626,6 +666,9 @@ export class Globe {
    * No-op while `layers` is empty (legacy single-texture path keeps drawing).
    */
   update(camera: Camera): void {
+    // 系数 ≠ 1 时每帧重下发一次（各源幂等早退）：换地形层 / 增删影像层 / 合成层重建之后，
+    // 新层要在本帧下面的选层之前拿到系数；系数为 1 时零成本（新层缺省即 1）。
+    if (this._sseScale !== 1) this._pushSseScale();
     // pin 持有数表每帧开头按当前条目重建一次（见 _pinHolders）——本帧内的创建 / 销毁
     // 在它上面加减，减到 0 才真正 unpin。
     this._rebuildPinHolders();
@@ -1338,7 +1381,9 @@ export class Globe {
       // 指纹取纵向视场角（随 aspectRatio 变；Cesium 规则下 frustum.fov 本身不含宽高比信息）
       const fov = camera.frustum.fovy;
       const viewportHeight = this._context.drawingBufferHeight;
-      const threshold = this.terrainDrapingScreenSpaceError;
+      // 阈值乘全局 SSE 系数（自动画质；缺省 1 → 乘积不变、指纹不变）：系数变化也走
+      // 这枚指纹 → 已有条目整批重新解析披覆槽位（新阈值下绑定层级会变）
+      const threshold = this.terrainDrapingScreenSpaceError * this._sseScale;
       drapeResolve =
         camPos.x !== this._drapeCamX || camPos.y !== this._drapeCamY || camPos.z !== this._drapeCamZ ||
         fov !== this._drapeFov || viewportHeight !== this._drapeViewportHeight ||
@@ -1661,7 +1706,7 @@ export class Globe {
     const tracker: DrapeLevelTracker = prior ?? { level: tile.z, candidate: tile.z, candidateFrames: 0 };
     const sseTile = mercatorDrapingKey(tile.z, (rect.west + rect.east) / 2, (rect.south + rect.north) / 2);
     const sseLevel = layer.screenSpaceErrorLevel(
-      sseTile, camera, this._context.drawingBufferHeight, this.terrainDrapingScreenSpaceError);
+      sseTile, camera, this._context.drawingBufferHeight, this.terrainDrapingScreenSpaceError * this._sseScale);
     const level = trackDrapeLevel(tracker, drapeLevel(sseLevel, tile.z));
     if (tracker.candidateFrames > 0) this._drapePendingSwitches++;
 
