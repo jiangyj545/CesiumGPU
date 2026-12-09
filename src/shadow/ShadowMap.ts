@@ -1,4 +1,5 @@
 import { Context } from '../renderer/Context';
+import { Frustum } from '../renderer/Frustum';
 import { Camera } from '../scene/Camera';
 import { DirectionalLight } from '../scene/DirectionalLight';
 import { Primitive } from '../scene/Primitive';
@@ -14,7 +15,8 @@ import { SHADOW_DEPTH_SHADER } from '../shaders/ShadowShader';
  *  2. 太阳方向正交矩阵拟合（光源视锥角点拟合 + 纹素对齐 + 近平面沿太阳
  *     方向拉宽一个 span，防止高于地表的 caster 被近平面裁掉）。
  *  3. 深度渲染：3 层 depth32float 纹理数组，每级联一个 depth-only render
- *     pass（无颜色目标、无 fragment 阶段）。
+ *     pass（无颜色目标、无 fragment 阶段）；caster 按该级联的光源视锥裁剪
+ *     （{@link ShadowMap.casterCulling}，缺省开；包围球完全在盒外的不进深度 pass）。
  *  4. receiver 绑定：uniform（3×view-proj + 分割 + 纹素 + 参数）、
  *     2d-array 视图、comparison 采样器，供 LightingPass 组 2 采样。
  *
@@ -194,6 +196,45 @@ export function fitLightOrtho(
   return { viewProj, texelWorld };
 }
 
+/**
+ * caster 包围球的保守余量（归一化单位 = 4 m / EARTH_SCALE）。视锥平面存成 f32，归一化
+ * 坐标下相对误差约 1e-7（≈0.6 m）；级联盒 10 km 时平面常数的舍入再差到米级。球测试
+ * 把半径放大这一点：宁可多画（多一次 draw call），不能漏画（漏画 = 阴影消失）。
+ */
+export const SHADOW_CASTER_CULL_MARGIN = 4 / Camera.EARTH_SCALE;
+
+/**
+ * 级联 caster 的裁剪判定：
+ *  - `'draw'`   ：进该级联的深度 pass（球在视锥内，或与视锥边界搭着——保守）；
+ *  - `'culled'` ：会画，但包围球完全在该级联光源视锥之外——不进深度 pass；
+ *  - `'skip'`   ：`Primitive.drawShadow` 自己会早退（隐藏 / 半透明）——既不画也不算「已裁」。
+ */
+export type ShadowCasterCull = 'draw' | 'culled' | 'skip';
+
+/**
+ * 纯几何 — 某个 caster 对某个级联视锥的去留（见 {@link ShadowCasterCull}）。
+ *
+ * 只做级联视锥裁剪：横向（光源 xy）完全在盒外的几何不可能在盒内留下影子（阴影图是沿
+ * 光向的正交深度图，片元只落在自己的光源 xy 处），所以球完全在外就可以不画；深度方向
+ * 上盒外（近平面之前 / 远平面之后）的几何本来就会被 GPU 裁掉。**不做**「影子能否落进
+ * 主相机视锥」的 CastTest——那要对接收端在正交盒外的采样行为做假设，风险高。
+ *
+ * 包围球是图元世界空间的保守球（`Primitive.boundingSphere`，已含 origin RTC 回加与 5%
+ * 外扩）；顶点数据事后被 `updateVertices` 改到初始包围球之外的动态图元不在此保护范围
+ * （与 GBufferPass / TransparentPass 的视锥裁剪同一前提）。
+ */
+export function cullShadowCaster(
+  caster: Pick<Primitive, 'show' | 'translucent' | 'boundingSphere'>,
+  frustum: Frustum,
+): ShadowCasterCull {
+  // 与 Primitive.drawShadow 开头的两个早退条件同源：被它们挡下的 caster 既不画也不算裁。
+  if (!caster.show || caster.translucent) return 'skip';
+  const sphere = caster.boundingSphere; // 复用对象：只在这里读一次，不留引用
+  return frustum.intersectsSphere(sphere.center, sphere.radius + SHADOW_CASTER_CULL_MARGIN)
+    ? 'draw'
+    : 'culled';
+}
+
 export class ShadowMap {
   /** 总开关（默认关 —— 关闭时全链路零开销、零回归）。 */
   enabled = false;
@@ -206,6 +247,13 @@ export class ShadowMap {
 
   /** Normal-offset 强度（纹素倍数）。 */
   normalOffsetScale = 2.0;
+
+  /**
+   * caster 级联视锥裁剪开关（缺省 true）：每个级联用本帧的光源正交 view-proj 提一次
+   * 视锥，包围球完全在盒外的 caster 不进该级联的深度 pass（判定见 {@link cullShadowCaster}）。
+   * false = 旧行为（逐 caster 全画），供 A/B 验证。
+   */
+  casterCulling = true;
 
   private readonly _context: Context;
   private readonly _casters = new Set<Primitive>();
@@ -261,6 +309,18 @@ export class ShadowMap {
   /** 调试：深度 pass 累计执行次数与累计 draw 调用数（验证探针用）。 */
   debugDepthPassCount = 0;
   debugDrawCallCount = 0;
+
+  /**
+   * 调试：本帧实际调用 `drawShadow` 的 caster 次数（跨级联求和；`execute` 开头清零）。
+   * 与 `debugDrawCallCount` 的口径相同（调用次数），只是按帧计——后者是累计值。
+   */
+  debugCastersDrawn = 0;
+
+  /**
+   * 调试：本帧被级联视锥裁掉的 caster 次数（跨级联求和；`execute` 开头清零）。只计
+   * 「会画却被裁」的：隐藏 / 半透明的 caster 不算（它们本来就不画）。
+   */
+  debugCastersCulled = 0;
 
   /** 改变阴影图分辨率（256–8192）。立即退役旧纹理，下一次 execute 前重建。 */
   setMapSize(px: number): void {
@@ -323,11 +383,18 @@ export class ShadowMap {
    * 级联深度渲染：每级联一个 depth-only render pass（同 encoder）。
    * `getOpaquePipeline` 惰性取共享 G-Buffer 管线 —— 阴影管线组 1 必须
    * 按身份复用其 BGL1，Primitive 的模型 bind group 才能跨管线共用。
+   *
+   * caster 裁剪（`casterCulling`）：每个级联只提一次视锥（不是每个 caster 一次），矩阵
+   * 就是本帧 `updateFrame` 拟合、GPU 正在用的那份 `_viewProjs[i]`；`updateFrame` 没跑过
+   * 时是全零矩阵——提出来平面系数全 0，球测试恒真，只会多画。
    */
   execute(
     encoder: GPUCommandEncoder,
     getOpaquePipeline: () => GPURenderPipeline | null,
   ): void {
+    // 本帧计数先清零：早退的帧（关 / 无 caster）读出来也是 0，探针不会拿到上一帧的数。
+    this.debugCastersDrawn  = 0;
+    this.debugCastersCulled = 0;
     if (!this.enabled || this._failed || this._casters.size === 0) return;
     const opaque = getOpaquePipeline();
     if (!opaque) return;
@@ -343,6 +410,10 @@ export class ShadowMap {
       const camBG = this._camBGs[i];
       if (!view || !camBG) continue;
 
+      const frustum = this.casterCulling
+        ? Frustum.fromViewProjection(this._viewProjs[i])
+        : null;
+
       const pass = encoder.beginRenderPass({
         label: `Shadow.CascadeDepth[${i}]`,
         colorAttachments: [],
@@ -356,9 +427,17 @@ export class ShadowMap {
       pass.setPipeline(this._pipeline);
       pass.setBindGroup(0, camBG);
       for (const caster of this._casters) {
+        if (frustum) {
+          const decision = cullShadowCaster(caster, frustum);
+          if (decision !== 'draw') {
+            if (decision === 'culled') this.debugCastersCulled++;
+            continue;
+          }
+        }
         // 逐 caster 绑定组 1（模型 UBO/纹理）+ 顶点索引缓冲并绘制。
         caster.drawShadow(pass, camBG);
         this.debugDrawCallCount++;
+        this.debugCastersDrawn++;
       }
       pass.end();
       this.debugDepthPassCount++;
