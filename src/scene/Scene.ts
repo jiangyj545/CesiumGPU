@@ -614,13 +614,8 @@ export class Scene {
       !(this.postProcess.enabled && this.postProcess.toneMapping === 'none'),
     );
 
-    for (const pass of this._renderPasses) {
-      pass.updateCamera?.(this.camera);
-      // SSAO 挂点：GBuffer 写完法线 / 世界坐标之后、Lighting 读它们之前执行（关 → 一次
-      // 布尔判断早退，零回归）。
-      if (pass === this._gbufferPass) this._executeSsao(encoder, target, time);
-      pass.execute(encoder, target, time);
-    }
+    // ── Pass loop: gbuffer → (SSAO) → lighting → overlay → transparent ─────
+    this._encodeRenderPasses(encoder, target, time);
 
     // 本帧所有渲染 pass 结束后、特效执行前，把干净的场景色拷入 history
     if (this.postProcess.enabled && this._sceneColorRT && this._sceneColorHistory) {
@@ -782,6 +777,24 @@ export class Scene {
       this._localLightUploaded.set(packed);
     }
     lighting.setLocalLights(this._localLightBuffer);
+  }
+
+  /**
+   * 按序编码 `_renderPasses`：每个 pass 先 `updateCamera` 再 `execute`（与抽出前逐字相同）。
+   * SSAO 挂点在 GBufferPass **执行完之后**、LightingPass 之前：`_executeSsao` 里的
+   * `SsaoPass.execute` 立即在同一 encoder 上编码 AO + 去噪两个 pass，读的是本帧刚写完的
+   * G-Buffer 深度 / 法线；它还把 AO 绑定喂给 LightingPass，所以必须先于 LightingPass。
+   * 从 render() 的循环原样抽出（行为不变），只是让编码顺序能被单测钉住。
+   */
+  private _encodeRenderPasses(encoder: GPUCommandEncoder, target: GPUTextureView, time: number): void {
+    for (const pass of this._renderPasses) {
+      pass.updateCamera?.(this.camera);
+      pass.execute(encoder, target, time);
+      // SSAO 挂点：GBuffer 写完法线 / 世界坐标之后、Lighting 读它们之前执行（关 → 一次
+      // 布尔判断早退，零回归）。必须在 GBufferPass.execute **之后**：此前写在 execute 之前，
+      // SsaoPass 读到的是上一帧的 G-Buffer、却按本帧相机重建位置，相机运动时 AO 错位一帧。
+      if (pass === this._gbufferPass) this._executeSsao(encoder, target, time);
+    }
   }
 
   /**
