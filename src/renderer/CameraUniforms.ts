@@ -134,24 +134,79 @@ export type CameraRtcTail = Required<
 >;
 
 /**
+ * TAA 相机抖动（亚像素样本偏移，第 ② 波）：`(x, y)` 单位 = **被抖动 pass 的视口像素**、y 向下，
+ * 含义是「该帧像素 `(i, j)` 中心处的样本，取的是未抖动画面上 `(i + 0.5 + x, j + 0.5 + y)` 那个点」
+ * （等价：抖动后的画面 = 未抖动画面整体平移 `(−x, −y)` 像素）。视口两项只用于把像素偏移
+ * 换成 NDC 偏移（`2·x/viewportWidth`）。与 `scene/taaMath.ts` 的 `jitterProjection` 同口径
+ * （那边按结构类型书写，不 import 本模块）。
+ */
+export type CameraJitter = {
+  x: number;
+  y: number;
+  viewportWidth: number;
+  viewportHeight: number;
+};
+
+/**
+ * 给投影矩阵的副本加裁剪空间平移（f64；返回 16 元素列主序 `number[]`；不修改入参）。
+ *
+ * 与 `scene/taaMath.jitterProjection` 同一算式（本模块不依赖 scene/，所以各留一份；
+ * `tests/scene/taaCameraJitter.spec.ts` 用逐位对账把两份钉在一起）。列主序通式：
+ *   `P'[8]  −= jxNdc·P[11]`、`P'[9]  += jyNdc·P[11]`、
+ *   `P'[12] −= jxNdc·P[15]`、`P'[13] += jyNdc·P[15]`，
+ * `jxNdc = 2·x/W`、`jyNdc = 2·y/H`。本引擎 `P[11] = −1`、`P[15] = 0` → 只有 `[8]` / `[9]` 变。
+ * 语义（世界点在抖动帧里的帧缓冲位置 = 未抖动位置 − `(x, y)` 像素）与 y 的符号推导见
+ * `taaMath.jitterProjection` 的注释；该轴抖动为 0 / 非有限 / 视口非正 → 该轴元素原样复制。
+ */
+function applyJitterToProjection(proj: ArrayLike<number>, jitter: CameraJitter): number[] {
+  const out = new Array<number>(16);
+  for (let k = 0; k < 16; k++) out[k] = proj[k];
+  if (jitter.x !== 0 && Number.isFinite(jitter.x) && jitter.viewportWidth > 0) {
+    const jxNdc = (2 * jitter.x) / jitter.viewportWidth;
+    out[8] -= jxNdc * proj[11];
+    out[12] -= jxNdc * proj[15];
+  }
+  if (jitter.y !== 0 && Number.isFinite(jitter.y) && jitter.viewportHeight > 0) {
+    const jyNdc = (2 * jitter.y) / jitter.viewportHeight;
+    out[9] += jyNdc * proj[11];
+    out[13] += jyNdc * proj[15];
+  }
+  return out;
+}
+
+/**
  * 构造相机 UBO 的 RTC 尾段（@240 viewRotProj + @304 camHi + @320 camLo），供
  * {@link writeCameraUniforms} 的 `viewRotProjMatrix` / `positionHi` / `positionLo` 使用。
  *
  * 2026-11-27 从 `Scene._uploadCameraUBO()` 抽出（`PickPass._uploadCamera()` 是同一段
- * 的另一份内联副本；这两处保持原样未改），供 `TransparentPass.updateCamera()` 使用：
+ * 的另一份内联副本，保持原样未改），供 `TransparentPass.updateCamera()` 使用：
  * 三个图元着色器的世界坐标图元裁剪都读尾段，半透明通道的相机缓冲不能再缺。
+ * 2026-12-09（TAA 第 ② 波 A 批）起 `Scene._uploadCameraUBO()` 也改调本函数——不传抖动时
+ * 输出与原内联写法逐位相同（`tests/scene/taaCameraJitter.spec.ts` 的 T2-4）。
  *   - viewRotProj = proj × viewRot：view 的平移列置零（只留旋转），f64 乘完再存 f32；
  *   - positionHi = fround(position)；positionLo = position − positionHi（double-single，
  *     hi + lo 在 f64 里精确还原 position）。
  * 累加顺序（k = 0..3 逐项相加）必须与 Scene / PickPass 那两处一致，三个 pass 的相机
  * 缓冲才逐位相同——半透明图元拿去和 G-Buffer 深度做 `depthCompare: 'less'` 的裁剪
  * 坐标才和不透明图元落在同一个网格上。改动这段算式时同步改那两处，并跑
- * tests/scene/transparentCameraRtcTail.spec.ts（同帧逐位对账）。
+ * tests/scene/transparentCameraRtcTail.spec.ts 与 taaCameraJitter.spec.ts（同帧逐位对账）。
+ *
+ * **可选第二参 `jitter`（TAA 抖动）只改 viewRotProj（@240），其余字段逐位不变**：
+ * 抖动作用于光栅化入口的裁剪坐标（GBuffer 四条管线与 TransparentPass 必须用同一个抖动，
+ * 半透明才拿得到与 G-Buffer 同一网格的深度）。`projectionMatrix`（@64）与
+ * `viewProjectionMatrix`（@128）两段仍是**未抖动**相机（两个图元着色器都不读，§2.3）——
+ * 新的读取者必须自己选：光栅化用抖动版，拾取 / 标注 / 视锥裁剪用未抖动版。
+ * `PickPass._uploadCamera()` 的内联副本故意不抖动（拾取结果不能因抖动偏移）。
+ * 省略 / `null` / 零抖动 → 与 2026-11-27 版逐位相同（零抖动走同一守卫路径，±0 也不动）。
  */
-export function buildCameraRtcTail(camera: CameraRtcTailSource): CameraRtcTail {
+export function buildCameraRtcTail(
+  camera: CameraRtcTailSource,
+  jitter?: CameraJitter | null,
+): CameraRtcTail {
   const v = camera.viewMatrix.values;
   const vr = [v[0], v[1], v[2], 0, v[4], v[5], v[6], 0, v[8], v[9], v[10], 0, 0, 0, 0, 1];
-  const pj = camera.projectionMatrix.values;
+  // 抖动只进投影的副本（f64）再参与同一个乘积；不传时直接用原 f32 数组，路径逐字未变。
+  const pj = jitter ? applyJitterToProjection(camera.projectionMatrix.values, jitter) : camera.projectionMatrix.values;
   const m = new Array<number>(16).fill(0);
   for (let c = 0; c < 4; c++) {
     for (let r = 0; r < 4; r++) {
