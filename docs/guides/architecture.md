@@ -82,6 +82,12 @@
 
 补充：拾取（`Scene.pick`）走**独立的 PickPass**（按需懒创建，见第 3 节），不在每帧主管线内。
 
+**TAA 的插入点（仅 `scene.taa.enabled === true` 时）**：在 Transparent 合成之后、Overlay 与
+Effects 之前插入 **TAA Resolve**（读抖动后的场景色 + G-Buffer 深度 / worldPos，写输出与
+rgba16float 历史 ping-pong），并把 Overlay 延后到 TAA 之后——标注因此压在半透明面与天空
+之上（该栈序变化**只在 TAA 开启时生效**）。AtmosphereSky / CloudLayer / OutlineHalo 归
+scene 层（TAA 之前）。TAA 关闭时帧图与上图逐条相同。详见 [taa.md](./taa.md)。
+
 ## 2. 各 Pass 职责
 
 | Pass | 文件 | 职责 | 关键资源 |
@@ -90,6 +96,7 @@
 | Lighting | `src/scene/passes/LightingPass.ts` | 延迟光照（Blinn-Phong、大气边缘、tonemap/gamma），输出到 swap-chain | 读 G-Buffer 三张纹理；`updateLights(lights)` 每帧同步灯光 |
 | Overlay | `src/scene/passes/OverlayPass.ts` | Entity 的点/标注 billboard（屏幕空间），深度测试 | 读 G-Buffer 深度 + 文字图集纹理；已实现 `IPass` |
 | Transparent | `src/scene/passes/TransparentPass.ts` | WBOIT 两段式：accumulation + composite；可选第三段「压顶混合」（`Primitive.blendOnTop`，合成之后按普通 alpha 混合画在全部 WBOIT 层之上）；lit 半透明图元的光向 = 场景首盏方向光（`setLightDirection(lights[0].direction)`，第 3 组 UBO；未提供时回退固定光向 (0.5, 1.0, 0.3)；只用 `lights[0]`、不计 `intensity` / `color`；unlit 图元与实体折线不读光） | rgba16float 加权色 + r8unorm 透明度乘积；`depthReadOnly` 只读深度 |
+| TAA（可选） | `src/scene/passes/TAAPass.ts` | 时域抗锯齿 resolve：抖动场景色 + 深度 / worldPos 重投影 + YCoCg 邻域裁剪 + 历史混合；仅在 `scene.taa.enabled` 的时域帧惰性创建 | 抖动场景色（输入）+ rgba16float 历史 ping-pong + resolve 输出附件 |
 | Effects | `src/effect/EffectManager.ts` | 特效统一挂载点，composite 之后逐个 execute | `Effect = IPass & { show: boolean }` |
 | Pick | `src/picking/PickPass.ts` | id-encode 渲染 + 1×1 回读，GPU 拾取 | rgba8unorm 拾取纹理 + worldPos 回读 |
 

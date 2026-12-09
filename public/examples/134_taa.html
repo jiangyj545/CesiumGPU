@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 134：TAA 时域抗锯齿 - CesiumGPU</title>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;width:360px;max-height:calc(100% - 24px);
+      overflow:auto;padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 6px;color:#9fd0ff}
+    .cg-panel h2{font-size:13px;margin:10px 0 4px;color:#7fb8ff;font-weight:600}
+    .cg-panel .hint{font-size:12px;line-height:1.5;color:#8fa8c8;margin:0 0 8px}
+    .cg-panel label{display:flex;align-items:center;gap:8px;margin:4px 0}
+    .cg-panel input[type=range]{flex:1}
+    .cg-panel select{background:#12233a;color:#d8e8ff;border:1px solid rgba(120,180,255,.3);
+      border-radius:4px;padding:2px 6px;flex:1}
+    .cg-panel .val{min-width:56px;text-align:right;color:#8fc7ff;font-variant-numeric:tabular-nums}
+    .cg-panel .row{display:flex;gap:8px;margin-top:8px}
+    .cg-panel button{flex:1;background:#173257;color:#cfe4ff;border:1px solid rgba(120,180,255,.4);
+      border-radius:5px;padding:5px 8px;font:12px/1.4 system-ui,sans-serif;cursor:pointer}
+    .cg-panel button:hover{background:#1f4372}
+    .cg-panel .metrics{margin-top:8px;padding:8px;background:rgba(20,38,62,.65);border-radius:6px;
+      font-size:12px;white-space:pre-line;color:#a9c8ea}
+    .cg-hud{position:absolute;top:12px;left:50%;transform:translateX(-50%);z-index:9000;
+      padding:5px 12px;background:rgba(0,0,0,.62);border-radius:6px;color:#8ecafc;
+      font:12px/1.5 Consolas,Monaco,monospace;white-space:nowrap;pointer-events:none}
+  </style>
+</head>
+<body style="margin:0;background:#000">
+  <div id="cesiumContainer" style="position:absolute;inset:0"></div>
+  <div class="cg-panel">
+    <h1>134 TAA 时域抗锯齿</h1>
+    <p class="hint">TAA 让每帧采样位置在像素内轻微偏移（抖动），再把多帧历史按权重混合，
+      从而抹平几何边缘与细线闪烁。开启时标注（Overlay）画在 TAA 之后、压在半透明面与天空之上；
+      关闭时保持旧栈序。开启 TAA 会自动旁路 FXAA（两者叠加会双重模糊）。</p>
+    <label><input type="checkbox" id="taaChk" /> 启用 TAA <code>scene.taa.enabled</code></label>
+    <h2>参数</h2>
+    <label>movingMaxWeight<input type="range" id="mbw" min="9" max="64" step="1" value="19" /><span class="val" id="mbwVal">19</span></label>
+    <p class="hint">运动像素历史帧数上限（固定，不放宽）：调高可减小细线运动中的明暗交替，但运动清晰度同比例下降；相机大跳变靠 8 px 重置兜底</p>
+    <label>jitterSpread<input type="range" id="js" min="0" max="1" step="0.05" value="1" /><span class="val" id="jsVal">1.00</span></label>
+    <label>boxStill<input type="range" id="bs" min="1" max="8" step="0.1" value="3" /><span class="val" id="bsVal">3.0</span></label>
+    <label>boxMove<input type="range" id="bm" min="1" max="8" step="0.05" value="1.5" /><span class="val" id="bmVal">1.50</span></label>
+    <label>sharpen<input type="range" id="sh" min="0" max="1" step="0.02" value="0" /><span class="val" id="shVal">0.00</span></label>
+    <label>调试视图
+      <select id="dbgSel">
+        <option value="0">0 · 关闭</option>
+        <option value="1">1 · 重投影位移（×0.1 px）</option>
+        <option value="2">2 · 历史无效 / 被裁剪（红）</option>
+        <option value="3">3 · 重投影位移（×40 px，运动偏蓝）</option>
+        <option value="4">4 · 历史累积权重（log2，偏青）</option>
+      </select>
+    </label>
+    <div class="row">
+      <button id="resetBtn">重置历史 (R)</button>
+      <button id="orbitBtn">机位：静止（点击环绕）</button>
+    </div>
+    <div class="metrics" id="metrics">初始化中…</div>
+  </div>
+  <div class="cg-hud" id="hud">TAA --</div>
+  <script src="./js/demo-utils.js"></script>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+
+    /** 经纬高（度 / 米）→ 归一化 ECEF（引擎世界坐标；地表点模长 ≈ 1）。 */
+    function toUnit(lon, lat, h = 0) {
+      const o = [0, 0, 0];
+      engine.ecefFromLonLatHeight(lon, lat, h, o);
+      return new engine.Cartesian3(o[0], o[1], o[2]);
+    }
+
+    /** 贴地折线：屏幕空间恒定像素宽（width 单位 = CSS 像素）；blendOnTop 保证 1 px 白线可见。 */
+    function addGroundLine(scene, pts, width, color) {
+      scene.entities.add({
+        polyline: {
+          positions: pts.map(([lon, lat]) => toUnit(lon, lat, 0)),
+          width,
+          color,
+          heightReference: 'clampToGround',
+          sampleHeight: () => 3.0,
+          blendOnTop: true,
+        },
+      });
+    }
+
+    /** RTC 拉伸体（立方体 / 贴地块）：origin = 归一化 ECEF 中心，顶点相对它存储。 */
+    function addExtruded(viewer, lon, lat, halfLon, halfLat, heightM, baseHeightM, color) {
+      const origin = [0, 0, 0];
+      engine.ecefFromLonLatHeight(lon, lat, 0, origin);
+      const geo = engine.ExtrudedGeometry.create({
+        ring: [
+          { lon: lon - halfLon, lat: lat - halfLat },
+          { lon: lon + halfLon, lat: lat - halfLat },
+          { lon: lon + halfLon, lat: lat + halfLat },
+          { lon: lon - halfLon, lat: lat + halfLat },
+        ],
+        heightM,
+        baseHeightM,
+        flattened: true,
+        origin,
+      });
+      viewer.scene.addPrimitive(new engine.Primitive(viewer.context, {
+        vertices: geo.vertices,
+        indices: geo.indices,
+        color,
+        origin,
+        unlit: true,
+      }));
+    }
+
+    /** 示例主体：TAA 开关 / 参数 / 调试视图 / 静止—环绕机位。 */
+    function demo(viewer) {
+      const scene = viewer.scene;
+      const taa = scene.taa;
+      const CENTER = { lon: 121.499, lat: 31.239 };
+      const CAM_HEIGHT = 2200;
+      const PITCH = -0.5;
+      // 环绕半径 = 该俯仰角下视线落点的地面距离 → 静止 / 环绕取景一致，截图可直接对比
+      const radius = CAM_HEIGHT / Math.tan(Math.abs(PITCH));
+      const dLat = radius / 111320;
+      const dLon = dLat / Math.cos((CENTER.lat * Math.PI) / 180);
+
+      // 固定方向光强度：保证白盒边缘在任意时刻都有明暗对比（不依赖真实太阳时刻）
+      const sun = scene.lights[0];
+      if (sun) {
+        sun.intensity = 1.35;
+        sun.ambientIntensity = 0.32;
+      }
+
+      // 暗色贴地矩形：给 1 px 细线提供高对比底衬，同时作为「贴地矩形」物体
+      addExtruded(viewer, CENTER.lon - 0.001, CENTER.lat - 0.0015,
+        0.0075, 0.0040, 2, 0, new engine.Color(0.03, 0.035, 0.05, 1));
+      // 高对比边缘物体：白色立方体 + 近黑立方体（边缘 / 轮廓是 TAA 的主要观察对象）
+      addExtruded(viewer, CENTER.lon, CENTER.lat + 0.0005,
+        0.0008, 0.0008, 220, 0, new engine.Color(0.96, 0.97, 1, 1));
+      addExtruded(viewer, CENTER.lon + 0.0022, CENTER.lat - 0.0002,
+        0.0005, 0.0005, 110, 0, new engine.Color(0.02, 0.02, 0.025, 1));
+      // 1 CSS 像素细线：平直（东西向，白）+ 斜向（暖白）各一段，贴地压在暗色矩形上
+      addGroundLine(scene, [
+        [CENTER.lon - 0.0070, CENTER.lat - 0.0015],
+        [CENTER.lon + 0.0070, CENTER.lat - 0.0015],
+      ], 1, new engine.Color(1, 1, 1, 1));
+      addGroundLine(scene, [
+        [CENTER.lon - 0.0060, CENTER.lat - 0.0042],
+        [CENTER.lon + 0.0060, CENTER.lat + 0.0008],
+      ], 1, new engine.Color(1, 0.92, 0.35, 1));
+
+      /** 从机位指向场景中心的地面航向（弧度，自北顺时针）。 */
+      function headingTo(lon, lat) {
+        const east = (CENTER.lon - lon) * Math.cos((CENTER.lat * Math.PI) / 180);
+        const north = CENTER.lat - lat;
+        return Math.atan2(east, north);
+      }
+
+      // 静止机位：正南方向、与环绕同半径同俯仰
+      function placeStatic() {
+        const lat = CENTER.lat - dLat;
+        viewer.camera.setView({
+          destination: { lon: CENTER.lon, lat, height: CAM_HEIGHT },
+          orientation: { heading: headingTo(CENTER.lon, lat), pitch: PITCH, roll: 0 },
+        });
+      }
+      placeStatic();
+
+      // 环绕机位：绕中心匀速旋转（0.12 rad/s ≈ 0.11°/帧 @60fps，接近慢速旋转验收口径）
+      let orbiting = false;
+      let orbitStart = 0;
+      const ORBIT_SPEED = 0.12;
+      viewer.preRender = () => {
+        if (!orbiting) return;
+        const angle = -Math.PI / 2 + ((performance.now() - orbitStart) / 1000) * ORBIT_SPEED;
+        const lon = CENTER.lon + dLon * Math.cos(angle);
+        const lat = CENTER.lat + dLat * Math.sin(angle);
+        viewer.camera.setView({
+          destination: { lon, lat, height: CAM_HEIGHT },
+          orientation: { heading: headingTo(lon, lat), pitch: PITCH, roll: 0 },
+        });
+      };
+
+      const $ = (id) => document.getElementById(id);
+      const fmt2 = (v) => Number(v).toFixed(2);
+      const DEBUG_NAMES = ['关', '重投影位移', '历史无效 / 被裁剪', '位移 × 40 + 运动分类', '历史累积权重'];
+
+      function syncMetrics() {
+        $('metrics').textContent =
+          `TAA: ${taa.enabled ? '开' : '关'} | 调试视图: ${DEBUG_NAMES[taa.debug] || '关'}\n` +
+          `邻域: ${taa.neighborhood}（3×3 = 9 读） | 历史帧: ${taa.frame}\n` +
+          `静止盒宽 ${fmt2(taa.boxStill)}σ / 运动盒宽 ${fmt2(taa.boxMove)}σ | sharpen ${fmt2(taa.sharpen)}\n` +
+          `提示：调试视图 1 在相机静止时应接近全黑（重投影位移 ≈ 0）`;
+      }
+
+      /** 把面板滑条写回 scene.taa 并刷新显示。 */
+      function syncUi() {
+        taa.movingMaxWeight = Number($('mbw').value);
+        taa.jitterSpread = Number($('js').value);
+        taa.boxStill = Number($('bs').value);
+        taa.boxMove = Number($('bm').value);
+        taa.sharpen = Number($('sh').value);
+        taa.debug = Number($('dbgSel').value);
+        $('mbwVal').textContent = String(Math.round(taa.movingMaxWeight));
+        $('jsVal').textContent = fmt2(taa.jitterSpread);
+        $('bsVal').textContent = Number(taa.boxStill).toFixed(1);
+        $('bmVal').textContent = fmt2(taa.boxMove);
+        $('shVal').textContent = fmt2(taa.sharpen);
+        syncMetrics();
+      }
+
+      // 初值从控制器读（缺省值以 TaaController 为准，页面不另抄一份）
+      $('taaChk').checked = taa.enabled;
+      $('mbw').value = String(taa.movingMaxWeight);
+      $('js').value = String(taa.jitterSpread);
+      $('bs').value = String(taa.boxStill);
+      $('bm').value = String(taa.boxMove);
+      $('sh').value = String(taa.sharpen);
+      $('dbgSel').value = String(taa.debug);
+      syncUi();
+
+      $('taaChk').addEventListener('change', (e) => {
+        taa.enabled = e.target.checked;
+        syncMetrics();
+      });
+      for (const id of ['mbw', 'js', 'bs', 'bm', 'sh', 'dbgSel']) {
+        $(id).addEventListener('input', syncUi);
+        $(id).addEventListener('change', syncUi);
+      }
+      $('resetBtn').addEventListener('click', () => {
+        taa.reset();
+        DemoUtils.toast('TAA 历史已重置');
+      });
+      $('orbitBtn').addEventListener('click', () => {
+        orbiting = !orbiting;
+        orbitStart = performance.now();
+        $('orbitBtn').textContent = orbiting ? '机位：环绕（点击静止）' : '机位：静止（点击环绕）';
+        if (!orbiting) placeStatic();
+      });
+
+      // 键盘：T 开关 TAA / R 重置历史 / D 循环调试视图（0–4 共 5 档）
+      window.addEventListener('keydown', (e) => {
+        if (e.repeat) return;
+        if (e.code === 'KeyT') {
+          taa.enabled = !taa.enabled;
+          $('taaChk').checked = taa.enabled;
+          syncMetrics();
+        } else if (e.code === 'KeyR') {
+          taa.reset();
+          DemoUtils.toast('TAA 历史已重置');
+        } else if (e.code === 'KeyD') {
+          taa.debug = ((taa.debug + 1) % 5);
+          $('dbgSel').value = String(taa.debug);
+          syncMetrics();
+        }
+      });
+
+      // 顶部小字：TAA 状态 / 反馈 / 帧计数 / 页面错误数（有错误时红字）
+      const hud = $('hud');
+      function updateHud() {
+        const errs = Array.isArray(window.__errors) ? window.__errors.length : 0;
+        hud.textContent =
+          `TAA ${taa.enabled ? 'ON' : 'OFF'} · moveHist ${Math.round(taa.movingMaxWeight)} · ` +
+          `frame ${taa.frame} · errors ${errs}`;
+        hud.style.color = errs > 0 ? '#ff6369' : '#8ecafc';
+        requestAnimationFrame(updateHud);
+      }
+      requestAnimationFrame(updateHud);
+
+      window.__taa = { viewer, scene };
+    }
+
+    // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return）────────
+    (async () => {
+      let viewer;
+      window.viewer = null; // debug hook for QA probes
+      window.__taa = null;
+      try {
+        ({ viewer } = await DemoUtils.startup({
+          engine,
+          view: null, // demo 内自行 setView
+          imagery: 'tianditu',
+          title: '134 · TAA 时域抗锯齿',
+        }));
+      } catch (err) {
+        window.__DEMO_OK = false;
+        return; // 错误面板已由 DemoUtils 显示（无 WebGPU 环境属正常降级）
+      }
+      try {
+        window.viewer = viewer; // debug hook for QA probes
+        demo(viewer);
+        DemoUtils.showCode(demo, '134 · TAA 时域抗锯齿 · 核心代码');
+        window.__DEMO_OK = true; // 初始化 + 场景构建 + UI 绑定全部成功
+      } catch (err) {
+        window.__DEMO_OK = false;
+        DemoUtils.showError('示例逻辑执行失败', err);
+      }
+    })();
+  </script>
+</body>
+</html>
