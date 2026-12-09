@@ -159,10 +159,24 @@ export class Primitive {
   /** 地表图元深度偏置开关的私有字段（见 groundDepthBias 访问器）。 */
   private _groundDepthBias: boolean;
 
-  private _modelUniformBuffer: GPUBuffer;
+  /**
+   * 模型 UBO（192 B）。只在构造函数里创建一次、此后不换（destroy 只释放不重建）——
+   * 脏检查的「已上传」快照 `_modelUboUploaded` 与它同生命周期，所以 null 快照 = 换缓冲后
+   * 的首次必传，是唯一的失效点。
+   */
+  private readonly _modelUniformBuffer: GPUBuffer;
   private _materialUniformBuffer: GPUBuffer;
   private _opaquePipeline: GPURenderPipeline | null = null;
   private _opaqueModelBindGroup: GPUBindGroup | null = null;
+
+  /** 模型 UBO 打包复用缓冲（48 × f32 = 192 B）——每次绘制都要打包，不再逐次分配。 */
+  private readonly _modelUboData = new Float32Array(48);
+  /** 同一块缓冲的 32 位视图：脏检查按比特模式比对（NaN / −0 也稳定，不会每帧误判成「变了」）。 */
+  private readonly _modelUboBits = new Uint32Array(this._modelUboData.buffer);
+  /** 法线矩阵打包 scratch（16 × f32，每次整体重写）。 */
+  private readonly _normalMatrixScratch = new Float32Array(16);
+  /** 上次真正上传的 48 × f32 比特快照；null = 当前 `_modelUniformBuffer` 还没收到过上传。 */
+  private _modelUboUploaded: Uint32Array<ArrayBuffer> | null = null;
 
   private _color: Color;
   private _alpha: number;
@@ -569,18 +583,31 @@ export class Primitive {
     return { center, radius };
   }
 
+  /**
+   * 打包模型 UBO（192 B：modelMatrix / normalMatrix / RTC 尾段 / 地表偏置开关），内容变了
+   * 才上传。调用点有四个（drawOpaque / drawShadow / drawTransparent / groundDepthBias
+   * setter），每帧最多各来一次，而位姿绝大多数帧不变——此前每次都新分配两个数组并无条件
+   * writeBuffer（千级瓦片 = 每帧千次 192 B 下发 + 2000 次分配）。
+   *
+   * 判脏按**输出数据**的 32 位比特：modelMatrix.values、_origin、_transSplit、
+   * modelMatrix.exactTranslation、_groundDepthBias 任一输入变了，打包结果必然不同，天然
+   * 全覆盖；上传的字节与旧算法逐位相同。复用的缓冲可以安全地交给 writeBuffer——
+   * GPUQueue.writeBuffer 在调用时就拷走数据（Scene 局部光 UBO 同款先例）。
+   */
   private _updateModelUBO(): void {
     const m = this.modelMatrix.values;
 
     // Compute the normal matrix = transpose(inverse(upper-left 3x3 of model))
     // For uniform-scaled objects, the normal matrix = model matrix (upper-left 3×3).
-    const nm = new Float32Array(16);
+    const nm = this._normalMatrixScratch;
     nm[0]  = m[0]; nm[1]  = m[1]; nm[2]  = m[2];  nm[3]  = 0;
     nm[4]  = m[4]; nm[5]  = m[5]; nm[6]  = m[6];  nm[7]  = 0;
     nm[8]  = m[8]; nm[9]  = m[9]; nm[10] = m[10]; nm[11] = 0;
     nm[12] = 0;    nm[13] = 0;    nm[14] = 0;      nm[15] = 1;
 
-    const data = new Float32Array(48); // 192 bytes / 4
+    // 复用缓冲：尾段（32–39）按分支整体重写——走哪个分支由 readonly 的 _origin / _transSplit
+    // 决定，图元生命周期内不变，不会残留上一分支的值；40–47 恒 0、从不写。
+    const data = this._modelUboData; // 192 bytes / 4
     data.set(m, 0);
     data.set(nm, 16);
     // RTC 尾段：originHi(xyz, w=flag)/originLo（f64 → fround 拆分）。
@@ -619,6 +646,20 @@ export class Primitive {
     // 无 RTC / origin RTC / 矩阵 RTC 三个分支统一在这里写——开关与走哪条裁剪路径
     // 无关，shader 里读 model.originLo.w > 0.5；其余 47 个数逐位不变。
     data[39] = this._groundDepthBias ? 1 : 0;
+
+    // 与上次上传的快照逐位比对（NaN / −0 也稳定）；相同就不重传。
+    const bits = this._modelUboBits;
+    const uploaded = this._modelUboUploaded;
+    if (uploaded) {
+      let same = true;
+      for (let i = 0; i < 48; i++) {
+        if (uploaded[i] !== bits[i]) { same = false; break; }
+      }
+      if (same) return;
+      uploaded.set(bits);
+    } else {
+      this._modelUboUploaded = new Uint32Array(bits); // 当前缓冲的首次上传
+    }
     this._context.writeBuffer(this._modelUniformBuffer, 0, data);
   }
 
