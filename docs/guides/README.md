@@ -16,6 +16,7 @@
 | 8 | [引擎架构（Architecture）](./architecture.md) | 4-pass 延迟渲染管线、目录结构、归一化 ECEF 坐标系约定、ADR 索引 |
 | 9 | [地形与贴地（Terrain）](./terrain.md) | `TerrainProvider` 双格式（quantized-mesh/Terrarium）、`sampleHeight` 采样、拾取/量测/几何贴地 |
 | 10 | [3DTiles 与 pnts 点云（3DTiles）](./3dtiles.md) | `Tileset3D` 树调度、b3dm/glb/pnts magic 嗅探分派、Draco 点压缩 wasm、RTC_CENTER 包围体合成 |
+| 11 | [时域抗锯齿（TAA）](./taa.md) | `scene.taa`：抖动 + 历史加权 + 邻域裁剪，参数表 / 调试视图 / 栈序与已知限制 |
 
 ## 其他文档
 
@@ -36,3 +37,4 @@
 | [04_geometry.html](http://localhost:3001/examples/04_geometry.html) | 几何与图元 |
 | [05_draw.html](http://localhost:3001/examples/05_draw.html) | 绘制与量测 |
 | [14_terrain.html](http://localhost:3001/examples/14_terrain.html) | 地形与贴地 |
+| [134_taa.html](http://localhost:3001/examples/134_taa.html) | 时域抗锯齿（T/R/D 快捷键开面板 / 复位 / 调试视图） |
