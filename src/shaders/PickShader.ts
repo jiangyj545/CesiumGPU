@@ -166,6 +166,85 @@ fn fs_instanced(in: InstancedVertexOutput) -> @location(0) vec4<f32> {
   let id = select(INSTANCE_FLAG | in.instanceId, pickId.id, in.instanceId == 0u);
   return encodeId(id);
 }
+
+// ── S3 拾取 MRT 变体：未抖动 worldPos 附件（TAA 开启时 PickPass 使用）────────
+// TAA 开启时 G-Buffer 的 worldPos 是抖动采样，直接拷 1×1 会偏 ≤ 0.5 px；本变体
+// 在拾取 pass 里同时写 id 与 worldPos（两张附件），第二段回读来自这里。
+// 三个分支的 worldPos 表达式与 GBufferShader.vs_main 逐式相同（逐位一致的依据：
+// 两个 pass 顶点相同、裁剪坐标相同 → 光栅化 / 重心坐标相同 → 插值出的 worldPos 相同）。
+struct PickPosVSOut {
+  @builtin(position) clipPosition : vec4<f32>,
+  @location(0)       worldPosition : vec3<f32>,
+}
+
+@vertex
+fn vs_main_pos(in: VertexInput) -> PickPosVSOut {
+  var out : PickPosVSOut;
+  let worldPos4 = model.modelMatrix * vec4<f32>(in.position, 1.0);
+  out.worldPosition = worldPos4.xyz;
+  out.clipPosition = groundDepthBiasClip(clipPosFor(in.position, worldPos4), camera.nearFar.x, camera.nearFar.y, model.originLo.w > 0.5);
+  if (model.originHi.w > 1.5) {
+    let p3 = vec3<f32>(in.position);
+    let m3 = model.modelMatrix;
+    let local = vec3<f32>(
+      m3[0][0] * p3.x + m3[1][0] * p3.y + m3[2][0] * p3.z,
+      m3[0][1] * p3.x + m3[1][1] * p3.y + m3[2][1] * p3.z,
+      m3[0][2] * p3.x + m3[1][2] * p3.y + m3[2][2] * p3.z);
+    out.worldPosition = model.originHi.xyz + model.originLo.xyz + local;
+  } else if (model.originHi.w > 0.5) {
+    out.worldPosition = model.originHi.xyz + in.position;
+  }
+  return out;
+}
+
+struct PickPosInstancedVSOut {
+  @builtin(position) clipPosition : vec4<f32>,
+  @location(0) @interpolate(flat) instanceId : u32,
+  @location(1) worldPosition : vec3<f32>,
+}
+
+@vertex
+fn vs_instanced_pos(in: InstancedVertexInput) -> PickPosInstancedVSOut {
+  var out : PickPosInstancedVSOut;
+  let worldPos4 = model.modelMatrix * vec4<f32>(in.position, 1.0);
+  out.worldPosition = worldPos4.xyz;
+  out.clipPosition = groundDepthBiasClip(clipPosFor(in.position, worldPos4), camera.nearFar.x, camera.nearFar.y, model.originLo.w > 0.5);
+  if (model.originHi.w > 1.5) {
+    let p3 = vec3<f32>(in.position);
+    let m3 = model.modelMatrix;
+    let local = vec3<f32>(
+      m3[0][0] * p3.x + m3[1][0] * p3.y + m3[2][0] * p3.z,
+      m3[0][1] * p3.x + m3[1][1] * p3.y + m3[2][1] * p3.z,
+      m3[0][2] * p3.x + m3[1][2] * p3.y + m3[2][2] * p3.z);
+    out.worldPosition = model.originHi.xyz + model.originLo.xyz + local;
+  } else if (model.originHi.w > 0.5) {
+    out.worldPosition = model.originHi.xyz + in.position;
+  }
+  out.instanceId = in.instanceId;
+  return out;
+}
+
+struct PickPosOut {
+  @location(0) id  : vec4<f32>,
+  @location(1) pos : vec4<f32>,
+}
+
+@fragment
+fn fs_main_pos(in: PickPosVSOut) -> PickPosOut {
+  var out : PickPosOut;
+  out.id = encodeId(pickId.id);
+  out.pos = vec4<f32>(in.worldPosition, 1.0);
+  return out;
+}
+
+@fragment
+fn fs_instanced_pos(in: PickPosInstancedVSOut) -> PickPosOut {
+  var out : PickPosOut;
+  let id = select(INSTANCE_FLAG | in.instanceId, pickId.id, in.instanceId == 0u);
+  out.id = encodeId(id);
+  out.pos = vec4<f32>(in.worldPosition, 1.0);
+  return out;
+}
 `;
 
 /**

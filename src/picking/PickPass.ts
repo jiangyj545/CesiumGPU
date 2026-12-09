@@ -59,6 +59,12 @@ export interface PickPassDeps {
   getWorldPosTexture(): GPUTexture | null;
   /** Whether the pick set should be frustum-culled (Scene.debugFrustumCulling). */
   frustumCullingEnabled(): boolean;
+  /**
+   * TAA 是否开启（Scene 注入 `() => this.taa.enabled`）。true 时 pick 视图走 MRT
+   * 变体：自带 rgba32float worldPos 附件，回读不再取抖动采样的 G-Buffer 纹理。
+   * 缺省（未提供 / 返回 false）→ 原管线、原 G-Buffer 回读，一字节不变。
+   */
+  taaJitterActive?: () => boolean;
   /** Register / unregister the per-frame encode hook on the frame encoder. */
   addFrameHook(hook: PickFrameHook): void;
   removeFrameHook(hook: PickFrameHook): void;
@@ -186,12 +192,22 @@ export class PickPass {
    * `0x800000 | instanceId`. Created lazily alongside `_pipeline`.
    */
   private _instancePipeline: GPURenderPipeline | null = null;
+  /**
+   * S3 MRT 变体（TAA 开）：与上两条同布局，片段写 [id, worldPos] 两张附件。
+   * 变体管线与 worldPos 纹理都只在首次需要时创建（TAA 关 → 零新资源）。
+   */
+  private _posPipeline: GPURenderPipeline | null = null;
+  private _posInstancePipeline: GPURenderPipeline | null = null;
+  /** 共享着色器模块（MRT 变体管线惰性创建时复用）。 */
+  private _shader: GPUShaderModule | null = null;
   private _pickIdBGL: GPUBindGroupLayout | null = null;
   private _cameraBindGroup: GPUBindGroup | null = null;
 
   private _cameraUbo: GPUBuffer;
   private _pickTexture: GPUTexture | null = null;
   private _pickDepth: GPUTexture | null = null;
+  /** MRT 变体的 worldPos 附件（rgba32float；仅 TAA 开启且发生拾取时存在）。 */
+  private _pickWorldPosTexture: GPUTexture | null = null;
   private _targetWidth  = 0;
   private _targetHeight = 0;
 
@@ -482,6 +498,11 @@ export class PickPass {
     this._posReadBuffer.destroy();
     this._pickTexture?.destroy();
     this._pickDepth?.destroy();
+    this._pickWorldPosTexture?.destroy();
+    this._pickWorldPosTexture = null;
+    this._posPipeline = null;
+    this._posInstancePipeline = null;
+    this._shader = null;
   }
 
   // ── Internal ─────────────────────────────────────────────────────────────────
@@ -542,6 +563,7 @@ export class PickPass {
     });
 
     const shader = device.createShaderModule({ code: PICK_SHADER, label: 'PickShader' });
+    this._shader = shader;
 
     this._pipeline = device.createRenderPipeline({
       label:  'PickPassPipeline',
@@ -610,6 +632,79 @@ export class PickPass {
       primitive:    { topology: 'triangle-list', cullMode: 'back' },
       depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' },
     });
+
+  }
+
+  /**
+   * S3 MRT 变体管线（TAA 开时首次拾取才创建，关闭路径零新资源）：片段写
+   * [id, worldPos]，worldPos 进自建附件。与基准管线同布局 / 同顶点格式 / 同深度
+   * 状态——只有片段 targets 与入口点不同，保证两个 pass 的裁剪坐标与光栅化逐像素
+   * 一致（id 与 worldPos 对得上）。
+   */
+  private _ensurePosPipelines(): void {
+    if (this._posPipeline && this._posInstancePipeline) return;
+    const opaque = this._deps.getOpaquePipeline();
+    const shader = this._shader;
+    if (!opaque || !shader || !this._pickIdBGL) return;
+    const device = this._deps.context.device;
+    const cameraBGL = opaque.getBindGroupLayout(0);
+    const modelBGL  = opaque.getBindGroupLayout(1);
+    const posVertexBuffers = (instanced: boolean) => instanced
+      ? [{
+          arrayStride: 32,
+          attributes: [
+            { shaderLocation: 0, offset: 0,  format: 'float32x3' as const },
+            { shaderLocation: 1, offset: 12, format: 'float32x3' as const },
+            { shaderLocation: 2, offset: 24, format: 'float32x2' as const },
+          ],
+        }, {
+          arrayStride: 4,
+          attributes: [{ shaderLocation: 3, offset: 0, format: 'uint32' as const }],
+        }]
+      : [{
+          arrayStride: 32,
+          attributes: [
+            { shaderLocation: 0, offset: 0,  format: 'float32x3' as const },
+            { shaderLocation: 1, offset: 12, format: 'float32x3' as const },
+            { shaderLocation: 2, offset: 24, format: 'float32x2' as const },
+          ],
+        }];
+    this._posPipeline = device.createRenderPipeline({
+      label:  'PickPassPosPipeline',
+      layout: device.createPipelineLayout({
+        bindGroupLayouts: [cameraBGL, modelBGL, this._pickIdBGL],
+      }),
+      vertex: {
+        module:     shader,
+        entryPoint: 'vs_main_pos',
+        buffers:    posVertexBuffers(false),
+      },
+      fragment: {
+        module:     shader,
+        entryPoint: 'fs_main_pos',
+        targets: [{ format: 'rgba8unorm' }, { format: 'rgba32float' }],
+      },
+      primitive:    { topology: 'triangle-list', cullMode: 'back' },
+      depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' },
+    });
+    this._posInstancePipeline = device.createRenderPipeline({
+      label:  'PickPassPosInstancePipeline',
+      layout: device.createPipelineLayout({
+        bindGroupLayouts: [cameraBGL, modelBGL, this._pickIdBGL],
+      }),
+      vertex: {
+        module:     shader,
+        entryPoint: 'vs_instanced_pos',
+        buffers:    posVertexBuffers(true),
+      },
+      fragment: {
+        module:     shader,
+        entryPoint: 'fs_instanced_pos',
+        targets: [{ format: 'rgba8unorm' }, { format: 'rgba32float' }],
+      },
+      primitive:    { topology: 'triangle-list', cullMode: 'back' },
+      depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' },
+    });
   }
 
   /** Lazily create (and cache) the per-id uniform + bind group. */
@@ -647,6 +742,8 @@ export class PickPass {
 
     this._pickTexture?.destroy();
     this._pickDepth?.destroy();
+    this._pickWorldPosTexture?.destroy();
+    this._pickWorldPosTexture = null;
 
     const device = ctx.device;
     this._pickTexture = device.createTexture({
@@ -663,6 +760,22 @@ export class PickPass {
     });
     this._targetWidth  = w;
     this._targetHeight = h;
+  }
+
+  /**
+   * MRT 变体的 worldPos 附件（rgba32float，COPY_SRC 供 1×1 回读）。首次 TAA 开启且
+   * 发生拾取时才创建；尺寸随 pick 目标（`_syncTargetSize` 变更时销毁，这里重建）。
+   */
+  private _ensurePickWorldPosTarget(): GPUTexture | null {
+    if (this._targetWidth < 1 || this._targetHeight < 1) return null;
+    if (this._pickWorldPosTexture) return this._pickWorldPosTexture;
+    this._pickWorldPosTexture = this._deps.context.device.createTexture({
+      label:  'PickPass.WorldPosTarget',
+      size:   { width: this._targetWidth, height: this._targetHeight },
+      format: 'rgba32float',
+      usage:  GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+    });
+    return this._pickWorldPosTexture;
   }
 
   /** Upload camera uniforms (layout defined in src/renderer/CameraUniforms.ts). */
@@ -717,9 +830,15 @@ export class PickPass {
    * set always equals the visible set (a sphere fully outside the frustum
    * rasterises nothing, so results are identical either way).
    */
-  private _drawPickSet(pass: GPURenderPassEncoder, cameraBindGroup: GPUBindGroup): void {
+  private _drawPickSet(
+    pass: GPURenderPassEncoder,
+    cameraBindGroup: GPUBindGroup,
+    mrt = false,
+  ): void {
     this._idToPrimitive = new Map<number, Primitive>();
     this._globeRadialScales = new Map<number, number>();
+    const basePipeline = mrt ? this._posPipeline : this._pipeline;
+    const instancedPipeline = mrt ? this._posInstancePipeline : this._instancePipeline;
 
     const frustum = this._deps.frustumCullingEnabled()
       ? Frustum.fromViewProjection(this._deps.camera.viewProjectionMatrix)
@@ -736,11 +855,11 @@ export class PickPass {
       // F12: primitives carrying a per-vertex instance id buffer render through
       // the two-slot pipeline so the id plane holds per-BUILDING ids; everything
       // else keeps the original single-buffer pipeline (unchanged semantics).
-      if (prim.hasInstanceIds && prim.instanceIdBuffer && this._instancePipeline) {
-        pass.setPipeline(this._instancePipeline);
+      if (prim.hasInstanceIds && prim.instanceIdBuffer && instancedPipeline) {
+        pass.setPipeline(instancedPipeline);
         pass.setVertexBuffer(1, prim.instanceIdBuffer);
       } else {
-        pass.setPipeline(this._pipeline!);
+        pass.setPipeline(basePipeline!);
       }
       this._idToPrimitive.set(prim.pickId, prim);
       if (fromGlobe) this._globeRadialScales.set(prim.pickId, radialScaleOf(prim));
@@ -776,18 +895,34 @@ export class PickPass {
     try {
       this._ensurePipeline();
       this._syncTargetSize();
-      if (!this._pipeline || !this._pickTexture || !this._pickDepth || !this._cameraBindGroup) return;
+      // S3：TAA 开 → MRT 变体（自带未抖动 worldPos 附件）；关 → 原管线原回读。
+      const mrt = this._deps.taaJitterActive?.() === true;
+      if (mrt) this._ensurePosPipelines(); // 首次需要才建（TAA 关零新资源）
+      const worldTarget = mrt ? this._ensurePickWorldPosTarget() : null;
+      const pipelineOk = mrt
+        ? !!this._posPipeline && !!this._posInstancePipeline && !!worldTarget
+        : !!this._pipeline;
+      if (!pipelineOk || !this._pickTexture || !this._pickDepth || !this._cameraBindGroup) return;
 
       this._uploadCamera();
 
-      const pass = encoder.beginRenderPass({
-        label: 'Pick Pass',
-        colorAttachments: [{
-          view:       this._pickTexture.createView(),
-          clearValue: { r: 0, g: 0, b: 0, a: 0 }, // id 0 = background
+      const colorAttachments: GPURenderPassColorAttachment[] = [{
+        view:       this._pickTexture.createView(),
+        clearValue: { r: 0, g: 0, b: 0, a: 0 }, // id 0 = background
+        loadOp:     'clear',
+        storeOp:    'store',
+      }];
+      if (worldTarget) {
+        colorAttachments.push({
+          view:       worldTarget.createView(),
+          clearValue: { r: 0, g: 0, b: 0, a: 0 },
           loadOp:     'clear',
           storeOp:    'store',
-        }],
+        });
+      }
+      const pass = encoder.beginRenderPass({
+        label: 'Pick Pass',
+        colorAttachments,
         depthStencilAttachment: {
           view:            this._pickDepth.createView(),
           depthClearValue: 1.0,
@@ -795,7 +930,7 @@ export class PickPass {
           depthStoreOp:    'store',
         },
       });
-      pass.setPipeline(this._pipeline);
+      pass.setPipeline((mrt ? this._posPipeline : this._pipeline)!);
       // 采样单一 texel 的正确方式：全尺寸 viewport（保持 NDC→framebuffer
       // 映射，图元只光栅化到自己的屏幕位置）+ 1×1 scissor（片段写入限制到
       // 被 copyTextureToBuffer 读取的那个 texel；WebGPU scissor 恒启用，
@@ -809,7 +944,7 @@ export class PickPass {
       if (!this.debugFullViewport) {
         pass.setScissorRect(job.x, job.y, 1, 1);
       }
-      this._drawPickSet(pass, this._cameraBindGroup);
+      this._drawPickSet(pass, this._cameraBindGroup, mrt);
       pass.end();
 
       const origin   = { x: job.x, y: job.y, z: 0 };
@@ -819,7 +954,8 @@ export class PickPass {
         { buffer: this._idReadBuffer, bytesPerRow: READBACK_BYTES_PER_ROW },
         copySize,
       );
-      const worldPos = this._deps.getWorldPosTexture();
+      // MRT：回读自建附件（未抖动）；旧路径：G-Buffer worldPos（与今天逐条相同）。
+      const worldPos = worldTarget ?? this._deps.getWorldPosTexture();
       if (worldPos) {
         encoder.copyTextureToBuffer(
           { texture: worldPos, origin },

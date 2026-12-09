@@ -25,13 +25,16 @@ import { EntityCollection } from '../dataSource/EntityCollection';
 import { EffectManager } from '../effect/EffectManager';
 import { PostProcessManager } from '../postprocessing/PostProcessManager';
 import { RenderTexture } from '../renderer/RenderTexture';
-import { CAMERA_UBO_SIZE, writeCameraUniforms } from '../renderer/CameraUniforms';
+import { CAMERA_UBO_SIZE, buildCameraRtcTail, writeCameraUniforms } from '../renderer/CameraUniforms';
+import type { CameraJitter } from '../renderer/CameraUniforms';
 import { ShadowMap } from '../shadow/ShadowMap';
 import type { CloudShadowReceiverBinding, AerialReceiverBinding } from './passes/LightingPass';
 import { LocalLightManager, LOCAL_LIGHT_UBO_BYTES, LOCAL_LIGHT_UBO_FLOATS } from './LocalLight';
 import { SsaoPass, createDefaultSsaoSettings, type SsaoSettings } from './passes/SsaoPass';
 import type { SseScaledSource } from './SseScaledSource';
 import { AutoQualityRuntime } from './AutoQualityRuntime';
+import { TaaController } from './TaaController';
+import { TAAPass } from './passes/TAAPass';
 
 /**
  * Scene - Orchestrates all rendering passes.
@@ -161,6 +164,28 @@ export class Scene {
    * AO 灰度。AO 只乘环境光项（方向光 ambient + 半球光），不衰减太阳直射。
    */
   readonly ssao: SsaoSettings = createDefaultSsaoSettings();
+
+  /**
+   * TAA（时域抗锯齿）配置与状态机（第 ② 波；惰性创建 = 纯 CPU 对象，不碰 GPU）。
+   * 缺省 `enabled = false`：不建任何 TAA 资源、不抖动相机、命令流与引入前逐条相同。
+   * 开启后 `render()` 走 TAA 分支（Overlay 延后到 resolve 之后、特效按 scene/post 分层）。
+   */
+  get taa(): TaaController {
+    if (!this._taa) this._taa = new TaaController();
+    return this._taa;
+  }
+
+  /** TAA 控制器实例（{@link taa} 惰性创建；destroy() 后为 null）。 */
+  private _taa: TaaController | null = null;
+  /** TAA resolve pass（首次 `taa.enabled` 的时域帧惰性创建；destroy() 释放）。 */
+  private _taaPassInstance: TAAPass | null = null;
+  /** `TaaParams` UBO 的 CPU 打包复用缓冲（64 × f32 = 256 B）。 */
+  private _taaParams: Float32Array<ArrayBuffer> | null = null;
+  /**
+   * 上次看到的 `globe.contentVersion`（-1 = 还没看过，首个 TAA 帧必通知一次）：变了就
+   * `taa.notifyContentChange()`，见 render() 里 globe.update 之后。
+   */
+  private _taaContentVersion = -1;
 
   /**
    * Toggles per-primitive frustum culling (G-Buffer opaque loop, transparent
@@ -516,6 +541,8 @@ export class Scene {
     this._postProcess?.resize(width, height);
     // SSAO 同理：RT 跟随 drawingBuffer，下一帧 execute 重建
     this._ssaoPass?.resize(width, height);
+    // TAA：RT 尺寸由下一帧 beginFrame 的 ensure 跟随（尺寸变化 → 历史 reset）
+    this._taaPassInstance?.resize(width, height);
     this.camera.setAspectRatio(width / height);
   }
 
@@ -549,8 +576,13 @@ export class Scene {
 
   /**
    * Render one frame.
+   *
+   * @param options.temporal 本帧是否推进 TAA 时域状态，缺省 true（= 旧行为）。
+   *   `SensorCam` 在临时换相机位姿后直接调 `render()`，必须传 `{ temporal: false }`：
+   *   该帧抖动为 0、走 TAA 关闭分支的编码路径，不推进帧号 / 相位 / 历史 / prev 快照，
+   *   传感器导出的 RGB / 深度 / 法线也不带抖动（设计稿 §5.5 追加批准）。
    */
-  render(): void {
+  render(options?: { temporal?: boolean }): void {
     // No point encoding frames against a lost device (validation errors only).
     if (this._context.deviceLost) return;
 
@@ -563,16 +595,41 @@ export class Scene {
     // 才编码（SensorCam 等一帧内的额外 render() 拿不到点名，返回 -1）；关闭时首行早退、不编码任何命令。
     const aqSeq = this.autoQuality.beginFrameEncode(encoder);
 
+    // ── TAA 本帧开关与抖动（设计稿 §5.5）──────────────────────────────────
+    // taaOn = 开关 && 时域帧；关闭 / 非时域帧 → jitter = null，相机 UBO 逐位同引入前，
+    // TAA 的任何状态（帧号 / 相位 / 指纹 / prev 快照 / 历史）都不推进。
+    const temporal = options?.temporal !== false;
+    const taaOn = this.taa.enabled && temporal;
+    const jitter: CameraJitter | null =
+      taaOn ? this.taa.beginFrame(this.camera, this._width, this._height) : null;
+
     // ── Per-frame CPU prep: camera uniforms, lighting state, tile streaming ─
-    this._uploadCameraUBO();
+    this._uploadCameraUBO(jitter);
     this._lightingPass.updateLights(this.lights);
     // lit 半透明图元跟随场景首盏方向光（太阳）：TransparentPass 第 3 组 UBO，与不透明通道的
     // lights[0] 同源（2026-12-07 前透明着色器用写死的固定光向，页面调太阳时间时半透明部分不跟着变）。
     this._transparentPass?.setLightDirection(this.lights[0]?.direction ?? null);
+    // TAA 抖动下发：半透明通道必须与 G-Buffer 用同一抖动（WBOIT 拿裁剪深度与 G-Buffer
+    // 深度做 less 比较）；非时域帧传 null = 未抖动（与 TAA 关逐位相同）。
+    this._transparentPass?.setCameraJitter(jitter);
+    // 标注延后到 resolve 之后执行、按未抖动投影定位，但遮挡判定读抖动渲染的 G-Buffer；
+    // OverlayPass 用同一抖动把深度取样坐标还原到「内容在 p」的位置（null → (0,0) 逐位不变）。
+    this._overlayPass?.setCameraJitter(jitter);
+    // scene 层屏幕空间特效（OutlineHalo 等）按「未抖动内容坐标」采样 G-Buffer：下发同一抖动（null → 0，逐位同引入前）。
+    this.effects.setCameraJitter(jitter);
 
     // Imagery tile streaming: quadtree selection + per-frame texture uploads.
     // No-op while globe.layers is empty (legacy single-texture path).
     this.globe.update(this.camera);
+
+    // 影像 / 地形绘制集合变了（新瓦片到位等）→ TAA 内容年龄清零：新内容按短历史采纳。
+    // 必须在 globe.update 之后：contentVersion 在那里递增，本帧到位的瓦片当帧就按短历史
+    // 采纳。beginFrame 末尾的 _contentAge++ 在此之前发生、被清零覆盖；packParams 在后面的
+    // TAAPass.execute 之前才读内容年龄，时序成立。
+    if (taaOn && this.globe.contentVersion !== this._taaContentVersion) {
+      this._taaContentVersion = this.globe.contentVersion;
+      this.taa.notifyContentChange();
+    }
 
     // ── A1 CSSM 阴影挂点 ──────────────────────────────────────────────────
     // 深度 pass 必须先于 Lighting（receiver 同帧同 encoder 采样阴影图），
@@ -613,6 +670,9 @@ export class Scene {
     // enabled=true ：场景写离屏 _sceneColorRT（rgba16float 真 HDR），frameHooks
     // 后由后处理链输出。
     let target = swapChainView;
+    // TAA 之前的绘制写这里（pass 循环 + scene 层特效）：TAA 关时与 target 相同；
+    // TAA 开时 LDR = 本 pass 自持的 scene RT / HDR = _sceneColorRT。
+    let sceneTarget: GPUTextureView = swapChainView;
     // T5 真 HDR：特效目标格式与 pass 循环同源（enabled → rgba16float 离屏
     // RT；否则交换链 preferredFormat —— LDR 旧路径零回归）。
     let effectTargetFormat: GPUTextureFormat = ctx.preferredFormat;
@@ -643,6 +703,31 @@ export class Scene {
       this._lightingPass.setHdrOutput(false);
     }
 
+    // ── TAA 目标分叉（设计稿 §5.5 ②）──────────────────────────────────────
+    // sceneTarget = TAA 之前的写目标；target = TAA 之后的一切（Overlay / post 特效 /
+    // 后处理）。LDR：pass 循环写 TAA 自持的 scene RT，resolve 直接写交换链；HDR：
+    // pass 循环仍写 _sceneColorRT，resolve 写 rgba16float 的 resolve RT。
+    if (taaOn) {
+      sceneTarget = target;
+      const views = this._taaPass().beginFrame(
+        this._width, this._height, this.postProcess.enabled);
+      if (this.postProcess.enabled) {
+        target = views.resolveView ?? target;
+      } else {
+        sceneTarget = views.sceneView ?? sceneTarget;
+      }
+      // TAA 与 FXAA 互斥（叠加 = 双重模糊）：只碰已存在的后处理器（getter 会惰性建）。
+      if (this._postProcess) this._postProcess.taaActive = true;
+    } else if (this._postProcess) {
+      // TAA 关 / 非时域帧：FXAA 按页面配置恢复（同一帧内下一次 execute 生效）。
+      this._postProcess.taaActive = false;
+      // TAA 关时 pass 循环写的就是 target（postProcess 开 = 场景 RT rgba16float；
+      // 关 = 交换链）。漏这一句会让开后处理的页面在 TAA 关闭时把场景画进交换链，
+      // 而光照管线是 HDR 变体 → 每帧 attachment state 校验失败、整帧作废
+      //（2026-12-09 真机：96 页开后处理时每帧 4 条校验错误）。
+      sceneTarget = target;
+    }
+
     // ── T5 真 HDR：Overlay/Transparent 无 HDR 开关感知，逐帧同步目标格式 ──
     // 切换帧各重建一次管线（同格式幂等早退）；Transparent 的 accum/reveal
     // 目标是内部纹理，不随场景目标变，仅 composite 管线与压顶混合四条
@@ -659,42 +744,51 @@ export class Scene {
       !(this.postProcess.enabled && this.postProcess.toneMapping === 'none'),
     );
 
-    // ── Pass loop: gbuffer → (SSAO) → lighting → overlay → transparent ─────
-    this._encodeRenderPasses(encoder, target, time);
+    // ── Pass loop: gbuffer → (SSAO) → lighting → [overlay] → transparent ─────
+    // TAA 开时 Overlay 延后到 resolve 之后执行（文字不进历史 = 结构上不可能拖影）；
+    // 第 4 参 = 要跳过的 pass（undefined = 不跳，旧路径逐字不变）。
+    const deferredOverlay = taaOn ? this._overlayPass : null;
+    this._encodeRenderPasses(encoder, sceneTarget, time, deferredOverlay);
 
-    // 本帧所有渲染 pass 结束后、特效执行前，把干净的场景色拷入 history
-    if (this.postProcess.enabled && this._sceneColorRT && this._sceneColorHistory) {
-      const histSrc = this._sceneColorRT.texture;
-      const histDst = this._sceneColorHistory.texture;
-      if (histSrc && histDst) {
-        encoder.copyTextureToTexture(
-          { texture: histSrc },
-          { texture: histDst },
-          [this._width, this._height, 1],
-        );
+    if (taaOn) {
+      this._encodeTaaFrame(
+        encoder, sceneTarget, target, swapChainView,
+        deferredOverlay, time, effectTargetFormat);
+    } else {
+      // 本帧所有渲染 pass 结束后、特效执行前，把干净的场景色拷入 history
+      if (this.postProcess.enabled && this._sceneColorRT && this._sceneColorHistory) {
+        const histSrc = this._sceneColorRT.texture;
+        const histDst = this._sceneColorHistory.texture;
+        if (histSrc && histDst) {
+          encoder.copyTextureToTexture(
+            { texture: histSrc },
+            { texture: histDst },
+            [this._width, this._height, 1],
+          );
+        }
       }
-    }
 
-    // ── Effects (additive / emissive overlays, drawn last) ────────────────
-    // 与 _renderPasses 对齐：execute 前注入相机，供依赖相机矩阵的特效
-    // （如 OceanFFTWater）写 camera UBO；不依赖的特效不受影响（可选协议）。
-    // T5 真 HDR：第 4 参下发当前目标格式（实现 setTargetFormat 协议的特效
-    // 据此重建管线；未实现的保持 preferredFormat 旧行为）。
-    for (const effect of this.effects.list) effect.updateCamera?.(this.camera);
-    this.effects.execute(encoder, target, time, effectTargetFormat);
+      // ── Effects (additive / emissive overlays, drawn last) ────────────────
+      // 与 _renderPasses 对齐：execute 前注入相机，供依赖相机矩阵的特效
+      // （如 OceanFFTWater）写 camera UBO；不依赖的特效不受影响（可选协议）。
+      // T5 真 HDR：第 4 参下发当前目标格式（实现 setTargetFormat 协议的特效
+      // 据此重建管线；未实现的保持 preferredFormat 旧行为）。
+      for (const effect of this.effects.list) effect.updateCamera?.(this.camera);
+      this.effects.execute(encoder, target, time, effectTargetFormat);
 
-    // ── Frame hooks (extra compute / render passes on the same encoder) ───
-    for (const hook of this.frameHooks) hook(encoder, target);
+      // ── Frame hooks (extra compute / render passes on the same encoder) ───
+      for (const hook of this.frameHooks) hook(encoder, target);
 
-    // ── P2 后处理链：sceneColor → bloom/flare/toneMapping → swapChain ──────
-    if (this.postProcess.enabled) {
-      // E6 地表旁路：开关打开时每帧下发 GBuffer 法线视图作地表掩膜（GBuffer 随 resize 重建后
-      // 视图身份会变；setGlobeMask 对同一视图幂等早退）。缺省关 → 传 null = 旁路关闭、逐像素不变。
-      this.postProcess.setGlobeMask(
-        this.postProcess.bypassGlobeSurface ? (this._gbufferPass?.textures.normalView ?? null) : null,
-      );
-      this.postProcess.execute(encoder, target, swapChainView, time, this.camera);
-      this._sceneColorRT!.onFrameEnd();
+      // ── P2 后处理链：sceneColor → bloom/flare/toneMapping → swapChain ──────
+      if (this.postProcess.enabled) {
+        // E6 地表旁路：开关打开时每帧下发 GBuffer 法线视图作地表掩膜（GBuffer 随 resize 重建后
+        // 视图身份会变；setGlobeMask 对同一视图幂等早退）。缺省关 → 传 null = 旁路关闭、逐像素不变。
+        this.postProcess.setGlobeMask(
+          this.postProcess.bypassGlobeSurface ? (this._gbufferPass?.textures.normalView ?? null) : null,
+        );
+        this.postProcess.execute(encoder, target, swapChainView, time, this.camera);
+        this._sceneColorRT!.onFrameEnd();
+      }
     }
 
     // ── Submit ────────────────────────────────────────────────────────────
@@ -713,6 +807,11 @@ export class Scene {
     this._pickPass = null;
     this._ssaoPass?.destroy();
     this._ssaoPass = null;
+    // TAA：释放 self-owned RT / 管线 / UBO，控制器随场景丢弃（纯 CPU 状态）。
+    this._taaPassInstance?.destroy();
+    this._taaPassInstance = null;
+    this._taaParams = null;
+    this._taa = null;
     this._localLightBuffer?.destroy();
     this._localLightBuffer = null;
     this._localLightPack = null;
@@ -742,7 +841,7 @@ export class Scene {
 
   // ── Private ────────────────────────────────────────────────────────────────
 
-  private _uploadCameraUBO(): void {
+  private _uploadCameraUBO(jitter?: CameraJitter | null): void {
     if (!this._cameraUniformBuffer) return;
     const cam = this.camera;
     const data = new Float32Array(CAMERA_UBO_SIZE / 4);
@@ -750,25 +849,12 @@ export class Scene {
     // RTC（相对相机渲染）尾段：proj·viewRot（f64 预乘，view 平移列置零）+
     // 相机位置 double-single 高低位拆分。f64 消除矩阵 f32 化的抵消损失，
     // shader 侧相对量 ~1e-3 量级 f32 无损（掠墙深度量化残差根除，2026-10-18）。
-    const v = cam.viewMatrix.values;
-    const vr = [v[0], v[1], v[2], 0, v[4], v[5], v[6], 0, v[8], v[9], v[10], 0, 0, 0, 0, 1];
-    const pj = cam.projectionMatrix.values;
-    const m = new Array<number>(16).fill(0);
-    for (let c = 0; c < 4; c++) {
-      for (let r = 0; r < 4; r++) {
-        let s = 0;
-        for (let k = 0; k < 4; k++) s += pj[k * 4 + r] * vr[c * 4 + k];
-        m[c * 4 + r] = s;
-      }
-    }
-    const viewRotProj = new Float32Array(m);
-    const fr = (x: number): number => Math.fround(x);
-    const positionHi = { x: fr(cam.position.x), y: fr(cam.position.y), z: fr(cam.position.z) };
-    const positionLo = {
-      x: cam.position.x - positionHi.x,
-      y: cam.position.y - positionHi.y,
-      z: cam.position.z - positionHi.z,
-    };
+    // 算式单一来源 = buildCameraRtcTail（TransparentPass / SsaoPass 调的是同一函数）：
+    // 三个 pass 的相机缓冲逐位相同，半透明图元拿去和 G-Buffer 深度比较的裁剪坐标才和
+    // 不透明图元落在同一个网格上。
+    // TAA 第 ② 波：可选 jitter 只改 viewRotProj（光栅化入口）；省略 / null → 逐位同
+    // 引入前（PickPass 的内联副本永远不抖动——拾取结果不能因抖动偏移）。
+    const rtcTail = buildCameraRtcTail(cam, jitter ?? undefined);
 
     // Layout lives in src/renderer/CameraUniforms.ts (single source of truth).
     writeCameraUniforms(data, {
@@ -780,9 +866,9 @@ export class Scene {
       viewportHeight:       this._height,
       near:                 cam.frustum.near,
       far:                  cam.frustum.far,
-      viewRotProjMatrix:    viewRotProj,
-      positionHi,
-      positionLo,
+      viewRotProjMatrix:    rtcTail.viewRotProjMatrix,
+      positionHi:           rtcTail.positionHi,
+      positionLo:           rtcTail.positionLo,
     });
 
     this._context.writeBuffer(this._cameraUniformBuffer, 0, data);
@@ -839,8 +925,15 @@ export class Scene {
    * G-Buffer 深度 / 法线；它还把 AO 绑定喂给 LightingPass，所以必须先于 LightingPass。
    * 从 render() 的循环原样抽出（行为不变），只是让编码顺序能被单测钉住。
    */
-  private _encodeRenderPasses(encoder: GPUCommandEncoder, target: GPUTextureView, time: number): void {
+  private _encodeRenderPasses(
+    encoder: GPUCommandEncoder,
+    target: GPUTextureView,
+    time: number,
+    defer?: IPass | null,
+  ): void {
     for (const pass of this._renderPasses) {
+      // TAA 开时 Overlay 由 `_encodeTaaFrame` 在 resolve 之后执行（唯一的跳过分支）。
+      if (defer && pass === defer) continue;
       pass.updateCamera?.(this.camera);
       pass.execute(encoder, target, time);
       // SSAO 挂点：GBuffer 写完法线 / 世界坐标之后、Lighting 读它们之前执行（关 → 一次
@@ -868,6 +961,79 @@ export class Scene {
     this._ssaoPass.updateCamera(this.camera);
     this._ssaoPass.execute(encoder, target, time);
     lighting.setSsaoSource(this._ssaoPass.binding);
+  }
+
+  /** 惰性创建 TAA resolve pass（只在 taa.enabled 的时域帧调用，关闭不分配资源）。 */
+  private _taaPass(): TAAPass {
+    if (!this._taaPassInstance) {
+      // taaOn 只在 _prepared 之后成立，_gbufferPass 此时必非 null。
+      this._taaPassInstance = new TAAPass(this._context, this._gbufferPass!);
+    }
+    return this._taaPassInstance;
+  }
+
+  /**
+   * TAA 开启时的帧尾（设计稿 §5.5 / §3.2）：scene 层特效 → 场景色历史拷贝 →
+   * TAA resolve → Overlay → post 层特效 → frameHooks → 后处理。
+   *
+   * 与 TAA 关闭路径的差异只在栈序（Overlay 挪到 resolve 之后 = 标注不进历史，
+   * 结构上不可能拖影）；`target` 是 resolve 之后的写目标（LDR = 交换链，
+   * HDR = rgba16float resolve RT），`swapChainView` 仍是最终呈现目标。
+   */
+  private _encodeTaaFrame(
+    encoder: GPUCommandEncoder,
+    sceneTarget: GPUTextureView,
+    target: GPUTextureView,
+    swapChainView: GPUTextureView,
+    overlay: IPass | null,
+    time: number,
+    effectTargetFormat: GPUTextureFormat,
+  ): void {
+    const taaPass = this._taaPass();
+
+    // 相机注入提前到 scene 层特效之前（scene 层写的是 TAA 输入，必须拿到本帧相机）。
+    for (const effect of this.effects.list) effect.updateCamera?.(this.camera);
+    this.effects.executeLayer(encoder, sceneTarget, time, effectTargetFormat, 'scene');
+
+    // B1 场景颜色历史（折射 / 传感器滤镜）：拷贝 TAA 之前的场景色，且必须在
+    // TAA Resolve 之前入队——读到的是不含标注、不含后处理特效的抖动场景色。
+    if (this.postProcess.enabled && this._sceneColorRT && this._sceneColorHistory) {
+      const histSrc = this._sceneColorRT.texture;
+      const histDst = this._sceneColorHistory.texture;
+      if (histSrc && histDst) {
+        encoder.copyTextureToTexture(
+          { texture: histSrc },
+          { texture: histDst },
+          [this._width, this._height, 1],
+        );
+      }
+    }
+
+    // 256 B `TaaParams`：本类的 reset 位 + pass 侧的 RT / 模式翻转检测 OR 在一起。
+    this._taaParams = this.taa.packParams(taaPass.resetPending);
+    taaPass.execute(
+      encoder,
+      this._taaParams,
+      this.postProcess.enabled ? (this._sceneColorRT?.view ?? null) : null,
+    );
+
+    overlay?.updateCamera?.(this.camera);
+    overlay?.execute(encoder, target, time);
+
+    this.effects.executeLayer(encoder, target, time, effectTargetFormat, 'post');
+    for (const hook of this.frameHooks) hook(encoder, target);
+
+    if (this.postProcess.enabled) {
+      this.postProcess.setGlobeMask(
+        this.postProcess.bypassGlobeSurface ? (this._gbufferPass?.textures.normalView ?? null) : null,
+      );
+      this.postProcess.execute(encoder, target, swapChainView, time, this.camera);
+      this._sceneColorRT!.onFrameEnd();
+    }
+
+    // 先推进 pass 的历史 ping-pong，再让控制器把本帧相机存为 prev。
+    taaPass.endFrame();
+    this.taa.endFrame();
   }
 
   // ── Accessors for subsystems (GPU picking, debugging) ──────────────────────
@@ -975,6 +1141,9 @@ export class Scene {
       getOpaquePipeline: () => this.getOpaquePipeline(),
       getWorldPosTexture: () => this.getWorldPosTexture(),
       frustumCullingEnabled: () => this.debugFrustumCulling,
+      // TAA 开 → 拾取走 MRT 变体（自带未抖动 worldPos 附件）：G-Buffer 的 worldPos
+      // 是抖动采样，直接拷 1×1 会偏 ≤ 0.5 px（见 PickPass / PickShader）。
+      taaJitterActive: () => this.taa.enabled,
       addFrameHook: (hook) => { this.frameHooks.push(hook); },
       removeFrameHook: (hook) => {
         const idx = this.frameHooks.indexOf(hook);

@@ -235,7 +235,10 @@ const SHADERS = [
     // 裁剪路径读 RTC 尾段，与 GBufferShader / PickShader 同款。
     cameraSize: 336,
   },
-  { label: 'PICK_SHADER', file: 'PickShader.ts', wgsl: PICK_SHADER, calls: 2, cameraSize: 336 },
+  // TAA 第 ② 波（PickShader 的 S3 MRT 变体）：新增 vs_main_pos / vs_instanced_pos
+  // 两个顶点入口，裁剪坐标同样经 groundDepthBiasClip（bias 覆盖度不能因入口增加而漏），
+  // 调用点 2 → 4。
+  { label: 'PICK_SHADER', file: 'PickShader.ts', wgsl: PICK_SHADER, calls: 4, cameraSize: 336 },
 ] as const;
 const SHADER_SRC = join(__dirname, '../../src/shaders');
 /** 调用点实参：最终裁剪坐标 + camera.nearFar.x / .y + model.originLo.w > 0.5。 */
