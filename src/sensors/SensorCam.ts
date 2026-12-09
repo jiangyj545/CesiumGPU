@@ -1190,7 +1190,7 @@ export class SensorCam {
         });
         if (w4log.length > 24) w4log.shift();
       }
-      scene.render();
+      scene.render({ temporal: false });
       const renderMs = performance.now() - tRender0;
 
       // W10 渲染时刻相机快照（任何 await 之前）
@@ -1242,7 +1242,7 @@ export class SensorCam {
           const poseK = blur.poseAt(k);
           this._applySensorPose(cam, poseK, w, h, opts.lockNearNorm, opts.lockFarNorm);
           const tSubRender0 = performance.now();
-          scene.render();
+          scene.render({ temporal: false });
           blurRenderMs += performance.now() - tSubRender0;
           const tSubRb0 = performance.now();
           rgbSubSamples.push(this._readCanvasRgba(rgbCtx, context.canvas, w, h));
