@@ -574,6 +574,11 @@ export class Viewer {
         // 时间戳；SensorCam 等一帧内的额外 scene.render() 拿不到点名、不计时。
         this._scene.autoQuality.armDisplayFrame();
         this._scene.render();
+        // TAA 收敛尾帧（第 ② 波 S3）：按需渲染静止时 TAA 需要连续时域帧积累历史；
+        // 未收敛 → 继续置脏出帧。TAA 关闭时 needsMoreFrames() 恒 false（零开销）。
+        if (this._requestRenderMode && this._scene.taa.needsMoreFrames()) {
+          this._scheduler.requestRender();
+        }
       }
 
       // 自动画质帧样本（出帧与否都报；跳帧 rAF 的帧间隔记 null，不会把空闲间隔当成慢帧）。
