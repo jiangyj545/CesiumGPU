@@ -36,8 +36,10 @@
  */
 
 import { Cartesian3 } from '../math/Cartesian3';
+import { validateSseScale } from '../core/AutoQuality';
 import type { Context } from '../renderer/Context';
 import type { Scene } from '../scene/Scene';
+import type { SseScaledSource } from '../scene/SseScaledSource';
 import type { Camera } from '../scene/Camera';
 import type { Primitive } from '../scene/Primitive';
 import { TILESET_EARTH_SCALE } from '../tileset/TilesetContentLoader';
@@ -251,6 +253,14 @@ export class OsgbTileset {
   private readonly _url: string;
   private readonly _scene: Scene;
   private readonly _maximumSseError: number;
+  /**
+   * 全局 SSE 缩放系数（自动画质用）：细分**比较**阈值 = `_maximumSseError × _sseScale`。
+   * 只放大比较阈值、不动 RangeList → geometricError 的换算（换算里的 `_maximumSseError`
+   * 与阈值里的同时乘会完全抵消，选层纹丝不动——见 `_shouldRefine`）。
+   * 系数为 1 时 `x × 1` 精确，缺省路径逐位不变；> 1 选更粗。
+   * 构造时把自己登记进 Scene 的 LOD 源注册表，由自动画质运行时统一分发。
+   */
+  private _sseScale = 1;
   private readonly _maximumLevel: number;
   private readonly _requestConcurrency: number;
   private readonly _headers: Record<string, string> | undefined;
@@ -290,10 +300,27 @@ export class OsgbTileset {
       : options.textureLoader;
     this._fetch = options._fetch ?? ((url, init) => fetchArrayBuffer(url, { init }));
     this._cache = new OsgbTileCache(options.cacheCapacity ?? 64);
+    // 登记为 Scene 的 LOD 源（自动画质经注册表下发 SSE 系数）。可选调用：集成测试的
+    // 假 scene 没有这个方法，不能因此让构造失败。
+    (this._scene as Scene & { registerLodSource?: (s: SseScaledSource) => void }).registerLodSource?.(this);
   }
 
   /** 根瓦片节点（ready 前为 null）。 */
   get rootNode(): OsgbTileNode | null { return this._root; }
+
+  /** 全局 SSE 缩放系数（自动画质用）。只放大细分比较阈值：> 1 选更粗；1 = 构造期阈值（缺省）。 */
+  get sseScale(): number { return this._sseScale; }
+
+  /**
+   * 设定全局 SSE 缩放系数（自动画质用）。只放大细分比较阈值：> 1 选更粗；1 = 构造期
+   * 阈值（缺省）。幂等——值不变不写。下一次 {@link update} 重选即生效（选层每次调用
+   * 无条件重算，不需要额外失效逻辑）。
+   * @throws RangeError 非有限或 ≤ 0。
+   */
+  setSseScale(v: number): void {
+    const s = validateSseScale(v); // 非有限或 ≤ 0 → RangeError
+    if (s !== this._sseScale) this._sseScale = s;
+  }
 
   /** 就绪 = 根文件已取回解析并完成子块发现。幂等（重复调用同 Promise）。 */
   ready(): Promise<void> {
@@ -340,6 +367,9 @@ export class OsgbTileset {
   destroy(): void {
     if (this._destroyed) return;
     this._destroyed = true;
+    // 先从 Scene 的 LOD 源注册表注销：此后自动画质不再向一个已销毁的瓦片集下发系数。
+    // 可选调用的理由同构造里的登记（假 scene 没有这个方法）。
+    (this._scene as Scene & { unregisterLodSource?: (s: SseScaledSource) => void }).unregisterLodSource?.(this);
     for (const entry of this._cache.destroyAll()) this._disposeEntry(entry);
     this._inflight.clear();
     this._failed.clear();
@@ -425,21 +455,24 @@ export class OsgbTileset {
     if (!hasChildren) return false;
 
     const distanceMeters = distance * TILESET_EARTH_SCALE;
+    // 记基准阈值 S0 = _maximumSseError、全局系数 k = _sseScale。下面两处换算**刻意只用
+    // S0**：S0 在换算后的 sse 与比较阈值里各出现一次，若连换算一起乘 k 会两边同乘、
+    // 完全抵消（改了系数选层却不变）；系数只乘在末尾 shouldRefine 的比较阈值上。
     let geometricError: number;
     if (node.rangeMode === OSGB_RANGE_MODE.PIXEL_SIZE_ON_SCREEN) {
-      // 球的屏幕像素尺寸 px = 2r_m·vh/(d_m·2tan)；取 ge = 2r_m·maxSse/rangeMin
-      // → sse(ge) = px·maxSse/rangeMin → sse > maxSse ⇔ px > rangeMin
+      // 球的屏幕像素尺寸 px = 2r_m·vh/(d_m·2tan)；取 ge = 2r_m·S0/rangeMin
+      // → sse(ge) = px·S0/rangeMin → sse > S0·k ⇔ px > rangeMin·k
       const diameterMeters = 2 * node.sphere.radius * TILESET_EARTH_SCALE;
       geometricError = node.refineMin > 0 ? (diameterMeters * this._maximumSseError) / node.refineMin : Number.POSITIVE_INFINITY;
     } else {
-      // sse(ge) = ge·vh/(d_m·2tan)；取 ge = refineMax·2tan·maxSse/vh
-      // → sse > maxSse ⇔ d_m < refineMax（与视口 / fov 无关地等价于 OSG 距离范围判定）
+      // sse(ge) = ge·vh/(d_m·2tan)；取 ge = refineMax·2tan·S0/vh
+      // → sse > S0·k ⇔ d_m < refineMax/k（k = 1 时与视口 / fov 无关地等价于 OSG 距离范围判定）
       geometricError = node.refineMax >= FAR_RANGE
         ? Number.POSITIVE_INFINITY
         : (node.refineMax * 2 * Math.tan(fovY * 0.5) * this._maximumSseError) / viewportHeight;
     }
     const sse = computeTileSse(geometricError, distance, viewportHeight, fovY);
-    const refined = shouldRefine(sse, this._maximumSseError, node.level, this._maximumLevel, hasChildren);
+    const refined = shouldRefine(sse, this._maximumSseError * this._sseScale, node.level, this._maximumLevel, hasChildren);
     if (!refined) return false;
     if (node.rangeMode === OSGB_RANGE_MODE.DISTANCE_FROM_EYE_POINT && distanceMeters < node.refineMin) return false;
     return true;

@@ -1,5 +1,6 @@
 import { Camera } from '../scene/Camera';
 import { Cartesian3 } from '../math/Cartesian3';
+import { validateSseScale } from '../core/AutoQuality';
 import {
   type TerrainProvider,
   type TerrainMeshData,
@@ -49,6 +50,13 @@ export class TerrainLayer {
   readonly provider: TerrainProvider;
 
   private readonly _maximumScreenSpaceError: number;
+  /**
+   * 全局 SSE 缩放系数（自动画质用）：选层比较阈值 = `_maximumScreenSpaceError × _sseScale`。
+   * 只放大比较阈值、不动 SSE 本身——系数为 1 时 `x × 1` 精确，缺省路径逐位不变；
+   * > 1 选更粗。由 {@link import('../scene/Globe').Globe.sseScale} 下发（换地形层后每帧
+   * 重下发），本层不自己决定何时变。
+   */
+  private _sseScale = 1;
   private readonly _maximumLevel: number;
   private readonly _rootLevel: number;
   private readonly _cacheCapacity: number;
@@ -253,6 +261,20 @@ export class TerrainLayer {
   /** P2-5：已缓存网格数（按需渲染指纹——地形瓦片到达即变化）。 */
   get meshCount(): number {
     return this._meshes.size;
+  }
+
+  /** 全局 SSE 缩放系数（自动画质用）。只放大细分阈值：> 1 选更粗；1 = 构造期阈值（缺省）。 */
+  get sseScale(): number { return this._sseScale; }
+
+  /**
+   * 设定全局 SSE 缩放系数（自动画质用）。只放大细分阈值：> 1 选更粗；1 = 构造期阈值
+   * （缺省）。幂等——值不变不写：Globe 每帧重下发，绝大多数帧系数没变。
+   * 下一次 {@link update} 重选即生效（选层每次调用无条件重算，不需要额外失效逻辑）。
+   * @throws RangeError 非有限或 ≤ 0。
+   */
+  setSseScale(v: number): void {
+    const s = validateSseScale(v); // 非有限或 ≤ 0 → RangeError
+    if (s !== this._sseScale) this._sseScale = s;
   }
 
   /** Tiles selected for rendering by the last {@link update}. */
@@ -810,7 +832,8 @@ export class TerrainLayer {
       if (!entry) break;
       const tile = entry.tile;
       if (
-        entry.sse > this._maximumScreenSpaceError &&
+        // 比较阈值乘全局系数（自动画质；缺省 1 → `x × 1` 精确不变）
+        entry.sse > this._maximumScreenSpaceError * this._sseScale &&
         tile.z < maxLevel &&
         expanded < this._maxSelectedTiles
       ) {

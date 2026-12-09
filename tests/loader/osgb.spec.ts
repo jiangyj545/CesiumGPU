@@ -839,3 +839,167 @@ describe('resolveOsgbTileUrl – 外部子块 URL 解析', () => {
     expect(() => resolveOsgbTileUrl('   ', parent)).toThrow(OsgbError);
   });
 });
+
+// ── 全局 SSE 缩放系数（自动画质第 ① 波第 1 步：SSE 系数通路；设计文档 §3 D4 / §4.4 / §6.4 E5）──
+//
+// 大白话：OSGB（倾斜摄影数据）也靠「够不够细」的标准决定要不要加载更细的子块。这里有个
+// 坑：数据里的「细化范围」要先换算成屏幕误差再和阈值比，而换算公式里也带着同一个阈值
+// ——如果图省事把阈值整体乘上系数，换算后的值和阈值同乘、正好抵消，系数改了选层却
+// 纹丝不动。所以系数只能乘在最后「比较」的那一下。
+//
+// 专业版：记基准阈值 S0（maximumSseError）、全局系数 k（sseScale）：
+//   像素尺寸模式  ge = 2r·S0 / rangeMin        → sse > S0·k ⇔ px > rangeMin·k（px = 球的屏幕像素尺寸）
+//   距离模式      ge = refineMax·2tan·S0 / vh  → sse > S0·k ⇔ d_m < refineMax / k
+// 换算（OsgbTileset._shouldRefine）只用 S0；错误写法「连换算一起乘 k」⇔ 仍按 px > rangeMin /
+// d_m < refineMax 细分。下面两个机位特意取在两种写法结论相反的区间里，并在测试内独立复算
+// 临界值（前提自检）——所以错误写法下本组必红，这就是设计文档要求的「自检」。
+
+/** osg::LOD::RangeMode 的像素尺寸模式（= OSGB_RANGE_MODE.PIXEL_SIZE_ON_SCREEN；本文件顶部未导入该常量，按 OSG 枚举值写）。 */
+const RANGE_MODE_PIXEL_SIZE = 1;
+/** osg::LOD::RangeMode 的距离模式（= OSGB_RANGE_MODE.DISTANCE_FROM_EYE_POINT）。 */
+const RANGE_MODE_DISTANCE = 0;
+/** OSG 约定的「无限远」范围上界（与样本写出器同值）。 */
+const OSGB_FAR_RANGE = 1e30;
+/** 样本 tileset 的 L0 → L1 细化距离（米；createSampleOsgbTileset 的 refineDistanceM 缺省值）。 */
+const SAMPLE_REFINE_DISTANCE_M = 3000;
+
+/**
+ * 像素尺寸模式的样本：根与两个 L1 沿用 createSampleOsgbTileset，只把 L0 文件换成
+ * RangeMode = PIXEL_SIZE_ON_SCREEN、RangeList = [[rangeMinPx, +∞)] × 2 的 PagedLOD
+ * （球半径 radiusM、中心 = 城市中心）。L0 自己带一块 2 m 见方的 quad（粗模）。
+ */
+function makePixelModeFiles(rangeMinPx: number, radiusM: number): Map<string, Uint8Array> {
+  const files = makeFiles();
+  const centerM = geodeticToEcefMeters(LON, LAT, 0);
+  const mesh = withState(
+    createGeometryObject(quadMesh(), 'L0px'),
+    createStateSet(createMaterial({ diffuse: [0.9, 0.88, 0.84, 1] }), null),
+  );
+  const l0 = createPagedLOD({
+    name: 'L0px',
+    center: centerM,
+    radius: radiusM,
+    ranges: [[rangeMinPx, OSGB_FAR_RANGE], [rangeMinPx, OSGB_FAR_RANGE]],
+    fileNames: ['Tile_+000_+000_L1_0.osgb', 'Tile_+000_+000_L1_1.osgb'],
+    rangeMode: RANGE_MODE_PIXEL_SIZE,
+    children: [createMatrixTransform(enuToEcefMatrix(LON, LAT, 0), [createGeode([mesh], 'L0px')], 'L0px')],
+  });
+  files.set(`${BASE}Tile_+000_+000/Tile_+000_+000_L0_0.osgb`, writeOsgbObject(l0));
+  return files;
+}
+
+/** 用给定文件表搭调度器（纹理由调度器加载但加载器返回 null → 材质色）。 */
+function makeHarnessWithFiles(files: Map<string, Uint8Array>): Harness {
+  const { scene, collection, log } = makeScene();
+  const requested: string[] = [];
+  const pending = new Map<string, (buffer: ArrayBuffer) => void>();
+  const tileset = new OsgbTileset({
+    url: BASE + 'Tile_+000_+000/Tile_+000_+000.osgb',
+    scene,
+    textureLoader: () => null,
+    _fetch: (url: string): Promise<ArrayBuffer> => {
+      requested.push(url);
+      const bytes = files.get(url);
+      return bytes ? Promise.resolve(toBuffer(bytes)) : Promise.reject(new Error(`404 ${url}`));
+    },
+  });
+  return { tileset, collection, log, requested, pending };
+}
+
+/** 根节点的 L0 子节点（ready + 一次 update + 落地之后才有子块范围）。 */
+function l0Of(tileset: OsgbTileset): OsgbTileNode {
+  const root = tileset.rootNode as OsgbTileNode;
+  const l0 = root.children[0];
+  if (!l0) throw new Error('根下应有 L0 子节点');
+  return l0;
+}
+
+describe('OsgbTileset – 全局 SSE 缩放系数 sseScale（自动画质通路）', () => {
+  it('缺省 1；setSseScale：0 / -1 / NaN / ±Infinity → RangeError 且值不变；同值幂等', async () => {
+    const h = await makeHarness();
+    expect(h.tileset.sseScale).toBe(1);
+    for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      expect(() => h.tileset.setSseScale(bad), `sseScale=${String(bad)}`).toThrow(RangeError);
+      expect(h.tileset.sseScale, `非法值 ${String(bad)} 不得写入`).toBe(1);
+    }
+    h.tileset.setSseScale(2);
+    h.tileset.setSseScale(2); // 幂等：同值再设不变
+    expect(h.tileset.sseScale).toBe(2);
+    h.tileset.setSseScale(1);
+    expect(h.tileset.sseScale).toBe(1);
+  });
+
+  it('距离模式：d_m ∈ (refineMax / k, refineMax) → k = 1 细分到 4 个 L1，k = 2 停在 L0', async () => {
+    const K = 2;
+    const h = await makeHarness();
+    const camera = makeCamera(2000);
+
+    // 根文件恒细分（范围上界 1e30 = 无限远）；先让 L0 落地，才有它的子块范围
+    h.tileset.update(camera, 1080);
+    expect(h.tileset.stats.selected).toBe(1);
+    await settle();
+    const l0 = l0Of(h.tileset);
+    expect(l0.rangeMode).toBe(RANGE_MODE_DISTANCE);
+    expect(l0.children.length).toBe(4);
+    expect(l0.refineMin).toBe(0);
+    expect(l0.refineMax).toBe(SAMPLE_REFINE_DISTANCE_M);
+
+    // 前提自检（独立复算）：相机到 L0 球心的距离 ≈ 1998 m
+    //   k = 1：1998 < 3000 → 细分；k = 2：阈值 3000 / 2 = 1500，1998 > 1500 → 不细分
+    //   错误写法（连换算一起乘 k）等价于仍按 d_m < 3000 细分 → k = 2 时也会选中 4 块 → 必红
+    const distanceM = Cartesian3.distance(camera.position, l0.sphere.center) * TILESET_EARTH_SCALE;
+    expect(distanceM).toBeGreaterThan(l0.refineMax / K * 1.25);
+    expect(distanceM).toBeLessThan(l0.refineMax * 0.75);
+
+    h.tileset.setSseScale(1);
+    h.tileset.update(camera, 1080);
+    expect(h.tileset.stats.selected).toBe(4);
+
+    h.tileset.setSseScale(K);
+    h.tileset.update(camera, 1080);
+    expect(h.tileset.stats.selected).toBe(1);
+
+    h.tileset.setSseScale(1);
+    h.tileset.update(camera, 1080);
+    expect(h.tileset.stats.selected).toBe(4);
+  });
+
+  it('像素尺寸模式：px ∈ (rangeMin, k·rangeMin) → k = 1 细分到 2 个 L1，k = 2 停在 L0', async () => {
+    const K = 2;
+    const RANGE_MIN_PX = 320;
+    const RADIUS_M = 500;
+    const h = makeHarnessWithFiles(makePixelModeFiles(RANGE_MIN_PX, RADIUS_M));
+    await h.tileset.ready();
+    const camera = makeCamera(2000);
+
+    h.tileset.update(camera, 1080);
+    expect(h.tileset.stats.selected).toBe(1);
+    await settle();
+    const l0 = l0Of(h.tileset);
+    expect(l0.rangeMode).toBe(RANGE_MODE_PIXEL_SIZE);
+    expect(l0.refineMin).toBe(RANGE_MIN_PX);
+    expect(l0.children.length).toBe(2);
+    // L0 自己的 PagedLOD 球：半径 500 m（中心 = 城市中心，矩阵为单位阵）
+    expect(l0.sphere.radius * TILESET_EARTH_SCALE).toBeCloseTo(RADIUS_M, 6);
+
+    // 前提自检（独立复算）：球的屏幕像素尺寸 px = 2r·vh / (d·2tan(fovy/2)) ≈ 468
+    //   k = 1：468 > 320 → 细分；k = 2：阈值 320 × 2 = 640，468 < 640 → 不细分
+    //   错误写法（连换算一起乘 k）等价于仍按 px > 320 细分 → k = 2 时也会选中 2 块 → 必红
+    const distance = Math.max(Cartesian3.distance(camera.position, l0.sphere.center), 1e-9);
+    const pixelSize = 2 * l0.sphere.radius * (1080 / (distance * 2 * Math.tan(camera.frustum.fovy / 2)));
+    expect(pixelSize).toBeGreaterThan(RANGE_MIN_PX * 1.2);
+    expect(pixelSize).toBeLessThan(RANGE_MIN_PX * K * 0.8);
+
+    h.tileset.setSseScale(1);
+    h.tileset.update(camera, 1080);
+    expect(h.tileset.stats.selected).toBe(2);
+
+    h.tileset.setSseScale(K);
+    h.tileset.update(camera, 1080);
+    expect(h.tileset.stats.selected).toBe(1);
+
+    h.tileset.setSseScale(1);
+    h.tileset.update(camera, 1080);
+    expect(h.tileset.stats.selected).toBe(2);
+  });
+});

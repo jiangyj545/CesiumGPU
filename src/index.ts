@@ -11,6 +11,39 @@ export {
   QUALITY_PRESETS,
 } from './core/QualityTier';
 export type { QualityTierName, QualityPreset } from './core/QualityTier';
+// 自动画质（第三梯队第 ① 波）：GPU 帧计时（timestamp-query 环形回读）
+export { GpuFrameTimer } from './renderer/GpuFrameTimer';
+// 自动画质：纯逻辑（常量表 / 控制器 / 纯函数）与运行时的结构化类型（页面经 scene.autoQuality.* 使用）
+export {
+  AUTO_QUALITY_CONSTANTS,
+  AutoQualityController,
+  autoQualityFromUrl,
+  buildQualityLadder,
+  computeBudgetMs,
+  effectiveDpr,
+  medianAtLeast3,
+  parseQualityMemory,
+  serializeQualityMemory,
+  validateSseScale,
+} from './core/AutoQuality';
+export type {
+  AutoQualityConstants,
+  AutoQualityDecision,
+  AutoQualityDebugSnapshot,
+  AutoQualityLadderConfig,
+  AutoQualityMemory,
+  AutoQualityMetrics,
+  AutoQualityOptions,
+  AutoQualityScreen,
+  AutoQualityTrial,
+  FrameSample,
+  GpuSample,
+  QualityRung,
+  QueueSample,
+  StepReason,
+} from './core/AutoQuality';
+export type { AutoQualityFrameInfo, AutoQualityHost } from './scene/AutoQualityRuntime';
+export type { SseScaledSource } from './scene/SseScaledSource';
 export { ProceduralBaker } from './effect/ProceduralBaker';
 export type { ProceduralBakerOptions, BakeOutputs } from './effect/ProceduralBaker';
 export { Clock } from './core/Clock';

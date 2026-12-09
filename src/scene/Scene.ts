@@ -30,6 +30,8 @@ import { ShadowMap } from '../shadow/ShadowMap';
 import type { CloudShadowReceiverBinding, AerialReceiverBinding } from './passes/LightingPass';
 import { LocalLightManager, LOCAL_LIGHT_UBO_BYTES, LOCAL_LIGHT_UBO_FLOATS } from './LocalLight';
 import { SsaoPass, createDefaultSsaoSettings, type SsaoSettings } from './passes/SsaoPass';
+import type { SseScaledSource } from './SseScaledSource';
+import { AutoQualityRuntime } from './AutoQualityRuntime';
 
 /**
  * Scene - Orchestrates all rendering passes.
@@ -234,6 +236,18 @@ export class Scene {
   /** P2-5：Viewer RenderScheduler 挂接的 requestRender 钩子。 */
   private _requestRenderHook: (() => void) | null = null;
 
+  /**
+   * LOD 源注册表（自动画质用）：页面自建的 3D Tiles / OSGB 瓦片集构造时登记、销毁时
+   * 注销，全局 SSE 缩放系数经本表统一分发。用 Set：重复登记 / 注销天然幂等。
+   */
+  private readonly _lodSources = new Set<SseScaledSource>();
+
+  /**
+   * 自动画质运行时（缺省关闭 = 零回归：不建 GPU 对象、render() 不编码时间戳、renderScale 恒 1）。
+   * 显示循环经 armDisplayFrame() 点名的那一次 render() 才计时；页面经 scene.autoQuality.* 开关与调参。
+   */
+  readonly autoQuality: AutoQualityRuntime;
+
   /** 局部光源管理器（{@link localLights} 惰性创建；默认关闭的页面永不创建）。 */
   private _localLights: LocalLightManager | null = null;
   /** 局部光 UBO（localLightingEnabled 首次为 true 时创建，size = LOCAL_LIGHT_UBO_BYTES）。 */
@@ -268,6 +282,15 @@ export class Scene {
 
       ambientIntensity: 0.08,
     }));
+    // 自动画质运行时：只记引用、不碰 context.device（同上，可在 initialize() 前构造）。
+    // lodSources 直接给注册表本身——Set 身份不变（destroy 的 clear() 之后仍是同一个对象）。
+    this.autoQuality = new AutoQualityRuntime(context, {
+      globe: this.globe,
+      shadow: this.shadow,
+      lodSources: this._lodSources,
+      canvas: context.canvas,
+      requestRender: () => this.requestRender(),
+    });
   }
 
   /**
@@ -295,6 +318,25 @@ export class Scene {
   /** P2-5：Viewer 注册的 requestRender 钩子。 */
   setRequestRenderHook(hook: (() => void) | null): void {
     this._requestRenderHook = hook;
+  }
+
+  /**
+   * 登记一个可被全局 SSE 缩放系数下发的选层源（自动画质用；`Tileset3D` / `OsgbTileset`
+   * 构造时自登记，页面不必手调）。幂等——同一对象重复登记只算一条。
+   * `destroy()` 会整表清空，所以瓦片集销毁时须自行 {@link unregisterLodSource}。
+   * @throws TypeError 入参没有 `setSseScale(v)` 方法：JS 页面误传时在登记处就报错，
+   *   而不是等到运行时分发系数时才在循环里炸。
+   */
+  registerLodSource(source: SseScaledSource): void {
+    if (typeof (source as SseScaledSource | undefined)?.setSseScale !== 'function') {
+      throw new TypeError('Scene.registerLodSource: 入参必须实现 setSseScale(v: number)');
+    }
+    this._lodSources.add(source);
+  }
+
+  /** 注销（幂等；注销一个未登记的对象无事发生）。 */
+  unregisterLodSource(source: SseScaledSource): void {
+    this._lodSources.delete(source);
   }
 
   /**
@@ -517,6 +559,9 @@ export class Scene {
     const ctx     = this._context;
     const device  = ctx.device;
     const encoder = device.createCommandEncoder({ label: 'Frame Encoder' });
+    // 自动画质 GPU 时间戳括号（帧首）：只有被显示循环 armDisplayFrame() 点过名的这一次 render()
+    // 才编码（SensorCam 等一帧内的额外 render() 拿不到点名，返回 -1）；关闭时首行早退、不编码任何命令。
+    const aqSeq = this.autoQuality.beginFrameEncode(encoder);
 
     // ── Per-frame CPU prep: camera uniforms, lighting state, tile streaming ─
     this._uploadCameraUBO();
@@ -653,10 +698,16 @@ export class Scene {
     }
 
     // ── Submit ────────────────────────────────────────────────────────────
+    // 自动画质时间戳括号（帧尾）：空 pass 写 end 时间戳 + resolve + 拷到 staging（seq < 0 时 no-op）
+    this.autoQuality.endFrameEncode(encoder, aqSeq);
     ctx.submit([encoder.finish()]);
+    // 提交之后才能 mapAsync 回读（挂起映射的缓冲不能再当拷贝目的地）；顺带做一次队列探针
+    this.autoQuality.afterFrameSubmit(aqSeq);
   }
 
   destroy(): void {
+    // 自动画质：释放时间戳查询集与 staging 缓冲（未开启 / 已释放时 no-op）
+    this.autoQuality.destroy();
     this.shadow.destroy();
     this._pickPass?.destroy();
     this._pickPass = null;
@@ -685,6 +736,8 @@ export class Scene {
     this.primitives.removeAll();
     this._cameraUniformBuffer?.destroy();
     this.effects.destroy();
+    // LOD 源注册表随场景清空（瓦片集 destroy 时各自注销，这里兜底）。
+    this._lodSources.clear();
   }
 
   // ── Private ────────────────────────────────────────────────────────────────

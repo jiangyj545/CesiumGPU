@@ -277,3 +277,130 @@ describe('Tileset3D – destroy 与生命周期', () => {
     expect(tileset.stats.cached).toBe(0);
   });
 });
+
+// ── 全局 SSE 缩放系数（自动画质第 ① 波第 1 步：SSE 系数通路；设计文档 §4.4 / §6.4 E4）──
+//
+// 大白话：3D Tiles 挑瓦片的「够不够细」标准可以被一个总系数整体放大——系数越大越容易
+// 觉得「够细了」，于是少加载子瓦片；系数为 1 就是原来的标准。
+//
+// 专业版：SSE（screen space error，屏幕空间误差）只在 shouldRefine 的**比较阈值**上乘
+// 系数（`_maximumSseError × _sseScale`），SSE 本身不动——系数为 1 时 `x × 1` 精确，
+// 缺省路径逐位不变。瓦片集构造时向 scene 登记（registerLodSource）、destroy 时注销
+// （unregisterLodSource），自动画质经这张注册表找到它；两处都是**可选调用**——本文件
+// 上面的假 scene 就没有这两个方法。
+
+describe('Tileset3D – 全局 SSE 缩放系数 sseScale（自动画质通路）', () => {
+  /** 根节点几何误差（米）：星下点 d = 2（归一化）、视口 1080、fovy 60° 下 SSE ≈ 22.0 ∈ (16, 32]。 */
+  const ROOT_GEOMETRIC_ERROR = 3e5;
+  /** 本文件所有 update 的缺省视口高。 */
+  const VIEWPORT_HEIGHT = 1080;
+  /** 细分阈值（makeTileset 传入的 maximumSseError）。 */
+  const BASE_MAXIMUM_SSE = 16;
+
+  /** 两层树：根（SSE ≈ 22）+ 两个叶子（geometricError 100 → SSE ≈ 0.007，不再细分）。 */
+  function twoLevelTree(): object {
+    return treeWith({
+      geometricError: ROOT_GEOMETRIC_ERROR,
+      children: [
+        { geometricError: 100, boundingVolume: { sphere: [0, 0, 0, 0.0005] }, content: { uri: 'a.glb' } },
+        { geometricError: 100, boundingVolume: { sphere: [0, 0, 0, 0.0006] }, content: { uri: 'b.glb' } },
+      ],
+    });
+  }
+
+  /** 与 computeTileSse 同式的根节点 SSE（独立转写，给前提自检用；根球心在原点）。 */
+  function rootSseOf(camera: Camera): number {
+    const distance = Math.hypot(camera.position.x, camera.position.y, camera.position.z);
+    return (ROOT_GEOMETRIC_ERROR / Camera.EARTH_SCALE)
+      * (VIEWPORT_HEIGHT / (distance * 2 * Math.tan(camera.frustum.fovy / 2)));
+  }
+
+  /** 带登记 / 注销间谍的假 scene。 */
+  function makeSpyScene(): {
+    scene: Scene;
+    registerLodSource: ReturnType<typeof vi.fn>;
+    unregisterLodSource: ReturnType<typeof vi.fn>;
+  } {
+    const collection = new PrimitiveCollection();
+    const registerLodSource = vi.fn();
+    const unregisterLodSource = vi.fn();
+    const scene = {
+      primitives: collection,
+      addPrimitive: (p: Primitive) => { collection.add(p); },
+      addTransparentPrimitive: (p: Primitive) => { collection.add(p); },
+      registerLodSource,
+      unregisterLodSource,
+      _context: {} as Context,
+    } as unknown as Scene;
+    return { scene, registerLodSource, unregisterLodSource };
+  }
+
+  it('缺省 1；setSseScale：0 / -1 / NaN / ±Infinity → RangeError 且值不变；同值幂等', async () => {
+    const manual = makeManualLoader();
+    const { tileset } = await makeTileset(twoLevelTree(), manual.loader);
+    expect(tileset.sseScale).toBe(1);
+    for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      expect(() => tileset.setSseScale(bad), `sseScale=${String(bad)}`).toThrow(RangeError);
+      expect(tileset.sseScale, `非法值 ${String(bad)} 不得写入`).toBe(1);
+    }
+    tileset.setSseScale(2);
+    tileset.setSseScale(2); // 幂等：同值再设不变
+    expect(tileset.sseScale).toBe(2);
+    tileset.setSseScale(1);
+    expect(tileset.sseScale).toBe(1);
+  });
+
+  it('根节点 SSE ∈ (16, 32]：sseScale = 1 细分到子级（选中 2），= 2 只选根（选中 1），回 1 复原', async () => {
+    const manual = makeManualLoader();
+    const { tileset } = await makeTileset(twoLevelTree(), manual.loader);
+    const camera = makeNadirCamera();
+
+    // 前提自检（手算 ≈ 22.0）：离 16 / 32 两边都有 ≥ 25% 余量，结论不是踩线碰巧
+    const rootSse = rootSseOf(camera);
+    expect(rootSse).toBeGreaterThan(BASE_MAXIMUM_SSE * 1.25);
+    expect(rootSse).toBeLessThan(BASE_MAXIMUM_SSE * 2 * 0.75);
+
+    tileset.update(camera); // 阈值 16：≈ 22 > 16 → 根细分，两个叶子入选
+    expect(tileset.stats.selected).toBe(2);
+
+    tileset.setSseScale(2);
+    tileset.update(camera); // 阈值 16 × 2 = 32：≈ 22 ≤ 32 → 只选根
+    expect(tileset.stats.selected).toBe(1);
+
+    tileset.setSseScale(1);
+    tileset.update(camera);
+    expect(tileset.stats.selected).toBe(2);
+  });
+
+  it('构造时向 scene 登记、destroy() 时注销（各恰一次，入参是瓦片集自己）', async () => {
+    const manual = makeManualLoader();
+    const { scene, registerLodSource, unregisterLodSource } = makeSpyScene();
+    stubTilesetFetch(twoLevelTree());
+    const tileset = new Tileset3D({
+      url: 'http://test/tileset.json',
+      scene,
+      maximumSseError: BASE_MAXIMUM_SSE,
+      _contentLoader: manual.loader,
+    });
+
+    // 登记发生在构造期，不依赖 ready()
+    expect(registerLodSource).toHaveBeenCalledTimes(1);
+    expect(registerLodSource.mock.calls[0][0]).toBe(tileset);
+    expect(unregisterLodSource).not.toHaveBeenCalled();
+    await tileset.ready();
+    expect(registerLodSource).toHaveBeenCalledTimes(1);
+
+    tileset.destroy();
+    tileset.destroy(); // _destroyed 守卫：重复 destroy 不重复注销
+    expect(unregisterLodSource).toHaveBeenCalledTimes(1);
+    expect(unregisterLodSource.mock.calls[0][0]).toBe(tileset);
+    expect(registerLodSource).toHaveBeenCalledTimes(1);
+  });
+
+  it('假 scene 没有登记 / 注销方法：构造与 destroy 都不抛（可选调用）', async () => {
+    const manual = makeManualLoader();
+    // makeTileset 用的 makeFakeScene() 没有 registerLodSource / unregisterLodSource
+    const { tileset } = await makeTileset(twoLevelTree(), manual.loader);
+    expect(() => tileset.destroy()).not.toThrow();
+  });
+});
