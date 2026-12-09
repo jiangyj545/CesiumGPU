@@ -902,6 +902,26 @@ export { SsaoPass, createDefaultSsaoSettings } from './scene/passes/SsaoPass';
 export type { SsaoBinding, SsaoOptions, SsaoSettings } from './scene/passes/SsaoPass';
 export type { SsaoReceiverBinding } from './scene/passes/LightingPass';
 
+// ── TAA（第三梯队第 ② 波）──────────────────────────────────────────────────
+// 缺省关闭；开启入口 = scene.taa.enabled（Vue/JS 侧可直接改字段）。
+export { TaaController } from './scene/TaaController';
+export type {
+  TaaSettings, TaaNeighborhood, TaaDebug, TaaStats, TaaCameraSource,
+} from './scene/TaaController';
+export { TAAPass } from './scene/passes/TAAPass';
+export type { TaaFrameViews } from './scene/passes/TAAPass';
+export { TAA_SHADER, TAA_PARAMS_OFFSETS, TAA_PARAMS_UBO_SIZE } from './shaders/TAAShader';
+export type { CameraJitter } from './renderer/CameraUniforms';
+export {
+  TAA_JITTER_PHASES, halton, taaJitter, jitterProjection, taaDepthCross,
+  taaReprojectReference, taaClipBlendReference, taaMeanWeight,
+  TAA_CONTENT_AGE_FLOOR, TAA_CONTENT_AGE_GROWTH, taaContentAgeCap,
+  TAA_BOX_MIN_HALF,
+} from './scene/taaMath';
+export type {
+  TaaReprojectInput, TaaReprojectResult, TaaClipBlendSettings,
+} from './scene/taaMath';
+
 // 矩形面光源正交基（right / up / 正交化后的法向）
 export { rectAreaLightBasis } from './scene/LocalLight';
 

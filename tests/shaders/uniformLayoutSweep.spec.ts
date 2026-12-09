@@ -29,6 +29,11 @@ import {
   OVERLAY_SHADER,
 } from '../../src/shaders/OverlayShader';
 import {
+  TAA_PARAMS_OFFSETS,
+  TAA_PARAMS_UBO_SIZE,
+  TAA_SHADER,
+} from '../../src/shaders/TAAShader';
+import {
   LAYOUT_RULES,
   RULE_LABEL,
   blankWgslComments,
@@ -399,6 +404,12 @@ const PARAM_CASES = [
     offsets: OVERLAY_CAMERA_OFFSETS,
     uboSize: OVERLAY_CAMERA_UBO_SIZE,
   },
+  {
+    typeName: 'TaaParams',
+    shader: TAA_SHADER,
+    offsets: TAA_PARAMS_OFFSETS,
+    uboSize: TAA_PARAMS_UBO_SIZE,
+  },
 ] as const;
 
 describe('后处理 Params / OverlayCamera：CPU 导出偏移常量 ↔ 计算器（两种规则）↔ pass 实际写入', () => {
@@ -506,5 +517,26 @@ describe('后处理 Params / OverlayCamera：CPU 导出偏移常量 ↔ 计算�
     expect(data[o.viewport >> 2]).toBe(800);
     expect(data[(o.viewport >> 2) + 1]).toBe(600);
     expect(data[o.params >> 2]).toBe(Math.fround(1e-4)); // OverlayPass.DEPTH_BIAS（params.x；f32 精度）
+    // TAA 关 / 非时域帧：抖动 (0,0)，深度取样坐标逐位回到未抖动位置
+    expect(data[(o.params >> 2) + 1]).toBe(0);
+    expect(data[(o.params >> 2) + 2]).toBe(0);
+
+    // TAA 开：抖动落 params.yz（像素，y 向下）——标注遮挡判定按 p − j 取深度
+    overlay.setCameraJitter({ x: 0.25, y: -0.375 });
+    overlay.updateCamera({ viewProjectionMatrix: { values: viewProj } } as unknown as Camera);
+    expect(h.writes).toHaveLength(2);
+    const jd = h.writes[1].f32;
+    expect(jd[(o.params >> 2) + 1]).toBe(Math.fround(0.25));
+    expect(jd[(o.params >> 2) + 2]).toBe(Math.fround(-0.375));
+    overlay.setCameraJitter(null);
+  });
+
+  it('OverlayShader：深度取样读 params.yz 抖动并 2×2 双线性；j=(0,0) 时 frac=0（与原 textureLoad 同坐标）', () => {
+    expect(OVERLAY_SHADER).toContain('camera.params.yz');
+    expect(OVERLAY_SHADER).toMatch(/floor\(g\)/);
+    // 4 个 textureLoad + 两次 mix（双线性），不再是单点 textureLoad
+    const loads = [...OVERLAY_SHADER.matchAll(/textureLoad\(gbufDepth/g)].length;
+    expect(loads).toBe(4);
+    expect(OVERLAY_SHADER).toMatch(/mix\(mix\(d00, d10, f\.x\), mix\(d01, d11, f\.x\), f\.y\)/);
   });
 });
