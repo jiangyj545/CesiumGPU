@@ -5,6 +5,8 @@
 export interface ContextOptions {
   powerPreference?: GPUPowerPreference;
   requiredFeatures?: GPUFeatureName[];
+  /** 「适配器支持才申请」的可选特性：不支持时静默跳过，不会让 requestDevice 失败。 */
+  optionalFeatures?: GPUFeatureName[];
 }
 
 export class Context {
@@ -58,7 +60,9 @@ export class Context {
 
     const requiredFeatures: GPUFeatureName[] = options.requiredFeatures ?? [];
     // Request float32-filterable if available (needed for G-Buffer position texture)
-    const availableFeatures = ['float32-filterable'] as GPUFeatureName[];
+    // 另拼入调用方显式声明的可选特性（如自动画质的 'timestamp-query'）：同样只在适配器支持时申请。
+    // 不传 optionalFeatures 时数组内容与旧版逐项相同，设备创建零差异。
+    const availableFeatures: GPUFeatureName[] = ['float32-filterable', ...(options.optionalFeatures ?? [])];
     for (const feat of availableFeatures) {
       if (this._adapter.features.has(feat)) {
         requiredFeatures.push(feat);
