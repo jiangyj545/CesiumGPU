@@ -1,9 +1,17 @@
 import type { IPass } from '../scene/passes/IPass';
 
 /**
+ * TAA 特效分层（设计稿 `.omc/plans/tier3/wave2-taa.md` §3.2）：
+ * `'scene'` = 执行在 TAA resolve **之前**（输出只由 G-Buffer / 相机决定、无自身
+ * 逐帧运动、不依赖场景颜色）；`'post'` = TAA 之后（缺省）。TAA 关闭时两层
+ * 仍在同一位置按 add 顺序执行（`execute`），视觉零变化。
+ */
+export type TaaLayer = 'scene' | 'post';
+
+/**
  * Effect - 特效的完整形状：一个 IPass 加上可见性开关。
  */
-export type Effect = IPass & { show: boolean };
+export type Effect = IPass & { show: boolean; readonly taaLayer?: TaaLayer };
 
 /**
  * T5 真 HDR 可选协议：实现 `setTargetFormat` 的特效在渲染目标格式变更时
@@ -14,6 +22,15 @@ export type Effect = IPass & { show: boolean };
  */
 export interface TargetFormatAware {
   setTargetFormat(format: GPUTextureFormat): void;
+}
+
+/**
+ * TAA 抖动感知协议：scene 层屏幕空间特效据此把 G-Buffer 采样还原到「内容在 p」的
+ * 位置（G-Buffer 是抖动投影渲染的；j = (0,0) 时必须逐位退化为未抖动采样）。
+ * 仿 TargetFormatAware 的可选方法协议，不进 IPass；不实现的特效无影响。
+ */
+export interface CameraJitterAware {
+  setCameraJitter(jitter: { x: number; y: number } | null): void;
 }
 
 /**
@@ -67,10 +84,39 @@ export class EffectManager {
     }
   }
 
+  /**
+   * 只执行指定 TAA 层的可见特效（TAA 开启时由 Scene 分两次调用；格式下发口径
+   * 与 {@link execute} 相同）。未声明 `taaLayer` 的特效按 `'post'` 处理。
+   */
+  executeLayer(
+    encoder: GPUCommandEncoder,
+    target: GPUTextureView,
+    time: number,
+    targetFormat: GPUTextureFormat,
+    layer: TaaLayer,
+  ): void {
+    for (const effect of this._effects) {
+      if (!effect.show) continue;
+      if ((effect.taaLayer ?? 'post') !== layer) continue;
+      (effect as Effect & Partial<TargetFormatAware>).setTargetFormat?.(targetFormat);
+      effect.execute(encoder, target, time);
+    }
+  }
+
   /** 转发画布 resize 给所有支持 resize 的特效。 */
   resize(width: number, height: number): void {
     for (const effect of this._effects) {
       effect.resize?.(width, height);
+    }
+  }
+
+  /**
+   * 下发本帧 TAA 抖动给所有实现 {@link CameraJitterAware} 的特效（Scene 每帧在渲染前
+   * 调用；`null` = 未抖动）。不支持该协议的特效无影响。
+   */
+  setCameraJitter(jitter: { x: number; y: number } | null): void {
+    for (const effect of this._effects) {
+      (effect as Effect & Partial<CameraJitterAware>).setCameraJitter?.(jitter);
     }
   }
 

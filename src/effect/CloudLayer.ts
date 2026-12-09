@@ -122,6 +122,8 @@ export interface CirrusOptions {
  */
 export class CloudLayer implements IPass {
   readonly label = 'CloudLayer';
+  /** TAA 分层：depth equal 只写 depth==1、结构与相机决定 → 在 TAA resolve 之前。 */
+  readonly taaLayer = 'scene' as const;
 
   private readonly _context: Context;
 

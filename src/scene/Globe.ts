@@ -155,6 +155,12 @@ export class Globe {
    */
   private _imageryDrawOrder: Array<[string, TilePrimitiveEntry]> | null = null;
   /**
+   * 影像 / 地形绘制集合发生变化的无符号计数（只增不减；对外见 {@link contentVersion}）。
+   * 只做计数，不参与任何绘制决策。计数点：`_syncTilePrimitives`（影像增删 / 重建）、
+   * `update`（地形集合变化）、`_syncTerrainDrapeTile`（披覆只换绑定）。
+   */
+  private _contentVersion = 0;
+  /**
    * 影像壳当前的径向缩放量（归一化半径比例；1.0 = 与椭球面重合）。影像瓦片、
    * 极地填充与底座椭球的几何恒按 h=0 基面生成，挂地形后由
    * {@link Globe._applyImageryShellScale} 把这三类图元的 `modelMatrix` 原地写成
@@ -208,6 +214,8 @@ export class Globe {
   private _terrainPrimitives = new Map<string, TilePrimitiveEntry>();
   /** 地形图元绘制顺序缓存（按 tile key 升序，见 {@link _sortedTerrain}）；取用前自校验。 */
   private _terrainDrawOrder: Array<[string, TilePrimitiveEntry]> | null = null;
+  /** 上次 update 看到的地形绘制顺序数组（按数组身份判断地形集合是否变过，见 update）。 */
+  private _terrainOrderSeen: Array<[string, TilePrimitiveEntry]> | null = null;
   /** CPU geometry cache for terrain meshes, keyed `terrain:<key>#<levels>`. */
   private _terrainGeometryCache = new Map<string, CachedTileGeometry>();
   /** 1×1 earthy texture bound to terrain tiles with no resolvable imagery. */
@@ -328,6 +336,13 @@ export class Globe {
    * `Camera.pickGlobe` / `Measure.clampToTerrain` / draw handlers.
    */
   get terrainLayer(): TerrainLayer | null { return this._terrainLayer; }
+
+  /**
+   * 影像 / 地形绘制集合发生变化的无符号计数（只增不减）：TAA 用它限制历史权重——
+   * `Scene.render` 发现它变了就调 `taa.notifyContentChange()`，新到位的瓦片按短历史采纳。
+   * 无影像层 / 无地形的页面它恒为 0（不进任何计数点）。
+   */
+  get contentVersion(): number { return this._contentVersion; }
 
   /**
    * 全局 SSE 缩放系数（自动画质用）：地形、影像（含合成层）与地形披覆选层阈值的**唯一**
@@ -721,6 +736,17 @@ export class Globe {
       // 没有地形就没有披覆：上一批子瓦片请求作废（影像层不再为它发请求）。
       this._clearDrapeRequests(layer);
     }
+
+    // 内容版本（TAA 用，只计数）：地形绘制集合变了 → +1。判据 = 顺序缓存数组的身份——
+    // `_sortedTerrain` 在集合没变时返回同一个数组，变了才重排换新数组。只换绑定、不换条目
+    // 的 rebind 在 `_syncTerrainDrapeTile` 里单独计数。没挂地形时不进这里。
+    if (this._terrainLayer !== null) {
+      const order = this._sortedTerrain();
+      if (order !== this._terrainOrderSeen) {
+        this._terrainOrderSeen = order;
+        this._contentVersion++;
+      }
+    }
   }
 
   /**
@@ -879,6 +905,8 @@ export class Globe {
 
   /** Reconcile tile primitives with the layer's selected set. */
   private _syncTilePrimitives(layer: ImageryLayer): void {
+    // 内容版本：记下进入时的顺序缓存；循环里的增删 / 重建会把它置空（函数末尾据此计数）。
+    const orderBefore = this._imageryDrawOrder;
     const selected = layer.selectedTiles;
     const keep     = new Set<string>();
     for (const tile of selected) keep.add(tile.key);
@@ -963,6 +991,9 @@ export class Globe {
         this._imageryDrawOrder = null;
       }
     }
+    // 绘制集合变了（顺序缓存被置空）→ 内容版本 +1。进入时缓存本就为空的（首帧填充 /
+    // 清空后重建）不计：那批内容对 TAA 是首帧，或已由开 TAA 时的 reset 兜底。
+    if (orderBefore !== null && this._imageryDrawOrder === null) this._contentVersion++;
   }
 
   /**
@@ -1672,6 +1703,7 @@ export class Globe {
     );
     if (plan === 'keep') return;
     if (plan === 'rebind' && entry !== undefined && prior !== undefined) {
+      this._contentVersion++; // 只换了槽位纹理（条目对象不变，顺序缓存发现不了）：画面内容变了
       this._rebindTerrainDrape(entry, layer, resolution);
       return;
     }

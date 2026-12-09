@@ -17,6 +17,7 @@ import {
   buildCameraRtcTail,
   writeCameraUniforms,
 } from '../../renderer/CameraUniforms';
+import type { CameraJitter } from '../../renderer/CameraUniforms';
 
 /**
  * 累积 / 压顶两类管线共用的顶点输入布局：8 float / 顶点（位置 3 + 法线 3 + uv 2），
@@ -120,6 +121,11 @@ export class TransparentPass implements IPass {
 
   /** Camera reference (set each frame via updateCamera) for frustum culling. */
   private _camera: Camera | null = null;
+  /**
+   * TAA 抖动（Scene 每帧下发；null = 未抖动）。与 G-Buffer 同一份抖动：半透明
+   * 图元的裁剪坐标必须落在和不透明图元同一个像素网格上，WBOIT 的深度比较才对齐。
+   */
+  private _jitter: CameraJitter | null = null;
   /** Whether execute() frustum-culls the transparent primitives. */
   private readonly _frustumCullingEnabled: () => boolean;
 
@@ -219,6 +225,15 @@ export class TransparentPass implements IPass {
   }
 
   /**
+   * 下发本帧 TAA 抖动（Scene 在相机 UBO 上传后调用；null = 未抖动）。
+   * 只影响 {@link updateCamera} 里 `buildCameraRtcTail` 的 viewRotProj 尾段——
+   * 与 G-Buffer 的抖动逐位相同（Scene 与这里传的是同一个对象）。
+   */
+  setCameraJitter(jitter: CameraJitter | null): void {
+    this._jitter = jitter;
+  }
+
+  /**
    * Update the camera UBO (called once per frame by Scene). The camera
    * reference is also kept for frustum culling in {@link execute}.
    *
@@ -228,11 +243,14 @@ export class TransparentPass implements IPass {
    * （主相机缓冲算的）做 `depthCompare: 'less'`——尾段为 0 时裁剪坐标全 0、半透明
    * 图元整片消失；与 Scene 差一个舍入则贴地图元的深度偏置又变成「噪声对噪声」。
    * accum（less / always）两条管线读同一个缓冲，写一次即可。
+   *
+   * TAA 抖动：{@link setCameraJitter} 下发的抖动只进 viewRotProj（与 G-Buffer 同一
+   * 采样网格）；未下发（null）时逐位同引入前。
    */
   updateCamera(camera: Camera): void {
     this._camera = camera;
     const data = new Float32Array(CAMERA_UBO_SIZE / 4);
-    const rtcTail = buildCameraRtcTail(camera);
+    const rtcTail = buildCameraRtcTail(camera, this._jitter ?? undefined);
     // Layout lives in src/renderer/CameraUniforms.ts (single source of truth).
     writeCameraUniforms(data, {
       viewMatrix:           camera.viewMatrix.values,

@@ -19,6 +19,13 @@ import type { Camera } from '../scene/Camera';
  * `D = B / (d + A)`（A = proj[10]、B = proj[14]，WebGPU 裁剪空间 z ∈ [0,1]）线性化，
  * 边缘判据用相对深度跳变，对相机距离不敏感。法线用 `textureSampleLevel`（线性采样器）。
  *
+ * **TAA 抖动感知**：G-Buffer 是抖动投影渲染的——像素 i 中心存的是未抖动位置 i + 0.5 + j
+ * 处的内容（j = 本帧抖动，像素、y 向下）。直接按像素网格做 Sobel，描边会随相位在相邻像素
+ * 间整体平移，被 TAA 的静止邻域盒拒绝（117 页实测冻结后仍逐帧翻转）。故本 pass 的全部
+ * G-Buffer 采样都还原到「未抖动内容坐标」：content = fragCoord.xy − j，j 由
+ * `setCameraJitter` 经 uniform 的 halo.zw 下发；(0,0)（TAA 关 / 非时域帧）时逐位退化为
+ * 引入前实现。scene 层特效必须在 TAA resolve 之前输出与相位无关的描边。
+ *
  * 数据源（惰性）：`setGbuffer(viewer.scene.gbufferPass)` 后每帧 `execute` 时才取
  * `textures.normalView / depthView`，视图身份变化（画布 resize 重建 GBuffer）才重建
  * bind group；任一视图为 null 时挂 1×1 占位纹理并早退不画。占位的深度纹理必须是
@@ -137,7 +144,7 @@ export const OUTLINE_HALO_WGSL = /* wgsl */`
 // OutlineHalo：GBuffer 深度 / 法线边缘 + 3×3 邻域法线方向熵调制光晕
 struct OutlineParams {
   edges  : vec4<f32>,   // x = depthThreshold, y = normalThreshold, z = radiusPx, w = intensity
-  halo   : vec4<f32>,   // x = baseHalo, y = entropyWeight, zw 未用
+  halo   : vec4<f32>,   // x = baseHalo, y = entropyWeight, zw = 本帧 TAA 抖动 (jx, jy)（像素、y 向下；(0,0) = 未抖动）
   color  : vec4<f32>,   // rgb + alpha
   screen : vec4<f32>,   // x = width, y = height, z = 1/width, w = 1/height
   proj   : vec4<f32>,   // x = proj[10] (A), y = proj[14] (B), zw 未用
@@ -172,9 +179,22 @@ fn outlineLinearDepth(d: f32) -> f32 {
   return outlineParams.proj.y / (d + outlineParams.proj.x);
 }
 
-// 像素坐标 → 纹素中心 uv
-fn texelUv(px: vec2<i32>) -> vec2<f32> {
-  return (vec2<f32>(px) + vec2<f32>(0.5)) * outlineParams.screen.zw;
+// 深度采样：内容坐标（未抖动连续像素坐标）→ 2×2 双线性。
+// depth32float 不能线性采样，只能 textureLoad：先在纹素序号空间求 g = 内容坐标 − 0.5，
+// 再对 floor / frac 做 2×2 加权。j = (0,0) 时 g 为整数、frac = 0、权重 (1,0,0,0)，
+// 与旧实现 textureLoad(px) 逐位相同（TAA 关 / 非时域帧必须走这条）。
+// 9 次邻域深度采样变 36 次 load：该 pass 只在挂载页运行，是可接受的代价。
+fn sampleDepthAt(g: vec2<f32>) -> f32 {
+  let size = vec2<i32>(outlineParams.screen.xy);
+  let hi = size - vec2<i32>(1);
+  let lo = vec2<i32>(0);
+  let i0 = vec2<i32>(floor(g));
+  let f = g - floor(g);
+  let d00 = textureLoad(outlineDepthTex, clamp(i0, lo, hi), 0);
+  let d10 = textureLoad(outlineDepthTex, clamp(i0 + vec2<i32>(1, 0), lo, hi), 0);
+  let d01 = textureLoad(outlineDepthTex, clamp(i0 + vec2<i32>(0, 1), lo, hi), 0);
+  let d11 = textureLoad(outlineDepthTex, clamp(i0 + vec2<i32>(1, 1), lo, hi), 0);
+  return mix(mix(d00, d10, f.x), mix(d01, d11, f.x), f.y);
 }
 
 // 法线方向量化：八分体 bin = 4·(x>0) + 2·(y>0) + (z>0)，共 8 个
@@ -182,15 +202,16 @@ fn normalBin(n: vec3<f32>) -> u32 {
   return select(0u, 4u, n.x > 0.0) + select(0u, 2u, n.y > 0.0) + select(0u, 1u, n.z > 0.0);
 }
 
-// 3×3 邻域法线方向的香农熵（bit，0…3）：H = −Σ p·log2 p；unlit / 背景（零法线）不计入
-fn computeStructureEntropy(px: vec2<i32>, stepPx: i32) -> f32 {
-  let size = vec2<i32>(outlineParams.screen.xy);
+// 3×3 邻域法线方向的香农熵（bit，0…3）：H = −Σ p·log2 p；unlit / 背景（零法线）不计入。
+// content = 未抖动内容坐标；法线用线性采样器，uv = 内容坐标 × 1/屏幕尺寸（j = 0 时与旧实现
+// 按纹素中心 uv 采样逐位相同）。
+fn computeStructureEntropy(content: vec2<f32>, stepPx: i32) -> f32 {
   var counts = array<f32, 8>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
   var total = 0.0;
   for (var j: i32 = -1; j <= 1; j = j + 1) {
     for (var i: i32 = -1; i <= 1; i = i + 1) {
-      let q = clamp(px + vec2<i32>(i, j) * stepPx, vec2<i32>(0), size - vec2<i32>(1));
-      let n = textureSampleLevel(outlineNormalTex, outlineSampler, texelUv(q), 0.0).xyz;
+      let delta = vec2<f32>(f32(i), f32(j)) * f32(stepPx);
+      let n = textureSampleLevel(outlineNormalTex, outlineSampler, (content + delta) * outlineParams.screen.zw, 0.0).xyz;
       if (dot(n, n) < 0.5) { continue; }
       counts[normalBin(n)] = counts[normalBin(n)] + 1.0;
       total = total + 1.0;
@@ -207,10 +228,13 @@ fn computeStructureEntropy(px: vec2<i32>, stepPx: i32) -> f32 {
 
 @fragment
 fn fs_main(in: OutlineVsOut) -> @location(0) vec4<f32> {
-  let px = vec2<i32>(in.pos.xy);
-  let size = vec2<i32>(outlineParams.screen.xy);
-  let dC = textureLoad(outlineDepthTex, px, 0);
-  let nC = textureSampleLevel(outlineNormalTex, outlineSampler, in.uv, 0.0).xyz;
+  // 内容坐标：像素 i 中心存的是未抖动位置 i + 0.5 + j 的内容（j = 本帧抖动，像素、y 向下，
+  // 来自 halo.zw）；本片元按未抖动像素中心 in.pos.xy 定位，「内容落在本片元」= in.pos.xy − j。
+  // j = (0,0) 时 content = in.pos.xy（整数 + 0.5），全部采样逐位退化到旧像素网格。
+  let jitter = outlineParams.halo.zw;
+  let content = in.pos.xy - jitter;
+  let dC = sampleDepthAt(content - vec2<f32>(0.5));
+  let nC = textureSampleLevel(outlineNormalTex, outlineSampler, content * outlineParams.screen.zw, 0.0).xyz;
   // 背景（深度 clear = 1）/ unlit（零法线）：无结构信息，不描边
   if (dC >= 1.0 || dot(nC, nC) < 0.5) {
     return vec4<f32>(0.0);
@@ -224,15 +248,15 @@ fn fs_main(in: OutlineVsOut) -> @location(0) vec4<f32> {
   for (var j: i32 = -1; j <= 1; j = j + 1) {
     for (var i: i32 = -1; i <= 1; i = i + 1) {
       if (i == 0 && j == 0) { continue; }
-      let q = clamp(px + vec2<i32>(i, j) * stepPx, vec2<i32>(0), size - vec2<i32>(1));
-      let dQ = textureLoad(outlineDepthTex, q, 0);
+      let delta = vec2<f32>(f32(i), f32(j)) * f32(stepPx);
+      let dQ = sampleDepthAt(content - vec2<f32>(0.5) + delta);
       let relQ = select(1.0, (outlineLinearDepth(dQ) - zC) / zC, dQ < 1.0);
       // 3×3 Sobel 权重（i = 列 dx、j = 行 dy）；4 = 单侧权重和，使 |G| ≈ 相对跳变
       let wx = f32(i) * select(1.0, 2.0, j == 0);
       let wy = f32(j) * select(1.0, 2.0, i == 0);
       sobelX = sobelX + wx * relQ;
       sobelY = sobelY + wy * relQ;
-      let nQ = textureSampleLevel(outlineNormalTex, outlineSampler, texelUv(q), 0.0).xyz;
+      let nQ = textureSampleLevel(outlineNormalTex, outlineSampler, (content + delta) * outlineParams.screen.zw, 0.0).xyz;
       if (dot(nQ, nQ) >= 0.5) {
         normalMax = max(normalMax, 1.0 - dot(normalize(nC), normalize(nQ)));
       }
@@ -247,7 +271,7 @@ fn fs_main(in: OutlineVsOut) -> @location(0) vec4<f32> {
   let edge = max(depthEdge, normalEdge);
   if (edge <= 0.0) { return vec4<f32>(0.0); }
   // 结构熵：高熵 = 多朝向结构交汇 → 光晕更强
-  let entropy = computeStructureEntropy(px, stepPx);
+  let entropy = computeStructureEntropy(content, stepPx);
   let halo = edge * (outlineParams.halo.x + outlineParams.halo.y * (entropy / 3.0)) * outlineParams.edges.w;
   let a = clamp(halo, 0.0, 1.0) * outlineParams.color.a;
   return vec4<f32>(outlineParams.color.rgb * a, a);
@@ -256,6 +280,8 @@ fn fs_main(in: OutlineVsOut) -> @location(0) vec4<f32> {
 
 export class OutlineHaloPass implements IPass, TargetFormatAware {
   readonly label = 'OutlineHaloPass';
+  /** TAA 分层：对 G-Buffer 法线 / 深度做 Sobel，深度边界是抖动的 → 在 TAA resolve 之前。 */
+  readonly taaLayer = 'scene' as const;
   show = true;
 
   /** 描边颜色（线性 RGB）。 */
@@ -277,6 +303,9 @@ export class OutlineHaloPass implements IPass, TargetFormatAware {
 
   private _context: Context | null;
   private _camera: Camera | null = null;
+  /** 本帧 TAA 抖动（像素、y 向下）；(0,0) = 未抖动（TAA 关 / 非时域帧）。 */
+  private _jitterX = 0;
+  private _jitterY = 0;
   private _targetFormat: GPUTextureFormat = 'bgra8unorm';
 
   private _gbuffer: GBufferTextureSource | null = null;
@@ -352,6 +381,15 @@ export class OutlineHaloPass implements IPass, TargetFormatAware {
     this._camera = camera;
   }
 
+  /**
+   * TAA 抖动感知：Scene 每帧在渲染前下发本帧抖动（像素、y 向下），`null` = 未抖动。
+   * 全部 G-Buffer 采样据此还原到「未抖动内容坐标」；`null` 时 (0,0)，逐位同引入前。
+   */
+  setCameraJitter(jitter: { x: number; y: number } | null): void {
+    this._jitterX = finiteOr(jitter?.x, 0);
+    this._jitterY = finiteOr(jitter?.y, 0);
+  }
+
   /** TargetFormatAware：目标格式变更 → 只重建管线。 */
   setTargetFormat(format: GPUTextureFormat): void {
     if (this._destroyed || format === this._targetFormat) return;
@@ -387,8 +425,8 @@ export class OutlineHaloPass implements IPass, TargetFormatAware {
     d[3] = this.intensity;
     d[4] = this.baseHalo;        // halo @16
     d[5] = this.entropyWeight;
-    d[6] = 0;
-    d[7] = 0;
+    d[6] = this._jitterX;        // halo.zw = 本帧 TAA 抖动（像素、y 向下；0 = 未抖动）
+    d[7] = this._jitterY;
     d[8] = this.color[0];        // color @32
     d[9] = this.color[1];
     d[10] = this.color[2];

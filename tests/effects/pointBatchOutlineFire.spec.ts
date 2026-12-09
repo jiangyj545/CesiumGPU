@@ -580,8 +580,13 @@ describe('OutlineHaloPass：结构熵描边（GBuffer 深度 / 法线）', () =>
     expect(OUTLINE_HALO_WGSL).toContain('@group(0) @binding(2) var outlineDepthTex : texture_depth_2d;');
     expect(OUTLINE_HALO_WGSL).toContain('@group(0) @binding(3) var outlineSampler : sampler;');
     expect(OUTLINE_HALO_WGSL).toContain('1.0 - uvs[vid].y * 2.0');          // 全屏 uv→NDC 翻转
-    expect(OUTLINE_HALO_WGSL).toContain('textureLoad(outlineDepthTex, px, 0)');   // 深度用整数像素坐标
-    expect(OUTLINE_HALO_WGSL).toContain('textureSampleLevel(outlineNormalTex, outlineSampler, texelUv(q), 0.0)');
+    // TAA 抖动感知（2026-12-09）：深度/法线采样从像素网格还原到「未抖动内容坐标」——
+    // 深度改走 sampleDepthAt 的 2×2 双线性，法线 uv 改由 content（= fragCoord.xy − j）计算；
+    // 旧文本断言（textureLoad(..., px, 0) / texelUv(q)）随本次行为更新。
+    expect(OUTLINE_HALO_WGSL).toContain('fn sampleDepthAt(g: vec2<f32>) -> f32 {');
+    expect(OUTLINE_HALO_WGSL).toContain('textureLoad(outlineDepthTex, clamp(i0, lo, hi), 0)');
+    expect(OUTLINE_HALO_WGSL).toContain('textureSampleLevel(outlineNormalTex, outlineSampler, (content + delta) * outlineParams.screen.zw, 0.0)');
+    expect(OUTLINE_HALO_WGSL).not.toContain('texelUv');                              // 旧整数像素 uv 辅助已删除
     expect(OUTLINE_HALO_WGSL).not.toContain('textureSampleLevel(outlineDepthTex'); // 不对深度做采样器采样
     expect(OUTLINE_HALO_WGSL).toContain('let depthT = max(outlineParams.edges.x, 1e-6);');
     expect(OUTLINE_HALO_WGSL).toContain('smoothstep(depthT, depthT * 2.0, sobelRel)');
@@ -753,6 +758,43 @@ describe('OutlineHaloPass：结构熵描边（GBuffer 深度 / 法线）', () =>
     expect(() => shannonEntropyBits([1, -1])).toThrow(/≥ 0/);
     expect(() => computeStructureEntropy([1, 2, 3])).toThrow(/27/);
     expect(() => computeStructureEntropy(new Array(27).fill(Number.NaN))).toThrow(/非有限数/);
+  });
+
+  it('TAA 抖动感知：halo.zw 承载 (jx, jy)；全部 G-Buffer 采样走未抖动内容坐标；深度 2×2 双线性', () => {
+    expect(OUTLINE_HALO_WGSL).toContain('zw = 本帧 TAA 抖动 (jx, jy)');
+    expect(OUTLINE_HALO_WGSL).toContain('let jitter = outlineParams.halo.zw;');
+    expect(OUTLINE_HALO_WGSL).toContain('let content = in.pos.xy - jitter;');
+    expect(OUTLINE_HALO_WGSL).toContain('let dC = sampleDepthAt(content - vec2<f32>(0.5));');
+    expect(OUTLINE_HALO_WGSL).toContain('let dQ = sampleDepthAt(content - vec2<f32>(0.5) + delta);');
+    expect(OUTLINE_HALO_WGSL).toContain('fn computeStructureEntropy(content: vec2<f32>, stepPx: i32) -> f32 {');
+    expect(OUTLINE_HALO_WGSL).toContain('computeStructureEntropy(content, stepPx)');
+    // 2×2 双线性：恰好 4 次 textureLoad + 两次 mix；旧的直接整数读法不再存在
+    expect((OUTLINE_HALO_WGSL.match(/textureLoad\(outlineDepthTex/g) ?? []).length).toBe(4);
+    expect(OUTLINE_HALO_WGSL).toContain('return mix(mix(d00, d10, f.x), mix(d01, d11, f.x), f.y);');
+    expect(OUTLINE_HALO_WGSL).not.toContain('textureLoad(outlineDepthTex, px, 0)');
+    // CPU 侧：缺省 0；setCameraJitter 缓存抖动；null 复位
+    const pass = new OutlineHaloPass(null);
+    const jx = (): number => (pass as unknown as { _jitterX: number })._jitterX;
+    const jy = (): number => (pass as unknown as { _jitterY: number })._jitterY;
+    expect([jx(), jy()]).toEqual([0, 0]);
+    expect(() => pass.setCameraJitter({ x: 1.5, y: -0.5 })).not.toThrow();
+    expect([jx(), jy()]).toEqual([1.5, -0.5]);
+    pass.setCameraJitter(null);
+    expect([jx(), jy()]).toEqual([0, 0]);
+  });
+
+  it('TAA 抖动写入 UBO：halo.zw = (jx, jy)；null → (0, 0)（TAA 关 / 非时域帧逐位同引入前）', () => {
+    const h = makeHarness();
+    const outline = new OutlineHaloPass(h.ctx);
+    outline.setSources({} as GPUTextureView, {} as GPUTextureView);
+    outline.setCameraJitter({ x: 1.5, y: -0.5 });
+    outline.execute(h.encoder, {} as GPUTextureView, 0);
+    expect(Array.from(f32(lastWrite(h, 'OutlineHaloPass.Uniforms')).subarray(6, 8)))
+      .toEqual([Math.fround(1.5), Math.fround(-0.5)]);
+    outline.setCameraJitter(null);
+    outline.execute(h.encoder, {} as GPUTextureView, 0);
+    expect(Array.from(f32(lastWrite(h, 'OutlineHaloPass.Uniforms')).subarray(6, 8))).toEqual([0, 0]);
+    outline.destroy();
   });
 });
 

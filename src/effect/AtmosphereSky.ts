@@ -111,6 +111,8 @@ const EARTH_RADIUS_KM = 6378.137;
 
 export class AtmosphereSky implements IPass {
   readonly label = 'AtmosphereSky';
+  /** TAA 分层：只写 depth==1 的像素、高频结构由 G-Buffer 决定 → 在 TAA resolve 之前。 */
+  readonly taaLayer = 'scene' as const;
 
   /** 可见性开关（EffectManager 每帧检查）。 */
   show = true;

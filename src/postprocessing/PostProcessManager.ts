@@ -101,6 +101,15 @@ export class PostProcessManager {
    */
   bypassGlobeSurface = false;
 
+  /**
+   * TAA 是否在本帧生效（Scene 每帧下发；第 ② 波）。TAA 与 FXAA 互斥——两者叠加
+   * 等于双重模糊：`true` 时 FXAA 自动旁路（一次 `console.info` 说明）。
+   */
+  taaActive = false;
+
+  /** FXAA 被 TAA 旁路时只提示一次（避免每帧刷屏）。 */
+  private _fxaaBypassNotified = false;
+
   private _device: GPUDevice;
   private _outputFormat: GPUTextureFormat;
 
@@ -299,7 +308,9 @@ export class PostProcessManager {
     const mode = this.toneMapping === 'reinhard' ? 1 : this.toneMapping === 'aces' ? 2 : 0;
     // E6：曝光 + 地表旁路（掩膜非 null 才开；着色器未开时逐像素与引入前一致）
     const bypassGlobe = this._globeMaskView !== null;
-    if (this.fxaa.enabled) {
+    // TAA 与 FXAA 互斥（设计稿 §5.6）：TAA 生效时 FXAA 旁路，避免双重模糊。
+    const fxaaOn = this.fxaa.enabled && !this.taaActive;
+    if (fxaaOn) {
       // FxaaPass 是「重绘整幅」（loadOp clear）→ 必须在链末：ToneMapping 先写一张与
       // swapChain 同格式的全分辨率中间 RT，FXAA 读它、写 targetView。
       const fxaa = this._ensureFxaaPass();
@@ -318,6 +329,10 @@ export class PostProcessManager {
         tone.execute(encoder, this._bgTone!, targetView, mode, this.exposure, bypassGlobe);
       }
     } else {
+      if (this.fxaa.enabled && this.taaActive && !this._fxaaBypassNotified) {
+        this._fxaaBypassNotified = true;
+        console.info('[PostProcess] FXAA 已因 TAA 开启自动旁路（两者叠加 = 双重模糊；关闭 scene.taa.enabled 后恢复）');
+      }
       tone.execute(encoder, this._bgTone!, targetView, mode, this.exposure, bypassGlobe);
     }
 

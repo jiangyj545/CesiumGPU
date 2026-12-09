@@ -4,8 +4,10 @@
  * Vertices are pre-projected on the CPU (world position → NDC → pixels) and
  * expressed in pixel coordinates; the vertex stage only converts pixels back
  * to NDC.  Occlusion is resolved in the fragment stage by loading the G-Buffer
- * depth (standard projection depth, 0..1) at the fragment's pixel and
- * discarding when the opaque scene is closer than the billboard.
+ * depth (standard projection depth, 0..1) and discarding when the opaque scene
+ * is closer than the billboard.  When TAA jitter is active the G-Buffer is
+ * jitter-rendered, so the depth lookup is shifted by -j (params.yz) with a
+ * 2×2 bilinear tap; with j = (0,0) it reduces bit-exactly to the pixel lookup.
  *
  * Vertex layout (36 bytes / vertex, one quad = 6 vertices):
  *   loc 0 - position : vec2<f32>  pixel coordinates (top-left origin)
@@ -19,11 +21,12 @@ export const OVERLAY_SHADER = /* wgsl */ `
 //   viewProj @0  (64 B)  unused on CPU-projected quads, kept for layout parity
 //   viewport @64 (8 B)   canvas size in pixels
 //   params   @80 (16 B)  x = depthBias (occlusion bias, normalised depth)
+//                        y / z = 本帧 TAA 抖动 (jx, jy)，像素、y 向下；(0,0) = 未抖动
 //   struct size 96 B — must match OverlayPass._cameraUBO size.
 struct OverlayCamera {
   viewProj  : mat4x4<f32>,   // offset 0
   viewport  : vec2<f32>,     // offset 64
-  params    : vec4<f32>,     // offset 80 (x = depthBias)
+  params    : vec4<f32>,     // offset 80 (x = depthBias, yz = TAA jitter px)
 };
 
 @group(0) @binding(0) var<uniform> camera : OverlayCamera;
@@ -60,12 +63,34 @@ fn vs_main(
 }
 
 /**
+ * G-Buffer depth at the overlay pixel's un-jittered content position.
+ *
+ * 标注画在 TAA resolve 之后、按未抖动投影定位到像素 p；但 G-Buffer 是抖动渲染的：
+ * 像素 i 中心存的是未抖动位置 i + 0.5 + j 的内容（j = 本帧抖动，像素、y 向下）。
+ * 因此「未抖动连续坐标 u = fragCoord.xy」处的内容深度 = G-Buffer 在 u − j 处的双线性
+ * 采样。texel 序号坐标 = u − j − 0.5 = fragCoord.xy − 0.5 − j；对 floor / frac 做 2×2
+ * 加权，j = (0,0) 时 frac = 0、权重为 (1,0,0,0)，与旧实现「textureLoad(p)」逐位相同
+ *（TAA 关 / 非时域帧必须走这条）。
+ */
+fn sampleSceneDepth(fragCoord : vec4<f32>) -> f32 {
+  let hi = vec2<i32>(camera.viewport) - vec2<i32>(1);
+  let lo = vec2<i32>(0);
+  let g = fragCoord.xy - camera.params.yz - vec2<f32>(0.5);
+  let i0 = vec2<i32>(floor(g));
+  let f = g - floor(g);
+  let d00 = textureLoad(gbufDepth, clamp(i0, lo, hi), 0).r;
+  let d10 = textureLoad(gbufDepth, clamp(i0 + vec2<i32>(1, 0), lo, hi), 0).r;
+  let d01 = textureLoad(gbufDepth, clamp(i0 + vec2<i32>(0, 1), lo, hi), 0).r;
+  let d11 = textureLoad(gbufDepth, clamp(i0 + vec2<i32>(1, 1), lo, hi), 0).r;
+  return mix(mix(d00, d10, f.x), mix(d01, d11, f.x), f.y);
+}
+
+/**
  * Load the G-Buffer depth at this pixel; true when the opaque scene is
  * closer than the billboard anchor (billboard is occluded).
  */
 fn isOccluded(fragCoord : vec4<f32>, anchorDepth : f32) -> bool {
-  let coords = vec2<i32>(fragCoord.xy);
-  let sceneDepth = textureLoad(gbufDepth, coords, 0).r;
+  let sceneDepth = sampleSceneDepth(fragCoord);
   return sceneDepth < anchorDepth - camera.params.x;
 }
 
