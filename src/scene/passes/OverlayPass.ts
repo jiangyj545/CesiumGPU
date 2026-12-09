@@ -98,6 +98,13 @@ export class OverlayPass implements IPass {
   private _width  = 1;
   private _height = 1;
 
+  /**
+   * 本帧 TAA 抖动（像素、y 向下；y 同屏幕方向）。Scene 在时域帧经
+   * {@link setCameraJitter} 下发；关闭 / 非时域帧 = (0,0)，深度取样与引入前逐位相同。
+   */
+  private _jitterX = 0;
+  private _jitterY = 0;
+
   private _pipelinePoint: GPURenderPipeline | null = null;
   private _pipelineLabel: GPURenderPipeline | null = null;
   private _cameraBGL: GPUBindGroupLayout | null = null;
@@ -185,7 +192,8 @@ export class OverlayPass implements IPass {
     this._cameraUBO = device.createBuffer({
       label: 'Overlay.CameraUBO',
       // Must match OverlayCamera in OverlayShader (minBindingSize):
-      // viewProj @0 (64 B) + viewport @64 (8 B) + params @80 (16 B, x = depthBias).
+      // viewProj @0 (64 B) + viewport @64 (8 B) + params @80 (16 B：x = depthBias，
+      // yz = 本帧 TAA 抖动 jx / jy 像素；zw 保留)。
       size:  OVERLAY_CAMERA_UBO_SIZE,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
@@ -225,6 +233,16 @@ export class OverlayPass implements IPass {
   }
 
   /**
+   * 下发本帧 TAA 抖动（像素、y 向下）。标注画在 TAA resolve 之后、按未抖动投影定位，
+   * 而 G-Buffer 深度是抖动渲染的；片元按 `p − j` 双线性取样以取回「内容在 p」的深度。
+   * null（TAA 关 / 非时域帧）→ (0,0)：取样坐标逐位回到未抖动位置。
+   */
+  setCameraJitter(jitter: { x: number; y: number } | null): void {
+    this._jitterX = jitter ? jitter.x : 0;
+    this._jitterY = jitter ? jitter.y : 0;
+  }
+
+  /**
    * Per-frame CPU stage: upload camera uniforms, project every visible
    * point/label entity to pixel space and fill the dynamic vertex buffer.
    * Must be called once per frame before {@link execute}.
@@ -255,6 +273,8 @@ export class OverlayPass implements IPass {
     uniform[o.viewport >> 2]       = this._width;
     uniform[(o.viewport >> 2) + 1] = this._height;
     uniform[o.params >> 2]         = DEPTH_BIAS; // params.x
+    uniform[(o.params >> 2) + 1]   = this._jitterX; // params.y：TAA 抖动 jx（像素）
+    uniform[(o.params >> 2) + 2]   = this._jitterY; // params.z：TAA 抖动 jy（像素）
     this._context.writeBuffer(this._cameraUBO, 0, uniform);
 
     this._quadCount = 0;
