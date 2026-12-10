@@ -9,7 +9,8 @@ import {
 } from '../../src/core/AutoQuality';
 
 /**
- * autoQualityRuntime.spec.ts — 自动画质运行时 + Scene 集成（设计文档 6.3 的 D1–D7，另加 D8 记忆）。
+ * autoQualityRuntime.spec.ts — 自动画质运行时 + Scene 集成（设计文档 6.3 的 D1–D7，另加 D8 记忆、
+ * D9 阴影开关在运行期间变化时换阶梯）。
  *
  * 大白话：用一个「只会记流水账的假 GPU」把整条回路跑起来——显示循环点名 → Scene.render 编码
  * 时间戳 → 提交后回读 → 运行时喂样本 → 控制器决定降档 → 宿主（地球 / 阴影 / 瓦片源）收到新系数。
@@ -35,6 +36,11 @@ g.GPUColorWrite ??= { RED: 0x1, GREEN: 0x2, BLUE: 0x4, ALPHA: 0x8 };
 const DISPLAY = 16.667;             // 60 Hz 显示帧（与 AUTO_QUALITY_CONSTANTS.DISPLAY_DEFAULT_MS 相同）
 const BUDGET = computeBudgetMs(DISPLAY, false); // 13.3
 const C = AUTO_QUALITY_CONSTANTS;
+// D9（阴影开关在运行期间变化 → 换阶梯）用的合成帧间隔（ms），说明见文末 D9 段：
+// 17 → 比值 1.02（死区 0.75–1.10 以内，档位不动；不低于显示帧估计 16.667，估计不会被拉低）；
+// 24 → 比值 1.44（> 1.10 超预算、≤ 1.5 不跨档：每次只降一档）。
+const FRAME_STEADY = 17;
+const FRAME_HEAVY = 24;
 
 interface BufRec {
   label: string | undefined;
@@ -718,6 +724,226 @@ describe('D 组：运行时 + Scene 集成', () => {
       'remember：读取 localStorage 失败，已停用记忆（当前环境没有 localStorage）',
     ]);
   });
+
+  // ── D9：阴影开关在自动画质运行期间变化 → 按新状态换阶梯（保留下标、重新下发当前档、基准不动）──
+  // 本组全程同步推进（runSync / recordMethod 见文末），断言只看阶梯（debugSnapshot）与两处下发记录。
+
+  it('D9a 阴影后开 → 阶梯出现阴影档：阴影关着启动（11 档）后页面才开阴影，下一次 endFrame 就换成 13 档，阴影档以启动时的边长为基准；之后降档照常缩阴影图；开关没再变就不重建', () => {
+    const h = makeHarness();
+    const aq = h.scene.autoQuality;
+    const setMapSize = recordMethod(h.scene.shadow, 'setMapSize');
+    const setLadder = recordMethod((aq as unknown as { _controller: object })._controller, 'setLadder');
+    let t = performance.now();
+    aq.enabled = true;
+    t = runSync(h, t, FRAME_STEADY, 5);
+    // 阴影关着启动：阶梯 11 档（没有阴影档），运行时不碰阴影图
+    let snap = aq.debugSnapshot();
+    expect(snap.rungCount).toBe(11);
+    expect(snap.ladder.every((r) => r.shadowScale === 1)).toBe(true);
+    expect(setLadder).toHaveBeenCalledTimes(1); // 只有 _start 那一次
+    expect(setMapSize).not.toHaveBeenCalled();
+    // 页面趁阴影关着改了阴影图边长（这期间运行时不管阴影图）：基准仍是启动时的 2048
+    h.scene.shadow.mapSize = 1024;
+    t = runSync(h, t, FRAME_STEADY, 3);
+    expect(setLadder).toHaveBeenCalledTimes(1);
+    expect(setMapSize).not.toHaveBeenCalled();
+    h.scene.shadow.enabled = true;      // 后开阴影
+    t = runSync(h, t, FRAME_STEADY, 1); // 下一次 endFrame 就换阶梯
+    snap = aq.debugSnapshot();
+    expect(snap.rungCount).toBe(13);
+    // 阴影档按启动时的基准 2048 生成（1024 / 512）；若拿开阴影那一刻宿主上的 1024 当基准，只剩 512 一档
+    expect(snap.ladder.slice(7, 9)).toEqual([
+      { sseScale: 4, shadowScale: 0.5, renderScale: 1 },
+      { sseScale: 4, shadowScale: 0.25, renderScale: 1 },
+    ]);
+    expect(snap.baseShadowSize).toBe(2048);
+    expect(setLadder).toHaveBeenCalledTimes(2);
+    expect(setMapSize.mock.calls.map((c) => c[0])).toEqual([2048]); // 换阶梯后当前档（第 0 档）下发：基准 × 1
+    expect(h.scene.shadow.mapSize).toBe(2048);
+    expect(aq.rung).toBe(0);
+    // 开关没再变：之后每一帧都不重建
+    t = runSync(h, t, FRAME_STEADY, 30);
+    expect(setLadder).toHaveBeenCalledTimes(2);
+    expect(setMapSize.mock.calls).toHaveLength(1);
+    // 阴影档已就位：超预算逐档下调走到阴影段时阴影图跟着缩，下发值 = 基准 2048 × 档位 shadowScale
+    t = runSync(h, t, FRAME_HEAVY, 800, (a) => a.rung >= 8);
+    expect(aq.rung).toBe(8);
+    expect(setMapSize.mock.calls.map((c) => c[0])).toEqual([2048, 1024, 512]);
+    expect(h.scene.shadow.mapSize).toBe(512);
+    expect(aq.shadowScale).toBe(0.25);
+    expect(setLadder).toHaveBeenCalledTimes(2);
+    // 运行时日志只在开关真变化时记这一条
+    expect(aq.log.filter((l) => l.startsWith('shadow enabled'))).toEqual([
+      'shadow enabled false → true: ladder rebuilt (13 rungs)',
+    ]);
+  });
+
+  it('D9b 阴影关 → 开往返、基准不漂移：停在阴影档（1024）时关阴影 → 阶梯去掉阴影档、阴影图回基准且此后不再碰；再开 → 阶梯恢复阴影档，按原基准 2048 × 当前档 shadowScale 下发（不拿宿主当前的边长当基准）', () => {
+    const h = makeHarness();
+    const aq = h.scene.autoQuality;
+    h.scene.shadow.enabled = true;
+    const setMapSize = recordMethod(h.scene.shadow, 'setMapSize');
+    const setLadder = recordMethod((aq as unknown as { _controller: object })._controller, 'setLadder');
+    let t = performance.now();
+    aq.enabled = true;
+    expect(aq.debugSnapshot().rungCount).toBe(13);
+    // 超预算逐档下调到阴影段第一档：阴影图 2048 → 1024
+    t = runSync(h, t, FRAME_HEAVY, 800, (a) => a.rung >= 7);
+    expect(aq.rung).toBe(7);
+    expect(setMapSize.mock.calls.map((c) => c[0])).toEqual([2048, 1024]);
+    expect(h.scene.shadow.mapSize).toBe(1024);
+    const ladderCalls = setLadder.mock.calls.length; // 到此只有 _start 那一次
+    expect(ladderCalls).toBe(1);
+    // 关阴影：下一次 endFrame 换成没有阴影档的阶梯（13 → 11 档），下标保留——第 7 档变成分辨率段首档
+    h.scene.shadow.enabled = false;
+    t = runSync(h, t, FRAME_STEADY, 1);
+    let snap = aq.debugSnapshot();
+    expect(snap.rungCount).toBe(11);
+    expect(snap.ladder.every((r) => r.shadowScale === 1)).toBe(true);
+    expect(snap.state).toEqual({ sseScale: 4, shadowScale: 1, renderScale: 0.85 });
+    expect(aq.rung).toBe(7);
+    expect(aq.renderScale).toBe(0.85);
+    expect(setLadder.mock.calls.length).toBe(ladderCalls + 1);
+    // 当前档的 shadowScale 0.5 → 1 是「恢复」：按 _applyRung 既有语义恒执行（阴影关着也回基准 2048）
+    expect(setMapSize.mock.calls.map((c) => c[0])).toEqual([2048, 1024, 2048]);
+    expect(h.scene.shadow.mapSize).toBe(2048);
+    // 阴影关着：阶梯里没有阴影档 → 之后既不再碰阴影图，也不再重建
+    t = runSync(h, t, FRAME_STEADY, 20);
+    expect(setMapSize.mock.calls).toHaveLength(3);
+    expect(setLadder.mock.calls.length).toBe(ladderCalls + 1);
+    // 页面趁阴影关着改了边长（这期间运行时不管阴影图）：不能被当成基准
+    h.scene.shadow.mapSize = 4096;
+    t = runSync(h, t, FRAME_STEADY, 5);
+    expect(setMapSize.mock.calls).toHaveLength(3);
+    // 再开阴影：阶梯恢复阴影档；下标保留，第 7 档的 shadowScale = 0.5 → 原基准 2048 × 0.5 = 1024
+    // （若拿宿主当前的 4096 当基准会下发 2048）
+    h.scene.shadow.enabled = true;
+    t = runSync(h, t, FRAME_STEADY, 1);
+    snap = aq.debugSnapshot();
+    expect(snap.rungCount).toBe(13);
+    expect(snap.ladder[7]).toEqual({ sseScale: 4, shadowScale: 0.5, renderScale: 1 });
+    expect(snap.state).toEqual(snap.ladder[7]);
+    expect(snap.baseShadowSize).toBe(2048);
+    expect(aq.shadowScale).toBe(0.5);
+    expect(aq.renderScale).toBe(1);
+    expect(setLadder.mock.calls.length).toBe(ladderCalls + 2);
+    expect(setMapSize.mock.calls.map((c) => c[0])).toEqual([2048, 1024, 2048, 1024]);
+    expect(h.scene.shadow.mapSize).toBe(1024);
+    t = runSync(h, t, FRAME_STEADY, 20);
+    expect(setLadder.mock.calls.length).toBe(ladderCalls + 2);
+    expect(setMapSize.mock.calls).toHaveLength(4);
+    // 两次真变化各记一条运行时日志
+    expect(aq.log.filter((l) => l.startsWith('shadow enabled'))).toEqual([
+      'shadow enabled true → false: ladder rebuilt (11 rungs)',
+      'shadow enabled false → true: ladder rebuilt (13 rungs)',
+    ]);
+  });
+
+  it('D9c 没变不重建：阴影开关不变（关 / 开各一轮）时连续多帧 endFrame，setLadder / setMapSize / requestRender 计数与日志都不变（测量窗外不请求帧）', () => {
+    for (const shadowOn of [false, true]) {
+      const h = makeHarness();
+      const rr = vi.fn();
+      h.scene.setRequestRenderHook(rr);
+      const aq = h.scene.autoQuality;
+      h.scene.shadow.enabled = shadowOn;
+      const setMapSize = recordMethod(h.scene.shadow, 'setMapSize');
+      const setLadder = recordMethod((aq as unknown as { _controller: object })._controller, 'setLadder');
+      let t = performance.now();
+      aq.enabled = true;
+      expect(aq.debugSnapshot().rungCount, `shadow=${shadowOn}`).toBe(shadowOn ? 13 : 11);
+      // 6.12 s：走出开启时的测量窗（5 s；窗内本就逐帧请求帧，不能拿来判「有没有重建」）
+      t = runSync(h, t, FRAME_STEADY, 360);
+      const counts = (): Record<string, number> => ({
+        setLadder: setLadder.mock.calls.length,
+        setMapSize: setMapSize.mock.calls.length,
+        requestRender: rr.mock.calls.length,
+        log: aq.log.length,
+      });
+      const before = counts();
+      expect(before.setLadder, `shadow=${shadowOn}`).toBe(1);
+      expect(before.setMapSize, `shadow=${shadowOn}`).toBe(0);
+      expect(before.requestRender, `shadow=${shadowOn}`).toBeGreaterThan(0); // 钩子是通的
+      t = runSync(h, t, FRAME_STEADY, 60); // 再推约 1 s：开关没变
+      expect(counts(), `shadow=${shadowOn}`).toEqual(before);
+      expect(aq.rung, `shadow=${shadowOn}`).toBe(0);
+      // 样本窗没被清（换阶梯等同一次时间线断裂，会清窗）：没有多余的重建
+      expect(Number.isFinite(aq.metrics.frameMs), `shadow=${shadowOn}`).toBe(true);
+      // 日志行只在开关真变化时记（运行时日志是 16 条的环形缓冲，上面的「长度不变」查不出逐帧记，单看内容）
+      expect(aq.log.filter((l) => l.startsWith('shadow enabled')), `shadow=${shadowOn}`).toEqual([]);
+    }
+  });
+
+  it('D9d 关 → 开自动画质：重新 _start() 时按当时的阴影开关建阶梯（开关记的就是新值）；关闭期间开关怎么变都不重建、不记日志', () => {
+    // ① 开着阴影启动（13 档）→ 关自动画质 → 关阴影 → 再开：直接按「阴影关」起步（11 档）
+    const h = makeHarness();
+    const aq = h.scene.autoQuality;
+    h.scene.shadow.enabled = true;
+    const setMapSize = recordMethod(h.scene.shadow, 'setMapSize');
+    const setLadder = recordMethod((aq as unknown as { _controller: object })._controller, 'setLadder');
+    let t = performance.now();
+    aq.enabled = true;
+    expect(aq.debugSnapshot().rungCount).toBe(13);
+    expect(setLadder).toHaveBeenCalledTimes(1);
+    aq.enabled = false;
+    expect(setMapSize.mock.calls.map((c) => c[0])).toEqual([2048]); // 关闭恢复恒回基准（同 D2）
+    h.scene.shadow.enabled = false;
+    t = runSync(h, t, FRAME_STEADY, 5); // 关着：endFrame 首行早退
+    expect(setLadder).toHaveBeenCalledTimes(1);
+    expect(aq.debugSnapshot().rungCount).toBe(13); // 关闭期间阶梯不更新，下次 _start 才重建
+    aq.enabled = true;
+    let snap = aq.debugSnapshot();
+    expect(snap.rungCount).toBe(11);
+    expect(snap.ladder.every((r) => r.shadowScale === 1)).toBe(true);
+    expect(setLadder).toHaveBeenCalledTimes(2);
+    t = runSync(h, t, FRAME_STEADY, 10);
+    expect(setLadder).toHaveBeenCalledTimes(2); // _start 记的就是「关」：开关没变，不重建
+    expect(aq.log.filter((l) => l.startsWith('shadow enabled'))).toEqual([]); // 关闭期间那次变化不记
+    h.scene.shadow.enabled = true;
+    t = runSync(h, t, FRAME_STEADY, 1);
+    snap = aq.debugSnapshot();
+    expect(snap.rungCount).toBe(13);
+    expect(setLadder).toHaveBeenCalledTimes(3);
+    // 第二次 setMapSize = 换阶梯后当前档（第 0 档）下发：基准 2048 × 1
+    expect(setMapSize.mock.calls.map((c) => c[0])).toEqual([2048, 2048]);
+    expect(aq.log.filter((l) => l.startsWith('shadow enabled'))).toEqual([
+      'shadow enabled false → true: ladder rebuilt (13 rungs)',
+    ]);
+    // ② 反过来：关着阴影启动（11 档）→ 关自动画质 → 开阴影 → 再开：直接按「阴影开」起步（13 档）
+    const h2 = makeHarness();
+    const aq2 = h2.scene.autoQuality;
+    const setLadder2 = recordMethod((aq2 as unknown as { _controller: object })._controller, 'setLadder');
+    aq2.enabled = true;
+    expect(aq2.debugSnapshot().rungCount).toBe(11);
+    aq2.enabled = false;
+    h2.scene.shadow.enabled = true;
+    let t2 = performance.now();
+    t2 = runSync(h2, t2, FRAME_STEADY, 5); // 关着：endFrame 首行早退
+    expect(setLadder2).toHaveBeenCalledTimes(1);
+    aq2.enabled = true;
+    expect(aq2.debugSnapshot().rungCount).toBe(13);
+    expect(setLadder2).toHaveBeenCalledTimes(2);
+    t2 = runSync(h2, t2, FRAME_STEADY, 10);
+    expect(setLadder2).toHaveBeenCalledTimes(2); // _start 记的就是「开」：开关没变，不重建
+    expect(aq2.log.filter((l) => l.startsWith('shadow enabled'))).toEqual([]);
+  });
+
+  it('D9e setter 抢在下一帧之前：页面开阴影后立刻改 maxSseScale——setter 已按新开关换过阶梯，下一帧不重复重建、不记日志', () => {
+    const h = makeHarness();
+    const aq = h.scene.autoQuality;
+    const setLadder = recordMethod((aq as unknown as { _controller: object })._controller, 'setLadder');
+    let t = performance.now();
+    aq.enabled = true;
+    expect(aq.debugSnapshot().rungCount).toBe(11);
+    h.scene.shadow.enabled = true;
+    aq.maxSseScale = 2; // 同一段同步代码里紧跟开关：setter 按宿主当前（已开）的开关建阶梯
+    const snap = aq.debugSnapshot();
+    expect(snap.rungCount).toBe(10); // SSE 段 4 档（1 / 1.3 / 1.69 / 2）+ 阴影段 2 档 + 分辨率段 4 档
+    expect(snap.ladder.slice(4, 6).map((r) => r.shadowScale)).toEqual([0.5, 0.25]);
+    expect(setLadder).toHaveBeenCalledTimes(2);
+    t = runSync(h, t, FRAME_STEADY, 5);
+    expect(setLadder).toHaveBeenCalledTimes(2); // 开关与已装的阶梯一致：下一帧不再重建
+    expect(aq.log.filter((l) => l.startsWith('shadow enabled'))).toEqual([]);
+  });
 });
 
 // D4b 用：真实的按需渲染调度器。import 写在文末同样合法（ESM 会把它提升到模块顶部）；
@@ -772,4 +998,35 @@ function makeStorage(initial: Record<string, string> = {}) {
   const setItem = vi.fn((k: string, v: string): void => { store.set(k, String(v)); });
   const removeItem = vi.fn((k: string): void => { store.delete(k); });
   return { store, getItem, setItem, removeItem };
+}
+
+// ── D9 起共用：阴影开关在运行期间变化 → 换阶梯 ────────────────────────────────
+// D9 不需要 GPU 样本：用 makeHarness() 的缺省桩（device 不带 timestamp-query），控制器走帧间隔模式，
+// 没有时间戳回读要等，整段同步推进（runFrames 每帧的 settle 在这里无事可做）。帧间隔取文件头的
+// FRAME_STEADY / FRAME_HEAVY（数值依据写在那里）。
+
+/** D9 用：合成时钟下同步推进 frames 帧（首帧 = from + dt），命中 until 提前停；返回最后一帧的时刻。 */
+function runSync(
+  h: Harness, from: number, dt: number, frames: number, until?: (aq: Scene['autoQuality']) => boolean,
+): number {
+  const aq = h.scene.autoQuality;
+  let t = from;
+  for (let i = 0; i < frames; i++) {
+    t += dt;
+    h.frame(aq, t);
+    if (until?.(aq)) break;
+  }
+  return t;
+}
+
+/**
+ * D9 用：记录型桩——把 obj[name] 换成「vi.fn 包一层、照常调原实现」的替身（宿主 / 控制器的状态才会
+ * 真的变），观察方式同 D3 的 vi.spyOn：`stub.mock.calls.map((c) => c[0])`。
+ */
+function recordMethod(obj: object, name: string): ReturnType<typeof vi.fn> {
+  const target = obj as Record<string, (...args: unknown[]) => void>;
+  const orig = target[name].bind(obj);
+  const stub = vi.fn((...args: unknown[]) => { orig(...args); });
+  target[name] = stub;
+  return stub;
 }
