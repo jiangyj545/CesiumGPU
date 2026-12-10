@@ -32,7 +32,7 @@ struct SplatFrameParams {
   viewport: vec4<f32>,  // w, h, 2 / w, 2 / h（像素）
   params: vec4<f32>,    // blurAmount, maxStdDev, minAlpha, falloff
   params2: vec4<f32>,   // clipXY, minPixelRadius, maxPixelRadius, invEarthScale
-  flags: vec4<u32>,     // x 的 bit0 = 线性输出（HDR + 有色调映射），其余保留
+  flags: vec4<u32>,     // x 的 bit0 = 线性输出（HDR + 有色调映射）；y = 本帧可见总数 N（R34）；z / w 保留
 }
 
 // ── 每分块参数（128 B uniform，动态偏移步长 = SPLAT_CHUNK_PARAM_BYTES 256 B）──
