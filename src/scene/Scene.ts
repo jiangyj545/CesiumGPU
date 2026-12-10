@@ -46,6 +46,8 @@ import { TAAPass } from './passes/TAAPass';
  *  2. LightingPass    → reads G-Buffer, outputs lit opaque scene
  *     BackgroundPass  → paints scene.backgroundColor on pixels with no geometry
  *                      (depth == clear value); skipped entirely when the color is black
+ *     SplatPass       → 3D Gaussian splats (between Background and Overlay; empty
+ *                      collection = zero commands)
  *  3. OverlayPass     → entity billboards (before transparent so WBOIT blends
  *     over the billboards)
  *  4. TransparentPass → WBOIT accumulation + composite over the opaque result
@@ -245,7 +247,7 @@ export class Scene {
 
   /**
    * Frame pipeline: render()/resize()/destroy() walk this array in order
-   * (gbuffer → lighting → [background] → overlay → transparent).  Populated in initialize().
+   * (gbuffer → lighting → [background] → [splat] → overlay → transparent).  Populated in initialize().
    */
   private _renderPasses: IPass[] = [];
 
@@ -674,7 +676,7 @@ export class Scene {
     // binding 8）；关 → 摘除（null === null 早退，零开销）──────────────────
     this._syncLocalLighting();
 
-    // ── Pass loop: gbuffer → lighting → overlay → transparent ─────────────
+    // ── Pass loop: gbuffer → lighting → [background] → [splat] → [overlay] → transparent ─────
     const swapChainView = ctx.getCurrentTextureView();
     const time = performance.now() / 1000;
     // Dynamic Entity properties (CallbackProperty positions / model / path):
@@ -770,7 +772,7 @@ export class Scene {
     );
     this._splatPass?.setCameraJitter(jitter);
 
-    // ── Pass loop: gbuffer → (SSAO) → lighting → [overlay] → transparent ─────
+    // ── Pass loop: gbuffer → (SSAO) → lighting → [background] → [splat] → [overlay] → transparent ─────
     // TAA 开时 Overlay 延后到 resolve 之后执行（文字不进历史 = 结构上不可能拖影）；
     // 第 4 参 = 要跳过的 pass（undefined = 不跳，旧路径逐字不变）。
     const deferredOverlay = taaOn ? this._overlayPass : null;
@@ -833,6 +835,10 @@ export class Scene {
     this._pickPass = null;
     this._ssaoPass?.destroy();
     this._ssaoPass = null;
+    // 高斯泼溅：模型 GPU 缓冲随集合释放；pass 已在上面 _renderPasses 循环里 destroy。
+    // 必须早于 `_taa = null`：SplatModel.destroy 会经 taa getter 通知，若 _taa 已为 null，
+    // 惰性 getter 会在销毁过程中重建一个 TaaController。
+    this.splats.destroy();
     // TAA：释放 self-owned RT / 管线 / UBO，控制器随场景丢弃（纯 CPU 状态）。
     this._taaPassInstance?.destroy();
     this._taaPassInstance = null;
@@ -857,8 +863,6 @@ export class Scene {
     this._overlayPass     = null;
     this._transparentPass = null;
     this._backgroundPass  = null;
-    // 高斯泼溅：模型 GPU 缓冲随集合释放；pass 已在上面 _renderPasses 循环里 destroy。
-    this.splats.destroy();
     this._splatPass = null;
     this.globe.destroy();
     this.primitives.removeAll();
