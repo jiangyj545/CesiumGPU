@@ -6,8 +6,9 @@
 // 雅可比 → 低通补偿（det₀ 在加 blur 之前算）→ 椭圆界（特征值 + 特征向量角）→ 球谐 → 编码。
 // 剔除顺序：非有限 → α → 零尺度 → 视空间深度 → 裁剪 z → clipXY → 协方差有限 → det > 0
 // → 补偿后 α ≥ minAlpha → minPixelRadius。全程米制；ndcZMin = 0（WebGPU 深度约定）。
-// 与 Radix 的口径差异（裁定 R22/R23 后仅剩）：深度/距离用米制（Radix 归一化 ECEF）。
-// SH 方向照 Radix/INRIA：dir = normalize(ainv·normalize(p_rel))（相机→高斯；A⁻¹ 回数据系）。
+// 与 Radix 的口径差异：深度/距离用米制（Radix 归一化 ECEF）；未移植的 Radix 特性有 LoD 拉伸、
+// preBlurAmount、minContribution、景深（缺省参数下均不生效）。SH 方向照 Radix/INRIA：
+// dir = normalize(ainv·normalize(p_rel))（相机→高斯；A⁻¹ 回数据系）。
 
 import type { SplatShDegree } from './SplatData';
 import { splatSortKey, splatInvalidKey, type SplatSortBits } from './SplatSortKeys';
@@ -22,7 +23,7 @@ import {
 } from './SplatWords';
 import type { SplatParams } from './SplatParams';
 
-/** 球谐系数计数（不含直流项）：0/1/2/3 阶 → 0/3/8/15/24 个基函数。出处 radix sh.ts:58。 */
+/** 球谐系数计数（不含直流项）：0–4 阶 → 0/3/8/15/24 个基函数。出处 radix sh.ts:58。 */
 const SH_COEFFICIENTS = [0, 3, 8, 15, 24] as const;
 
 /** WebGPU NDC z 判据：近面 → 0。 */
@@ -41,6 +42,11 @@ export interface SplatProjectionInput {
   view: readonly number[];
   proj: readonly number[];
   viewRotProj: readonly number[];
+  /**
+   * 裁剪坐标的长度单位换算（裁定 B1/R27）：计算 clip 时 p_rel 先乘它。引擎用归一化 ECEF 单位
+   * （取 1/米制尺度），米制测试口径取 1。雅可比与深度仍用米制，不受它影响。
+   */
+  invEarthScale: number;
   viewport: readonly [number, number];
   params: SplatParams;
 }
@@ -110,8 +116,9 @@ function mat3Transpose(m: readonly number[]): number[] {
   return [m[0], m[3], m[6], m[1], m[4], m[7], m[2], m[5], m[8]];
 }
 
-// Cov = R * diag(s^2) * R^T = M * M^T for M = R * diag(s) (radix math.tsl.ts:248-251).
-// Quaternion scalar-last (x, y, z, w): normalize first; zero length -> identity (math.tsl.ts:42-60).
+// Σ = R·diag(s²)·Rᵀ = M·Mᵀ（M = R·diag(s)；radix math.tsl.ts:248-251）。四元数标量在后
+// (x, y, z, w)：先归一化；零长取单位四元数——这是本实现自己的选择（Radix 的 normalize(零向量)
+// 得 NaN），只为夹具退化保护。
 function covFromScaleQuat(s: readonly number[], q: readonly number[]): number[] {
   const qLen = Math.hypot(q[0], q[1], q[2], q[3]);
   const inv = qLen > 0 ? 1 / qLen : 1;
@@ -142,8 +149,8 @@ function covFromScaleQuat(s: readonly number[], q: readonly number[]): number[] 
   return cov;
 }
 
-// Major-eigenvalue eigenvector of the symmetric 2x2 matrix [[a, b], [b, d]], normalized
-// (radix projections.tsl.ts:382-420: pick the row with the larger |diagonal - eig|; zero -> (1, 0)).
+// 对称 2×2 矩阵 [[a, b], [b, d]] 最大特征值的单位特征向量：取 |对角线 − eig| 较大的那一行
+// （radix projection.tsl.ts:370-377 的 2×2 特征向量选择）；零长得 (1, 0)。
 function eigenvector2(a: number, b: number, d: number, eig: number): [number, number] {
   const useFirstRow = Math.abs(a - eig) >= Math.abs(d - eig);
   const vx = useFirstRow ? b : eig - d;
@@ -152,9 +159,8 @@ function eigenvector2(a: number, b: number, d: number, eig: number): [number, nu
   return len > 0 ? [vx / len, vy / len] : [1, 0];
 }
 
-// SH direction (ruling R22/R23): normalize(ainv * normalize(pRel)) = camera -> splat in data
-// space (Radix/INRIA convention). World->data uses A^-1 (not its transpose; that is for normals).
-// Degenerate (zero / non-finite) -> (0, 0, 0).
+// 球谐取方向（裁定 R22/R23）：normalize(ainv·normalize(p_rel))，即相机→高斯（Radix/INRIA
+// 口径）；世界→数据坐标系用 A⁻¹（方向向量不用转置逆，那是给法线的）。退化（零/非有限）→ (0,0,0)。
 function shDirection(ainv: readonly number[], pRel: [number, number, number]): [number, number, number] {
   const l = Math.hypot(pRel[0], pRel[1], pRel[2]);
   if (!(l > 0) || !Number.isFinite(l)) {
@@ -168,15 +174,24 @@ function shDirection(ainv: readonly number[], pRel: [number, number, number]): [
   return [d[0] / dl, d[1] / dl, d[2] / dl];
 }
 
-// Projection reference: design doc 4.5 steps 1-8. Cull ladder follows radix
-// projection.tsl.ts:115-128 / 229-242. All lengths in meters; ndcZMin = 0 (WebGPU).
+// 投影参考实现：设计稿 §4.5 的 8 步；剔除阶梯照 radix projection.tsl.ts:115-128 / 229-242。
+// 长度全程米制；ndcZMin = 0（WebGPU 深度约定）。
 export function projectSplatReference(input: SplatProjectionInput): SplatProjectionResult {
-  const { statics, shRest, shDegree, a, ainv, offsetM, view, proj, viewRotProj, viewport, params } = input;
+  const {
+    statics, shRest, shDegree, a, ainv, offsetM, view, proj, viewRotProj, invEarthScale, viewport, params,
+  } = input;
   const bits: SplatSortBits =
     params.sortBits === 16 || params.sortBits === 32 ? params.sortBits : 24;
+  // 输入契约校验（先于一切剔除）：shRest 必须覆盖声明阶数，过短直接抛错，不做静默截断（裁定 B4）。
+  if (shRest !== null && shRest.length < SH_COEFFICIENTS[shDegree] * 3) {
+    throw new Error(
+      `shRest 长度 ${shRest.length} 不足以覆盖 ${shDegree} 阶球谐（需要 ${SH_COEFFICIENTS[shDegree] * 3} 个值）`,
+    );
+  }
+  // 剔除结果：distance 无意义（返回 0），键用无效值。
   const culled = (): SplatProjectionResult => ({ words: null, key: splatInvalidKey(bits), distance: 0 });
 
-  // Step 1: data coords -> re-centered data coords (meters).
+  // 前置（§4.4）：数据坐标 → 重定心数据坐标（米）。p_rel = A·p + offsetM。
   const p = [statics[0], statics[1], statics[2]];
   const opacity = statics[3];
   const scale = [statics[4], statics[5], statics[6]];
@@ -187,55 +202,58 @@ export function projectSplatReference(input: SplatProjectionInput): SplatProject
   pRel[2] += offsetM[2];
   const distance = Math.hypot(pRel[0], pRel[1], pRel[2]);
 
-  // Cull: non-finite position / opacity / scale / base rgb.
+  // 剔除：位置/不透明度/尺度/基色非有限。
   if (!Number.isFinite(distance) || !Number.isFinite(opacity) ||
       !Number.isFinite(scale[0]) || !Number.isFinite(scale[1]) || !Number.isFinite(scale[2]) ||
       !Number.isFinite(statics[12]) || !Number.isFinite(statics[13]) || !Number.isFinite(statics[14])) {
     return culled();
   }
-  // Cull: alpha <= 0 or below minAlpha.
+  // 剔除：α ≤ 0 或低于 minAlpha。
   if (opacity <= 0 || opacity < params.minAlpha) {
     return culled();
   }
-  // Cull: all scales zero.
+  // 剔除：三个尺度全零。
   if (scale[0] === 0 && scale[1] === 0 && scale[2] === 0) {
     return culled();
   }
 
-  // Step 2/3: volume covariance, then to view space (rotation part of view).
+  // 第 1–2 步：体积协方差 Σ → Σ' → 视空间（view 的旋转部分）。
   const v3 = [view[0], view[4], view[8], view[1], view[5], view[9], view[2], view[6], view[10]];
   const cov = covFromScaleQuat(scale, quat);
   const covWorld = mat3Mul(mat3Mul(a, cov), mat3Transpose(a));
   const covView = mat3Mul(mat3Mul(v3, covWorld), mat3Transpose(v3));
   const v = mat3MulVec(v3, pRel);
 
-  // Cull: non-finite view position, or behind the camera (v.z >= 0).
+  // 剔除：视空间位置非有限或位于相机后方（v.z ≥ 0）。
   if (!Number.isFinite(v[0]) || !Number.isFinite(v[1]) || !Number.isFinite(v[2]) || v[2] >= 0) {
     return culled();
   }
 
-  // Clip via viewRotProj (column-major): clip[r] = sum_c m[c * 4 + r] * p[c], p = (pRel, 1).
-  const cx = viewRotProj[0] * pRel[0] + viewRotProj[4] * pRel[1] + viewRotProj[8] * pRel[2] + viewRotProj[12];
-  const cy = viewRotProj[1] * pRel[0] + viewRotProj[5] * pRel[1] + viewRotProj[9] * pRel[2] + viewRotProj[13];
-  const cz = viewRotProj[2] * pRel[0] + viewRotProj[6] * pRel[1] + viewRotProj[10] * pRel[2] + viewRotProj[14];
-  const cw = viewRotProj[3] * pRel[0] + viewRotProj[7] * pRel[1] + viewRotProj[11] * pRel[2] + viewRotProj[15];
+  // 裁剪：clip = viewRotProj·(p_rel·invEarthScale, 1)；列主序 clip[r] = Σ_c m[c·4+r]·q[c]（裁定 B1）。
+  const qx = pRel[0] * invEarthScale;
+  const qy = pRel[1] * invEarthScale;
+  const qz = pRel[2] * invEarthScale;
+  const cx = viewRotProj[0] * qx + viewRotProj[4] * qy + viewRotProj[8] * qz + viewRotProj[12];
+  const cy = viewRotProj[1] * qx + viewRotProj[5] * qy + viewRotProj[9] * qz + viewRotProj[13];
+  const cz = viewRotProj[2] * qx + viewRotProj[6] * qy + viewRotProj[10] * qz + viewRotProj[14];
+  const cw = viewRotProj[3] * qx + viewRotProj[7] * qy + viewRotProj[11] * qz + viewRotProj[15];
   if (!Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(cz) || !Number.isFinite(cw)) {
     return culled();
   }
   if (!(cw > 0)) {
     return culled();
   }
-  // Cull: clip z outside [NDC_Z_MIN * w, w) (near / far).
+  // 剔除：clip.z 出 [NDC_Z_MIN·w, w)（近/远面）。
   if (cz < NDC_Z_MIN * cw || cz >= cw) {
     return culled();
   }
-  // Cull: outside clip XY, enlarged by clipXY (capped at the NDC square).
+  // 剔除：|clip.x| 或 |clip.y| 超 clipXY·cw（clipXY 端最 2，即 NDC 方形）。
   const limit = Math.min(params.clipXY, NDC_RANGE) * cw;
   if (Math.abs(cx) > limit || Math.abs(cy) > limit) {
     return culled();
   }
 
-  // Step 5: Jacobian (px/m) at the view position; cov2D = J * covView * J^T.
+  // 第 3 步：视空间位置的雅可比（像素/米）；cov2D = J·Σv·Jᵀ。
   const fx = 0.5 * viewport[0] * proj[0];
   const fy = 0.5 * viewport[1] * proj[5];
   const invZ = 1 / v[2];
@@ -250,7 +268,7 @@ export function projectSplatReference(input: SplatProjectionInput): SplatProject
     return culled();
   }
 
-  // Step 6: low-pass compensation; det0 from the unblurred matrix, alpha scaled by sqrt(det0/det).
+  // 第 4 步：低通补偿；det0 取加 blur 之前的值，α' = α·√(det0/det)。
   const blur = params.blurAmount;
   const det0 = a0 * d0 - b0 * b0;
   const a1 = a0 + blur;
@@ -264,26 +282,26 @@ export function projectSplatReference(input: SplatProjectionInput): SplatProject
     return culled();
   }
 
-  // Step 7: ellipse bound; e1 >= e2 = det / e1; radii clamped by maxStdDev and maxPixelRadius.
+  // 第 5 步：椭圆界；e1 ≥ e2 = det/e1；半径受 maxStdDev 与 maxPixelRadius 字面封顶。
   const half = (a1 - d1) * 0.5;
   const e1 = (a1 + d1) * 0.5 + Math.sqrt(half * half + b0 * b0);
   const e2 = e1 > 0 ? Math.max(det / e1, 0) : 0;
-  const cap = params.maxPixelRadius > 0 ? params.maxPixelRadius : Infinity;
+  const cap = params.maxPixelRadius; // 字面封顶：0 即封零，不是「不设上限」（裁定 B2）
   const sX = Math.min(cap, params.maxStdDev * Math.sqrt(Math.max(e1, 0)));
   const sY = Math.min(cap, params.maxStdDev * Math.sqrt(Math.max(e2, 0)));
+  // 剔除：两轴都严格小于 minPixelRadius 才剔除（与 WGSL 内核 SplatProjectShader.ts:350-351 的
+  // >= 放行口径逐分支一致；maxPixelRadius = 0 封零 + minPixelRadius = 0 时 0 >= 0 放行不剔除）。
   if (!(sX >= params.minPixelRadius || sY >= params.minPixelRadius)) {
     return culled();
   }
 
-  // Step 7b: SH evaluated in data coords; coefficient index = non-DC basis index.
+  // 第 6 步：球谐在数据坐标系求值；系数下标 = 非直流基函数下标（0–4 阶，长度已在前置校验）。
   let cr = statics[12];
   let cg = statics[13];
   let cb = statics[14];
-  const degree = Math.min(shDegree, 3) as SplatShDegree;
-  if (shRest !== null && degree > 0) {
-    const basis = shBasis(shDirection(ainv, pRel), new Float64Array(SH_COEFFICIENTS[4]));
-    const count = Math.min(SH_COEFFICIENTS[degree], Math.floor(shRest.length / 3));
-    for (let k = 0; k < count; k++) {
+  if (shRest !== null && shDegree > 0) {
+    const basis = shBasis(shDirection(ainv, pRel), new Float64Array(SH_COEFFICIENTS[shDegree]));
+    for (let k = 0; k < SH_COEFFICIENTS[shDegree]; k++) {
       cr += shRest[k * 3] * basis[k];
       cg += shRest[k * 3 + 1] * basis[k];
       cb += shRest[k * 3 + 2] * basis[k];
@@ -291,20 +309,22 @@ export function projectSplatReference(input: SplatProjectionInput): SplatProject
     if (!Number.isFinite(cr) || !Number.isFinite(cg) || !Number.isFinite(cb)) {
       return culled();
     }
-    cr = Math.max(cr, 0);
-    cg = Math.max(cg, 0);
-    cb = Math.max(cb, 0);
   }
+  // 基色无条件钳 0（设计稿 §4.5 第 6 步）：与 Task 10 WGSL 内核的 max(…, 0) 口径一致，
+  // 无球谐时也钳（裁定 A）。
+  cr = Math.max(cr, 0);
+  cg = Math.max(cg, 0);
+  cb = Math.max(cb, 0);
 
-  // Step 7c: major-axis angle folded into [0, pi).
+  // 第 5 步（续）：主轴角折进 [0, π)。
   const axis = eigenvector2(a1, b0, d1, e1);
   let angle = Math.atan2(axis[1], axis[0]);
   if (angle < 0) {
     angle += Math.PI;
   }
 
-  // Step 8: encode words (inverse of SplatWords): w1 = depth20 | angle12 << 20,
-  // w3 = alpha8 | logSx12 << 8 | logSy12 << 20.
+  // 第 8 步：编码投影字（SplatWords 的逆）：w1 = depth20 | angle12<<20，
+  // w3 = α8 | logSx12<<8 | logSy12<<20。
   const w0 = encodeNdc(cx / cw, cy / cw);
   const w1 = (encodeDepth20(v[2]) | (encodeAngle12(angle) << 20)) >>> 0;
   const w2 = encodeExtRgb(cr, cg, cb);
