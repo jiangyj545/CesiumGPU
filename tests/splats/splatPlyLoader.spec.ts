@@ -38,6 +38,13 @@ describe('PLY 头', () => {
     const head = 'ply\nformat binary_little_endian 1.0\nelement vertex 1\nproperty char x\nend_header\n';
     expect(() => readSplatPlyHeader(head)).toThrow(/不支持的 PLY 属性类型/);
   });
+
+  it('element 计数不是非负安全整数（abc）→ throw，带 element 名与原始 token（I2）', () => {
+    const head = 'ply\nformat ascii 1.0\nelement vertex abc\nend_header\n';
+    expect(() => readSplatPlyHeader(head)).toThrow(/vertex/);
+    expect(() => readSplatPlyHeader(head)).toThrow(/abc/);
+    expect(() => readSplatPlyHeader(head)).toThrow(/vertex.*abc/);
+  });
 });
 
 describe('PLY 解码', () => {
