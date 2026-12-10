@@ -1,6 +1,10 @@
 // SplatPass 骨架（Task 14）：空集合零命令、生命周期、帧缓冲容量与布局契约。
+// Task 15：投影 / 绘制参数 / 绘制编码、静态相机短路、线性输出三态与绘制管线缓存。
 import { describe, expect, it } from 'vitest';
+import { Matrix4 } from '../../src/math/Matrix4';
 import type { SplatModel } from '../../src/splats/SplatModel';
+import { SPLAT_CHUNK } from '../../src/splats/SplatData';
+import { SPLAT_CHUNK_PARAM_BYTES, SPLAT_DEFAULT_PARAMS } from '../../src/splats/SplatParams';
 import {
   makeSplatHarness,
   makeStubModel,
@@ -35,19 +39,38 @@ function sizeOf(h: SplatHarness, label: string): number | undefined {
   return h.buffers.find((b) => b.label === label)?.size;
 }
 
+/** 一次 execute 的全部 compute 派发（跨 compute pass 展平）。 */
+function dispatchList(h: SplatHarness): Array<{ pipeline: string; kind: string; x: number }> {
+  return h.computePasses.flatMap((p) => p.dispatches);
+}
+
+/** 按「缓冲标签 + 字节偏移」取最近一次 writeBuffer 的内容副本。 */
+function writeAt(h: SplatHarness, label: string, offset: number): Uint8Array {
+  for (let i = h.writeCalls.length - 1; i >= 0; i--) {
+    const call = h.writeCalls[i];
+    if (call.label === label && call.offset === offset) return call.data;
+  }
+  throw new Error(`没有 ${label}@${offset} 的 writeBuffer 记录`);
+}
+
+/** 标签为 Splat.draw 的渲染管线（按格式 × 线性缓存）。 */
+function drawPipelines(h: SplatHarness): PipelineRecord[] {
+  return h.pipelines.filter((p) => p.label === 'Splat.draw');
+}
+
 describe('SplatPass 生命周期与空集合', () => {
   it('集合为空：execute 对 encoder 零调用，不创建任何 GPU 资源', () => {
     const h = makeSplatHarness();
     h.pass.execute(h.encoder, h.target, 0);
-    expect([h.calls, h.buffers, h.pipelines]).toEqual([[], [], []]);
+    expect([h.calls, h.buffers, h.bindGroupLayouts, h.pipelines]).toEqual([[], [], [], []]);
   });
 
   it('构造 / prepare / updateCamera 不建任何 GPU 资源、不写缓冲', () => {
     const h = makeSplatHarness();
     h.pass.prepare();
     h.pass.updateCamera(h.camera);
-    expect([h.calls, h.buffers, h.pipelines, h.bindGroups, h.writes.size])
-      .toEqual([[], [], [], [], 0]);
+    expect([h.calls, h.buffers, h.bindGroupLayouts, h.pipelines, h.bindGroups, h.writes.size])
+      .toEqual([[], [], [], [], [], 0]);
   });
 
   it('destroy 之后 execute：零调用、不抛', () => {
@@ -157,6 +180,19 @@ describe('SplatPass 帧缓冲标签与字节数', () => {
     const placeholders = h.buffers.filter((b) => b.label === 'Splat.placeholder');
     expect(placeholders.map((b) => b.size)).toEqual([4, 4]);
     expect(placeholders[0].buffer).not.toBe(placeholders[1].buffer);
+    // 跨缓冲不变量：blockHistograms 每块 256 个 u32，块数由 blockOffsets（块数 × 4 B）给出。
+    expect(sizeOf(h, 'Splat.blockHistograms')).toBe(sizeOf(h, 'Splat.blockOffsets')! * 256);
+  });
+
+  it('间接参数缓冲带 INDIRECT、quadIndex 带 INDEX（绘制 / 派发编码的前提）', () => {
+    const h = makeSplatHarness();
+    h.collection.add(model(100));
+    h.pass.execute(h.encoder, h.target, 0);
+    const usageOf = (label: string) => h.buffers.find((b) => b.label === label)!.usage;
+    // node 环境枚举值照 harness 的桩：INDIRECT = 256、INDEX = 16。
+    expect(usageOf('Splat.dispatchArgs') & 256).toBe(256);
+    expect(usageOf('Splat.drawArgs') & 256).toBe(256);
+    expect(usageOf('Splat.quadIndex') & 16).toBe(16);
   });
 
   it('quadIndex 内容 = 1024 个四边形的 [0,1,2,2,1,3] 拼装；passShift 写 0 / 8 / 16', () => {
@@ -171,6 +207,210 @@ describe('SplatPass 帧缓冲标签与字节数', () => {
     const shift = (label: string) => new Uint32Array(h.writes.get(label)!.buffer)[0];
     expect([shift('Splat.passShift0'), shift('Splat.passShift8'), shift('Splat.passShift16')])
       .toEqual([0, 8, 16]);
+  });
+});
+
+describe('SplatPass 生命周期补充（Task 15）', () => {
+  it('destroy 后 capacity 归零（帧缓冲与容量一起重置）', () => {
+    const h = makeSplatHarness();
+    h.collection.add(model(100));
+    h.pass.execute(h.encoder, h.target, 0);
+    expect(h.pass.debugStats().capacity).toBe(2048);
+    h.pass.destroy();
+    expect(h.pass.debugStats().capacity).toBe(0);
+  });
+});
+
+describe('SplatPass 投影 / 绘制编码（Task 15）', () => {
+  function encoded(addModel = true): SplatHarness {
+    const h = makeSplatHarness();
+    if (addModel) h.collection.add(model(100));
+    h.pass.updateCamera(h.camera);
+    h.pass.execute(h.encoder, h.target, 0);
+    return h;
+  }
+
+  it('一个可见模型：投影一次 1024 派发（首）→ 绘制参数一次（末）→ 只读深度重挂的渲染 pass → 间接绘制一次', () => {
+    const h = encoded();
+    const ds = h.computePasses[0].dispatches.map((d) => [d.pipeline, d.kind, d.x]);
+    expect(ds[0]).toEqual(['project', 'direct', 1024]);
+    expect(ds[ds.length - 1]).toEqual(['write_draw_args', 'direct', 1]);
+    // 组 3 的动态偏移：statics / sh 偏移 0，chunk uniform = 块序号 × 256
+    const g3 = h.computePasses[0].boundGroups.filter((b) => b.index === 3);
+    expect(g3.map((b) => b.offsets)).toEqual([[0, 0, 0]]);
+    const chunkGroup = g3[0].group as { entries: readonly GPUBindGroupEntry[] };
+    expect(chunkGroup.entries.map(bufferLabel))
+      .toEqual(['Splat.chunkStatics#0', 'Splat.chunkSh#0', 'Splat.chunkParams']);
+    expect(chunkGroup.entries[2].resource).toMatchObject({
+      buffer: h.bufferByLabel('Splat.chunkParams'), offset: 0, size: 128,
+    });
+
+    const rp = h.renderPasses[0];
+    expect(rp.descriptor.depthStencilAttachment).toEqual({ view: h.depthView, depthReadOnly: true });
+    const colorAttachments = Array.from(rp.descriptor.colorAttachments);
+    expect(colorAttachments[0]).toMatchObject({ view: h.target, loadOp: 'load', storeOp: 'store' });
+    expect(rp.draws).toEqual([
+      { kind: 'drawIndexedIndirect', buffer: h.bufferByLabel('Splat.drawArgs'), offset: 0 },
+    ]);
+    // harness 的渲染 pass 记录去掉 'Splat.' 前缀（与 compute 派发同名约定）
+    expect(rp.pipeline).toBe('draw');
+    expect(drawPipelines(h)[0].label).toBe('Splat.draw');
+    expect(rp.indexBuffer).toEqual({ buffer: h.bufferByLabel('Splat.quadIndex'), format: 'uint16' });
+
+    // 绘制管线状态：深度只读不写、不剔除、预乘 over 混合
+    const draw = drawPipelines(h);
+    expect(draw).toHaveLength(1);
+    const desc = draw[0].descriptor as unknown as {
+      depthStencil: Record<string, unknown>;
+      primitive: { cullMode: string };
+      fragment: { targets: Array<{ blend: { color: Record<string, unknown>; alpha: Record<string, unknown> } }> };
+    };
+    expect(desc.depthStencil)
+      .toEqual({ format: 'depth32float', depthWriteEnabled: false, depthCompare: 'less-equal' });
+    expect(desc.primitive.cullMode).toBe('none');
+    expect(desc.fragment.targets[0].blend.color)
+      .toMatchObject({ srcFactor: 'one', dstFactor: 'one-minus-src-alpha' });
+    expect(desc.fragment.targets[0].blend.alpha)
+      .toMatchObject({ srcFactor: 'one', dstFactor: 'one-minus-src-alpha' });
+  });
+
+  it('两分块模型：每块一次投影，组 3 动态偏移按块序号 × 256 递增', () => {
+    const h = makeSplatHarness();
+    h.collection.add(makeStubModel(SPLAT_CHUNK + 1, 0) as unknown as SplatModel);
+    h.pass.updateCamera(h.camera);
+    h.pass.execute(h.encoder, h.target, 0);
+    expect(h.computePasses[0].dispatches.filter((d) => d.pipeline === 'project')).toHaveLength(2);
+    const offsets = h.computePasses[0].boundGroups
+      .filter((b) => b.index === 3)
+      .map((b) => b.offsets);
+    expect(offsets).toEqual([[0, 0, 0], [0, 0, SPLAT_CHUNK_PARAM_BYTES]]);
+    expect(sizeOf(h, 'Splat.chunkParams')).toBe(2 * SPLAT_CHUNK_PARAM_BYTES);
+    // 第二块的全局起始下标 = 第一块的高斯数
+    const bytes = writeAt(h, 'Splat.chunkParams', SPLAT_CHUNK_PARAM_BYTES);
+    const info = new Uint32Array(bytes.buffer, bytes.byteOffset, 32).slice(28, 32);
+    expect(Array.from(info)).toEqual([SPLAT_CHUNK, 1, 0, 0]);
+  });
+
+  it('帧参数 64 B：viewport / params / params2 / flags.y = 本帧可见总数 N', () => {
+    const h = encoded();
+    const bytes = writeAt(h, 'Splat.frameParams', 0);
+    const f = new Float32Array(bytes.buffer, bytes.byteOffset, 16);
+    expect(f[0]).toBe(1000);
+    expect(f[1]).toBe(1000);
+    expect(f[2]).toBeCloseTo(2 / 1000, 6); // f32 存储，2 / w 有舍入
+    expect(f[3]).toBeCloseTo(2 / 1000, 6);
+    expect(f[4]).toBeCloseTo(SPLAT_DEFAULT_PARAMS.blurAmount, 6);
+    expect(f[5]).toBeCloseTo(SPLAT_DEFAULT_PARAMS.maxStdDev, 6);
+    expect(f[6]).toBeCloseTo(SPLAT_DEFAULT_PARAMS.minAlpha, 9);
+    expect(f[7]).toBeCloseTo(SPLAT_DEFAULT_PARAMS.falloff, 6);
+    expect(f[8]).toBeCloseTo(SPLAT_DEFAULT_PARAMS.clipXY, 6);
+    expect(f[9]).toBeCloseTo(SPLAT_DEFAULT_PARAMS.minPixelRadius, 6);
+    expect(f[10]).toBeCloseTo(SPLAT_DEFAULT_PARAMS.maxPixelRadius, 6);
+    expect(f[11]).toBeCloseTo(1 / 6378137, 12);
+    const u = new Uint32Array(bytes.buffer, bytes.byteOffset, 16);
+    expect(u[12]).toBe(0);   // bgra8unorm ≠ HDR → 线性输出 0
+    expect(u[13]).toBe(100); // flags.y = N
+  });
+
+  it('分块参数：A 行 = scale·axisFix·M₃、nRow = A⁻¹、offsetM 米制、info = (base,count,shDegree,0)', () => {
+    const h = makeSplatHarness();
+    const modelMatrix = Matrix4.fromUniformScale(2);
+    h.collection.add(makeStubModel(100, 2, { modelMatrix, center: [10, 20, 30] }) as unknown as SplatModel);
+    h.pass.updateCamera(h.camera);
+    h.pass.execute(h.encoder, h.target, 0);
+    const bytes = writeAt(h, 'Splat.chunkParams', 0);
+    const f = new Float32Array(bytes.buffer, bytes.byteOffset, 32);
+    // A = (scale × EARTH_SCALE) · axisFix · M₃ = 2·I；nRow = A⁻¹ 的行 = 0.5·I
+    expect(f[0]).toBeCloseTo(2, 9); expect(f[1]).toBe(0); expect(f[2]).toBe(0); expect(f[3]).toBe(0);
+    expect(f[5]).toBeCloseTo(2, 9);
+    expect(f[10]).toBeCloseTo(2, 9);
+    expect(f[12]).toBeCloseTo(0.5, 9); expect(f[13]).toBe(0);
+    expect(f[17]).toBeCloseTo(0.5, 9);
+    expect(f[22]).toBeCloseTo(0.5, 9);
+    // offsetM = (M₃ · (center · scale)) × EARTH_SCALE ≈ 2 × center（相机在原点）
+    expect(f[24]).toBeCloseTo(20, 9);
+    expect(f[25]).toBeCloseTo(40, 9);
+    expect(f[26]).toBeCloseTo(60, 9);
+    expect(f[27]).toBe(0);
+    const info = new Uint32Array(bytes.buffer, bytes.byteOffset, 32).slice(28, 32);
+    expect(Array.from(info)).toEqual([0, 100, 2, 0]);
+  });
+
+  it('静态相机短路：相机与模型集不变 → 第二帧零 compute 派发，但仍然重画', () => {
+    const h = encoded();
+    h.resetRecords();
+    h.pass.execute(h.encoder, h.target, 0);
+    expect(dispatchList(h)).toHaveLength(0);
+    expect(h.renderPasses).toHaveLength(1);
+    expect(h.renderPasses[0].draws).toHaveLength(1);
+  });
+
+  it('相机或模型集变了 → 重新投影', () => {
+    const h = encoded();
+    const n = dispatchList(h).length;
+    expect(n).toBe(2); // project + write_draw_args
+
+    h.resetRecords();
+    h.camera.position.x = 0.25;
+    h.pass.execute(h.encoder, h.target, 0);
+    expect(dispatchList(h)).toHaveLength(n);
+
+    h.resetRecords();
+    const splatModel = h.collection.list[0];
+    splatModel.show = false;
+    h.pass.execute(h.encoder, h.target, 0);
+    expect(dispatchList(h)).toHaveLength(0); // 零可见模型：不动 encoder
+    h.resetRecords();
+    splatModel.show = true; // 版本递增 → 必须重投影
+    h.pass.execute(h.encoder, h.target, 0);
+    expect(dispatchList(h)).toHaveLength(n);
+  });
+
+  it('TAA 抖动改变 viewRotProj → 重新投影；同抖动复用', () => {
+    const h = encoded();
+    const n = dispatchList(h).length;
+    h.resetRecords();
+    h.pass.setCameraJitter({ x: 0.25, y: 0, viewportWidth: 1000, viewportHeight: 1000 });
+    h.pass.execute(h.encoder, h.target, 0);
+    expect(dispatchList(h)).toHaveLength(n);
+    h.resetRecords();
+    h.pass.execute(h.encoder, h.target, 0);
+    expect(dispatchList(h)).toHaveLength(0);
+  });
+
+  it('线性输出判据：HDR 格式 + 色调映射 → flags.x = 1；HDR + 无色调映射 / LDR → 0', () => {
+    const h = makeSplatHarness({ preferredFormat: 'bgra8unorm' });
+    h.collection.add(model(100));
+    h.pass.updateCamera(h.camera);
+    const flags = () => new Uint32Array(writeAt(h, 'Splat.frameParams', 0).buffer)[12];
+    h.pass.setTargetFormat('rgba16float');
+    h.pass.setToneMapped(true);
+    h.pass.execute(h.encoder, h.target, 0);
+    expect(flags()).toBe(1);
+    h.pass.setToneMapped(false);
+    h.pass.execute(h.encoder, h.target, 0);
+    expect(flags()).toBe(0);
+    h.pass.setTargetFormat('bgra8unorm');
+    h.pass.setToneMapped(true);
+    h.pass.execute(h.encoder, h.target, 0);
+    expect(flags()).toBe(0);
+  });
+
+  it('绘制管线按「格式 × 线性」缓存：同键复用、换键新建', () => {
+    const h = makeSplatHarness({ preferredFormat: 'bgra8unorm' });
+    h.collection.add(model(100));
+    h.pass.updateCamera(h.camera);
+    expect(drawPipelines(h)).toHaveLength(0);
+    h.pass.execute(h.encoder, h.target, 0); // bgra8unorm:0
+    expect(drawPipelines(h)).toHaveLength(1);
+    h.pass.setTargetFormat('rgba16float');
+    h.pass.setToneMapped(true);
+    h.pass.execute(h.encoder, h.target, 0); // rgba16float:1
+    expect(drawPipelines(h)).toHaveLength(2);
+    h.pass.setTargetFormat('bgra8unorm');
+    h.pass.setToneMapped(false);
+    h.pass.execute(h.encoder, h.target, 0); // 回到 bgra8unorm:0 —— 复用，不新建
+    expect(drawPipelines(h)).toHaveLength(2);
   });
 });
 
@@ -250,6 +490,26 @@ describe('SplatPass 布局契约（R26 / R34 按类裁剪）', () => {
     const radix = h.bindGroupLayouts.find((b) => b.label === 'Splat.BG.G2.radix')!;
     const bindings = radix.entries.map((e) => e.binding);
     expect(bindings).toEqual([0, 1, 2, 3, 4, 5, 7]);
+  });
+
+  it('三趟排序的 binding 0–3 实际缓冲轮换：cKeys/cValues ↔ sortedKeys/order', () => {
+    const h = prepared();
+    const chain = ['Splat.BG.G2.radix0', 'Splat.BG.G2.radix8', 'Splat.BG.G2.radix16'].map((label) => {
+      const bg = h.bindGroups.find((b) => b.label === label)!;
+      return [0, 1, 2, 3].map((binding) => bufferLabel(bg.entries.find((e) => e.binding === binding)!));
+    });
+    expect(chain).toEqual([
+      ['Splat.cKeys', 'Splat.cValues', 'Splat.sortedKeys', 'Splat.order'],
+      ['Splat.sortedKeys', 'Splat.order', 'Splat.cKeys', 'Splat.cValues'],
+      ['Splat.cKeys', 'Splat.cValues', 'Splat.sortedKeys', 'Splat.order'],
+    ]);
+  });
+
+  it('投影组 3 的三个绑定都带动态偏移（statics / sh / chunk uniform，步长 256 B）', () => {
+    const h = prepared();
+    const g3 = h.bindGroupLayouts.find((b) => b.label === 'Splat.BG.G3.chunk')!;
+    expect(g3.entries.map((e) => e.binding)).toEqual([0, 1, 2]);
+    expect(g3.entries.map((e) => e.buffer?.hasDynamicOffset)).toEqual([true, true, true]);
   });
 });
 

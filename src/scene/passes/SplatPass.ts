@@ -1,6 +1,6 @@
-// SplatPass：3D 高斯泼溅渲染 pass——资源、布局、缓冲与生命周期（波 2，Task 14 骨架）。
-// 本任务只建资源：execute 在有可见模型时确保帧缓冲 / 布局 / 管线 / 绑定组就绪，
-// 投影与绘制的编码由 Task 15 追加、压缩与基数排序的编码由 Task 16 追加。
+// SplatPass：3D 高斯泼溅渲染 pass——资源、布局、缓冲、每帧参数与投影 / 绘制编码（波 2）。
+// execute：确保资源就绪 → 写帧参数 / 每块参数 → 投影（静态相机短路）+ write_draw_args
+// → 只读重挂深度后间接绘制。压缩与基数排序的派发由 Task 16 在投影与绘制参数之间插入。
 //
 // 硬约束（真机实测 / 评审裁定）：
 //  · R26：本机适配器 maxBindGroups = 4，所有 compute 管线布局最多 4 个组槽，空槽放空 BGL。
@@ -9,20 +9,23 @@
 //  · 帧缓冲容量 = 可见总数向上取整到 SPLAT_SORT_BLOCK；只增不减；words 超设备上限即抛错。
 
 import type { Context } from '../../renderer/Context';
-import type { Camera } from '../Camera';
+import { Camera } from '../Camera';
 import type { GBufferPass } from './GBufferPass';
 import type { IPass } from './IPass';
 import type { TargetFormatAware } from '../../effect/EffectManager';
 import type { SplatCollection } from '../../splats/SplatCollection';
-import type { SplatModel } from '../../splats/SplatModel';
+import type { SplatModel, SplatGpuChunk } from '../../splats/SplatModel';
 import { SPLAT_CHUNK } from '../../splats/SplatData';
 import {
   SPLAT_CHUNK_PARAM_BYTES,
+  SPLAT_DEFAULT_PARAMS,
   SPLAT_QUADS_PER_INSTANCE,
   SPLAT_SORT_BLOCK,
 } from '../../splats/SplatParams';
+import { buildCameraRtcTail, type CameraJitter } from '../../renderer/CameraUniforms';
 import { SPLAT_PROJECT_WGSL } from '../../shaders/SplatProjectShader';
 import { SPLAT_SORT_WGSL } from '../../shaders/SplatSortShader';
+import { SPLAT_DRAW_WGSL } from '../../shaders/SplatDrawShader';
 
 /** 每高斯投影字（4 × vec4<u32> = 16 B）与排序键 / 下标（4 B）的字节数。 */
 const WORDS_BYTES_PER_SPLAT = 16;
@@ -31,8 +34,12 @@ const SORT_BYTES_PER_SPLAT = 4;
 const QUAD_INDEX_COUNT = SPLAT_QUADS_PER_INSTANCE * 6;
 /** 每帧参数 uniform 的字节数。 */
 const FRAME_PARAMS_BYTES = 64;
+/** SplatChunkParams 结构体字节数（绑定 size；动态偏移步长是 256 B，见 SplatParams）。 */
+const CHUNK_PARAMS_STRUCT_BYTES = 128;
 /** 每阶段存储缓冲上限（缺省设备；R34 不提高）。 */
 const MAX_STORAGE_PER_STAGE = 8;
+/** 相机指纹的 f32 段数：view(16) + proj(16) + viewRotProj(16) + camHi(4) + camLo(4) + viewportSize(2)。 */
+const FINGERPRINT_FLOATS = 58;
 
 /** 一帧的全局帧缓冲（容量相关的全部缓冲 + 常驻小缓冲）。 */
 interface SplatFrameBuffers {
@@ -90,6 +97,8 @@ interface SplatPipelines {
 
 interface SplatBindGroups {
   camera: GPUBindGroup;
+  /** 投影布局的组 2 是空 BGL —— 也必须绑一个空绑定组才能 dispatch。 */
+  empty: GPUBindGroup;
   g1Compact: GPUBindGroup;
   g1Sort: GPUBindGroup;
   g1Project: GPUBindGroup;
@@ -121,14 +130,23 @@ export class SplatPass implements IPass, TargetFormatAware {
   /** 场景目标格式与「线性输出」开关（Task 15 建绘制管线用）。 */
   protected _outputFormat: GPUTextureFormat;
   protected _toneMapped = false;
-  /** 每帧相机（updateCamera 注入，Task 15 写每帧参数用）。 */
+  /** 每帧相机（updateCamera 注入，写每帧参数用）。 */
   protected _camera: Camera | null = null;
+  /** TAA 抖动（Scene 每帧下发；只进 viewRotProj 指纹——抖动画面的投影字必须重算）。 */
+  private _jitter: CameraJitter | null = null;
+  /** 静态相机绒毛指纹（相机六段字节 + 集合版本 + 容量）；全等则跳过投影 / 绘制参数派发。 */
+  private _fingerprint: Float32Array | null = null;
+  private _fingerprintVersion = -1;
+  private _fingerprintCapacity = -1;
 
   private _layouts: SplatLayouts | null = null;
-  /** Task 15 / 16 编码时消费；本任务只建。 */
+  /** 编码时消费；与布局分开守卫（布局成功、管线失败不留半状态）。 */
   protected _pipelines: SplatPipelines | null = null;
   protected _bindGroups: SplatBindGroups | null = null;
   private _buffers: SplatFrameBuffers | null = null;
+  /** 绘制管线（按 `${format}:${linear ? 1 : 0}` 缓存）与共用的绘制着色器模块。 */
+  private readonly _drawPipelines = new Map<string, GPURenderPipeline>();
+  private _drawModule: GPUShaderModule | null = null;
   /** 自建缓冲的销毁清单（容量增长 / destroy 时逐块释放）。 */
   private readonly _bufferList: GPUBuffer[] = [];
 
@@ -149,18 +167,27 @@ export class SplatPass implements IPass, TargetFormatAware {
   /** 幂等初始化；本 pass 的资源依赖可见高斯数，故这里不建任何 GPU 资源。 */
   prepare(): void { /* 资源在首次 execute 的 _ensureResources 里建 */ }
 
-  /** 记录本帧相机（Task 15 写每帧参数时读取；相机 UBO 由 Scene 统一上传）。 */
+  /** 记录本帧相机（写每帧参数 / 相机指纹时读取；相机 UBO 由 Scene 统一上传）。 */
   updateCamera(camera: Camera): void {
     this._camera = camera;
   }
 
-  /** 场景目标格式下发；Task 15 会在此失效按「格式 × 线性」缓存的绘制管线。 */
+  /**
+   * 下发本帧 TAA 抖动（与 G-Buffer 同一份）。抖动只改相机 UBO 的 viewRotProj；
+   * 投影字的 NDC 量化依赖它，所以抖动同时进静态短路的指纹——Scene 必须每帧调用
+   * （未开 TAA 时传 null）。缺省 null 时与未抖动路径逐位一致。
+   */
+  setCameraJitter(jitter: CameraJitter | null): void {
+    this._jitter = jitter;
+  }
+
+  /** 场景目标格式下发；绘制管线按 `${format}:${linear ? 1 : 0}` 键缓存，换格式自动换键。 */
   setTargetFormat(format: GPUTextureFormat): void {
     if (format === this._outputFormat) return;
     this._outputFormat = format;
   }
 
-  /** 「线性输出」开关（HDR 离屏 + 有色调映射）；Task 15 写 flags.x 的 bit0。 */
+  /** 「线性输出」开关（HDR 离屏 + 有色调映射）；写 flags.x 的 bit0。 */
   setToneMapped(toneMapped: boolean): void {
     this._toneMapped = toneMapped;
   }
@@ -168,9 +195,14 @@ export class SplatPass implements IPass, TargetFormatAware {
   /**
    * @inheritdoc IPass
    * 首行判 destroyed / 设备丢失 / 可见总数为 0：对 encoder 零命令、不建资源。
-   * 有可见模型时确保帧缓冲就绪（容量只增不减）；编码留给 Task 15 / 16。
+   * 有可见模型时确保帧缓冲就绪（容量只增不减），然后每帧写参数并编码：
+   *   ① writeBuffer（帧参数 + 每块参数，始终写）
+   *   ② compute pass：逐可见块投影 → write_draw_args（Task 16 会在两者之间插入排序；
+   *      静态相机短路时整段跳过）
+   *   ③ render pass：只读重挂深度 → drawIndexedIndirect（始终画）
+   * 未 updateCamera 时（Scene 尚未接线的调用方）只完成资源准备、不编码。
    */
-  execute(_encoder: GPUCommandEncoder, _target: GPUTextureView, _time: number): void {
+  execute(encoder: GPUCommandEncoder, target: GPUTextureView, _time: number): void {
     if (this._destroyed || this._context.deviceLost) return;
 
     const visible = this._collection.visible();
@@ -183,6 +215,283 @@ export class SplatPass implements IPass, TargetFormatAware {
     if (visibleSplats === 0) return;
 
     this._ensureResources(visibleSplats, chunkCount);
+    const camera = this._camera;
+    const buffers = this._buffers;
+    if (!camera || !buffers) return;
+
+    this._writeFrameParams(buffers, visibleSplats);
+    this._writeChunkParams(visible, camera, buffers);
+
+    const fingerprint = this._cameraFingerprint(camera);
+    const version = this._collection.version;
+    if (!this._fingerprintMatches(fingerprint, version)) {
+      this._encodeCompute(encoder, visible);
+      this._fingerprint = fingerprint;
+      this._fingerprintVersion = version;
+      this._fingerprintCapacity = this._capacity;
+    }
+
+    this._encodeRender(encoder, target);
+  }
+
+  /** 线性输出：HDR / 非交换链目标 + 下游做色调映射（照 BackgroundPass 的判据）。 */
+  private _linearOutput(): boolean {
+    return this._outputFormat !== this._context.preferredFormat && this._toneMapped;
+  }
+
+  /** 每帧参数（64 B）：viewport / params / params2 / flags（bit0 线性输出、y = N）。 */
+  private _writeFrameParams(buffers: SplatFrameBuffers, visibleSplats: number): void {
+    const w = this._context.drawingBufferWidth;
+    const h = this._context.drawingBufferHeight;
+    const data = new ArrayBuffer(FRAME_PARAMS_BYTES);
+    const f = new Float32Array(data);
+    const u = new Uint32Array(data);
+    f[0] = w; f[1] = h; f[2] = 2 / w; f[3] = 2 / h;
+    const p = SPLAT_DEFAULT_PARAMS;
+    f[4] = p.blurAmount; f[5] = p.maxStdDev; f[6] = p.minAlpha; f[7] = p.falloff;
+    f[8] = p.clipXY; f[9] = p.minPixelRadius; f[10] = p.maxPixelRadius;
+    f[11] = 1 / Camera.EARTH_SCALE;
+    u[12] = this._linearOutput() ? 1 : 0;
+    u[13] = visibleSplats;
+    u[14] = 0;
+    u[15] = 0;
+    this._context.writeBuffer(buffers.frameParams, 0, data);
+  }
+
+  /**
+   * 每块参数（SplatChunkParams，128 B / 块，步长 256 B，按可见顺序连续写入）：
+   *   A = (scale × EARTH_SCALE) · axisFix · M₃（数据单位 → 米）；
+   *   nRow = A⁻¹ 的行（方向向量用逆矩阵，R23）；
+   *   offsetM = (originWorld − camera.position) × EARTH_SCALE，平移在 f64 里组合；
+   *   info = (全局起始下标, 块内个数, 球谐阶, 0)。
+   */
+  private _writeChunkParams(visible: readonly SplatModel[], camera: Camera, buffers: SplatFrameBuffers): void {
+    let base = 0;
+    let chunkIndex = 0;
+    for (const model of visible) {
+      const chunks = SplatPass._chunksOf(model);
+      const { a, n, offset } = SplatPass._modelChunkMatrices(model, camera);
+      const shDegree = model.data?.maxShDegree ?? 0;
+      for (const chunk of chunks) {
+        const data = new ArrayBuffer(CHUNK_PARAMS_STRUCT_BYTES);
+        const f = new Float32Array(data);
+        const u = new Uint32Array(data);
+        f.set(a[0], 0); f.set(a[1], 4); f.set(a[2], 8);
+        f.set(n[0], 12); f.set(n[1], 16); f.set(n[2], 20);
+        f.set(offset, 24);
+        u[28] = base; u[29] = chunk.count; u[30] = shDegree; u[31] = 0;
+        this._context.writeBuffer(buffers.chunkParams, chunkIndex * SPLAT_CHUNK_PARAM_BYTES, data);
+        base += chunk.count;
+        chunkIndex++;
+      }
+    }
+  }
+
+  /** 可见模型的分块（未就绪模型不该出现在 visible 里；缺分块直接报错，不静默画空）。 */
+  private static _chunksOf(model: SplatModel): readonly SplatGpuChunk[] {
+    const chunks = model.gpu?.chunks;
+    if (!chunks || chunks.length === 0) {
+      throw new Error('SplatPass: 可见模型缺少 GPU 分块（应已就绪）');
+    }
+    return chunks;
+  }
+
+  /**
+   * 每模型的 A 三行、A⁻¹ 三行与相机相对原点偏移（全部 f64 组合，最后落 f32 写入）。
+   * originWorld 的平移优先用 `modelMatrix.exactTranslation`（f32 的巨大平移会丢精度）；
+   * 中心项 M₃ · (center · scale) 在 f64 里与平移相加。
+   */
+  private static _modelChunkMatrices(
+    model: SplatModel,
+    camera: Camera,
+  ): {
+    a: [Float32Array, Float32Array, Float32Array];
+    n: [Float32Array, Float32Array, Float32Array];
+    offset: Float32Array;
+  } {
+    const v = model.modelMatrix.values;
+    const m = (r: number, c: number): number => v[c * 4 + r];
+    const axis = model.axisFix;
+    const s = model.scale * Camera.EARTH_SCALE;
+
+    // A = s · axisFix · M₃（axisFix 与 M₃ 都是行主序语义：A[r][c] 是第 r 行第 c 列）
+    const a00 = s * (axis[0] * m(0, 0) + axis[1] * m(1, 0) + axis[2] * m(2, 0));
+    const a01 = s * (axis[0] * m(0, 1) + axis[1] * m(1, 1) + axis[2] * m(2, 1));
+    const a02 = s * (axis[0] * m(0, 2) + axis[1] * m(1, 2) + axis[2] * m(2, 2));
+    const a10 = s * (axis[3] * m(0, 0) + axis[4] * m(1, 0) + axis[5] * m(2, 0));
+    const a11 = s * (axis[3] * m(0, 1) + axis[4] * m(1, 1) + axis[5] * m(2, 1));
+    const a12 = s * (axis[3] * m(0, 2) + axis[4] * m(1, 2) + axis[5] * m(2, 2));
+    const a20 = s * (axis[6] * m(0, 0) + axis[7] * m(1, 0) + axis[8] * m(2, 0));
+    const a21 = s * (axis[6] * m(0, 1) + axis[7] * m(1, 1) + axis[8] * m(2, 1));
+    const a22 = s * (axis[6] * m(0, 2) + axis[7] * m(1, 2) + axis[8] * m(2, 2));
+
+    const det = a00 * (a11 * a22 - a12 * a21)
+      - a01 * (a10 * a22 - a12 * a20)
+      + a02 * (a10 * a21 - a11 * a20);
+    if (!Number.isFinite(det) || det === 0) {
+      throw new Error(`SplatPass: 模型数据 → 米的线性变换不可逆（det = ${det}）`);
+    }
+    const inv = [
+      [(a11 * a22 - a12 * a21) / det, (a02 * a21 - a01 * a22) / det, (a01 * a12 - a02 * a11) / det],
+      [(a12 * a20 - a10 * a22) / det, (a00 * a22 - a02 * a20) / det, (a02 * a10 - a00 * a12) / det],
+      [(a10 * a21 - a11 * a20) / det, (a01 * a20 - a00 * a21) / det, (a00 * a11 - a01 * a10) / det],
+    ];
+
+    // originWorld = 平移（精确值优先）+ M₃ · (center · scale)，全程 f64
+    const exact = model.modelMatrix.exactTranslation;
+    const tx = exact ? exact[0] : v[12];
+    const ty = exact ? exact[1] : v[13];
+    const tz = exact ? exact[2] : v[14];
+    const center = model.data?.center ?? ([0, 0, 0] as const);
+    const cx = center[0] * model.scale;
+    const cy = center[1] * model.scale;
+    const cz = center[2] * model.scale;
+    const ox = tx + (m(0, 0) * cx + m(0, 1) * cy + m(0, 2) * cz);
+    const oy = ty + (m(1, 0) * cx + m(1, 1) * cy + m(1, 2) * cz);
+    const oz = tz + (m(2, 0) * cx + m(2, 1) * cy + m(2, 2) * cz);
+    const scaleMeters = Camera.EARTH_SCALE;
+    const offset = new Float32Array([
+      (ox - camera.position.x) * scaleMeters,
+      (oy - camera.position.y) * scaleMeters,
+      (oz - camera.position.z) * scaleMeters,
+      0,
+    ]);
+
+    return {
+      a: [
+        new Float32Array([a00, a01, a02, 0]),
+        new Float32Array([a10, a11, a12, 0]),
+        new Float32Array([a20, a21, a22, 0]),
+      ],
+      n: [
+        new Float32Array([inv[0][0], inv[0][1], inv[0][2], 0]),
+        new Float32Array([inv[1][0], inv[1][1], inv[1][2], 0]),
+        new Float32Array([inv[2][0], inv[2][1], inv[2][2], 0]),
+      ],
+      offset,
+    };
+  }
+
+  /** 本 pass 读的相机 UBO 六段：view / proj / 抖动后的 viewRotProj / camHi / camLo / viewportSize。 */
+  private _cameraFingerprint(camera: Camera): Float32Array {
+    const tail = buildCameraRtcTail(camera, this._jitter ?? undefined);
+    const out = new Float32Array(FINGERPRINT_FLOATS);
+    out.set(camera.viewMatrix.values, 0);
+    out.set(camera.projectionMatrix.values, 16);
+    out.set(tail.viewRotProjMatrix, 32);
+    out[48] = tail.positionHi.x; out[49] = tail.positionHi.y; out[50] = tail.positionHi.z; out[51] = 0;
+    out[52] = tail.positionLo.x; out[53] = tail.positionLo.y; out[54] = tail.positionLo.z; out[55] = 0;
+    out[56] = this._context.drawingBufferWidth;
+    out[57] = this._context.drawingBufferHeight;
+    return out;
+  }
+
+  /** 静态相机短路：六段相机字节 + 集合版本 + 容量全等才跳过投影（绘制照做）。 */
+  private _fingerprintMatches(fingerprint: Float32Array, version: number): boolean {
+    const prev = this._fingerprint;
+    if (!prev || this._fingerprintVersion !== version || this._fingerprintCapacity !== this._capacity) {
+      return false;
+    }
+    for (let i = 0; i < FINGERPRINT_FLOATS; i++) {
+      if (prev[i] !== fingerprint[i]) return false;
+    }
+    return true;
+  }
+
+  /**
+   * compute pass：逐可见块投影（组 3 动态偏移 = [0, 0, 块序号 × 256]）→ write_draw_args。
+   * Task 16 会在两者之间插入压缩 / 三趟基数排序的派发。
+   */
+  private _encodeCompute(encoder: GPUCommandEncoder, visible: readonly SplatModel[]): void {
+    const buffers = this._buffers;
+    const layouts = this._layouts;
+    const pipelines = this._pipelines;
+    const groups = this._bindGroups;
+    if (!buffers || !layouts || !pipelines || !groups) {
+      throw new Error('SplatPass: 内部错误——编码前资源未就绪');
+    }
+    const device = this._context.device;
+    const pass = encoder.beginComputePass({ label: 'Splat.Compute' });
+    pass.setPipeline(pipelines.project);
+    pass.setBindGroup(0, groups.camera);
+    pass.setBindGroup(1, groups.g1Project);
+    pass.setBindGroup(2, groups.empty);
+    let chunkIndex = 0;
+    for (const model of visible) {
+      for (const chunk of SplatPass._chunksOf(model)) {
+        const chunkGroup = device.createBindGroup({
+          label: `Splat.BG.G3.chunk#${chunkIndex}`,
+          layout: layouts.g3Chunk,
+          entries: [
+            { binding: 0, resource: { buffer: chunk.statics } },
+            { binding: 1, resource: { buffer: chunk.sh } },
+            // uniform 绑定显式给 128 B：动态偏移按 256 B 走，缺省 size 会按整块缓冲校验越界
+            {
+              binding: 2,
+              resource: { buffer: buffers.chunkParams, offset: 0, size: CHUNK_PARAMS_STRUCT_BYTES },
+            },
+          ],
+        });
+        pass.setBindGroup(3, chunkGroup, [0, 0, chunkIndex * SPLAT_CHUNK_PARAM_BYTES]);
+        pass.dispatchWorkgroups(1024, 1, 1);
+        chunkIndex++;
+      }
+    }
+    pass.setPipeline(pipelines.writeDrawArgs);
+    pass.setBindGroup(0, groups.camera);
+    pass.setBindGroup(1, groups.g1Sort);
+    pass.setBindGroup(2, groups.g2Args);
+    pass.dispatchWorkgroups(1, 1, 1);
+    pass.end();
+  }
+
+  /** render pass：只读重挂 G-Buffer 深度（不设 depthLoadOp / depthStoreOp），一次间接绘制。 */
+  private _encodeRender(encoder: GPUCommandEncoder, target: GPUTextureView): void {
+    const buffers = this._buffers;
+    const groups = this._bindGroups;
+    if (!buffers || !groups) throw new Error('SplatPass: 内部错误——绘制前资源未就绪');
+    const pass = encoder.beginRenderPass({
+      label: 'Splat Pass',
+      colorAttachments: [{ view: target, loadOp: 'load', storeOp: 'store' }],
+      depthStencilAttachment: {
+        view: this._gbuffer.textures.depthView,
+        depthReadOnly: true,
+      },
+    });
+    pass.setPipeline(this._getDrawPipeline());
+    pass.setBindGroup(0, groups.camera);
+    pass.setBindGroup(1, groups.g1Draw);
+    pass.setIndexBuffer(buffers.quadIndex, 'uint16');
+    pass.drawIndexedIndirect(buffers.drawArgs, 0);
+    pass.end();
+  }
+
+  /** 绘制管线按 `${format}:${linear ? 1 : 0}` 缓存：深度只读不写、不剔除、预乘 over 混合。 */
+  private _getDrawPipeline(): GPURenderPipeline {
+    const key = `${this._outputFormat}:${this._linearOutput() ? 1 : 0}`;
+    const cached = this._drawPipelines.get(key);
+    if (cached) return cached;
+    const layouts = this._layouts;
+    const module = this._drawModule;
+    if (!layouts || !module) throw new Error('SplatPass: 内部错误——绘制管线布局 / 模块未创建');
+    const blend: GPUBlendState = {
+      color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+      alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+    };
+    const pipeline = this._context.device.createRenderPipeline({
+      label: 'Splat.draw',
+      layout: layouts.pipelineDraw,
+      vertex: { module, entryPoint: 'vs_main' },
+      fragment: {
+        module,
+        entryPoint: 'fs_main',
+        targets: [{ format: this._outputFormat, blend }],
+      },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      depthStencil: { format: 'depth32float', depthWriteEnabled: false, depthCompare: 'less-equal' },
+    });
+    this._drawPipelines.set(key, pipeline);
+    return pipeline;
   }
 
   debugStats(): { visibleModels: number; visibleSplats: number; capacity: number } {
@@ -199,6 +508,14 @@ export class SplatPass implements IPass, TargetFormatAware {
     this._bindGroups = null;
     this._pipelines = null;
     this._layouts = null;
+    this._drawPipelines.clear();
+    this._drawModule = null;
+    // 容量与静态短路指纹一起归零：destroy 是终态（debugStats 报 0）。
+    this._capacity = 0;
+    this._chunkParamCapacity = 0;
+    this._fingerprint = null;
+    this._fingerprintVersion = -1;
+    this._fingerprintCapacity = -1;
   }
 
   /** 可见模型的分块数（就绪模型带 GPU 分块；没有时按 SPLAT_CHUNK 推算）。 */
@@ -220,10 +537,9 @@ export class SplatPass implements IPass, TargetFormatAware {
     this._validateCapacity(capacity);
     this._capacity = capacity;
     this._chunkParamCapacity = chunkParamCapacity;
-    if (!this._layouts) {
-      this._createLayouts();
-      this._createPipelines();
-    }
+    // 布局与管线分开守卫：布局成功、管线失败时不留下「有布局但 _pipelines 为 null」的半状态。
+    if (!this._layouts) this._createLayouts();
+    if (!this._pipelines) this._createPipelines();
     this._destroyBuffers();
     this._createBuffers();
     this._createBindGroups();
@@ -377,7 +693,7 @@ export class SplatPass implements IPass, TargetFormatAware {
     }
   }
 
-  /** 9 条 compute 管线（投影 + 压缩 3 + 基数排序 3 + 参数 2）；绘制管线由 Task 15 按格式缓存。 */
+  /** 9 条 compute 管线（投影 + 压缩 3 + 基数排序 3 + 参数 2）+ 绘制着色器模块（管线按格式懒建）。 */
   private _createPipelines(): void {
     const layouts = this._layouts;
     if (!layouts) throw new Error('SplatPass: 内部错误——布局未创建');
@@ -387,6 +703,9 @@ export class SplatPass implements IPass, TargetFormatAware {
     });
     const sortModule = device.createShaderModule({
       label: 'Splat.SortModule', code: SPLAT_SORT_WGSL,
+    });
+    this._drawModule = device.createShaderModule({
+      label: 'Splat.DrawModule', code: SPLAT_DRAW_WGSL,
     });
     const compute = (
       label: string,
@@ -432,10 +751,19 @@ export class SplatPass implements IPass, TargetFormatAware {
     const dispatchArgs = this._createBuffer('Splat.dispatchArgs', 16, indirectUsage);
     const drawArgs = this._createBuffer('Splat.drawArgs', 20, indirectUsage);
 
-    // 缓冲不变量（R34）：blockOffsets = ceil(容量 / 2048) × 4；blockHistograms = 256 × 块数 × 4。
+    // 缓冲不变量（R34）：块数由容量独立反推；blockHistograms 与 blockOffsets 是跨缓冲关系
+    // （每块 256 个 u32）——原来两边用同一表达式，断言恒真。
     const blockCeil = Math.ceil(capacity / SPLAT_SORT_BLOCK);
-    this._assertBufferSize('Splat.blockOffsets', blockOffsets, blockCeil * 4);
-    this._assertBufferSize('Splat.blockHistograms', blockHistograms, 256 * blockCeil * 4);
+    if (blockOffsets.size !== blockCeil * 4) {
+      throw new Error(
+        `SplatPass: 缓冲 Splat.blockOffsets 尺寸 ${blockOffsets.size} B ≠ ceil(容量 / ${SPLAT_SORT_BLOCK}) × 4 = ${blockCeil * 4} B`,
+      );
+    }
+    if (blockHistograms.size !== blockOffsets.size * 256) {
+      throw new Error(
+        `SplatPass: 缓冲 Splat.blockHistograms 尺寸 ${blockHistograms.size} B ≠ blockOffsets × 256 = ${blockOffsets.size * 256} B`,
+      );
+    }
 
     // 三趟排序的移位常量（只读 storage 绑定；Task 16 每趟挑一块）。
     const passShift: [GPUBuffer, GPUBuffer, GPUBuffer] = [
@@ -484,12 +812,6 @@ export class SplatPass implements IPass, TargetFormatAware {
     return buffer;
   }
 
-  private _assertBufferSize(label: string, buffer: GPUBuffer, expected: number): void {
-    if (buffer.size !== expected) {
-      throw new Error(`SplatPass: 缓冲 ${label} 尺寸 ${buffer.size} B ≠ 不变量 ${expected} B`);
-    }
-  }
-
   /**
    * 建常驻绑定组（相机 / 组 1 四个变体 / 组 2 五个），缓冲换新时整体重建。
    * 组 3 的分块绑定组依赖每帧可见分块，由 Task 15 在编码时按块建。
@@ -508,6 +830,8 @@ export class SplatPass implements IPass, TargetFormatAware {
     const camera = bg('Splat.BG.Camera', l.camera, [
       { binding: 0, resource: { buffer: this._cameraBuffer } },
     ]);
+    // 投影布局的组 2 是空 BGL：dispatch 前必须绑一个空绑定组（entries 为空）。
+    const empty = bg('Splat.BG.Empty', l.empty, []);
     const g1Compact = bg('Splat.BG.G1.compact', l.g1Compact, [
       { binding: 0, resource: { buffer: b.frameParams } },
       { binding: 2, resource: { buffer: b.keysRaw } },
@@ -570,7 +894,9 @@ export class SplatPass implements IPass, TargetFormatAware {
       { binding: 9, resource: { buffer: b.drawArgs } },
     ]);
 
-    this._bindGroups = { camera, g1Compact, g1Sort, g1Project, g1Draw, g2Compact, g2Radix, g2BlockScan, g2Args };
+    this._bindGroups = {
+      camera, empty, g1Compact, g1Sort, g1Project, g1Draw, g2Compact, g2Radix, g2BlockScan, g2Args,
+    };
   }
 
   private _destroyBuffers(): void {
