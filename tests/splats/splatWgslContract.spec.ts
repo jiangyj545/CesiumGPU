@@ -200,3 +200,16 @@ describe('压缩与基数排序内核 WGSL（Task 11）', () => {
     expect(draw).toMatch(/drawArgs\[1\] = \(count \+ QUADS_PER_INSTANCE - 1u\) \/ QUADS_PER_INSTANCE;/);
   });
 });
+
+// ── Task 12：绘制着色器（SPLAT_DRAW_WGSL 自声明组 0 / 组 1 的只读资源，不拼公共段）──
+import { SPLAT_DRAW_WGSL } from '../../src/shaders/SplatDrawShader';
+
+describe('绘制着色器 WGSL（Task 12）', () => {
+  it('资源声明与契约表逐项一致（组 1 的 storage 只读）；入口 vs_main / fs_main', () => {
+    expect(resources(SPLAT_DRAW_WGSL)).toEqual([
+      [0, 0, 'camera', 'uniform'], [1, 0, 'frame', 'uniform'],
+      [1, 1, 'words', 'ro'], [1, 3, 'order', 'ro'], [1, 4, 'splatCount', 'ro'],
+    ]);
+    expect(entries(SPLAT_DRAW_WGSL)).toEqual(['vertex vs_main', 'fragment fs_main']);
+  });
+});
