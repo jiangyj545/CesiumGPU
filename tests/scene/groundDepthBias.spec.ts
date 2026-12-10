@@ -29,7 +29,7 @@ import {
   isNearGround,
 } from '../../src/scene/groundDepthBias';
 import { GBUFFER_SHADER } from '../../src/shaders/GBufferShader';
-import { SHADOW_GROUND_BIAS_FLAG_WRITTEN } from '../../src/shadow/shadowGroundBias';
+import { SHADOW_GROUND_BIAS_WGSL, gbufGroundBiasW } from '../../src/shadow/shadowGroundBias';
 import { PICK_ID_TEST_SHADER, PICK_SHADER } from '../../src/shaders/PickShader';
 import {
   TRANSPARENT_ACCUMULATION_SHADER,
@@ -259,7 +259,7 @@ describe('③ WGSL 与 TS 常量同步；三个着色器各一份、无手写副
       expect(Number(m[1]), name).toBe(expected);
     }
     expect(GROUND_DEPTH_BIAS_WGSL).toContain('GROUND_DEPTH_BIAS_QUANTA * GROUND_DEPTH_BIAS_STD_DEPTH_ULP');
-    expect(GROUND_DEPTH_BIAS_WGSL).toContain('(GROUND_DEPTH_BIAS_MIN_METRES / GROUND_DEPTH_BIAS_EARTH_SCALE) * b / (z * z)');
+    expect(GROUND_DEPTH_BIAS_WGSL).toContain('(GROUND_DEPTH_BIAS_MIN_METRES / GROUND_DEPTH_BIAS_EARTH_SCALE) * b / (viewZ * viewZ)');
     // 裁剪 z 减 bias·clip.w（因子 1：depth = clip.z / clip.w），z 变小 = 更近
     expect(GROUND_DEPTH_BIAS_WGSL).toContain('c.z = c.z - bias * clip.w;');
   });
@@ -295,10 +295,87 @@ describe('③ WGSL 与 TS 常量同步；三个着色器各一份、无手写副
     for (const m of code.matchAll(/^\s*let\s+(\w+)\s*(?::[^=]+)?=/gm)) {
       expect(code, `let ${m[1]} 被重赋值`).not.toMatch(new RegExp(`^\\s*${m[1]}\\s*(?:[-+*/%]?=)(?!=)`, 'm'));
     }
-    // 相机背后 / 退化相机 / 结果溢出：原样返回（与 CPU 侧「返回 0」同义）
-    expect(GROUND_DEPTH_BIAS_WGSL).toContain('if (!(z > 0.0)) { return clip; }');
-    expect(GROUND_DEPTH_BIAS_WGSL).toContain('if (!(near > 0.0) || !(far > near)) { return clip; }');
-    expect(GROUND_DEPTH_BIAS_WGSL).toContain('if (!(bias < 3.40282346638528859e38)) { return clip; }');
+    // 相机背后 / 退化相机 / 结果溢出：偏置量为 0 ⇒ groundDepthBiasClip 原样返回（与 CPU 侧「返回 0」同义）。
+    // 第③波第 3 轮末版把偏置量拆成按顶点求值的 groundDepthBiasStdWgsl（G-Buffer 另外把它原样带出去）。
+    expect(GROUND_DEPTH_BIAS_WGSL).toContain('if (!(viewZ > 0.0) || !(near > 0.0) || !(far > near)) { return 0.0; }');
+    expect(GROUND_DEPTH_BIAS_WGSL).toContain('if (!(bias < 3.40282346638528859e38)) { return 0.0; }');
+    expect(GROUND_DEPTH_BIAS_WGSL).toContain('let bias = groundDepthBiasStdWgsl(clip.w, near, far);');
+    expect(GROUND_DEPTH_BIAS_WGSL).toContain('if (bias == 0.0) { return clip; }');
+    expect(GROUND_DEPTH_BIAS_WGSL.match(/fn groundDepthBiasStdWgsl\(/g), 'stdWgsl 恰一处').toHaveLength(1);
+  });
+
+  it('拆分逐分支等价：拆分前的内联实现 与「groundDepthBiasStdWgsl + groundDepthBiasClip」的 f32 逐步转写，在含退化入参的网格上逐位相同', () => {
+    const F32_MAX = 3.4028234663852886e38;
+    const fr = Math.fround;
+    // WGSL 的 max：e1 < e2 取 e2，否则取 e1（NaN 不参与比较）
+    const wgslMax = (e1: number, e2: number): number => (e1 < e2 ? e2 : e1);
+    const kUlp = (): number => fr(fr(GROUND_DEPTH_BIAS_QUANTA) * fr(STD_DEPTH_ULP));
+    const minOverR = (): number => fr(fr(GROUND_DEPTH_BIAS_MIN_METRES) / fr(Measure.EARTH_SCALE));
+    interface Clip { z: number; w: number }
+    /** 拆分前（第③波第 3 轮中间版）的 groundDepthBiasClip：三个早退 + 内联算式（原样返回同一个 clip）。 */
+    function legacyClip(clip: Clip, near: number, far: number, enabled: boolean): Clip {
+      if (!enabled) return clip;
+      const n = fr(near);
+      const f = fr(far);
+      const z = fr(clip.w);
+      const cz = fr(clip.z);
+      if (!(z > 0)) return clip;
+      if (!(n > 0) || !(f > n)) return clip;
+      const b = fr(fr(n * f) / fr(f - n));
+      const bias = fr(wgslMax(kUlp(), fr(fr(minOverR() * b) / fr(z * z))));
+      if (!(bias < F32_MAX)) return clip;
+      return { z: fr(cz - fr(bias * z)), w: z };
+    }
+    /** 拆分后的两个函数（与 GROUND_DEPTH_BIAS_WGSL 的文本逐式对应，上面的文本钉保证没有漂移）。 */
+    function stdWgsl(viewZ: number, near: number, far: number): number {
+      const n = fr(near);
+      const f = fr(far);
+      const z = fr(viewZ);
+      if (!(z > 0) || !(n > 0) || !(f > n)) return 0;
+      const b = fr(fr(n * f) / fr(f - n));
+      const bias = fr(wgslMax(kUlp(), fr(fr(minOverR() * b) / fr(z * z))));
+      if (!(bias < F32_MAX)) return 0;
+      return bias;
+    }
+    function splitClip(clip: Clip, near: number, far: number, enabled: boolean): Clip {
+      if (!enabled) return clip;
+      const bias = stdWgsl(clip.w, near, far);
+      if (bias === 0) return clip;
+      return { z: fr(fr(clip.z) - fr(bias * fr(clip.w))), w: fr(clip.w) };
+    }
+    const clips: Clip[] = [
+      { z: 0.5, w: 1e-3 }, { z: 0.999, w: 0.5 }, { z: 1, w: 1 }, { z: -1, w: 1 }, { z: 0, w: 0.25 },
+      { z: NaN, w: 1e-3 }, { z: 0.9, w: 0 }, { z: 0.9, w: -1 }, { z: 0.9, w: NaN }, { z: 0.9, w: 1e-20 },
+      { z: 0.9, w: 3.4e38 }, { z: 0.9, w: 1e30 },
+    ];
+    const planes: [number, number][] = [
+      [3e-7, 0.0201], [1.57e-6, 0.0224], [0.15, 0.15 + 1], [0, 0.02], [-1, 0.02], [0.001, 0.001], [0.01, 0.005],
+      [1e-6, Infinity], [NaN, 0.02], [1e-6, NaN],
+    ];
+    let cases = 0;
+    let biased = 0;
+    for (const clip of clips) {
+      for (const [near, far] of planes) {
+        for (const enabled of [true, false]) {
+          // WGSL 里一切都是 f32：两份转写的输出都按 f32 比较
+          const legacy = legacyClip(clip, near, far, enabled);
+          const split = splitClip(clip, near, far, enabled);
+          const label = `clip.z=${clip.z} clip.w=${clip.w} near=${near} far=${far} enabled=${enabled}`;
+          expect(Object.is(fr(split.z), fr(legacy.z)), `${label}：z`).toBe(true);
+          expect(Object.is(fr(split.w), fr(legacy.w)), `${label}：w`).toBe(true);
+          // 开关关闭 / 退化入参 / 相机背后：原样返回；只有合法且打开的才动 z
+          const untouched = !enabled || !(fr(clip.w) > 0) || Object.is(fr(split.z), fr(clip.z));
+          if (untouched) expect(Object.is(fr(split.z), fr(clip.z)), `${label}：未偏置时 z 原样`).toBe(true);
+          else {
+            biased++;
+            expect(split.z, `${label}：偏置后 z 朝相机变小`).toBeLessThan(fr(clip.z));
+          }
+          cases++;
+        }
+      }
+    }
+    expect(cases).toBe(12 * 10 * 2);
+    expect(biased).toBeGreaterThan(20);     // 有效的相机平面 × 合法裁剪 w 都确实动了 z（不是空过）
   });
 });
 
@@ -470,28 +547,34 @@ describe('④ Primitive：开关经模型 UBO 闲置槽 data[39] 下发，其余
   });
 });
 
-// ── ⑤ G-Buffer 位置纹理 w：地表深度偏置标志位（第③波第 3 轮末版）─────────────────────────────
-// 阴影接收端靠这一个位精确识别「被深度偏置过的图元」，不再用距离差阈值推断（首版被真机证伪：
-// 正常像素 2–7% 误判）。w 此前恒为 1.0，唯一消费者是光照 pass 的「背景」判定（< 0.5）——
-// 0.75 仍 ≥ 0.5，语义不变。**五个片元入口都必须写**，漏一个，那种图元上的影子就整体错位约 1.5 m。
-describe('⑤ G-Buffer 位置纹理 w：地表深度偏置标志位（0.75 = 偏置 / 1.0 = 普通）', () => {
-  it('五个片元入口都写 select(1.0, 0.75, model.originLo.w > 0.5)；写死 w = 1.0 的旧行一处不剩；0.75 由 TS 常量插值', () => {
-    const line = 'out.worldPos = vec4<f32>(in.worldPosition, select(1.0, 0.75, model.originLo.w > 0.5));';
-    expect(SHADOW_GROUND_BIAS_FLAG_WRITTEN).toBe(0.75);
-    expect(GBUFFER_SHADER.split(line).length - 1).toBe(5);
-    expect(GBUFFER_SHADER).not.toContain('vec4<f32>(in.worldPosition, 1.0)');
+// ── ⑤ G-Buffer 位置纹理 w：本片元实际施加的地表深度偏置量（第③波第 3 轮末版）──────────────
+// 阴影接收端按它闭式精确反解（不再按名义偏置量反推，也不拿 worldPos 当真值）。w 此前恒为 1.0，
+// 按 0.5 分「有几何 / 背景」的消费者不受影响（偏置像素 ≥ 0.5000019）。偏置量是逐顶点算的，片元深度 =
+// 屏幕线性插值的 depth − 屏幕线性插值的 δ，所以带出偏置量的 varying 必须 @interpolate(linear)，
+// 且**五个片元入口都要写**——漏一个，那种图元上的影子就整体错位。
+describe('⑤ G-Buffer 位置纹理 w：本片元实际施加的地表深度偏置量', () => {
+  it('五个片元入口都写 gbufGroundBiasW(in.groundBiasDelta)；varying @interpolate(linear)；vs_main 带出偏置量；旧的写死 1.0 / 0.75 一处不剩', () => {
+    const line = 'out.worldPos = vec4<f32>(in.worldPosition, gbufGroundBiasW(in.groundBiasDelta));';
+    // 去掉整行注释再数出现次数（注释里也按名提到 groundBiasDelta）
+    const code = GBUFFER_SHADER.split('\n').filter((l) => !l.trimStart().startsWith('//')).join('\n');
+    expect(code.split(line).length - 1).toBe(5);
+    expect(code).not.toContain('vec4<f32>(in.worldPosition, 1.0)');
+    expect(code).not.toContain('select(1.0, 0.75');
     for (const entry of ['fs_main', 'fs_globe', 'fs_terrain', 'fs_terrain_unlit', 'fs_unlit']) {
-      const at = GBUFFER_SHADER.indexOf(`fn ${entry}(`);
+      const at = code.indexOf(`fn ${entry}(`);
       expect(at, `${entry} 存在`).toBeGreaterThan(0);
-      expect(GBUFFER_SHADER.slice(at, at + 1400), `${entry} 写标志位`).toContain(line);
+      expect(code.slice(at, at + 1400), `${entry} 写偏置量编码`).toContain(line);
     }
-    // 0.75 与 1.0 都落在「有几何」一侧：着色器里不许出现「w 等于 1.0」式的判定
-    expect(GBUFFER_SHADER).not.toMatch(/worldPos\s*\.w\s*[=!]=/);
-    const src = readFileSync(join(__dirname, '../../src/shaders/GBufferShader.ts'), 'utf8');
-    expect(src).toContain('select(1.0, ${SHADOW_GROUND_BIAS_FLAG_WRITTEN}, model.originLo.w > 0.5)');
-    expect(src).toContain("from '../shadow/shadowGroundBias'");
-    // 拾取 / 透明着色器不写位置纹理：标志位只在 G-Buffer 这一处产生
-    expect(PICK_SHADER).not.toContain('select(1.0, 0.75, model.originLo.w > 0.5)');
-    expect(TRANSPARENT_COMPOSITE_SHADER).not.toContain('select(1.0, 0.75, model.originLo.w > 0.5)');
+    expect(code).toContain('@location(3) @interpolate(linear) groundBiasDelta : f32,');
+    expect(code).toContain(
+      'out.groundBiasDelta = select(0.0, groundDepthBiasStdWgsl(out.clipPosition.w, camera.nearFar.x, camera.nearFar.y), model.originLo.w > 0.5);');
+    expect(GBUFFER_SHADER).toContain(SHADOW_GROUND_BIAS_WGSL);
+    // 着色器里不许出现「w 等于 1.0」式的判定；拾取 / 透明着色器不写位置纹理
+    expect(code).not.toMatch(/worldPos\s*\.w\s*[=!]=/);
+    expect(PICK_SHADER).not.toContain('gbufGroundBiasW');
+    expect(TRANSPARENT_ACCUMULATION_SHADER).not.toContain('gbufGroundBiasW');
+    expect(TRANSPARENT_COMPOSITE_SHADER).not.toContain('gbufGroundBiasW');
+    // 开关关闭 → varying 恒 0 → 写 1.0（与普通图元同）
+    expect(gbufGroundBiasW(0)).toBe(1);
   });
 });

@@ -6,65 +6,87 @@ import {
 } from '../scene/groundDepthBias';
 
 /**
- * shadowGroundBias — 阴影接收端对「地表深度偏置」图元的识别 + 解析补偿（第③波第 3 轮）。
+ * shadowGroundBias — 阴影接收端对「地表深度偏置」图元的精确反解（第③波第 3 轮，末版 = 闭式精确）。
  *
  * 大白话：贴着地面画的线 / 面、放在地面上的模型，画的时候深度被偷偷往相机方向挪了一点
- * （约 1.5 米），为的是深度测试一定赢得过影像 / 地形。阴影接收点现在是「场景深度 + 像素
- * 中心射线」重建的，用的是这份被挪过的深度——于是这些图元上的影子整体错位约 1.5 米。
- * 本模块按同一公式把那一点挪量算出来、加回去；「哪些像素被挪过」由 G-Buffer 直接写进位置
- * 纹理的 w 通道（标志位），不再靠比较距离来推断。
+ * （约 1.5 米），为的是深度测试一定赢得过影像 / 地形。阴影接收点是「场景深度 + 像素中心射线」
+ * 重建的，用的是这份被挪过的深度——于是这些图元上的影子整体错位约 1.5 米。现在的做法：G-Buffer
+ * 把「本片元实际挪了多少」原样写进位置纹理的 w，光照端按公式把它精确减回去。
  *
- * 为什么不用「距离差阈值」（2026-12-10 真机检查的结论，证据在 `.omc/tmp/tier3/w3-check-final/`）：
- * 首版用「worldPos 给出的视深 − 深度重建的视深 > 0.75 m」推断偏置像素。真机上未偏置的正常像素
- * 有 2–7% 被打穿——光照 pass 的 `cameraPosition`（f32，@192）与深度链的 double-single 相机
- * （camHi / camLo）之间差 0.1–0.34 m，再叠 worldPos 纹理的量化；误判后补偿把接收点往远离相机
- * 方向推约 1.46 m，落进遮挡体体内，受光面出全黑小点（可见度 0.27–0.37）、地面自己是 caster 时
- * 成片全黑。噪声来源是相机两套表示 + 位置纹理量化，不是深度本身——任何「距离差阈值」都不可靠。
+ * 为什么前两版都不行（2026-12-10 三轮真机检查，证据在 `.omc/tmp/tier3/w3-check-final/`）：
+ *  1. 「距离差阈值」推断哪些像素被挪过：光照 pass 的 `cameraPosition`（f32）与深度链的
+ *     double-single 相机差 0.1–0.34 m，再叠位置纹理量化——正常像素 2–7% 被误判，补偿把接收点
+ *     推进遮挡体，受光面出黑点。
+ *  2. 「标志位 + 按名义偏置量反推 + 以 worldPos 为真值的兜底」：
+ *     - worldPos 纹素是 f32 绝对坐标做**透视校正插值**，G-Buffer 回读证明 `|补偿 − worldPos 视深|`
+ *       的分布（中位 0.56 / p90 0.95 / 最大 1.62 m）几乎全是这份插值的舍入噪声（解析补偿本身
+ *       只差 0.9 mm）——拿它当真值、带阈值做兜底，硬切换出散点带、平滑混合也消不干净；
+ *     - 大三角形（600 m 整块地面只有 2 个三角形）上偏置是**逐顶点**算的，屏幕线性插值到近处
+ *       只剩约 0.17 m，按名义 1.46 m 加回去 = 系统性过补 1.29 m，本影出梳齿亮条。
+ * 所以不再推断、不再兜底：G-Buffer 把片元**实际施加**的偏置量带出来，接收端闭式精确反解，
+ * 不读 worldPos 的 xyz、没有任何阈值。
  *
  * 术语与做法：
- *  - 地表深度偏置（src/scene/groundDepthBias.ts）：
- *    G-Buffer 顶点着色器对开了开关的图元（开关 = 模型 UBO 的 `originLo.w > 0.5`）执行
- *    `c.z = c.z − bias·c.w`，bias = `max(K·ULP, (δ_min / R)·b / z²)`（深度单位），
- *    b = near·far / (far − near)，z = 视空间深度。落到片元深度上就是 depth − bias。
- *  - 标志位（{@link SHADOW_GROUND_BIAS_FLAG_WRITTEN}）：G-Buffer 的五个片元入口在位置纹理 w 里写
- *    0.75（偏置图元）/ 1.0（普通图元）。位置纹理是 rgba32float，w 此前恒为 1.0，全仓只有光照
- *    pass 的「背景」判定（`worldPos4.w < 0.5`）读它——0.75 仍 ≥ 0.5，语义不变；WeatherFx /
- *    VideoProjection 里按 0.5 判「有几何 / 无几何」的用法同理。
- *  - 识别（{@link isGroundBiasFlagged}）：worldPos 纹素 w < {@link SHADOW_GROUND_BIAS_FLAG_THRESHOLD}
- *    = 偏置像素。精确、零噪声；普通像素零额外采样。
- *  - 补偿（{@link shadowUndoGroundBias}）：深度挪 −bias 对应的视深增量 ≈ bias·x·z'/b（x = 视深估计，
- *    z' = 被偏置的视深）；偏置量本身随视深变，而 z' 比真视深短约 1.5 米，直接代公式会高估——所以
- *    迭代两步。
- *  - 残余兜底（{@link groundBiasResidualFallback}）：G-Buffer 是**顶点级**偏置、片元深度是屏幕线性
- *    插值，深度跨比大的三角形上两者有残差（可达偏置量的 (r−1)²/(r+1)²）；补偿后仍与 worldPos 的
- *    视深相差超过 {@link SHADOW_GROUND_BIAS_RESIDUAL_LIMIT_METRES} 就整段退回 worldPos 给出的视深
- *    （f32 量化噪声 ≤ 约 0.4 m，远小于偏置量本身）。
+ *  - 地表深度偏置（src/scene/groundDepthBias.ts）：G-Buffer 顶点着色器对开了开关的图元（开关 =
+ *    模型 UBO 的 `originLo.w > 0.5`）按顶点求 δ_i = `groundDepthBiasStdWgsl(clip.w, near, far)`
+ *    （深度单位），执行 `c.z = c.z − δ_i·c.w`，片元深度 = 屏幕线性插值的 depth − 屏幕线性插值的 δ。
+ *  - 带出偏置量：顶点输出 `@location(3) @interpolate(linear) groundBiasDelta : f32`——必须是
+ *    **屏幕线性**插值（`@interpolate(linear)`，不做透视校正）：片元深度正是 (z_i/w_i) 与 δ_i 各自
+ *    屏幕线性插值之差，所以片元的实际偏置量就是 Σλ_i·δ_i。
+ *  - 编码进位置纹理 w（{@link gbufGroundBiasW}）：δ ≤ 0（没偏置 / 开关开着但退化）→ 1.0；否则
+ *    {@link SHADOW_GROUND_BIAS_W_BASE} + min(δ·{@link SHADOW_GROUND_BIAS_W_SCALE},
+ *    {@link SHADOW_GROUND_BIAS_W_CLAMP}) ∈ (0.5, 0.87]。背景像素 w = 0。位置纹理是 rgba32float，
+ *    0.5 + x 的 f32 刻度 2⁻²⁴；缩放取 8 时下限 4·ULP 恰好精确（见 {@link SHADOW_GROUND_BIAS_W_SCALE}）。
+ *  - 判定：`w < {@link SHADOW_GROUND_BIAS_FLAG_MAX}` = 偏置像素（1.0 与 0 都不在内）。按 0.5 分
+ *    「有几何 / 背景」的消费者（光照 pass 的 `worldPos4.w < 0.5`、WeatherFx 的 `wp.w > 0.5`、
+ *    VideoProjection 的 `wp.w < 0.5`）不受影响：偏置像素的 w ≥ 0.5000019。
+ *  - 反解（{@link shadowUndoGroundBiasExact}）：标准透视 depth = A − b/z，b = near·far/(far − near)；
+ *    depth' = depth − δ ⇒ 1/z = 1/z' − δ/b，z = 1 / (1/z' − δ/b)。
  *
- * WGSL 片段 {@link SHADOW_GROUND_BIAS_WGSL} 由 ShadowShader.ts 拼进接收模块 SHADOW_RECEIVER_MODULE；
- * LightingShader 的 LOOP_SHADOWED / LOOP_SHADOW_CLOUDED 只调用。常量与算式的唯一事实来源是
- * src/scene/groundDepthBias.ts（这里插值生成 WGSL 字面量，不手抄数字；不 import 整段
- * GROUND_DEPTH_BIAS_WGSL——那会带进 groundDepthBiasClip 等声明，与图元着色器撞名）。
+ * 已知边界（线性编码的量程）：δ·8 钳到 0.37，即 δ ≤ 0.04625 才能原样还原；超出（顶点视深小于约
+ * 5.69·√b 米，b 为近平面对应的 b（米）：贴地相机约 7.9 m、海拔 60 m 机位约 14 m、300 m 机位约 31 m、
+ * 1000 m 机位约 57 m）的偏置像素编码只留下钳位值——读端改走名义反解（见上一条），残差回到与常规区
+ * 同量级（小偏置面实测 ≤ 约 0.4 m；不走这条时欠补 p50 约 1.1 m）。
+ *
+ * WGSL 片段 {@link SHADOW_GROUND_BIAS_WGSL} 同时拼进 G-Buffer 着色器（写端，用 gbufGroundBiasW）
+ * 与接收模块 SHADOW_RECEIVER_MODULE（读端，用 cssmUndoGroundBias）；常量在这里插值、不手抄。
  * 本模块不 import scene/Camera 等运行时类：shadowMath.ts 的零依赖约定不被破坏。
  */
 
-/** G-Buffer 位置纹理 w 的标记值：开了地表深度偏置的图元（0.75 与 1.0 在 f32 里都精确）。 */
-export const SHADOW_GROUND_BIAS_FLAG_WRITTEN = 0.75;
+/** 位置纹理 w 的编码基准：偏置像素的 w = 本值 + min(δ·缩放, 钳位)。 */
+export const SHADOW_GROUND_BIAS_W_BASE = 0.5;
 
 /**
- * 读取端的标志位判定阈值：`w < 本值` = 偏置像素。取 0.75 与 1.0 之间偏上（0.875）：背景像素
- * 的 w 是 0（纹理清空值），已在光照 pass 更早处按 `< 0.5` 剔除，不会走到这里。
- */
-export const SHADOW_GROUND_BIAS_FLAG_THRESHOLD = 0.875;
-
-/**
- * 残余兜底阈值（米）：补偿后的视深与 worldPos 给出的视深相差超过它 → 退回 worldPos 的视深。
+ * 编码缩放：δ·本值 落进 (0, 钳位]，所以可原样还原的 δ 上限 = 钳位 / 本值 = 0.04625。
  *
- * 取值依据：worldPos 纹理的 f32 量化噪声在 10 km 内 ≤ 约 0.4 m（|p| ∈ [0.5, 1) 时每分量舍入
- * ≤ 0.19 m，两个点相减的径向投影 + 顶点链算术）；正常补偿的残余在毫米级、大深度跨比三角形的
- * 残差可达偏置量的 (r−1)²/(r+1)²（r 为三角形两端的视深比；r = 2 时 11% ≈ 0.17 m、r = 5 时
- * 44% ≈ 0.66 m）——0.5 m 让正常补偿与常规残差留在解析解一侧，只有明显跑飞的才退回。
+ * 取 8 而不是评审稿的 256——量程与分辨率二选一，按真机用例的量程取：
+ *  - 偏置量 δ ∝ b / z²，近处很大：贴地相机（near 1.9 m）8 m 处 δ = 0.0449、60 m 处 8e-4、
+ *    1.5 km 处 1.3e-6；海拔 60 m 的机位正下方（60 m）δ = 2.5e-3。K = 256 时可还原上限只有
+ *    1.45e-3——视深小于约 44 m（贴地相机）/ 79 m（60 m 机位）的偏置像素全被钳位（欠补），
+ *    大三角形用例（顶点视深 8 / 400 / 600 m）231 个片元里 190 个不精确。
+ *  - K = 8：上限 0.04625 ≥ 0.0449（贴地相机 7.9 m 以外全覆盖；60 m 机位 14 m、300 m 机位 31 m、
+ *    1000 m 机位 57 m 以外——饱和距离 ≈ 5.69·√b，b 为近平面对应的 b（米））；下限 4·ULP = 2.38e-7 × 8
+ *    = 32 个 f32 刻度（[0.5, 1) 内刻度 2⁻²⁴），**恰好精确**——远场（4·ULP 项主导，位移 8–12 m）零量化误差；
+ *  - 代价是量化误差：未饱和区内换算到位移最大约 22 mm（出现在 δ_min 项逼近 4·ULP 下限处——贴地
+ *    相机约 3.4 km，δ 相对误差 1.5%；K = 256 时是 0.7 mm），其余距离几毫米以内——远小于所在级联的
+ *    纹素（级联 1 约 1 m、级联 2 约 6.5 m）。
+ *  - 钳位区（顶点视深小于约 5.69·√b）：编码把插值后的 δ 钳到 0.37，而实际施加的偏置**没被钳**
+ *    ——读端识别出「w 是钳位值」（≥ {@link SHADOW_GROUND_BIAS_W_CLAMP_MAX}）后改走名义反解
+ *    （`cssmUndoGroundBiasNominal`：按 z' 自己估偏置量、两步），小偏置面的残差回到常规区量级。
  */
-export const SHADOW_GROUND_BIAS_RESIDUAL_LIMIT_METRES = 0.5;
+export const SHADOW_GROUND_BIAS_W_SCALE = 8;
+
+/** 编码钳位：w ≤ 基准 + 本值 = 0.87 < 判定上限 0.875。 */
+export const SHADOW_GROUND_BIAS_W_CLAMP = 0.37;
+
+/**
+ * 编码钳位的上限值（= 基准 + 钳位，f32）：`w ≥ 本值` = 该片元的 δ 在编码时被钳过（w 恰为 0.87）。
+ * 由既有常量算出、f32 舍入与写端一致；读端据此改走名义反解（实际施加的偏置没被钳）。
+ */
+export const SHADOW_GROUND_BIAS_W_CLAMP_MAX = Math.fround(SHADOW_GROUND_BIAS_W_BASE + SHADOW_GROUND_BIAS_W_CLAMP);
+
+/** 判定上限：`w < 本值` = 偏置像素（普通 1.0、背景 0 都不在内；偏置像素最大 0.87）。 */
+export const SHADOW_GROUND_BIAS_FLAG_MAX = 0.875;
 
 /** f32 最大有限值：WGSL 没有 isFinite，用「小于它」排除 inf 与 NaN（与 groundDepthBiasClip 同款）。 */
 const F32_MAX = 3.4028234663852886e38;   // 3.4028235e38 的 f64 表示；写全 17 位会触发 no-loss-of-precision
@@ -88,66 +110,121 @@ function wgslFloatLiteral(value: number, name: string): string {
 }
 
 /**
- * 拼进接收模块的 WGSL：四个常量（取值同 GROUND_DEPTH_BIAS_WGSL，名字小写——接收模块的文本守卫
- * 要求剥掉注释后没有全大写标识符）+ 残余兜底阈值 + cssmGroundBiasStd / cssmUndoGroundBias。
- * 常量名带 cssm 前缀以外的部分与 groundDepthBiasClip 里的算式逐式对应，改那边请同步看这里。
- * 标志位的写入在 GBufferShader（五个片元入口），读取在不同光照变体的循环里（LightingShader）。
+ * 拼进 G-Buffer 着色器（写端）与接收模块 SHADOW_RECEIVER_MODULE（读端）的 WGSL：编码常量 +
+ * gbufGroundBiasW + cssmUndoGroundBias。两个着色器各用其中一个函数（另一个未被调用，WGSL 允许）。
+ * 常量名全小写驼峰——接收模块的文本守卫要求剥掉注释后没有全大写标识符。
  */
 export const SHADOW_GROUND_BIAS_WGSL = /* wgsl */`
-// ── 地表深度偏置的接收端补偿（第③波第 3 轮）──────────────────────────────────
+// ── 地表深度偏置量：编码进位置纹理 w / 闭式精确反解（第③波第 3 轮末版）──────────────
 // 单一事实来源：src/shadow/shadowGroundBias.ts（字面量由 TS 常量插值生成，不手抄数字）。
-// G-Buffer 顶点着色器对开了地表深度偏置的图元（贴地面 / 原点近地的 Model / 贴地折线；开关 =
-// model.originLo.w > 0.5）调用 groundDepthBiasClip，把裁剪 z 朝相机挪 max(K 个深度刻度,
-// δ_min 米)，算式在 src/scene/groundDepthBias.ts；G-Buffer 的同五个片元入口同时在位置纹理 w 里
-// 写标志位（0.75 = 偏置 / 1.0 = 普通）。光照 pass 的接收点是由这份被偏置过的深度重建的，这些
-// 像素的接收点因此朝相机偏了约 1.5 米；调用方（LightingShader 的 LOOP_SHADOWED）按 w 认出这些
-// 像素后，先按同一算式把偏置量加回视深，再对「顶点级偏置 vs 片元屏幕线性插值」的大深度跨比
-// 残差做兜底（超过 cssmGroundBiasResidualLimit 就整段退回 worldPos 给出的视深，见调用方）。
-// 普通像素零额外采样；背景像素的 w = 0，在光照 pass 更早处已剔除。
-// CPU 镜像（逐步 f32 舍入、与调用方同序）：shadowGroundBiasStd / shadowUndoGroundBias /
-// isGroundBiasFlagged / groundBiasResidualFallback。
+// 写端（GBufferShader 的片元入口）：w = gbufGroundBiasW(δ)，δ = 本片元实际施加的偏置量（深度单位，
+// 顶点级偏置量经 @interpolate(linear) 的 varying 屏幕线性插值）。没偏置 / 退化 → 1.0；背景 → 0。
+// 读端（LightingShader 的 LOOP_SHADOWED）：w < cssmGroundBiasFlagMax 即偏置像素，z = 1 / (1 / z' − δ / b)。
+// 小偏置面（顶点视深 < 约 5.69·√b）的 δ 在编码时被钳到 0.37、而实际施加的偏置没被钳：w 恰为钳位值
+// 的像素改走名义反解（按 z' 自己估 δ、两步），残差回到常规区量级。不读 worldPos 的 xyz、没有阈值。
 const cssmGroundBiasQuanta: f32 = ${wgslFloatLiteral(GROUND_DEPTH_BIAS_QUANTA, 'GROUND_DEPTH_BIAS_QUANTA')};
 const cssmGroundBiasMinMetres: f32 = ${wgslFloatLiteral(GROUND_DEPTH_BIAS_MIN_METRES, 'GROUND_DEPTH_BIAS_MIN_METRES')};
 const cssmGroundBiasEarthScale: f32 = ${wgslFloatLiteral(Measure.EARTH_SCALE, 'Measure.EARTH_SCALE')};
 const cssmGroundBiasDepthUlp: f32 = ${wgslFloatLiteral(STD_DEPTH_ULP, 'STD_DEPTH_ULP')};
-// 残余兜底阈值（归一化单位）= SHADOW_GROUND_BIAS_RESIDUAL_LIMIT_METRES 米 / EARTH_SCALE。
-const cssmGroundBiasResidualLimit: f32 = ${wgslFloatLiteral(SHADOW_GROUND_BIAS_RESIDUAL_LIMIT_METRES / Measure.EARTH_SCALE, 'SHADOW_GROUND_BIAS_RESIDUAL_LIMIT_METRES / Measure.EARTH_SCALE')};
+const cssmGroundBiasWBase: f32 = ${wgslFloatLiteral(SHADOW_GROUND_BIAS_W_BASE, 'SHADOW_GROUND_BIAS_W_BASE')};
+const cssmGroundBiasWScale: f32 = ${wgslFloatLiteral(SHADOW_GROUND_BIAS_W_SCALE, 'SHADOW_GROUND_BIAS_W_SCALE')};
+const cssmGroundBiasWClamp: f32 = ${wgslFloatLiteral(SHADOW_GROUND_BIAS_W_CLAMP, 'SHADOW_GROUND_BIAS_W_CLAMP')};
+const cssmGroundBiasWClampMax: f32 = ${wgslFloatLiteral(SHADOW_GROUND_BIAS_W_CLAMP_MAX, 'SHADOW_GROUND_BIAS_W_CLAMP_MAX')};
+const cssmGroundBiasFlagMax: f32 = ${wgslFloatLiteral(SHADOW_GROUND_BIAS_FLAG_MAX, 'SHADOW_GROUND_BIAS_FLAG_MAX')};
 
-// 偏置量（深度单位）= max(K·ULP, (δ_min / R) · b / 视深²)，b = near·far / (far − near)。
-// 与 groundDepthBiasClip 里的算式逐式相同；退化入参（视深 ≤ 0 / near ≤ 0 / far ≤ near / b 或
-// 结果非有限）返回 0 = 不偏置。WGSL 没有 isFinite：与 f32 最大值比较，inf 与 NaN 都不满足「小于」。
+// δ ≤ 0 = 没偏置 → 1.0（与普通图元同）；否则 0.5 + min(δ·缩放, 钳位) ∈ (0.5, 0.87]。
+fn gbufGroundBiasW(delta: f32) -> f32 {
+  return select(1.0, cssmGroundBiasWBase + min(delta * cssmGroundBiasWScale, cssmGroundBiasWClamp), delta > 0.0);
+}
+
+// 名义偏置量（深度单位）= max(K·ULP, (δ_min / R) · b / 视深²)，b = near·far / (far − near)；与图元
+// 着色器的 groundDepthBiasStdWgsl 同式（两个名字各自活在自己的模块里，不共享代码）。退化入参返回 0。
 fn cssmGroundBiasStd(near: f32, far: f32, viewDepth: f32) -> f32 {
-  if (!(viewDepth > 0.0)) { return 0.0; }               // 相机背后 / NaN
-  if (!(near > 0.0) || !(far > near)) { return 0.0; }   // 退化相机
+  if (!(viewDepth > 0.0) || !(near > 0.0) || !(far > near)) { return 0.0; }
   let b = near * far / (far - near);
-  if (!(b < 3.40282346638528859e38)) { return 0.0; }
   let bias = max(cssmGroundBiasQuanta * cssmGroundBiasDepthUlp,
                  (cssmGroundBiasMinMetres / cssmGroundBiasEarthScale) * b / (viewDepth * viewDepth));
   if (!(bias < 3.40282346638528859e38)) { return 0.0; }
   return bias;
 }
 
-// 把偏置量加回被偏置的视深 z'：深度挪 −bias 对应的视深增量 ≈ bias · z² / b（z = 真视深，未知）。
-// 以 z' 为基准写成不动点迭代 x ← z' + bias(x) · x · z' / b，做两步（偏置量随视深变，而 z' 比真
-// 视深短约 1.5 米，只做一步会差一截）：
-//   d1 = z' + bias(z') · z' · z' / b；  返回 z' + bias(d1) · d1 · z' / b。
-// 残差（相对真视深）：δ_min 项主导时一步约 δ² / z（60 m 处 3.7 cm）、两步约 δ³ / z²（60 m 处
-// 0.9 mm）；4·ULP 项主导时偏置量 β 不随视深变，一步约 z·w²、两步约 z·w³（w = β·z / b，近地
-// 相机 10 km 处 w ≈ 1.3e-3）。远小于任何级联的纹素。退化入参原样返回 z'。
-fn cssmUndoGroundBias(near: f32, far: f32, viewDepthBiased: f32) -> f32 {
+// 名义两步反解（钳位像素用）：不动点 x ← z' + bias(x) · x · z' / b 的两步，力臂取已知的 z'。
+// 钳位发生在**编码**段（片元先把插值后的 δ 钳到 0.37），实际施加的偏置没被钳——用名义公式估计它。
+fn cssmUndoGroundBiasNominal(viewDepthBiased: f32, near: f32, far: f32) -> f32 {
   if (!(viewDepthBiased > 0.0) || !(near > 0.0) || !(far > near)) { return viewDepthBiased; }
   let b = near * far / (far - near);
   if (!(b < 3.40282346638528859e38)) { return viewDepthBiased; }
   let d1 = viewDepthBiased + cssmGroundBiasStd(near, far, viewDepthBiased) * viewDepthBiased * viewDepthBiased / b;
   return viewDepthBiased + cssmGroundBiasStd(near, far, d1) * d1 * viewDepthBiased / b;
 }
+
+// 把被偏置过的视深 z' 精确还原：depth = A − b / z，depth' = depth − δ ⇒ 1 / z = 1 / z' − δ / b，
+// b = near·far / (far − near)。**编码被钳位的像素**（w 恰为钳位值，δ 还原不全）改走名义反解。
+// 退化入参原样返回 z'：w 不在 (基准, 判定上限) 内（普通像素 1.0、背景 0、NaN）、退化相机、z' ≤ 0、
+// 还原结果非正。
+fn cssmUndoGroundBias(viewDepthBiased: f32, w: f32, near: f32, far: f32) -> f32 {
+  if (!(w > cssmGroundBiasWBase) || !(w < cssmGroundBiasFlagMax) || !(near > 0.0) || !(far > near) || !(viewDepthBiased > 0.0)) { return viewDepthBiased; }
+  if (w >= cssmGroundBiasWClampMax) { return cssmUndoGroundBiasNominal(viewDepthBiased, near, far); }
+  let deltaOverB = (w - cssmGroundBiasWBase) / cssmGroundBiasWScale * (far - near) / (near * far);
+  let inv = 1.0 / viewDepthBiased - deltaOverB;
+  return select(viewDepthBiased, 1.0 / inv, inv > 0.0);
+}
 `;
 
 /**
- * CPU 镜像 — cssmGroundBiasStd（逐步 f32 舍入、与 WGSL 同序；不假设乘加融合）：偏置量
- * （深度单位）= max(K·ULP, (δ_min / R)·b / 视深²)。near / far / viewDepth 同单位（引擎里是
- * 归一化单位）。退化入参返回 0：非有限、viewDepth ≤ 0、near ≤ 0、near ≥ far、b 或结果非有限。
- * 与引擎 {@link groundDepthBiasStd}（f64）逐点相对误差 ≤ 1e-6（tests/shadow/shadowGroundBias.spec）。
+ * CPU 镜像 — gbufGroundBiasW（逐步 f32、与 WGSL 同序）：δ ≤ 0 → 1.0；否则 0.5 + min(δ·缩放, 钳位)。
+ */
+export function gbufGroundBiasW(delta: number): number {
+  const d = fr(delta);
+  if (!(d > 0)) return 1;
+  const scaled = fr(fr(d) * fr(SHADOW_GROUND_BIAS_W_SCALE));
+  return fr(fr(SHADOW_GROUND_BIAS_W_BASE) + fr(Math.min(scaled, fr(SHADOW_GROUND_BIAS_W_CLAMP))));
+}
+
+/**
+ * CPU 镜像 — cssmUndoGroundBiasNominal（逐步 f32、与 WGSL 同序）：名义两步反解，给**编码被钳位**的
+ * 像素用（钳位发生在编码段，实际施加的偏置没被钳）。不动点 x ← z' + bias(x)·x·z' / b 两步：
+ * d1 = z' + bias(z')·z'·z' / b；返回 z' + bias(d1)·d1·z' / b。退化入参原样返回。
+ */
+export function shadowUndoGroundBiasNominal(viewDepthBiased: number, near: number, far: number): number {
+  const z = fr(viewDepthBiased);
+  const n = fr(near);
+  const f = fr(far);
+  if (!(z > 0) || !(n > 0) || !(f > n)) return z;
+  const b = fr(fr(n * f) / fr(f - n));
+  if (!(b < F32_MAX)) return z;
+  const lift = (bias: number, x: number): number => fr(fr(fr(bias * x) * z) / b);
+  const d1 = fr(z + lift(shadowGroundBiasStd(n, f, z), z));
+  return fr(z + lift(shadowGroundBiasStd(n, f, d1), d1));
+}
+
+/**
+ * CPU 镜像 — cssmUndoGroundBias（逐步 f32、与 WGSL 同序）：把被偏置过的视深 z' 精确还原。
+ * `w` 是编码钳位值（≥ {@link SHADOW_GROUND_BIAS_W_CLAMP_MAX}，δ 还原不全）时走名义反解
+ * （{@link shadowUndoGroundBiasNominal}），否则走闭式：`deltaOverB = ((w − 0.5) / 缩放 ·
+ * (far − near)) / (near · far)`，`inv = 1/z' − deltaOverB`，`inv > 0` 时返回 `1 / inv`。
+ * 退化入参原样返回 viewDepthBiased：w 不在 (0.5, 0.875) 内（普通像素 1.0、背景 0、NaN）、near ≤ 0、
+ * far ≤ near、z' ≤ 0、还原结果非正（z' 被偏置到比 δ/b 的倒数还近）。
+ */
+export function shadowUndoGroundBiasExact(viewDepthBiased: number, w: number, near: number, far: number): number {
+  const z = fr(viewDepthBiased);
+  const w32 = fr(w);
+  const n = fr(near);
+  const f = fr(far);
+  if (!(w32 > fr(SHADOW_GROUND_BIAS_W_BASE)) || !(w32 < fr(SHADOW_GROUND_BIAS_FLAG_MAX)) || !(n > 0) || !(f > n) || !(z > 0)) return z;
+  // 编码被钳位：读到的 δ 只是钳位值，改走名义反解（按 z' 自己估偏置量）
+  if (w32 >= fr(SHADOW_GROUND_BIAS_W_CLAMP_MAX)) return shadowUndoGroundBiasNominal(z, n, f);
+  // WGSL：(w - base) / scale * (far - near) / (near * far)，即 (((w − base) / scale) · (far − near)) / (near · far)
+  const deltaOverB = fr(fr(fr(fr(fr(w32 - fr(SHADOW_GROUND_BIAS_W_BASE)) / fr(SHADOW_GROUND_BIAS_W_SCALE)) * fr(f - n)) / fr(n * f)));
+  const inv = fr(fr(1 / z) - deltaOverB);
+  return inv > 0 ? fr(1 / inv) : z;
+}
+
+/**
+ * CPU 参考 — 引擎顶点级偏置量（深度单位）= max(K·ULP, (δ_min / R)·b / 视深²)，逐步 f32、与 WGSL
+ * {@link GROUND_DEPTH_BIAS_WGSL} 的 `groundDepthBiasStdWgsl` 同序（不假设乘加融合）。near / far /
+ * viewDepth 同单位（引擎里是归一化单位）。退化入参返回 0。与引擎 {@link groundDepthBiasStd}
+ * （f64）逐点相对误差 ≤ 1e-6（tests/shadow/shadowGroundBias.spec）。
  */
 export function shadowGroundBiasStd(near: number, far: number, viewDepth: number): number {
   const n = fr(near);
@@ -163,43 +240,4 @@ export function shadowGroundBiasStd(near: number, far: number, viewDepth: number
   const bias = fr(kUlp < delta ? delta : kUlp);
   if (!(bias < F32_MAX)) return 0;
   return bias;
-}
-
-/**
- * CPU 镜像 — cssmUndoGroundBias（逐步 f32 舍入、与 WGSL 同序）：把偏置量加回被偏置的视深。
- * 不动点迭代 x ← z' + bias(x)·x·z' / b 的两步：d1 = z' + bias(z')·z'·z' / b；返回
- * z' + bias(d1)·d1·z' / b。退化入参原样返回 viewDepthBiased。
- */
-export function shadowUndoGroundBias(near: number, far: number, viewDepthBiased: number): number {
-  const n = fr(near);
-  const f = fr(far);
-  const z = fr(viewDepthBiased);
-  if (!(z > 0) || !(n > 0) || !(f > n)) return z;
-  const b = fr(fr(n * f) / fr(f - n));
-  if (!(b < F32_MAX)) return z;
-  // WGSL：bias * x * viewDepthBiased / b，即 ((bias · x) · z') / b
-  const lift = (bias: number, x: number): number => fr(fr(fr(bias * x) * z) / b);
-  const d1 = fr(z + lift(shadowGroundBiasStd(n, f, z), z));
-  return fr(z + lift(shadowGroundBiasStd(n, f, d1), d1));
-}
-
-/**
- * CPU 镜像 — LOOP_SHADOWED 里的标志位判定：worldPos 纹素的 w < {@link SHADOW_GROUND_BIAS_FLAG_THRESHOLD}
- * = 该像素来自开了地表深度偏置的图元（G-Buffer 写了 {@link SHADOW_GROUND_BIAS_FLAG_WRITTEN}）。
- * 按 WGSL 的 f32 比较求值。背景像素的 w 是 0，已在光照 pass 更早处剔除。
- */
-export function isGroundBiasFlagged(w: number): boolean {
-  return fr(w) < fr(SHADOW_GROUND_BIAS_FLAG_THRESHOLD);
-}
-
-/**
- * CPU 镜像 — LOOP_SHADOWED 里的残余兜底：返回 true = 退回 worldPos 给出的视深（补偿后的视深与
- * worldPos 视深相差超过 {@link SHADOW_GROUND_BIAS_RESIDUAL_LIMIT_METRES}），与 WGSL 的
- * `abs(fixed - viewDepthWp) > cssmGroundBiasResidualLimit` 同式、逐步 f32。两个入参都是**沿相机
- * 朝向的视深**（归一化单位；worldPos 一侧 = −dot(rotCam[2], worldPos − 相机位置)，rotCam[2] 是
- * 相机的 back 向量、右手系相机看向视空间 −z）。
- */
-export function groundBiasResidualFallback(fixedViewDepth: number, worldPosViewDepth: number): boolean {
-  const d = fr(fr(fixedViewDepth) - fr(worldPosViewDepth));
-  return fr(Math.abs(d)) > fr(SHADOW_GROUND_BIAS_RESIDUAL_LIMIT_METRES / Measure.EARTH_SCALE);
 }

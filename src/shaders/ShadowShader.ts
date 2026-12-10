@@ -26,11 +26,11 @@
  *     读，本模块不读它们。第③波第 2 轮：单个级联的评估抽成 cssmCascadeFactor，
  *     cssmShadowFactor 只负责选级联 + 级联过渡混合（远边界的一段带内同时采两个
  *     级联、按视距 smoothstep 混合）；斜率偏置的 tanθ 夹取 3 → 8（低太阳角）。
- *     第③波第 3 轮：并入地表深度偏置的接收端补偿（src/shadow/shadowGroundBias.ts 的
- *     {@link SHADOW_GROUND_BIAS_WGSL}：cssmGroundBiasStd / cssmUndoGroundBias / 残余兜底阈值）——
- *     G-Buffer 对贴地面 / 近地 Model 等图元做了深度偏置，由深度重建的接收点因此朝相机偏了约
- *     1.5 m（60 m 外；更近按 δ/(1+δ/z) 递减）；调用方（LOOP_SHADOWED）按 G-Buffer 位置纹理 w 里的
- *     标志位（0.75）识别这些像素，用 cssmUndoGroundBias 加回，残余超限时退回 worldPos 给出的视深。
+ *     第③波第 3 轮：并入地表深度偏置的精确反解（src/shadow/shadowGroundBias.ts 的
+ *     {@link SHADOW_GROUND_BIAS_WGSL}：cssmUndoGroundBias）——G-Buffer 对贴地面 / 近地 Model 等
+ *     图元做了深度偏置，由深度重建的接收点因此朝相机偏了约 1.5 m（60 m 外；更近按 δ/(1+δ/z)
+ *     递减）；G-Buffer 把本片元实际施加的偏置量编码在位置纹理 w 里，调用方（LOOP_SHADOWED）按
+ *     `w < cssmGroundBiasFlagMax` 识别后用 cssmUndoGroundBias 闭式还原视深（不读 worldPos 的 xyz）。
  *
  * CPU 参考（逐式对着色器、逐步 f32 舍入）：src/shadow/shadowMath.ts（caster / receiver 链）与
  * src/shadow/shadowGroundBias.ts（地表偏置补偿）；pcssVisibility / cascadeBlendWeight /

@@ -17,11 +17,11 @@
  *      无阴影的 8 个变体不含 gDepthShadow / relEye；
  *   4. 重建块的矩阵下标按 WGSL 列优先转写后与 f64 真值对账——设计稿 S3 片段里的
  *      projMatrix[5][5] / [2][3] 是行主序笔误（越界 / 等于 −1），本文件钉住更正后的写法。
- *   5. 第③波第 3 轮（地表深度偏置，末版 = G-Buffer 标志位）：位置纹理 w 写 0.75（偏置）/ 1.0（普通），
- *      光照循环按 `worldS4.w < 0.875` 精确识别（不再用距离差阈值——首版被真机证伪）；残余兜底用
- *      worldPos 给出的视深（= −dot(rotCam[2], worldPos − 相机位置)，rotCam[2] 是 back、取负才是正视深）
- *      与 cssmGroundBiasResidualLimit 比较；普通像素除读一次 w 外零额外计算。数值恒等与符号在第 5 节
- *      对账，CPU 镜像在 tests/shadow/shadowGroundBias.spec。
+ *   5. 第③波第 3 轮（地表深度偏置，末版 = 闭式精确反解）：G-Buffer 把本片元实际施加的偏置量 δ 编码在
+ *      位置纹理 w 里（没偏置 1.0 / 背景 0 / 偏置像素 0.5 + min(δ·8, 0.37)），光照循环按
+ *      `worldS4.w < cssmGroundBiasFlagMax` 识别并用 cssmUndoGroundBias 还原视深；只读 w、不读 xyz、
+ *      没有任何阈值（前两版——距离差阈值、以 worldPos 为真值的兜底——被真机证伪）。数值与文本的
+ *      对账在 tests/shadow/shadowGroundBias.spec。
  *
  * 不跑真实 WebGPU：绑定是否合法只做文本层面的对应（引用的 gDepthShadow 必须有声明）。
  */
@@ -282,32 +282,31 @@ describe('阴影变体：接收点 = 深度重建的相机相对位置 relEye', 
       // 相机相对链：viewMatrix 上左 3×3 转置（相机空间向量 → 世界方向），存进 rotCam
       expect(block, label).toContain(
         'transpose(mat3x3<f32>(camera.viewMatrix[0].xyz, camera.viewMatrix[1].xyz, camera.viewMatrix[2].xyz))');
-      // 第③波第 3 轮：地表深度偏置补偿。worldPos 纹素必须用 textureLoad 取同一像素的**未滤波**值
-      //（fs_main 开头那个 textureSample 是双线性采样结果，不能用）；
-      // 第③波第 3 轮（末版）：地表深度偏置靠 G-Buffer 位置纹理 w 里的**标志位**识别（0.75 = 偏置 /
-      // 1.0 = 普通；背景 w = 0 已在 fs_main 更早处剔除），不再用任何距离差阈值（首版被真机证伪：
-      // 正常像素 2–7% 误判）。worldPos 纹素用 textureLoad 取同一像素的未滤波值。
+      // 第③波第 3 轮（末版 = 闭式精确反解）：G-Buffer 把本片元**实际施加**的地表深度偏置量 δ 编码在
+      // 位置纹理 w 里（没偏置 1.0 / 背景 0 / 偏置像素 0.5 + min(δ·8, 0.37)）；这里按 w 解出 δ 把视深
+      // 精确还原。位置纹理用 textureLoad 取同一像素的未滤波值（fs_main 开头那个 textureSample 是
+      // 双线性采样结果，不能用）；只读 w、不读 xyz——worldPos 的透视校正插值噪声是半米级（真机证伪）。
       expect(block, label).toContain(
         'let rotCam   = transpose(mat3x3<f32>(camera.viewMatrix[0].xyz, camera.viewMatrix[1].xyz, camera.viewMatrix[2].xyz));');
       expect(block, label).toContain('let worldS4    = textureLoad(gWorldPos, vec2<i32>(in.pos.xy), 0);');
       expect(block, label).toContain('var viewDepthS = distS;');
-      expect(block, label).toContain('if (worldS4.w < 0.875) {');
-      // 补偿走解析反解（近 / 远平面取相机 UBO 的 nearFar）；残余兜底用 worldPos 给出的视深
-      //（−dot(rotCam[2], …)，rotCam[2] 是 back、右手系相机看向视空间 −z，取负才是正视深），超过
-      // cssmGroundBiasResidualLimit 就整段退回 worldPos 视深。普通像素除读一次 w 外零额外计算；
-      // 精确路径不变：relEye = rotCam * (dirCam * viewDepthS)，viewDepthS 初值就是 distS。
-      expect(block, label).toContain('let fixed = cssmUndoGroundBias(camera.nearFar.x, camera.nearFar.y, distS);');
-      expect(block, label).toContain('let viewDepthWp = -dot(rotCam[2], worldS4.xyz - camera.cameraPosition.xyz);');
-      expect(block, label).toContain('viewDepthS = select(fixed, viewDepthWp, abs(fixed - viewDepthWp) > cssmGroundBiasResidualLimit);');
+      expect(block, label).toContain('if (worldS4.w < cssmGroundBiasFlagMax) {');
+      expect(block, label).toContain('viewDepthS = cssmUndoGroundBias(distS, worldS4.w, camera.nearFar.x, camera.nearFar.y);');
       expect(block, label).toContain('let relEye   = rotCam * (dirCam * viewDepthS);');
-      // 首版的距离统计量 / 采纳保险 / 射线长度口径都不许回来；绕过兜底直接写回也不许
+      // 前两版的东西都不许回来：距离差阈值 / 采纳保险 / 射线长度口径 / 以 worldPos 为真值的点乘与兜底
+      //（smoothstep·select(fixed, …)）；循环里不得再读 worldS4.xyz
+      expect(block, label).not.toContain('worldS4.xyz');
+      expect(block, label).not.toContain('viewDepthWp');
+      expect(block, label).not.toMatch(/rotCam\[2\]/);
       expect(block, label).not.toContain('viewDepthWp - distS');
       expect(block, label).not.toContain('cssmGroundBiasDetectDist');
       expect(block, label).not.toContain('acceptGroundBiasCorrection');
       expect(block, label).not.toContain('viewDistWp');
       expect(block, label).not.toMatch(/length\(rotCam \* \(dirCam \* distS\)\)/);
-      expect(block, label).not.toContain('viewDepthS = cssmUndoGroundBias(');
-      expect(block, label).not.toContain('let viewDepthWp = dot(rotCam[2],');
+      expect(block, label).not.toContain('let fixed');
+      expect(block, label).not.toContain('smoothstep(');
+      expect(block, label).not.toContain('select(fixed');
+      expect(block, label).not.toContain('cssmGroundBiasResidual');
       expect(block, label).not.toMatch(/relEye\s*=[^\n]*\bworldS/);
       expect(block, label).not.toContain('cssmUndoGroundBias(camera.nearFar.y');
       expect(block, label).not.toContain('cssmUndoGroundBias(camera.nearFar.x, camera.nearFar.x');
@@ -459,71 +458,4 @@ describe('接收点重建块：矩阵下标按 WGSL 列优先转写后与 f64 �
     const wrongM = Math.hypot(wrong[0] - truth[0], wrong[1] - truth[1], wrong[2] - truth[2]) * EARTH_RADIUS_M;
     expect(wrongM).toBeGreaterThan(1000);
   });
-});
-
-// ── 5. 地表深度偏置补偿：worldPos 一侧的视深式与 distS 是同一种量（符号 + 数值恒等）──────
-//
-// 第③波第 3 轮（末版）按 lead 裁决把识别改成 G-Buffer 位置纹理 w 的标志位（0.75 = 偏置 / 1.0 = 普通）；
-// 残余兜底用 worldPos 一侧的视深 = −dot(rotCam[2], worldPos − 相机位置)。rotCam =
-// transpose(mat3x3(viewMatrix[0].xyz, [1].xyz, [2].xyz))——它的列是相机的 right / up / back（世界向量），
-// rotCam[2] 是 back；右手系、相机看向视空间 −z，所以「相机 → 像素」向量与 back 的点乘是 **−视深**，
-// 必须取负。这里不靠文本钉，用引擎自己的 Matrix4.lookAt 造一组 right / up / back，取一个已知视深的点，
-// 把重建块里的那条式子按列优先语义求值，验证它等于视深（并验证漏掉负号时等于 −视深——兜底会把
-// 正常补偿全部误判成「残余超限」）。
-
-describe('地表深度偏置补偿：worldPos 一侧的视深式 −dot(rotCam[2], worldPos − 相机位置) 是正视深、与 distS 同量', () => {
-  /** 从重建块文本里取 viewDepthWp 的点乘式（列下标 + 有无前导负号），按 WGSL 列优先语义求值（f64）。 */
-  function evalViewDepthWp(block: string, view: Matrix4, eye: readonly number[], world: readonly number[]): number {
-    const m = /let viewDepthWp\s*=\s*(-)?dot\(rotCam\[(\d)\],\s*worldS4\.xyz\s*-\s*camera\.cameraPosition\.xyz\);/.exec(block);
-    if (!m) throw new Error('重建块里找不到 viewDepthWp = …dot(rotCam[?], worldS4.xyz − camera.cameraPosition.xyz)');
-    // rotCam = transpose(mat3x3(viewMatrix[0].xyz, [1].xyz, [2].xyz))：WGSL m[列][行] = values[列·4+行]；
-    // rotCam 的第 c 列 = 转置前矩阵的第 c 行 = (viewMatrix[0][c], viewMatrix[1][c], viewMatrix[2][c])
-    const c = Number(m[2]);
-    const axis = [0, 1, 2].map((k) => view.values[k * 4 + c]);
-    const d = [world[0] - eye[0], world[1] - eye[1], world[2] - eye[2]];
-    const dotV = axis[0] * d[0] + axis[1] * d[1] + axis[2] * d[2];
-    return (m[1] === '-' ? -1 : 1) * dotV;
-  }
-
-  it.each([[100, 0.9, 0.5], [250, -0.6, 0.3], [1500, 0.2, -0.8]])(
-    '视深 %s m、相机空间方向 (%s, %s, −1)：worldPos 的视深 = 视深（相对误差 ≤ 2e-6）；漏负号则 = −视深',
-    (depthM, cx, cy) => {
-      const alt = 200 / EARTH_RADIUS_M;
-      const upR = [0.42, -0.71, 0.57];
-      const un = Math.hypot(upR[0], upR[1], upR[2]);
-      const up = upR.map((v) => v / un);
-      const eastRaw = [up[1], -up[0], 0];
-      const en = Math.hypot(eastRaw[0], eastRaw[1]);
-      const east = eastRaw.map((v) => v / en);
-      const eye = up.map((v) => v * (1 + alt));
-      const fwdRaw = [0, 1, 2].map((i) => up[i] * -0.9 + east[i] * 0.3);
-      const fn = Math.hypot(fwdRaw[0], fwdRaw[1], fwdRaw[2]);
-      const fwd = fwdRaw.map((v) => v / fn);
-      const view = Matrix4.lookAt(
-        new Cartesian3(eye[0], eye[1], eye[2]),
-        new Cartesian3(eye[0] + fwd[0], eye[1] + fwd[1], eye[2] + fwd[2]),
-        new Cartesian3(up[0], up[1], up[2]),
-      );
-      // 引擎视图矩阵的行 0 / 1 / 2 的 xyz = right / up / back（列主序存储：行 r 的分量 = values[r] /
-      // values[4 + r] / values[8 + r]；Matrix4.lookAt 写的 v[2]/[6]/[10] = −fwd）
-      const v = view.values;
-      const right = [v[0], v[4], v[8]];
-      const camUp = [v[1], v[5], v[9]];
-      const back = [v[2], v[6], v[10]];
-      const dotBackFwd = back[0] * fwd[0] + back[1] * fwd[1] + back[2] * fwd[2];
-      expect(dotBackFwd).toBeCloseTo(-1, 5);   // back = −forward：所以「点乘 back」是 −视深，必须取负
-      // 相机空间 (cx·D, cy·D, −D) 的世界点（f64 构造；视深恰为 D）
-      const D = depthM / EARTH_RADIUS_M;
-      const world = [0, 1, 2].map((i) => eye[i] + right[i] * cx * D + camUp[i] * cy * D - back[i] * D);
-      const block = receiverBlock(LIGHTING_SHADER_SHADOW);
-      const got = evalViewDepthWp(block, view, eye, world);
-      expect(Math.abs(got - D) / D, 'worldPos 的视深').toBeLessThan(2e-6);
-      // 文本必须带负号；漏掉时同一式给出 −视深（检测条件 viewDepthWp − distS > 阈值 恒不成立）
-      expect(block).toContain('let viewDepthWp = -dot(rotCam[2],');
-      const flipped = evalViewDepthWp(block.replace('let viewDepthWp = -dot(', 'let viewDepthWp = dot('), view, eye, world);
-      expect(Math.abs(flipped + D) / D, '漏负号后的值').toBeLessThan(2e-6);
-      // 与 distS 同一个量：视深口径下离轴像素的视深就是 D（射线长度则是 D·|dir| = D·sqrt(1 + cx² + cy²)）
-      const rayLen = Math.hypot(world[0] - eye[0], world[1] - eye[1], world[2] - eye[2]);
-      expect(rayLen).toBeGreaterThan(D * 1.0001);   // 离轴：射线长度确实比视深长（这就是不能混用的原因）
-    });
 });

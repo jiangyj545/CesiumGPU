@@ -10,7 +10,6 @@
  * 两变体共享 SHADER_CORE —— 主体只有一份，尾段分叉。
  */
 import { SHADOW_RECEIVER_MODULE } from './ShadowShader';
-import { SHADOW_GROUND_BIAS_FLAG_THRESHOLD } from '../shadow/shadowGroundBias';
 import { CLOUD_SHADOW_RECEIVER_MODULE } from './CloudShader';
 import { GLOBE_MARKER_THRESHOLD, GLOBE_SURFACE_MARKER } from './GBufferShader';
 import {
@@ -265,15 +264,17 @@ const LOOP_ANCHOR = `  for (var i: u32 = 0u; i < lighting.lightCount; i++) {
  *   （算出的不是距离，级联选择全错）。
  *  - 单位：相机 projMatrix / viewMatrix 是归一化 ECEF（地球半径 = 1），relEye / viewDist
  *    也是归一化单位——与旧 worldPos 差值、接收端的级联分割阈值同单位。
- *  - **地表深度偏置（第③波第 3 轮，末版 = G-Buffer 标志位）**：G-Buffer 顶点着色器对开了地表深度
+ *  - **地表深度偏置（第③波第 3 轮，末版 = 闭式精确反解）**：G-Buffer 顶点着色器对开了地表深度
  *    偏置的图元（贴地面 / 原点近地的 Model / 贴地折线）把裁剪 z 朝相机挪过 max(4 个深度刻度, 1.5 米)
  *    （src/scene/groundDepthBias.ts），按它重建的接收点因此朝相机偏约 1.5 m（60 m 外；更近按
- *    δ/(1+δ/z) 递减）。G-Buffer 的五个片元入口同时在位置纹理 w 里写标志（0.75 = 偏置 / 1.0 = 普通），
- *    这里按 `worldS4.w < 0.875` 精确识别（首版的「距离差阈值」推断被真机证伪：相机 f32 与
- *    double-single 相机差 + 位置纹理量化让 0.75 m 阈值在正常像素上 2–7% 误判），然后用
- *    cssmUndoGroundBias 把偏置量加回视深；大深度跨比三角形的残余兜底退回 worldPos 给出的视深
- *    （worldPos 视深 = −dot(rotCam[2], worldPos − 相机位置)，rotCam[2] 是 back，取负才是正视深）。
- *    背景像素的 w = 0，已在 fs_main 更早处剔除。普通像素除读一次 w 外零额外计算。
+ *    δ/(1+δ/z) 递减）。G-Buffer 把**本片元实际施加**的偏置量 δ（顶点级偏置量经屏幕线性插值的
+ *    varying）编码进位置纹理 w（没偏置 1.0 / 背景像素 0 / 偏置像素 0.5 + min(δ·8, 0.37)），这里按
+ *    `worldS4.w < cssmGroundBiasFlagMax` 识别并用 cssmUndoGroundBias 闭式反解
+ *    （1/z = 1/z' − δ/b）。前两版（距离差阈值推断、标志位 + 名义偏置量 + 以 worldPos 为真值的
+ *    兜底）被真机证伪：相机 f32 与 double-single 相机差让 0.75 m 阈值在正常像素上 2–7% 误判；
+ *    worldPos 的透视校正插值噪声是半米级、大三角形上名义偏置 ≠ 实际插值偏置（过补 1.29 m）。
+ *    不读 worldPos 的 xyz、没有任何阈值。背景像素的 w = 0，已在 fs_main 更早处剔除；普通像素
+ *    除读一次 w 外零额外计算。
  *
  * 重建块与 LOOP_SHADOW_CLOUDED 逐字相同（lightingPassDepthBinding.spec 钉住，防两处漂移）。
  */
@@ -290,20 +291,15 @@ const LOOP_SHADOWED = `  // 阴影查找用的接收点：深度 + 像素中心�
   let dirCam   = vec3<f32>(ndcS.x / camera.projMatrix[0][0], ndcS.y / camera.projMatrix[1][1], -1.0);
   let distS    = camera.projMatrix[3][2] / (depthS + camera.projMatrix[2][2]);
   let rotCam   = transpose(mat3x3<f32>(camera.viewMatrix[0].xyz, camera.viewMatrix[1].xyz, camera.viewMatrix[2].xyz));
-  // 地表深度偏置（第③波第 3 轮）：G-Buffer 在位置纹理 w 里写了 0.75（偏置图元）/ 1.0（普通图元）；
-  // 背景像素的 w = 0，已在更早处剔除。这些图元在 G-Buffer 里的深度被朝相机挪过 max(4 个深度刻度,
-  // 1.5 米)，按它重建的接收点因此朝相机偏了约 1.5 米（60 m 外；更近按 δ/(1+δ/z) 递减）——把偏置量
-  // 按同一公式加回视深再重建。大深度跨比三角形的残余（顶点级偏置 vs 片元深度屏幕线性插值）兜底：
-  // 补偿后仍与 worldPos 的视深相差超过 cssmGroundBiasResidualLimit，就整段退回 worldPos 给出的
-  // 视深（f32 量化噪声 ≤ 约 0.4 m）。worldPos 视深 = −dot(rotCam[2], worldPos − 相机位置)：
-  // rotCam 的列 = 相机的 right / up / back，rotCam[2] 是 back，右手系相机看向视空间 −z，取负才是
-  // 正视深。普通像素除读一次 w 外零额外计算；不退回 worldPos 位置配 0.05 m 级偏置会出新 acne。
+  // 地表深度偏置（第③波第 3 轮末版）：G-Buffer 在位置纹理 w 里带出了本片元**实际施加**的偏置量 δ
+  //（没偏置 1.0、背景 0、偏置像素 0.5 + min(δ·8, 0.37)）。这些图元的深度被朝相机挪过约 1.5 米
+  //（60 m 外；更近按 δ/(1+δ/z) 递减），按它重建的接收点因此朝相机偏了同样的量——按 δ 闭式精确
+  // 反解：depth' = depth − δ ⇒ 1/z = 1/z' − δ/b。不读 worldPos 的 xyz（它的透视校正插值噪声是
+  // 半米级）、没有任何阈值。普通像素除读一次 w 外零额外计算。
   let worldS4    = textureLoad(gWorldPos, vec2<i32>(in.pos.xy), 0);
   var viewDepthS = distS;
-  if (worldS4.w < ${SHADOW_GROUND_BIAS_FLAG_THRESHOLD}) {
-    let fixed = cssmUndoGroundBias(camera.nearFar.x, camera.nearFar.y, distS);
-    let viewDepthWp = -dot(rotCam[2], worldS4.xyz - camera.cameraPosition.xyz);
-    viewDepthS = select(fixed, viewDepthWp, abs(fixed - viewDepthWp) > cssmGroundBiasResidualLimit);
+  if (worldS4.w < cssmGroundBiasFlagMax) {
+    viewDepthS = cssmUndoGroundBias(distS, worldS4.w, camera.nearFar.x, camera.nearFar.y);
   }
   let relEye   = rotCam * (dirCam * viewDepthS);
   let viewDist = length(relEye);
@@ -374,20 +370,15 @@ const LOOP_SHADOW_CLOUDED = `  // 阴影查找用的接收点：深度 + 像素�
   let dirCam   = vec3<f32>(ndcS.x / camera.projMatrix[0][0], ndcS.y / camera.projMatrix[1][1], -1.0);
   let distS    = camera.projMatrix[3][2] / (depthS + camera.projMatrix[2][2]);
   let rotCam   = transpose(mat3x3<f32>(camera.viewMatrix[0].xyz, camera.viewMatrix[1].xyz, camera.viewMatrix[2].xyz));
-  // 地表深度偏置（第③波第 3 轮）：G-Buffer 在位置纹理 w 里写了 0.75（偏置图元）/ 1.0（普通图元）；
-  // 背景像素的 w = 0，已在更早处剔除。这些图元在 G-Buffer 里的深度被朝相机挪过 max(4 个深度刻度,
-  // 1.5 米)，按它重建的接收点因此朝相机偏了约 1.5 米（60 m 外；更近按 δ/(1+δ/z) 递减）——把偏置量
-  // 按同一公式加回视深再重建。大深度跨比三角形的残余（顶点级偏置 vs 片元深度屏幕线性插值）兜底：
-  // 补偿后仍与 worldPos 的视深相差超过 cssmGroundBiasResidualLimit，就整段退回 worldPos 给出的
-  // 视深（f32 量化噪声 ≤ 约 0.4 m）。worldPos 视深 = −dot(rotCam[2], worldPos − 相机位置)：
-  // rotCam 的列 = 相机的 right / up / back，rotCam[2] 是 back，右手系相机看向视空间 −z，取负才是
-  // 正视深。普通像素除读一次 w 外零额外计算；不退回 worldPos 位置配 0.05 m 级偏置会出新 acne。
+  // 地表深度偏置（第③波第 3 轮末版）：G-Buffer 在位置纹理 w 里带出了本片元**实际施加**的偏置量 δ
+  //（没偏置 1.0、背景 0、偏置像素 0.5 + min(δ·8, 0.37)）。这些图元的深度被朝相机挪过约 1.5 米
+  //（60 m 外；更近按 δ/(1+δ/z) 递减），按它重建的接收点因此朝相机偏了同样的量——按 δ 闭式精确
+  // 反解：depth' = depth − δ ⇒ 1/z = 1/z' − δ/b。不读 worldPos 的 xyz（它的透视校正插值噪声是
+  // 半米级）、没有任何阈值。普通像素除读一次 w 外零额外计算。
   let worldS4    = textureLoad(gWorldPos, vec2<i32>(in.pos.xy), 0);
   var viewDepthS = distS;
-  if (worldS4.w < ${SHADOW_GROUND_BIAS_FLAG_THRESHOLD}) {
-    let fixed = cssmUndoGroundBias(camera.nearFar.x, camera.nearFar.y, distS);
-    let viewDepthWp = -dot(rotCam[2], worldS4.xyz - camera.cameraPosition.xyz);
-    viewDepthS = select(fixed, viewDepthWp, abs(fixed - viewDepthWp) > cssmGroundBiasResidualLimit);
+  if (worldS4.w < cssmGroundBiasFlagMax) {
+    viewDepthS = cssmUndoGroundBias(distS, worldS4.w, camera.nearFar.x, camera.nearFar.y);
   }
   let relEye   = rotCam * (dirCam * viewDepthS);
   let viewDist = length(relEye);
