@@ -27,6 +27,7 @@ import {
 } from '../../src/scene/passes/BackgroundPass';
 import { Color } from '../../src/math/Color';
 import { Scene } from '../../src/scene/Scene';
+import { SplatCollection } from '../../src/splats/SplatCollection';
 import type { Context } from '../../src/renderer/Context';
 import type { GBufferPass } from '../../src/scene/passes/GBufferPass';
 import type { IPass } from '../../src/scene/passes/IPass';
@@ -501,14 +502,17 @@ function makeSceneHarness(): SceneHarness {
 const pipelinesOf = (h: SceneHarness, label: string): PipelineRec[] => h.pipelines.filter((p) => p.label === label);
 
 describe('⑤ Scene 接线：位置 / HDR 切换 / 缺省零编码', () => {
-  it('_renderPasses 顺序：GBuffer → Lighting → Background → Overlay → Transparent', async () => {
+  it('_renderPasses 顺序：GBuffer → Lighting → Background → Splat → Overlay → Transparent', async () => {
     const h = makeSceneHarness();
     await h.scene.initialize();
     const order = (h.scene as unknown as { _renderPasses: IPass[] })._renderPasses.map((p) => p.label);
-    expect(order).toEqual(['GBufferPass', 'LightingPass', 'BackgroundPass', 'OverlayPass', 'TransparentPass']);
+    expect(order).toEqual(['GBufferPass', 'LightingPass', 'BackgroundPass', 'SplatPass', 'OverlayPass', 'TransparentPass']);
     // 既有 pass 的相对顺序不变
-    expect(order.filter((l) => l !== 'BackgroundPass'))
+    expect(order.filter((l) => l !== 'BackgroundPass' && l !== 'SplatPass'))
       .toEqual(['GBufferPass', 'LightingPass', 'OverlayPass', 'TransparentPass']);
+    // 集合与 pass 均已接线（SplatPass 在 Background 之后、Overlay 之前）
+    expect(h.scene.splats).toBeInstanceOf(SplatCollection);
+    expect(h.scene.splatPass?.label).toBe('SplatPass');
   });
 
   it('缺省 backgroundColor = {0,0,0,1}：render() 不编码 Background Pass、不建其管线 / UBO（缺省路径零变化）', async () => {

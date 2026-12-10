@@ -163,6 +163,12 @@ export { GltfLoader } from './loader/GltfLoader';
 export type { ModelFromGltfOptions } from './scene/Model';
 export type { ParsedGltfModel, ParsedMeshPrimitive, ParsedMaterial } from './loader/GltfLoader';
 
+// 3D 高斯泼溅（波 2）：模型 / 集合与解码数据布局
+export { SplatModel } from './splats/SplatModel';
+export { SplatCollection } from './splats/SplatCollection';
+export type { SplatModelOptions } from './splats/SplatModel';
+export type { SplatData, SplatShDegree } from './splats/SplatData';
+
 // Imagery (tile streaming)
 export { TileKey } from './imagery/TileKey';
 export type { TileRectangle } from './imagery/TileKey';
