@@ -8,14 +8,15 @@ import {
 } from '../../src/splats/SplatParams';
 import { entries, resources } from './wgslHelpers';
 
-// 契约表 19 条（组 / 绑定 / 名字 / 类型）——计划 §绑定契约逐项照抄。
+// 契约表 19 条（组 / 绑定 / 名字 / 类型）——计划 §绑定契约逐项照抄；2026-12-10 裁定 R26 压到 4 组：
+// dispatchArgs/drawArgs 并入组 2 的 binding 8/9，分块三条（原组 4）整组挪到组 3。
 // resources() 按（组, 绑定）排序对账；SPLAT_WGSL_COMMON 的声明顺序也照表（裁定 3）。
 const COMPUTE_EXPECTED: Array<[number, number, string, string]> = [
   [0, 0, 'camera', 'uniform'], [1, 0, 'frame', 'uniform'], [1, 1, 'words', 'rw'], [1, 2, 'keysRaw', 'rw'],
   [1, 3, 'order', 'rw'], [1, 4, 'splatCount', 'rw'], [2, 0, 'srcKeys', 'rw'], [2, 1, 'srcValues', 'rw'],
   [2, 2, 'dstKeys', 'rw'], [2, 3, 'dstValues', 'rw'], [2, 4, 'blockHistograms', 'rw'], [2, 5, 'digitTotals', 'rw'],
-  [2, 6, 'blockOffsets', 'rw'], [2, 7, 'passShift', 'ro'], [3, 0, 'dispatchArgs', 'rw'], [3, 1, 'drawArgs', 'rw'],
-  [4, 0, 'chunkStatics', 'ro'], [4, 1, 'chunkSh', 'ro'], [4, 2, 'chunk', 'uniform'],
+  [2, 6, 'blockOffsets', 'rw'], [2, 7, 'passShift', 'ro'], [2, 8, 'dispatchArgs', 'rw'], [2, 9, 'drawArgs', 'rw'],
+  [3, 0, 'chunkStatics', 'ro'], [3, 1, 'chunkSh', 'ro'], [3, 2, 'chunk', 'uniform'],
 ];
 
 describe('WGSL 绑定契约', () => {
@@ -81,5 +82,42 @@ describe('wgslHelpers 解析自检（Task 10–12 复用）', () => {
     ]);
     // 省略的维 = 1（WGSL 语义）
     expect(entries('@compute @workgroup_size(4) fn t() { }')).toEqual(['compute t 4 1 1']);
+  });
+});
+
+// ── Task 10：投影内核（SPLAT_PROJECT_WGSL = SPLAT_WGSL_COMMON + 投影内核）──
+// import 写在文件末尾也可以：ESM 导入声明会提升到模块顶部，行为与写在最前面一致。
+import { SPLAT_PROJECT_WGSL } from '../../src/shaders/SplatProjectShader';
+import { SPLAT_SH_WORDS } from '../../src/splats/SplatData';
+
+describe('投影内核 WGSL（Task 10）', () => {
+  // 公共段之后的内核文本（公共段自己由上面的用例兜底）
+  const kernel = SPLAT_PROJECT_WGSL.slice(SPLAT_WGSL_COMMON.length);
+
+  it('资源声明与契约表逐项一致；唯一入口 project_main @workgroup_size(256)', () => {
+    expect(resources(SPLAT_PROJECT_WGSL)).toEqual(COMPUTE_EXPECTED);
+    expect(entries(SPLAT_PROJECT_WGSL)).toEqual(['compute project_main 256 1 1']);
+  });
+
+  it('内核紧跟在公共段之后，且不另起全局资源 / 管线常量 / 工作组共享内存', () => {
+    expect(SPLAT_PROJECT_WGSL.startsWith(SPLAT_WGSL_COMMON), '内核必须拼在公共段之后（绑定契约单一来源）').toBe(true);
+    expect(kernel).not.toMatch(/@group\(/);
+    expect(kernel).not.toMatch(/\boverride\b/);
+    expect(kernel).not.toMatch(/var<workgroup>|var<private>/);
+  });
+
+  it('球谐字数表字面量与 SplatData.SPLAT_SH_WORDS 同值（下标 = 阶数）', () => {
+    const m = /const SH_WORDS = array<u32, 5>\(([^)]*)\);/.exec(kernel);
+    const words = m?.[1].split(',').map((s) => Number(s.trim().replace(/u$/, '')));
+    expect(words, 'WGSL 的 SH_WORDS 字面量必须与 src/splats/SplatData.ts 同值，否则按阶数取系数会错位').toEqual(SPLAT_SH_WORDS);
+  });
+
+  it('越界线程守卫在入口点最前：先 return，再读缓冲（真实越界行为由真机探针把关，这里钉结构）', () => {
+    const body = /fn project_main\([\s\S]*?\n\}/.exec(kernel)?.[0] ?? '';
+    const guard = body.search(/local >= chunk\.info\.y/);
+    expect(guard, '入口点里要有「块内下标 ≥ 块内高斯数」守卫').toBeGreaterThanOrEqual(0);
+    // 守卫之后才能出现 projectSplat 调用与 words / keysRaw 写入
+    expect(body.search(/projectSplat\(/)).toBeGreaterThan(guard);
+    expect(body.search(/words\[|keysRaw\[/)).toBeGreaterThan(guard);
   });
 });

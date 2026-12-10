@@ -1,10 +1,12 @@
 // SplatCommon：3DGS compute 管线的公共 WGSL 段（波 1B Task 8）。
 // 投影与排序着色器模块（Task 10–12）都在自己的 WGSL 前拼上它；Draw 管线的声明组合不同
-//（组 1 的 words/order/splatCount 在 draw 里只读，且无组 2/3/4——见计划 §绑定契约）。
+//（组 1 的 words/order/splatCount 在 draw 里只读，且无组 2/3——见计划 §绑定契约）。
 // 布局守卫：三个 uniform 结构体纳入 tests/shaders/ 下的全仓 uniform 布局通扫与相机副本对账。
+// 2026-12-10 裁定 R26：compute 侧压到 4 组（组 0–3）——本机适配器 maxBindGroups = 4 且 requestDevice
+// 提不上去（与 LightingPass 合并组 3/4 同因），原 5 槽布局 [0,1,2,3,4] 建不出管线布局（真机实测）。
 
 /**
- * compute 侧公共 WGSL 段：三个 struct 与 compute 侧全部 19 条 var 声明（组 0–4）。
+ * compute 侧公共 WGSL 段：三个 struct 与 compute 侧全部 19 条 var 声明（组 0–3）。
  * 顺序照计划 §绑定契约表；由 tests/splats/splatWgslContract.spec.ts 逐项对账。
  */
 export const SPLAT_WGSL_COMMON = /* wgsl */`
@@ -36,12 +38,12 @@ struct SplatFrameParams {
 // ── 每分块参数（128 B uniform，动态偏移步长 = SPLAT_CHUNK_PARAM_BYTES 256 B）──
 struct SplatChunkParams {
   aRow0: vec4<f32>, aRow1: vec4<f32>, aRow2: vec4<f32>,   // A：数据单位 → 米，三行
-  nRow0: vec4<f32>, nRow1: vec4<f32>, nRow2: vec4<f32>,   // (A⁻¹)ᵀ：世界方向 → 数据坐标系
+  nRow0: vec4<f32>, nRow1: vec4<f32>, nRow2: vec4<f32>,   // A⁻¹ 的行：世界方向 → 数据坐标系
   offsetM: vec4<f32>,                                     // 相机到模型重定心原点的偏移（米）
   info: vec4<u32>,                                        // base, count, shDegree, 0（计划名 meta 是 WGSL 保留字，改名 info）
 }
 
-// ── 绑定契约：compute 侧 19 条 var 声明（组 0–4），顺序照契约表 ──
+// ── 绑定契约：compute 侧 19 条 var 声明（组 0–3），顺序照契约表 ──
 
 // 组 0：相机（与渲染管线同一块相机 UBO；此处自建含 COMPUTE 可见性的布局）
 @group(0) @binding(0) var<uniform> camera : CameraUniforms;
@@ -53,7 +55,7 @@ struct SplatChunkParams {
 @group(1) @binding(3) var<storage, read_write> order : array<u32>;        // 排序后的高斯下标 × N
 @group(1) @binding(4) var<storage, read_write> splatCount : array<u32>;   // [0] = 压缩后的可见数
 
-// 组 2：三趟基数排序的 src / dst（四个绑定组轮换绑这些槽位；passShift[0] = 本趟移位 0 / 8 / 16）
+// 组 2：排序草稿——三趟基数排序的 src / dst（四个绑定组轮换绑这些槽位；passShift[0] = 本趟移位 0 / 8 / 16）
 @group(2) @binding(0) var<storage, read_write> srcKeys : array<u32>;      // 第 1 趟 = cKeys
 @group(2) @binding(1) var<storage, read_write> srcValues : array<u32>;    // 第 1 趟 = cValues
 @group(2) @binding(2) var<storage, read_write> dstKeys : array<u32>;      // 第 2 趟 = cKeys
@@ -63,12 +65,12 @@ struct SplatChunkParams {
 @group(2) @binding(6) var<storage, read_write> blockOffsets : array<u32>; // 块数
 @group(2) @binding(7) var<storage, read> passShift : array<u32>;          // [0] = 本趟移位 0 / 8 / 16
 
-// 组 3：间接派发 / 绘制参数（缓冲另带 INDIRECT usage）
-@group(3) @binding(0) var<storage, read_write> dispatchArgs : array<u32>; // → dispatchWorkgroupsIndirect
-@group(3) @binding(1) var<storage, read_write> drawArgs : array<u32>;     // → drawIndexedIndirect
+// 组 2 尾部：间接派发 / 绘制参数（缓冲另带 INDIRECT usage；裁定 R26 并入组 2，原组 3 编号作废）
+@group(2) @binding(8) var<storage, read_write> dispatchArgs : array<u32>; // → dispatchWorkgroupsIndirect
+@group(2) @binding(9) var<storage, read_write> drawArgs : array<u32>;     // → drawIndexedIndirect
 
-// 组 4：每分块数据（三个绑定都带动态偏移，步长 256 B）
-@group(4) @binding(0) var<storage, read> chunkStatics : array<vec4<f32>>; // 每 16 f32 一个高斯
-@group(4) @binding(1) var<storage, read> chunkSh : array<u32>;            // f16 打包的球谐字流
-@group(4) @binding(2) var<uniform> chunk : SplatChunkParams;              // 128 B；步长 256 B
+// 组 3：每分块数据（三个绑定都带动态偏移，步长 256 B；裁定 R26：原组 4 改为组 3）
+@group(3) @binding(0) var<storage, read> chunkStatics : array<vec4<f32>>; // 每 16 f32 一个高斯
+@group(3) @binding(1) var<storage, read> chunkSh : array<u32>;            // f16 打包的球谐字流
+@group(3) @binding(2) var<uniform> chunk : SplatChunkParams;              // 128 B；步长 256 B
 `;
