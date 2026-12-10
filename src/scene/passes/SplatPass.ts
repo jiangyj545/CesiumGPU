@@ -13,6 +13,7 @@ import { Camera } from '../Camera';
 import type { GBufferPass } from './GBufferPass';
 import type { IPass } from './IPass';
 import type { TargetFormatAware } from '../../effect/EffectManager';
+import { isLinearColorTarget } from './BackgroundPass';
 import type { SplatCollection } from '../../splats/SplatCollection';
 import type { SplatModel, SplatGpuChunk } from '../../splats/SplatModel';
 import { SPLAT_CHUNK } from '../../splats/SplatData';
@@ -134,7 +135,7 @@ export class SplatPass implements IPass, TargetFormatAware {
   protected _camera: Camera | null = null;
   /** TAA 抖动（Scene 每帧下发；只进 viewRotProj 指纹——抖动画面的投影字必须重算）。 */
   private _jitter: CameraJitter | null = null;
-  /** 静态相机绒毛指纹（相机六段字节 + 集合版本 + 容量）；全等则跳过投影 / 绘制参数派发。 */
+  /** 静态相机短路指纹（相机六段字节 + 集合版本 + 容量）；全等则跳过投影 / 绘制参数派发。 */
   private _fingerprint: Float32Array | null = null;
   private _fingerprintVersion = -1;
   private _fingerprintCapacity = -1;
@@ -224,6 +225,8 @@ export class SplatPass implements IPass, TargetFormatAware {
 
     const fingerprint = this._cameraFingerprint(camera);
     const version = this._collection.version;
+    // 绘制管线在 beginRenderPass 之前建（pass 内不再编译 / 建管线对象）
+    const drawPipeline = this._getDrawPipeline();
     if (!this._fingerprintMatches(fingerprint, version)) {
       this._encodeCompute(encoder, visible);
       this._fingerprint = fingerprint;
@@ -231,12 +234,12 @@ export class SplatPass implements IPass, TargetFormatAware {
       this._fingerprintCapacity = this._capacity;
     }
 
-    this._encodeRender(encoder, target);
+    this._encodeRender(encoder, target, drawPipeline);
   }
 
-  /** 线性输出：HDR / 非交换链目标 + 下游做色调映射（照 BackgroundPass 的判据）。 */
+  /** 线性输出：线性域目标（浮点 RT / *-srgb）+ 下游做色调映射（照 BackgroundPass 的判据）。 */
   private _linearOutput(): boolean {
-    return this._outputFormat !== this._context.preferredFormat && this._toneMapped;
+    return isLinearColorTarget(this._outputFormat) && this._toneMapped;
   }
 
   /** 每帧参数（64 B）：viewport / params / params2 / flags（bit0 线性输出、y = N）。 */
@@ -298,8 +301,8 @@ export class SplatPass implements IPass, TargetFormatAware {
 
   /**
    * 每模型的 A 三行、A⁻¹ 三行与相机相对原点偏移（全部 f64 组合，最后落 f32 写入）。
-   * originWorld 的平移优先用 `modelMatrix.exactTranslation`（f32 的巨大平移会丢精度）；
-   * 中心项 M₃ · (center · scale) 在 f64 里与平移相加。
+   * A = s·M₃·axisFix（裁定 R42）；originWorld 的平移优先用 `modelMatrix.exactTranslation`
+   * （f32 的巨大平移会丢精度），中心项同一条组合：T + scale · M₃ · axisFix · center。
    */
   private static _modelChunkMatrices(
     model: SplatModel,
@@ -314,16 +317,17 @@ export class SplatPass implements IPass, TargetFormatAware {
     const axis = model.axisFix;
     const s = model.scale * Camera.EARTH_SCALE;
 
-    // A = s · axisFix · M₃（axisFix 与 M₃ 都是行主序语义：A[r][c] 是第 r 行第 c 列）
-    const a00 = s * (axis[0] * m(0, 0) + axis[1] * m(1, 0) + axis[2] * m(2, 0));
-    const a01 = s * (axis[0] * m(0, 1) + axis[1] * m(1, 1) + axis[2] * m(2, 1));
-    const a02 = s * (axis[0] * m(0, 2) + axis[1] * m(1, 2) + axis[2] * m(2, 2));
-    const a10 = s * (axis[3] * m(0, 0) + axis[4] * m(1, 0) + axis[5] * m(2, 0));
-    const a11 = s * (axis[3] * m(0, 1) + axis[4] * m(1, 1) + axis[5] * m(2, 1));
-    const a12 = s * (axis[3] * m(0, 2) + axis[4] * m(1, 2) + axis[5] * m(2, 2));
-    const a20 = s * (axis[6] * m(0, 0) + axis[7] * m(1, 0) + axis[8] * m(2, 0));
-    const a21 = s * (axis[6] * m(0, 1) + axis[7] * m(1, 1) + axis[8] * m(2, 1));
-    const a22 = s * (axis[6] * m(0, 2) + axis[7] * m(1, 2) + axis[8] * m(2, 2));
+    // A = s · M₃ · axisFix（裁定 R42：axisFix 在模型变换右侧乘——world = M·axisFix·p）。
+    // B = M₃ · axisFix：B[r][c] = Σk M₃[r][k] · axisFix[k][c]；再整体乘 s。
+    const a00 = s * (m(0, 0) * axis[0] + m(0, 1) * axis[3] + m(0, 2) * axis[6]);
+    const a01 = s * (m(0, 0) * axis[1] + m(0, 1) * axis[4] + m(0, 2) * axis[7]);
+    const a02 = s * (m(0, 0) * axis[2] + m(0, 1) * axis[5] + m(0, 2) * axis[8]);
+    const a10 = s * (m(1, 0) * axis[0] + m(1, 1) * axis[3] + m(1, 2) * axis[6]);
+    const a11 = s * (m(1, 0) * axis[1] + m(1, 1) * axis[4] + m(1, 2) * axis[7]);
+    const a12 = s * (m(1, 0) * axis[2] + m(1, 1) * axis[5] + m(1, 2) * axis[8]);
+    const a20 = s * (m(2, 0) * axis[0] + m(2, 1) * axis[3] + m(2, 2) * axis[6]);
+    const a21 = s * (m(2, 0) * axis[1] + m(2, 1) * axis[4] + m(2, 2) * axis[7]);
+    const a22 = s * (m(2, 0) * axis[2] + m(2, 1) * axis[5] + m(2, 2) * axis[8]);
 
     const det = a00 * (a11 * a22 - a12 * a21)
       - a01 * (a10 * a22 - a12 * a20)
@@ -337,15 +341,19 @@ export class SplatPass implements IPass, TargetFormatAware {
       [(a10 * a21 - a11 * a20) / det, (a01 * a20 - a00 * a21) / det, (a00 * a11 - a01 * a10) / det],
     ];
 
-    // originWorld = 平移（精确值优先）+ M₃ · (center · scale)，全程 f64
+    // originWorld = T + scale · M₃ · axisFix · center（与 A 同一组合，裁定 R42），全程 f64
     const exact = model.modelMatrix.exactTranslation;
     const tx = exact ? exact[0] : v[12];
     const ty = exact ? exact[1] : v[13];
     const tz = exact ? exact[2] : v[14];
     const center = model.data?.center ?? ([0, 0, 0] as const);
-    const cx = center[0] * model.scale;
-    const cy = center[1] * model.scale;
-    const cz = center[2] * model.scale;
+    // 先过 axisFix，再乘 scale 进归一化坐标 —— 漏掉 axisFix 会引入 scale·M₃·(I−axis)·c 的常量位移
+    const ac0 = axis[0] * center[0] + axis[1] * center[1] + axis[2] * center[2];
+    const ac1 = axis[3] * center[0] + axis[4] * center[1] + axis[5] * center[2];
+    const ac2 = axis[6] * center[0] + axis[7] * center[1] + axis[8] * center[2];
+    const cx = ac0 * model.scale;
+    const cy = ac1 * model.scale;
+    const cz = ac2 * model.scale;
     const ox = tx + (m(0, 0) * cx + m(0, 1) * cy + m(0, 2) * cz);
     const oy = ty + (m(1, 0) * cx + m(1, 1) * cy + m(1, 2) * cz);
     const oz = tz + (m(2, 0) * cx + m(2, 1) * cy + m(2, 2) * cz);
@@ -446,7 +454,11 @@ export class SplatPass implements IPass, TargetFormatAware {
   }
 
   /** render pass：只读重挂 G-Buffer 深度（不设 depthLoadOp / depthStoreOp），一次间接绘制。 */
-  private _encodeRender(encoder: GPUCommandEncoder, target: GPUTextureView): void {
+  private _encodeRender(
+    encoder: GPUCommandEncoder,
+    target: GPUTextureView,
+    pipeline: GPURenderPipeline,
+  ): void {
     const buffers = this._buffers;
     const groups = this._bindGroups;
     if (!buffers || !groups) throw new Error('SplatPass: 内部错误——绘制前资源未就绪');
@@ -458,7 +470,7 @@ export class SplatPass implements IPass, TargetFormatAware {
         depthReadOnly: true,
       },
     });
-    pass.setPipeline(this._getDrawPipeline());
+    pass.setPipeline(pipeline);
     pass.setBindGroup(0, groups.camera);
     pass.setBindGroup(1, groups.g1Draw);
     pass.setIndexBuffer(buffers.quadIndex, 'uint16');

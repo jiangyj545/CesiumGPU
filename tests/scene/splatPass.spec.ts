@@ -1,6 +1,7 @@
 // SplatPass 骨架（Task 14）：空集合零命令、生命周期、帧缓冲容量与布局契约。
 // Task 15：投影 / 绘制参数 / 绘制编码、静态相机短路、线性输出三态与绘制管线缓存。
 import { describe, expect, it } from 'vitest';
+import { Cartesian3 } from '../../src/math/Cartesian3';
 import { Matrix4 } from '../../src/math/Matrix4';
 import type { SplatModel } from '../../src/splats/SplatModel';
 import { SPLAT_CHUNK } from '../../src/splats/SplatData';
@@ -56,6 +57,67 @@ function writeAt(h: SplatHarness, label: string, offset: number): Uint8Array {
 /** 标签为 Splat.draw 的渲染管线（按格式 × 线性缓存）。 */
 function drawPipelines(h: SplatHarness): PipelineRecord[] {
   return h.pipelines.filter((p) => p.label === 'Splat.draw');
+}
+
+type Vec3 = readonly [number, number, number];
+
+/** 列主序 4×4 的 3×3 部分乘向量（测试侧独立实现，不 import 被测公式）。 */
+function mulMat4(m: Float32Array, p: Vec3): Vec3 {
+  return [
+    m[0] * p[0] + m[4] * p[1] + m[8] * p[2],
+    m[1] * p[0] + m[5] * p[1] + m[9] * p[2],
+    m[2] * p[0] + m[6] * p[1] + m[10] * p[2],
+  ];
+}
+
+/** 行主序 3×3 乘向量。 */
+function mulAxis(axis: readonly number[], p: Vec3): Vec3 {
+  return [
+    axis[0] * p[0] + axis[1] * p[1] + axis[2] * p[2],
+    axis[3] * p[0] + axis[4] * p[1] + axis[5] * p[2],
+    axis[6] * p[0] + axis[7] * p[1] + axis[8] * p[2],
+  ];
+}
+
+/**
+ * 独立真值（裁定 R42）：world = T + scale · M₃ · axisFix · (center + p)，
+ * p_rel（米）= (world − camPos) × EARTH_SCALE。T 优先 exactTranslation。
+ */
+function expectedPrelMeters(
+  modelMatrix: Matrix4,
+  axisFix: readonly number[],
+  center: Vec3,
+  scale: number,
+  camPos: Vec3,
+  p: Vec3,
+): Vec3 {
+  const v = modelMatrix.values;
+  const exact = modelMatrix.exactTranslation;
+  const t = exact ?? [v[12], v[13], v[14]];
+  const local = mulAxis(axisFix, [center[0] + p[0], center[1] + p[1], center[2] + p[2]]);
+  const world = mulMat4(v, [local[0] * scale, local[1] * scale, local[2] * scale]);
+  const out: number[] = [];
+  for (let i = 0; i < 3; i++) {
+    out.push((t[i] + world[i] - camPos[i]) * 6378137);
+  }
+  return out as unknown as Vec3;
+}
+
+/** A·p + offsetM（从写出的分块参数读取；aRows = 3 行 × 4 分量）。 */
+function gotPrelMeters(aRows: number[][], offsetM: number[], p: Vec3): Vec3 {
+  return [
+    aRows[0][0] * p[0] + aRows[0][1] * p[1] + aRows[0][2] * p[2] + offsetM[0],
+    aRows[1][0] * p[0] + aRows[1][1] * p[1] + aRows[1][2] * p[2] + offsetM[1],
+    aRows[2][0] * p[0] + aRows[2][1] * p[1] + aRows[2][2] * p[2] + offsetM[2],
+  ];
+}
+
+/** 逐分量相对误差 < tol（offsetM 是 f32，绝对值大，用相对口径）。 */
+function expectCloseRel(got: Vec3, expected: Vec3, tol: number): void {
+  for (let i = 0; i < 3; i++) {
+    const scale = Math.max(1, Math.abs(expected[i]));
+    expect(Math.abs(got[i] - expected[i]) / scale).toBeLessThan(tol);
+  }
 }
 
 describe('SplatPass 生命周期与空集合', () => {
@@ -336,24 +398,143 @@ describe('SplatPass 投影 / 绘制编码（Task 15）', () => {
     expect(Array.from(info)).toEqual([0, 100, 2, 0]);
   });
 
-  it('静态相机短路：相机与模型集不变 → 第二帧零 compute 派发，但仍然重画', () => {
+  it('R42：A = s·M₃·axisFix、中心项也过 axisFix——A·p + offsetM 与独立公式逐分量一致', () => {
+    // 与 axisFix = diag(1,−1,−1) 不对易的旋转：绕 z 45° × 绕 x 30°
+    const rotation = Matrix4.multiply(
+      Matrix4.fromRotationZ(Math.PI / 4),
+      Matrix4.fromRotationX(Math.PI / 6),
+      new Matrix4(),
+    );
+    const axisFix = [1, 0, 0, 0, -1, 0, 0, 0, -1] as const;
+    const center = [1000, 2000, 3000] as const;
+    const cam = [0.001, -0.002, 0.003] as const;
+    const h = makeSplatHarness();
+    h.collection.add(makeStubModel(100, 0, { modelMatrix: rotation, axisFix, center }) as unknown as SplatModel);
+    h.camera.position.x = cam[0];
+    h.camera.position.y = cam[1];
+    h.camera.position.z = cam[2];
+    h.pass.updateCamera(h.camera);
+    h.pass.execute(h.encoder, h.target, 0);
+    const f = new Float32Array(writeAt(h, 'Splat.chunkParams', 0).buffer.slice(0));
+    const aRows = [
+      Array.from(f.slice(0, 4)), Array.from(f.slice(4, 8)), Array.from(f.slice(8, 12)),
+    ];
+    const offsetM = Array.from(f.slice(24, 28));
+    const scale = 1 / 6378137;
+    for (const p of [[1, 2, 3], [-4, 5, 6]] as const) {
+      expectCloseRel(
+        gotPrelMeters(aRows, offsetM, p),
+        expectedPrelMeters(rotation, axisFix, center, scale, cam, p),
+        1e-5,
+      );
+    }
+  });
+
+  it('modelMatrix.exactTranslation：自洽旁车用精确值；不自洽时退回 f32 平移列', () => {
+    // (a) 自洽旁车：values 存 fround(exact)，相机也放在 fround 处。offsetM 应等于
+    //     (exact − fround(exact)) × EARTH_SCALE（米级非零）——回退 f32 会得到 0。
+    const exact: Vec3 = [0.1, 0.2, 0.3];
+    const rounded = exact.map((t) => Math.fround(t)) as unknown as Vec3;
+    const precise = Matrix4.identity();
+    precise.values[12] = rounded[0]; precise.values[13] = rounded[1]; precise.values[14] = rounded[2];
+    precise.setExactTranslation(exact);
+    const h = makeSplatHarness();
+    h.collection.add(makeStubModel(100, 0, { modelMatrix: precise }) as unknown as SplatModel);
+    h.camera.position.x = rounded[0];
+    h.camera.position.y = rounded[1];
+    h.camera.position.z = rounded[2];
+    h.pass.updateCamera(h.camera);
+    h.pass.execute(h.encoder, h.target, 0);
+    const f = new Float32Array(writeAt(h, 'Splat.chunkParams', 0).buffer.slice(0));
+    for (let i = 0; i < 3; i++) {
+      expect(Math.abs(f[24 + i] - (exact[i] - rounded[i]) * 6378137)).toBeLessThan(1e-3);
+    }
+
+    // (b) 旁车与平移列不自洽 → getter 自校验返回 null → 退回 f32 平移列（9）
+    const stale = Matrix4.identity();
+    stale.values[12] = 9; stale.values[13] = 9; stale.values[14] = 9;
+    stale.setExactTranslation(exact);
+    const h2 = makeSplatHarness();
+    h2.collection.add(makeStubModel(100, 0, { modelMatrix: stale }) as unknown as SplatModel);
+    h2.pass.updateCamera(h2.camera);
+    h2.pass.execute(h2.encoder, h2.target, 0);
+    const g = new Float32Array(writeAt(h2, 'Splat.chunkParams', 0).buffer.slice(0));
+    for (let i = 0; i < 3; i++) {
+      expect(Math.abs(g[24 + i] - 9 * 6378137)).toBeLessThan(8); // f32 在 ~5.7e7 处 ULP = 4
+    }
+  });
+
+  it('nRow = A⁻¹ 而不是转置逆：非正交 A 下 nRow·A = I，且 nRow ≠ Aᵀ', () => {
+    // M₃ = Rz45° · diag(2,3,0.5)：非正交，A⁻¹ ≠ Aᵀ
+    const m = Matrix4.multiply(
+      Matrix4.fromRotationZ(Math.PI / 4),
+      Matrix4.fromScale(new Cartesian3(2, 3, 0.5)),
+      new Matrix4(),
+    );
+    const axisFix = [1, 0, 0, 0, -1, 0, 0, 0, -1] as const;
+    const h = makeSplatHarness();
+    h.collection.add(makeStubModel(100, 0, { modelMatrix: m, axisFix }) as unknown as SplatModel);
+    h.pass.updateCamera(h.camera);
+    h.pass.execute(h.encoder, h.target, 0);
+    const f = new Float32Array(writeAt(h, 'Splat.chunkParams', 0).buffer.slice(0));
+    const a = [0, 1, 2].map((r) => [f[r * 4], f[r * 4 + 1], f[r * 4 + 2]]);
+    const n = [0, 1, 2].map((r) => [f[12 + r * 4], f[12 + r * 4 + 1], f[12 + r * 4 + 2]]);
+    for (let r = 0; r < 3; r++) {
+      for (let c = 0; c < 3; c++) {
+        let sum = 0;
+        for (let k = 0; k < 3; k++) sum += n[r][k] * a[k][c];
+        expect(Math.abs(sum - (r === c ? 1 : 0))).toBeLessThan(1e-4);
+      }
+    }
+    const transposeDiffers = [0, 1, 2].some((r) =>
+      [0, 1, 2].some((c) => Math.abs(n[r][c] - a[c][r]) > 0.1));
+    expect(transposeDiffers).toBe(true);
+  });
+
+  it('多模型：chunkParams 的 info.base 跨模型累加；每模型每块各一次投影', () => {
+    const h = makeSplatHarness();
+    h.collection.add(model(100));
+    h.collection.add(makeStubModel(50, 3) as unknown as SplatModel);
+    h.pass.updateCamera(h.camera);
+    h.pass.execute(h.encoder, h.target, 0);
+    expect(h.computePasses[0].dispatches.filter((d) => d.pipeline === 'project')).toHaveLength(2);
+    const offsets = h.computePasses[0].boundGroups.filter((b) => b.index === 3).map((b) => b.offsets);
+    expect(offsets).toEqual([[0, 0, 0], [0, 0, SPLAT_CHUNK_PARAM_BYTES]]);
+    const second = writeAt(h, 'Splat.chunkParams', SPLAT_CHUNK_PARAM_BYTES);
+    const info = new Uint32Array(second.buffer, second.byteOffset, 32).slice(28, 32);
+    expect(Array.from(info)).toEqual([100, 50, 3, 0]); // base 跨模型累加 + shDegree ≠ 0
+    expect(new Uint32Array(writeAt(h, 'Splat.frameParams', 0).buffer)[13]).toBe(150);
+  });
+
+  it('静态相机短路：相机与模型集不变 → 第二帧零 compute 派发，但仍重画且照写参数', () => {
     const h = encoded();
     h.resetRecords();
     h.pass.execute(h.encoder, h.target, 0);
     expect(dispatchList(h)).toHaveLength(0);
     expect(h.renderPasses).toHaveLength(1);
     expect(h.renderPasses[0].draws).toHaveLength(1);
+    // 短路只跳过 compute：帧参数与分块参数仍然每帧重写
+    expect(h.writeCalls.some((c) => c.label === 'Splat.frameParams' && c.offset === 0)).toBe(true);
+    expect(h.writeCalls.some((c) => c.label === 'Splat.chunkParams' && c.offset === 0)).toBe(true);
   });
 
   it('相机或模型集变了 → 重新投影', () => {
     const h = encoded();
+    // Task 16 会在 project 与 write_draw_args 之间插入排序派发（数量会变多），
+    // 这里只钉「首 project、末 write_draw_args」与「变化前后派发数相同」。
+    const shape = () => {
+      const list = dispatchList(h);
+      return [list[0].pipeline, list[list.length - 1].pipeline];
+    };
     const n = dispatchList(h).length;
-    expect(n).toBe(2); // project + write_draw_args
+    expect(n).toBeGreaterThan(0);
+    expect(shape()).toEqual(['project', 'write_draw_args']);
 
     h.resetRecords();
     h.camera.position.x = 0.25;
     h.pass.execute(h.encoder, h.target, 0);
     expect(dispatchList(h)).toHaveLength(n);
+    expect(shape()).toEqual(['project', 'write_draw_args']);
 
     h.resetRecords();
     const splatModel = h.collection.list[0];
@@ -378,7 +559,7 @@ describe('SplatPass 投影 / 绘制编码（Task 15）', () => {
     expect(dispatchList(h)).toHaveLength(0);
   });
 
-  it('线性输出判据：HDR 格式 + 色调映射 → flags.x = 1；HDR + 无色调映射 / LDR → 0', () => {
+  it('线性输出判据：线性域目标 + 色调映射 → flags.x = 1；无色调映射 / LDR → 0', () => {
     const h = makeSplatHarness({ preferredFormat: 'bgra8unorm' });
     h.collection.add(model(100));
     h.pass.updateCamera(h.camera);
@@ -391,6 +572,11 @@ describe('SplatPass 投影 / 绘制编码（Task 15）', () => {
     h.pass.execute(h.encoder, h.target, 0);
     expect(flags()).toBe(0);
     h.pass.setTargetFormat('bgra8unorm');
+    h.pass.setToneMapped(true);
+    h.pass.execute(h.encoder, h.target, 0);
+    expect(flags()).toBe(0);
+    // 非 sRGB 的 8 位 LDR（rgba8unorm）即使 ≠ preferredFormat 也不是线性域（isLinearColorTarget）
+    h.pass.setTargetFormat('rgba8unorm');
     h.pass.setToneMapped(true);
     h.pass.execute(h.encoder, h.target, 0);
     expect(flags()).toBe(0);
