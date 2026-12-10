@@ -20,7 +20,7 @@ export interface SplatParams {
   clipXY: number;
   /** 最小像素半径（0 = 不设下限）。 */
   minPixelRadius: number;
-  /** 最大像素半径（0 = 不设上限；512 px 缺省上限防近处糊屏）。 */
+  /** 最大像素半径：按字面封顶（0 即封零；R27-③。缺省 512 px 防近处糊屏）。 */
   maxPixelRadius: number;
   /** 基数排序键位宽：16 / 24 / 32（24 = 3 趟 × 8 位/趟）。 */
   sortBits: number;
@@ -40,7 +40,7 @@ export const SPLAT_DEFAULT_PARAMS: Readonly<SplatParams> = {
 
 /**
  * 每分块参数 uniform 的绑定步长：SplatChunkParams 128 B，uniform 动态偏移必须 256 对齐，
- * 所以步长取 256 B（组 4 的三个绑定都带动态偏移）。
+ * 所以步长取 256 B（组 3 的三个绑定都带动态偏移；裁定 R26 前为组 4）。
  */
 export const SPLAT_CHUNK_PARAM_BYTES = 256;
 
