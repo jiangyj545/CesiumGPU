@@ -120,8 +120,9 @@ describe('LightingShader AP 变体', () => {
     expect(LIGHTING_SHADER_AP_SHADOW).toContain('shadowFactor * computeDirectionalLight');
     expect(LIGHTING_SHADER_AP_CLOUD).toContain('cloudShadowFactor');
     expect(LIGHTING_SHADER_AP_CLOUD).not.toContain('cssmShadowFactor');
-    // 云影 + CSSM 双因子乘积串逐字保留（cloudLayer.spec 同款断言）。
-    expect(LIGHTING_SHADER_AP_SHADOW_CLOUD).toContain('cssmShadowFactor(worldPos, normal, viewDist)\n        * cloudShadowFactor(worldPos);');
+    // 云影 + CSSM 双因子乘积串逐字保留（cloudLayer.spec 同款断言）；wave3-shadow S3 后 CSSM
+    // 接收点改为深度重建的相机相对位置 relEye（签名 px, relEye, normal, viewDist）。
+    expect(LIGHTING_SHADER_AP_SHADOW_CLOUD).toContain('cssmShadowFactor(in.pos.xy, relEye, normal, viewDist)\n        * cloudShadowFactor(worldPos);');
     // LDR/HDR 尾段分叉保留。
     for (const ldr of [LIGHTING_SHADER_AP, LIGHTING_SHADER_AP_SHADOW, LIGHTING_SHADER_AP_CLOUD, LIGHTING_SHADER_AP_SHADOW_CLOUD]) {
       expect(ldr).toContain('Reinhard');

@@ -1,4 +1,5 @@
 import { GROUND_DEPTH_BIAS_WGSL } from '../scene/groundDepthBias';
+import { SHADOW_GROUND_BIAS_FLAG_WRITTEN } from '../shadow/shadowGroundBias';
 
 /**
  * 地球表面标记：`fs_globe` 片段入口写进法线 RT 的 w 通道（rgba16float）。
@@ -176,7 +177,12 @@ fn vs_main(in: VertexInput) -> VertexOutput {
 // ── G-Buffer Fragment Output ───────────────────────────────────────────────────
 // Target 0: albedo       (rgba8unorm)
 // Target 1: normal       (rgba16float) — world-space normal in [−1,1]
-// Target 2: worldPos     (rgba32float) — world-space position
+// Target 2: worldPos     (rgba32float) — world-space position（xyz）
+//   w 通道 = 地表深度偏置标志（第③波第 3 轮）：0.75 = 本图元开了地表深度偏置（阴影接收端要补偿），
+//   1.0 = 普通图元；背景像素（没画到）的 w 是纹理清空值 0。**五个片元入口都必须走同一个表达式**
+//   select(1.0, 0.75, model.originLo.w > 0.5)——漏一个，那种图元上的影子就整体错位约 1.5 m。
+//   0.75 / 1.0 在 f32 里都精确；全仓按 0.5 判「有几何 / 背景」的消费者（光照 pass 的
+//   worldPos4.w < 0.5、WeatherFx 的 wp.w > 0.5、VideoProjection 的 wp.w < 0.5）语义不变。
 
 struct GBufferOutput {
   @location(0) albedo   : vec4<f32>,
@@ -193,7 +199,7 @@ fn fs_main(in: VertexOutput) -> GBufferOutput {
 
   out.albedo   = texColor;
   out.normal   = vec4<f32>(normalize(in.worldNormal), 1.0);
-  out.worldPos = vec4<f32>(in.worldPosition, 1.0);
+  out.worldPos = vec4<f32>(in.worldPosition, select(1.0, ${SHADOW_GROUND_BIAS_FLAG_WRITTEN}, model.originLo.w > 0.5));
 
   return out;
 }
@@ -213,7 +219,7 @@ fn fs_globe(in: VertexOutput) -> GBufferOutput {
 
   out.albedo   = texColor;
   out.normal   = vec4<f32>(normalize(in.worldNormal), ${GLOBE_SURFACE_MARKER});
-  out.worldPos = vec4<f32>(in.worldPosition, 1.0);
+  out.worldPos = vec4<f32>(in.worldPosition, select(1.0, ${SHADOW_GROUND_BIAS_FLAG_WRITTEN}, model.originLo.w > 0.5));
 
   return out;
 }
@@ -280,7 +286,7 @@ fn fs_terrain(in: VertexOutput) -> GBufferOutput {
 
   out.albedo   = drapeColor(in.uv, du, dv);
   out.normal   = vec4<f32>(normalize(in.worldNormal), ${GLOBE_SURFACE_MARKER});
-  out.worldPos = vec4<f32>(in.worldPosition, 1.0);
+  out.worldPos = vec4<f32>(in.worldPosition, select(1.0, ${SHADOW_GROUND_BIAS_FLAG_WRITTEN}, model.originLo.w > 0.5));
 
   return out;
 }
@@ -295,7 +301,7 @@ fn fs_terrain_unlit(in: VertexOutput) -> GBufferOutput {
 
   out.albedo   = drapeColor(in.uv, du, dv);
   out.normal   = vec4<f32>(vec3<f32>(0.0), 0.0);  // zero normal = unlit marker
-  out.worldPos = vec4<f32>(in.worldPosition, 1.0);
+  out.worldPos = vec4<f32>(in.worldPosition, select(1.0, ${SHADOW_GROUND_BIAS_FLAG_WRITTEN}, model.originLo.w > 0.5));
 
   return out;
 }
@@ -313,7 +319,7 @@ fn fs_unlit(in: VertexOutput) -> GBufferOutput {
 
   out.albedo   = texColor;
   out.normal   = vec4<f32>(vec3<f32>(0.0), 0.0);  // zero normal = unlit marker
-  out.worldPos = vec4<f32>(in.worldPosition, 1.0);
+  out.worldPos = vec4<f32>(in.worldPosition, select(1.0, ${SHADOW_GROUND_BIAS_FLAG_WRITTEN}, model.originLo.w > 0.5));
 
   return out;
 }

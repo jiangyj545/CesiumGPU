@@ -490,6 +490,8 @@ export type { ShadowReceiverBinding } from './shadow/ShadowMap';
 export {
   SHADOW_RECEIVER_UBO_SIZE,
   SHADOW_CASCADE_COUNT,
+  SHADOW_DEFAULTS,
+  SHADOW_LEGACY_DEFAULTS,
   computeCascadeSplitEnds,
   computeLightBasis,
   computeCascadeCorners,
@@ -501,6 +503,44 @@ export {
   LIGHTING_SHADER_SHADOW_HDR,
   injectShadowCore,
 } from './shaders/LightingShader';
+// 第③波「阴影可用化」的纯数学与 CPU 参考（零依赖：不 import scene / renderer）。两类口径：
+//  - 逐步 f32 舍入、与 WGSL 同序的着色器镜像：shadowCasterClipRel / shadowReceiverRelEye /
+//    shadowReceiverLookup（caster / receiver 链）；
+//  - f64 的纯数学参考：pcssVisibility / cascadeBlendWeight / cssmVogelOffset / cssmIgn。
+// 常量 SHADOW_SLOPE_TAN_CLAMP / SHADOW_CASCADE_BLEND_FRACTION / SHADOW_TEXEL_LADDER_* 与着色器里的
+// 字面量同值（单测对账）。详见 docs/guides/shadows.md
+export {
+  SHADOW_BLOCKER_TAPS,
+  SHADOW_CASCADE_BLEND_FRACTION,
+  SHADOW_PCF_TAPS,
+  SHADOW_SLOPE_TAN_CLAMP,
+  SHADOW_TEXEL_LADDER_BASE,
+  SHADOW_TEXEL_LADDER_STEPS,
+  cascadeBlendWeight,
+  cssmVogelOffset,
+  cssmIgn,
+  pcssVisibility,
+  shadowCasterClipRel,
+  shadowReceiverLookup,
+  shadowReceiverRelEye,
+} from './shadow/shadowMath';
+export type {
+  PcssPenumbra,
+  ShadowCasterModel,
+  ShadowCasterView,
+  ShadowReceiverLookup,
+} from './shadow/shadowMath';
+// 地表深度偏置的接收端补偿（第③波第 3 轮）：G-Buffer 标志位常量 + WGSL 片段 + 逐步 f32 的 CPU 镜像
+export {
+  SHADOW_GROUND_BIAS_FLAG_WRITTEN,
+  SHADOW_GROUND_BIAS_FLAG_THRESHOLD,
+  SHADOW_GROUND_BIAS_RESIDUAL_LIMIT_METRES,
+  SHADOW_GROUND_BIAS_WGSL,
+  groundBiasResidualFallback,
+  isGroundBiasFlagged,
+  shadowGroundBiasStd,
+  shadowUndoGroundBias,
+} from './shadow/shadowGroundBias';
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 对标补齐包（2026-12-04）：以下模块均为原生 TypeScript + WebGPU/WGSL 独立实现

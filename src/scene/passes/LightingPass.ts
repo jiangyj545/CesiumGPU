@@ -348,6 +348,12 @@ export class LightingPass implements IPass {
         { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'unfilterable-float' } },
         { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'unfilterable-float' } },
         { binding: 3, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'non-filtering' } },
+        // 阴影接收端重建位置用的 G-Buffer 深度（wave3-shadow S3）：带 CSSM 的变体在接收模块
+        // （SHADOW_RECEIVER_MODULE）里声明 @group(1) @binding(4) var gDepthShadow :
+        // texture_depth_2d，用深度 + 像素中心射线重建相机相对的接收点。无阴影变体不声明
+        // 该绑定——布局里多出的绑定合法（着色器没用到即可），组 1 布局与 bind group
+        // 因此不随阴影开关分叉。
+        { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
       ],
     });
 
@@ -479,6 +485,8 @@ export class LightingPass implements IPass {
         { binding: 1, resource: gb.normalView },
         { binding: 2, resource: gb.worldPosView },
         { binding: 3, resource: this._gbufferPass.sampler },
+        // binding 4：阴影接收端重建位置用的深度（BGL1 恒声明，无阴影变体不读——多绑定合法）
+        { binding: 4, resource: gb.depthView },
       ],
     });
 
@@ -601,6 +609,8 @@ export class LightingPass implements IPass {
         { binding: 1, resource: gb.normalView },
         { binding: 2, resource: gb.worldPosView },
         { binding: 3, resource: this._gbufferPass.sampler },
+        // binding 4 与 prepare 同：深度视图随 G-Buffer 一起重建，必须换成新纹理的视图
+        { binding: 4, resource: gb.depthView },
       ],
     });
   }

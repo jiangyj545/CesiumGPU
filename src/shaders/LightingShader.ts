@@ -10,6 +10,7 @@
  * 两变体共享 SHADER_CORE —— 主体只有一份，尾段分叉。
  */
 import { SHADOW_RECEIVER_MODULE } from './ShadowShader';
+import { SHADOW_GROUND_BIAS_FLAG_THRESHOLD } from '../shadow/shadowGroundBias';
 import { CLOUD_SHADOW_RECEIVER_MODULE } from './CloudShader';
 import { GLOBE_MARKER_THRESHOLD, GLOBE_SURFACE_MARKER } from './GBufferShader';
 import {
@@ -250,12 +251,66 @@ const LOOP_ANCHOR = `  for (var i: u32 = 0u; i < lighting.lightCount; i++) {
     color += computeDirectionalLight(lighting.lights[i], normal, viewDir, albedo);
   }`;
 
-/** 带阴影的循环：仅第 0 盏光（太阳）乘 CSSM 阴影因子。 */
-const LOOP_SHADOWED = `  let viewDist = length(worldPos - camera.cameraPosition.xyz);
+/**
+ * 带阴影的循环：仅第 0 盏光（太阳）乘 CSSM 阴影因子。
+ *
+ * wave3-shadow S3：接收点改为「深度 + 像素中心射线 + 相机相对链」重建的 relEye
+ * （gDepthShadow 在 SHADOW_RECEIVER_MODULE 里声明为组 1 binding 4——全仓唯一一处声明；
+ * 背景 / unlit 像素已在 fs_main 更早处丢弃或返回）。两点与设计稿 S3 的代码片段不同，
+ * 以本文件为准：
+ *  - **矩阵下标按 WGSL 列优先**（m[列][行]）：深度线性化是 proj[14] / (depth + proj[10])、
+ *    射线 y 分量除 proj[5]——与 TAAShader 近分支、SsaoShader 的 ssaoLinearizeDepth /
+ *    ssaoReconstructViewPos 同式。设计稿写的 projMatrix[5][5] / projMatrix[2][3] 是行主序 /
+ *    扁平下标的笔误：[5][5] 对 mat4x4 越界（着色器创建即失败），[2][3] = proj[11] = −1
+ *   （算出的不是距离，级联选择全错）。
+ *  - 单位：相机 projMatrix / viewMatrix 是归一化 ECEF（地球半径 = 1），relEye / viewDist
+ *    也是归一化单位——与旧 worldPos 差值、接收端的级联分割阈值同单位。
+ *  - **地表深度偏置（第③波第 3 轮，末版 = G-Buffer 标志位）**：G-Buffer 顶点着色器对开了地表深度
+ *    偏置的图元（贴地面 / 原点近地的 Model / 贴地折线）把裁剪 z 朝相机挪过 max(4 个深度刻度, 1.5 米)
+ *    （src/scene/groundDepthBias.ts），按它重建的接收点因此朝相机偏约 1.5 m（60 m 外；更近按
+ *    δ/(1+δ/z) 递减）。G-Buffer 的五个片元入口同时在位置纹理 w 里写标志（0.75 = 偏置 / 1.0 = 普通），
+ *    这里按 `worldS4.w < 0.875` 精确识别（首版的「距离差阈值」推断被真机证伪：相机 f32 与
+ *    double-single 相机差 + 位置纹理量化让 0.75 m 阈值在正常像素上 2–7% 误判），然后用
+ *    cssmUndoGroundBias 把偏置量加回视深；大深度跨比三角形的残余兜底退回 worldPos 给出的视深
+ *    （worldPos 视深 = −dot(rotCam[2], worldPos − 相机位置)，rotCam[2] 是 back，取负才是正视深）。
+ *    背景像素的 w = 0，已在 fs_main 更早处剔除。普通像素除读一次 w 外零额外计算。
+ *
+ * 重建块与 LOOP_SHADOW_CLOUDED 逐字相同（lightingPassDepthBinding.spec 钉住，防两处漂移）。
+ */
+const LOOP_SHADOWED = `  // 阴影查找用的接收点：深度 + 像素中心射线 + 相机相对链重建（相机 UBO 的 projMatrix /
+  // viewMatrix / viewportSize 不含抖动，抖动只在 viewRotProj 尾段）。worldPos 纹素是 f32
+  // 绝对 ECEF 坐标，量化噪声约 ±0.2–0.4 m，与最近级联的纹素同量级——旧实现拿它查阴影图，
+  // 斜面上就出 acne（2026-12-09 视觉诊断；根因拆解见 wave3-shadow.md §1）。
+  // 下标按 WGSL 列优先读：projMatrix[3][2] = 列主序 proj[14]、[2][2] = proj[10]、[1][1] =
+  // proj[5]——深度线性化 D = proj[14] / (depth + proj[10])，与 TAAShader 近分支同式。
+  // relEye / viewDist 是归一化 ECEF 单位（与旧 worldPos 差值、级联分割阈值同单位）。
+  let depthS   = textureLoad(gDepthShadow, vec2<i32>(in.pos.xy), 0);
+  let ndcS     = vec2<f32>(in.pos.x * 2.0 / camera.viewportSize.x - 1.0,
+                           1.0 - in.pos.y * 2.0 / camera.viewportSize.y);
+  let dirCam   = vec3<f32>(ndcS.x / camera.projMatrix[0][0], ndcS.y / camera.projMatrix[1][1], -1.0);
+  let distS    = camera.projMatrix[3][2] / (depthS + camera.projMatrix[2][2]);
+  let rotCam   = transpose(mat3x3<f32>(camera.viewMatrix[0].xyz, camera.viewMatrix[1].xyz, camera.viewMatrix[2].xyz));
+  // 地表深度偏置（第③波第 3 轮）：G-Buffer 在位置纹理 w 里写了 0.75（偏置图元）/ 1.0（普通图元）；
+  // 背景像素的 w = 0，已在更早处剔除。这些图元在 G-Buffer 里的深度被朝相机挪过 max(4 个深度刻度,
+  // 1.5 米)，按它重建的接收点因此朝相机偏了约 1.5 米（60 m 外；更近按 δ/(1+δ/z) 递减）——把偏置量
+  // 按同一公式加回视深再重建。大深度跨比三角形的残余（顶点级偏置 vs 片元深度屏幕线性插值）兜底：
+  // 补偿后仍与 worldPos 的视深相差超过 cssmGroundBiasResidualLimit，就整段退回 worldPos 给出的
+  // 视深（f32 量化噪声 ≤ 约 0.4 m）。worldPos 视深 = −dot(rotCam[2], worldPos − 相机位置)：
+  // rotCam 的列 = 相机的 right / up / back，rotCam[2] 是 back，右手系相机看向视空间 −z，取负才是
+  // 正视深。普通像素除读一次 w 外零额外计算；不退回 worldPos 位置配 0.05 m 级偏置会出新 acne。
+  let worldS4    = textureLoad(gWorldPos, vec2<i32>(in.pos.xy), 0);
+  var viewDepthS = distS;
+  if (worldS4.w < ${SHADOW_GROUND_BIAS_FLAG_THRESHOLD}) {
+    let fixed = cssmUndoGroundBias(camera.nearFar.x, camera.nearFar.y, distS);
+    let viewDepthWp = -dot(rotCam[2], worldS4.xyz - camera.cameraPosition.xyz);
+    viewDepthS = select(fixed, viewDepthWp, abs(fixed - viewDepthWp) > cssmGroundBiasResidualLimit);
+  }
+  let relEye   = rotCam * (dirCam * viewDepthS);
+  let viewDist = length(relEye);
   for (var i: u32 = 0u; i < lighting.lightCount; i++) {
     var shadowFactor = 1.0;
     if (i == 0u) {
-      shadowFactor = cssmShadowFactor(worldPos, normal, viewDist);
+      shadowFactor = cssmShadowFactor(in.pos.xy, relEye, normal, viewDist);
     }
     color += shadowFactor * computeDirectionalLight(lighting.lights[i], normal, viewDir, albedo);
   }`;
@@ -300,12 +355,46 @@ const LOOP_CLOUDED = `  for (var i: u32 = 0u; i < lighting.lightCount; i++) {
     color += shadowFactor * computeDirectionalLight(lighting.lights[i], normal, viewDir, albedo);
   }`;
 
-/** CSSM 阴影循环（LOOP_SHADOWED）叠加云影：两因子相乘。 */
-const LOOP_SHADOW_CLOUDED = `  let viewDist = length(worldPos - camera.cameraPosition.xyz);
+/**
+ * CSSM 阴影循环（LOOP_SHADOWED）叠加云影：两因子相乘。
+ * 开头的接收点重建块（含地表深度偏置补偿）与 LOOP_SHADOWED 逐字相同（下标 / 单位 / 补偿的说明见
+ * LOOP_SHADOWED 的注释；lightingPassDepthBinding.spec 钉两段一致）。云影仍读 worldPos 纹素
+ * （CloudShader 契约未动）。
+ */
+const LOOP_SHADOW_CLOUDED = `  // 阴影查找用的接收点：深度 + 像素中心射线 + 相机相对链重建（相机 UBO 的 projMatrix /
+  // viewMatrix / viewportSize 不含抖动，抖动只在 viewRotProj 尾段）。worldPos 纹素是 f32
+  // 绝对 ECEF 坐标，量化噪声约 ±0.2–0.4 m，与最近级联的纹素同量级——旧实现拿它查阴影图，
+  // 斜面上就出 acne（2026-12-09 视觉诊断；根因拆解见 wave3-shadow.md §1）。
+  // 下标按 WGSL 列优先读：projMatrix[3][2] = 列主序 proj[14]、[2][2] = proj[10]、[1][1] =
+  // proj[5]——深度线性化 D = proj[14] / (depth + proj[10])，与 TAAShader 近分支同式。
+  // relEye / viewDist 是归一化 ECEF 单位（与旧 worldPos 差值、级联分割阈值同单位）。
+  let depthS   = textureLoad(gDepthShadow, vec2<i32>(in.pos.xy), 0);
+  let ndcS     = vec2<f32>(in.pos.x * 2.0 / camera.viewportSize.x - 1.0,
+                           1.0 - in.pos.y * 2.0 / camera.viewportSize.y);
+  let dirCam   = vec3<f32>(ndcS.x / camera.projMatrix[0][0], ndcS.y / camera.projMatrix[1][1], -1.0);
+  let distS    = camera.projMatrix[3][2] / (depthS + camera.projMatrix[2][2]);
+  let rotCam   = transpose(mat3x3<f32>(camera.viewMatrix[0].xyz, camera.viewMatrix[1].xyz, camera.viewMatrix[2].xyz));
+  // 地表深度偏置（第③波第 3 轮）：G-Buffer 在位置纹理 w 里写了 0.75（偏置图元）/ 1.0（普通图元）；
+  // 背景像素的 w = 0，已在更早处剔除。这些图元在 G-Buffer 里的深度被朝相机挪过 max(4 个深度刻度,
+  // 1.5 米)，按它重建的接收点因此朝相机偏了约 1.5 米（60 m 外；更近按 δ/(1+δ/z) 递减）——把偏置量
+  // 按同一公式加回视深再重建。大深度跨比三角形的残余（顶点级偏置 vs 片元深度屏幕线性插值）兜底：
+  // 补偿后仍与 worldPos 的视深相差超过 cssmGroundBiasResidualLimit，就整段退回 worldPos 给出的
+  // 视深（f32 量化噪声 ≤ 约 0.4 m）。worldPos 视深 = −dot(rotCam[2], worldPos − 相机位置)：
+  // rotCam 的列 = 相机的 right / up / back，rotCam[2] 是 back，右手系相机看向视空间 −z，取负才是
+  // 正视深。普通像素除读一次 w 外零额外计算；不退回 worldPos 位置配 0.05 m 级偏置会出新 acne。
+  let worldS4    = textureLoad(gWorldPos, vec2<i32>(in.pos.xy), 0);
+  var viewDepthS = distS;
+  if (worldS4.w < ${SHADOW_GROUND_BIAS_FLAG_THRESHOLD}) {
+    let fixed = cssmUndoGroundBias(camera.nearFar.x, camera.nearFar.y, distS);
+    let viewDepthWp = -dot(rotCam[2], worldS4.xyz - camera.cameraPosition.xyz);
+    viewDepthS = select(fixed, viewDepthWp, abs(fixed - viewDepthWp) > cssmGroundBiasResidualLimit);
+  }
+  let relEye   = rotCam * (dirCam * viewDepthS);
+  let viewDist = length(relEye);
   for (var i: u32 = 0u; i < lighting.lightCount; i++) {
     var shadowFactor = 1.0;
     if (i == 0u) {
-      shadowFactor = cssmShadowFactor(worldPos, normal, viewDist)
+      shadowFactor = cssmShadowFactor(in.pos.xy, relEye, normal, viewDist)
         * cloudShadowFactor(worldPos);
     }
     color += shadowFactor * computeDirectionalLight(lighting.lights[i], normal, viewDir, albedo);
