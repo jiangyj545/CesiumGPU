@@ -64,6 +64,21 @@ CesiumGPU 是**独立实现的 WebGPU 三维球引擎**：
 |---|---|
 | webgpu-cesium | src/ 内无对应归属注释（grep 零命中）；「基面即地形 / 裙边 / 缺瓦降级链」为**思路参考**，无代码移植、无上游链接记录 → 来源待确认 |
 
+### Radix（sparkjsdev/radix，MIT）
+
+| 本仓库文件 | Radix 源文件 | 内容与证据 |
+|---|---|---|
+| `src/splats/SplatPlyLoader.ts` | `src/core/ply.ts` | 标准 3DGS PLY 解析器：binary_little_endian / ascii → SplatData（每 65536 个高斯让出事件循环并回调进度）。相对 Radix 均为收窄：不支持点云 / 压缩 PLY，binary_big_endian 直接抛错，ascii 路径为新增；必要属性表注明对照 `ply.ts:116-131`。头注 `src/splats/SplatPlyLoader.ts:1`，出处说明 `:5-10`、`:22` |
+| `src/splats/SplatSpzLoader.ts` | `src/core/spz.ts` | SPZ v1–v4（gzip 容器）解析器 → SplatData；坐标系扩展记录（RDF / RUB 原样保留，其它系名抛错）；SH 向量数表照抄 Radix，SPZ 坐标系名表经 Radix `axes.ts:28-45` 转自 nianticlabs/spz。头注 `src/splats/SplatSpzLoader.ts:1` |
+| `src/splats/SplatSortKeys.ts` | `src/core/sort.ts` | 3DGS 排序键：距离 → IEEE 754 位模式 → 单调整数 q，键 = `(2^bits − 1) ^ q`，键升序即从远到近（back-to-front）；非有限 / 负距离收进无效键（全 1），独占最高 8 位数字位。头注 `src/splats/SplatSortKeys.ts:1`，键构造说明 `:6-8`、`:31` |
+| `src/splats/SplatWords.ts` | `src/render/projection.tsl.ts`、`src/core/encoding.ts` | 投影字编解码的 JS 参考实现（每高斯 4×u32 = 16 B：16 位定点 NDC、20 位深度、12 位角度 / log 尺度、8 位不透明度、扩展 RGB），与 GPU 内核逐字段对应。头注 `src/splats/SplatWords.ts:1` |
+| `src/splats/SplatProjectReference.ts` | Radix 的 TSL EWA 投影实现（头注未指名具体源文件） | EWA 投影的 JS 参考实现（设计稿 §4.5 八步：协方差 → 视空间 → 雅可比 → 低通补偿 → 椭圆界 → 球谐 → 剔除 → 编码），作 WGSL 投影内核的对照答案；与 Radix 的口径差异（米制深度、未移植 LoD 拉伸 / preBlurAmount / minContribution / 景深）列在头注。头注 `src/splats/SplatProjectReference.ts:1-11` |
+| `src/shaders/SplatProjectShader.ts` | `src/render/projections.tsl.ts` 等 | WGSL compute 投影内核：每线程一个高斯，产出 16 B 投影字 + 24 位排序键；常量与位域在 WGSL 注释里逐个标注 Radix 行号（如 `projection.tsl.ts:466-546`、`gpu/encoding.tsl.ts:37-61`）。头注 `src/shaders/SplatProjectShader.ts:1`、WGSL 内 `:16-19` |
+| `src/shaders/SplatSortShader.ts` | `src/wgpu/WgpuCompact.ts`、`WgpuRadixSort.ts`、`WgpuSplatSorter.ts`、`workgroupScan.ts` | WGSL 压缩 + 三趟 LSD（每趟 8 位）基数排序 compute 内核：直方图 / 块间扫描 / 散射，派发尺寸由 `write_dispatch_args` 在 GPU 上给出；工作组内 Hillis-Steele exclusive scan 移植自 `workgroupScan.ts:78-94`。头注 `src/shaders/SplatSortShader.ts:1-2`、WGSL 内 `:18-19` |
+| `src/shaders/SplatDrawShader.ts` | `src/render/splatDraw.ts`、`src/render/projections.tsl.ts`、`src/render/projection.tsl.ts` | WGSL 绘制阶段顶点 / 片元着色器：按排序下标取字、解码投影字摆屏幕空间椭圆，片元按像素到椭圆中心的 σ 距离（z² = dot(uv, uv)）算不透明度并预乘输出；顶点映射注明照 `splatDraw.ts:179-226`。头注 `src/shaders/SplatDrawShader.ts:1`、WGSL 内 `:19-20` |
+
+**Radix 许可证：MIT（2026-12-10 核实）**——版权 **Copyright © 2026 WORLD LABS TECHNOLOGIES, INC.**；核实依据：本地参考副本 `.omc/tmp/radix/LICENSE`（副本提交 `3239102c2fc7208ce4c0d82328c3f7b1f22d4605`）。按 MIT 条款，本仓库须在分发时保留该版权声明与许可声明（全文见 `NOTICE` 第 12 条）。
+
 ## 表 2 · 素材
 
 ### CesiumJS 官方示例模型（Apache-2.0，Copyright Analytical Graphics, Inc. / Cesium GS）
