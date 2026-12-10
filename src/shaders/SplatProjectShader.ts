@@ -172,16 +172,17 @@ fn shBand4(d: vec3<f32>, sq: vec3<f32>, base: u32) -> vec3<f32> {
   return sum;
 }
 
-// 球谐颜色（sh.tsl.ts:380-404）：rgb = max(基色 + Σ 系数·基函数(dir), 0)。带按阶数嵌套
-// （GpuSh.evaluate，sh.tsl.ts:173-204）。dir 按 lead 裁定 R22 + R23（设计稿 §4.5 步骤 6
-// 原文的两处已更正）：
+// 球谐求值：返回「基色 + Σ 系数·基函数(dir)」的**未钳位** rgb（钳 0 与有限性判定交给调用方：
+// WGSL 的 max(NaN, 0) = 0 会吞掉 NaN，必须先查有限再钳；0 阶也必须钳——设计稿 §4.5 步骤 6 与
+// Radix apply（sh.tsl.ts:397-403）都是无条件钳）。带按阶数嵌套（GpuSh.evaluate，sh.tsl.ts:173-204）。
+// dir 按 lead 裁定 R22 + R23（设计稿 §4.5 步骤 6 原文的两处已更正）：
 //   1. 方向是「相机 → 高斯」= normalize(p_rel)，不取负（Radix / 3DGS 都是 center − viewOrigin）；
 //   2. 世界方向变回数据坐标系用 A⁻¹（不是转置逆——那是给法线用的）：
 //      dirO = normalize(A⁻¹ · dirW)，chunk.nRow0..2 是 A⁻¹ 的三个行向量，行与方向点积。
 fn splatColor(local: u32, pRel: vec3<f32>, baseColor: vec3<f32>) -> vec3<f32> {
   let deg = min(chunk.info.z, 4u);   // 阶数封顶 4：SH_WORDS 只有 5 项，下标不会越界
   if (deg == 0u) {
-    return baseColor;
+    return baseColor;                // 无球谐：基色原样返回，由调用方统一查有限 + 无条件钳 0
   }
   let dirW = normalize(pRel);   // 相机 → 高斯（sh.tsl.ts:383：normalize(center.sub(origin))）
   let dir = normalize(vec3<f32>(
@@ -198,7 +199,7 @@ fn splatColor(local: u32, pRel: vec3<f32>, baseColor: vec3<f32>) -> vec3<f32> {
       }
     }
   }
-  return max(baseColor + sum, vec3<f32>(0.0));
+  return baseColor + sum;            // 未钳位：调用方先查有限、再 max(·, 0)
 }
 `;
 
@@ -329,7 +330,7 @@ fn projectSplat(local: u32) -> SplatProjected {
   let det = a * d - b * b;
   let opacity = rawOpacity * sqrt(max(0.0, detOrig / det));
 
-  // ── 步骤 5：椭圆界（boundFromCov :382-420；eigenvector2 :369-379）──
+  // ── 步骤 5：椭圆界（projection.tsl.ts:382-420 boundFromCov；:369-379 eigenvector2）──
   let halfDiff = (a - d) * 0.5;
   let eigen1 = (a + d) * 0.5 + sqrt(halfDiff * halfDiff + b * b);
   let eigen2 = select(0.0, max(det / eigen1, 0.0), eigen1 > 0.0);
@@ -359,11 +360,17 @@ fn projectSplat(local: u32) -> SplatProjected {
   }
 
   // ── 步骤 6：球谐（core/sh.ts:498-532、gpu/sh.tsl.ts:97-149、380-404）──
-  let rgb = splatColor(local, pRel, rgbPad.xyz);
+  // rgb = max(基色 + Σ, 0) 对一切阶数成立（含 0 阶）：先查有限性（max(NaN, 0) = 0 会吞掉 NaN），
+  // 再无条件钳零——与设计稿 §4.5 步骤 6、Radix apply（sh.tsl.ts:397-403）、JS 参考一致。
+  let rgbRaw = splatColor(local, pRel, rgbPad.xyz);
+  if (!splatFinite3(rgbRaw)) {
+    return splatCulled();
+  }
+  let rgb = max(rgbRaw, vec3<f32>(0.0));
 
   // ── 步骤 8：写投影字与键（:421-431；径向距离 :841-842；键式见 plan 附录 A）──
   let distance = length(pRel);
-  if (!splatFinite3(rgb) || !splatFinite(distance)) {
+  if (!splatFinite(distance)) {
     return splatCulled();
   }
   let keyBits = bitcast<u32>(max(distance, 0.0)) >> 7u;   // q = floatBits(max(distance, 0)) >>> 7
