@@ -17,6 +17,7 @@
 | 9 | [地形与贴地（Terrain）](./terrain.md) | `TerrainProvider` 双格式（quantized-mesh/Terrarium）、`sampleHeight` 采样、拾取/量测/几何贴地 |
 | 10 | [3DTiles 与 pnts 点云（3DTiles）](./3dtiles.md) | `Tileset3D` 树调度、b3dm/glb/pnts magic 嗅探分派、Draco 点压缩 wasm、RTC_CENTER 包围体合成 |
 | 11 | [时域抗锯齿（TAA）](./taa.md) | `scene.taa`：抖动 + 历史加权 + 邻域裁剪，参数表 / 调试视图 / 栈序与已知限制 |
+| 12 | [级联阴影（Shadows）](./shadows.md) | `scene.shadow`：3 级联 CSSM、世界单位偏置、3×3 PCF / PCSS 软阴影，参数表 / 精度说明 / 已知限制 |
 
 ## 其他文档
 
@@ -38,3 +39,4 @@
 | [05_draw.html](http://localhost:3001/examples/05_draw.html) | 绘制与量测 |
 | [14_terrain.html](http://localhost:3001/examples/14_terrain.html) | 地形与贴地 |
 | [134_taa.html](http://localhost:3001/examples/134_taa.html) | 时域抗锯齿（T/R/D 快捷键开面板 / 复位 / 调试视图） |
+| [135_shadow.html](http://localhost:3001/examples/135_shadow.html) | 级联阴影（S / F 快捷键开关阴影 / 切滤波，`window.__shadow` 远程驱动机位与太阳） |

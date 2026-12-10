@@ -19,6 +19,7 @@
 - [快速开始](./quick-start.md) — 引擎最小示例
 - [特效系统](./effects.md) — `IPass` / `EffectManager` 与自定义 pass 指南
 - [影像瓦片体系](./imagery.md) — 图层栈与瓦片流送（管线第 0 步的供给方）
+- [级联阴影](./shadows.md) — 阴影深度 pass（G-Buffer 之前）与 Lighting 里的接收端
 - [API 参考](../api/index.html) — 完整类型签名
 
 ---
@@ -87,6 +88,11 @@ Effects 之前插入 **TAA Resolve**（读抖动后的场景色 + G-Buffer 深�
 rgba16float 历史 ping-pong），并把 Overlay 延后到 TAA 之后——标注因此压在半透明面与天空
 之上（该栈序变化**只在 TAA 开启时生效**）。AtmosphereSky / CloudLayer / OutlineHalo 归
 scene 层（TAA 之前）。TAA 关闭时帧图与上图逐条相同。详见 [taa.md](./taa.md)。
+
+**阴影的插入点（仅 `scene.shadow.enabled === true` 且注册了 caster 时）**：在 G-Buffer **之前**、同一个
+encoder 内先跑 3 个级联的 depth-only 深度 pass（`ShadowMap.execute`，caster 侧，每级联一张 depth32float），
+随后 Lighting Pass 通过组 2（级联矩阵 / 阴影图 / 比较采样器）和组 1 的场景深度逐像素采样——接收端在
+Lighting 里完成，没有独立的接收 pass。详见 [shadows.md](./shadows.md)。
 
 ## 2. 各 Pass 职责
 
