@@ -79,7 +79,7 @@ CesiumGPU 是**独立实现的 WebGPU 三维球引擎**：
 
 | 仓库内文件 | 说明 |
 |---|---|
-| `public/data/splats/scarf_v3.spz`（3D 高斯泼溅样例，SPZ 版本 3，180,345 个高斯，5,228,213 字节；随附 `public/data/splats/README.txt`） | 出处：SharedTestModels（https://github.com/raymondyfei/SharedTestModels ）。本文件取自 Radix 示例镜像 `https://storage.googleapis.com/forge-dev-public/asundqui/radix/261015/spz/scarf_v3.spz`（Radix 仓库 `examples/spz/catalog.ts` 把这批样例标注为「来自 SharedTestModels 的 CC0 样例」）——即「出自 SharedTestModels」是经 Radix 目录注释转述的间接出处：2026-12-10 核对时上游仓库文件树里没有 `scarf_v3.spz`，仓库里的 `scarf.spz` 是 SPZ 版本 4 编码、同为 180,345 个高斯，本文件是版本 3 编码。许可 CC0 1.0 Universal（2026-12-10 核对：上游仓库 `LICENSE` 是 CC0 1.0 的法律文本，Statement of Purpose 与第 1–4 节齐全；与 Creative Commons 官方 `legalcode.txt` 逐词比对，缺官方文本开头的标题与「非律师事务所」声明段，另有 3 处措辞差异，明细见 `NOTICE` 第 11 条） |
+| `public/data/splats/scarf_v3.spz`（3D 高斯泼溅样例，SPZ 版本 3，180,345 个高斯，5,228,213 字节；随附 `public/data/splats/README.txt`） | 出处：SharedTestModels（https://github.com/raymondyfei/SharedTestModels ）。以下均 2026-12-10 核对：① 本文件与 Radix 示例镜像 `https://storage.googleapis.com/forge-dev-public/asundqui/radix/261015/spz/scarf_v3.spz` 上的对象逐字节相同（sha256、md5 一致）；② 该地址出自 Radix 仓库（sparkjsdev/radix，提交 3239102）`examples/spz/catalog.ts`，其第 1 行注释把这批样例标注为「CC0 samples from github.com/raymondyfei/SharedTestModels」——「出自 SharedTestModels」是经 Radix 目录注释转述的间接出处；③ 上游仓库文件树里没有 `scarf_v3.spz`，仓库里的 `scarf.spz` 是 SPZ 版本 4 编码、同为 180,345 个高斯（是否同一场景未核实），本文件是版本 3 编码。许可登记为 CC0 1.0 Universal，依据是 ② 的注释与上游仓库 `LICENSE`，本文件自身的许可未直接核实；上游 `LICENSE` 是 CC0 1.0 的法律文本，Statement of Purpose 与第 1–4 节齐全；与 Creative Commons 官方 `legalcode.txt` 逐词比对有 6 处差异（缺官方文本开头的标题与「非律师事务所」声明段、3 处措辞、末尾多一行链接），明细见 `NOTICE` 第 11 条 |
 
 ### EarthView-CesiumModelTool 转换模型（来源未记录）
 
