@@ -80,6 +80,26 @@ third-party sources:
     img_w imagery tiles, local Mapnik tile service, ASTER GDEM elevation data,
     ArcGIS WorldElevation3D (reference page only).
 
+11. SharedTestModels 3D Gaussian Splatting sample (asset)
+    License: CC0 1.0 Universal (https://creativecommons.org/publicdomain/zero/1.0/).
+    Files: public/data/splats/scarf_v3.spz (see public/data/splats/README.txt).
+    Provenance: the file was taken from a Radix-hosted sample mirror,
+    https://storage.googleapis.com/forge-dev-public/asundqui/radix/261015/spz/scarf_v3.spz,
+    whose catalog (radix examples/spz/catalog.ts) labels these samples as
+    "CC0 samples from github.com/raymondyfei/SharedTestModels". Checked
+    2026-12-10: the upstream repository has no scarf_v3.spz; its scarf.spz
+    is an SPZ version 4 encoding with the same Gaussian count (180,345),
+    while this file is the version 3 encoding -- so the SharedTestModels
+    origin is attributed through the Radix catalog.
+    Verified via: the upstream LICENSE file, fetched from the GitHub API
+    (contents/LICENSE), is the CC0 1.0 legal text (Statement of Purpose and
+    sections 1-4 complete). A word-by-word comparison with the Creative
+    Commons legalcode.txt found only these differences: the official title
+    line and the "not a law firm" notice are absent, three wording variants
+    ("updated" instead of "successor"; no trailing "and any national
+    implementations thereof" in item 1.vii; an extra "whether" in 4(b)), and
+    a closing link line.
+
 Other assets of unrecorded origin (geojson/json datasets, skybox and image
 files, Mapbox SDF glyph fonts) are listed in CREDITS.md as pending
 confirmation.
