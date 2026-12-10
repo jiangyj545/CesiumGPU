@@ -316,9 +316,9 @@ export function makeContext(options: { maxStorageBufferBindingSize?: number } = 
   return context;
 }
 
-/** SplatSceneHost 的测试宿主：_context（mock）+ 空集合 + 计数版 TAA 通知。 */
+/** SplatSceneHost 的测试宿主：context（mock）+ 空集合 + 计数版 TAA 通知。 */
 export interface SplatTestHost {
-  readonly _context: Context;
+  readonly context: Context;
   readonly splats: SplatCollection;
   readonly device: SplatMockDevice;
   readonly taaCalls: number;
@@ -329,7 +329,7 @@ export function makeHost(options: { maxStorageBufferBindingSize?: number } = {})
   const ctx = makeContext(options);
   let taaCalls = 0;
   const host = {
-    _context: asContext(ctx),
+    context: asContext(ctx),
     splats: new SplatCollection(),
     device: ctx.device,
     taa: {

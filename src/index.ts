@@ -167,6 +167,7 @@ export type { ParsedGltfModel, ParsedMeshPrimitive, ParsedMaterial } from './loa
 export { SplatModel } from './splats/SplatModel';
 export { SplatCollection } from './splats/SplatCollection';
 export type { SplatModelOptions } from './splats/SplatModel';
+export type { SplatSceneHost } from './splats/SplatModel';
 export type { SplatData, SplatShDegree } from './splats/SplatData';
 
 // Imagery (tile streaming)

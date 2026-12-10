@@ -17,9 +17,9 @@ export interface SplatGpuChunk {
   sh: GPUBuffer;
 }
 
-/** 模型需要的场景能力（Scene 结构上满足）。 */
+/** 模型需要的场景能力（Scene 结构上满足；公开 `context` getter 返回 `_context`）。 */
 export interface SplatSceneHost {
-  _context: Context;
+  context: Context;
   splats: SplatCollection;
   taa?: { notifyContentChange(): void };
 }
@@ -256,7 +256,7 @@ export class SplatModel implements SplatRenderable {
     }
 
     const axisFix = resolveAxisFix(this._axis, data.coordinateSystem);
-    const { chunks } = uploadSplatData(this._scene._context, data);
+    const { chunks } = uploadSplatData(this._scene.context, data);
     if (this._destroyed) {
       // 加载期间被销毁：新缓冲就地释放，不进集合、不上报就绪。
       for (const chunk of chunks) {
