@@ -69,8 +69,9 @@ CesiumGPU 是**独立实现的 WebGPU 三维球引擎**：
 | 本仓库文件 | Radix 源文件 | 内容与证据 |
 |---|---|---|
 | `src/splats/SplatPlyLoader.ts` | `src/core/ply.ts` | 标准 3DGS PLY 解析器：binary_little_endian / ascii → SplatData（每 65536 个高斯让出事件循环并回调进度）。相对 Radix 均为收窄：不支持点云 / 压缩 PLY，binary_big_endian 直接抛错，ascii 路径为新增；必要属性表注明对照 `ply.ts:116-131`。头注 `src/splats/SplatPlyLoader.ts:1`，出处说明 `:5-10`、`:22` |
-| `src/splats/SplatSpzLoader.ts` | `src/core/spz.ts` | SPZ v1–v4（gzip 容器）解析器 → SplatData；坐标系扩展记录（RDF / RUB 原样保留，其它系名抛错）；SH 向量数表照抄 Radix，SPZ 坐标系名表经 Radix `axes.ts:28-45` 转自 nianticlabs/spz。头注 `src/splats/SplatSpzLoader.ts:1` |
+| `src/splats/SplatSpzLoader.ts` | `src/core/spz.ts` | SPZ v1–v4（gzip 容器）解析器 → SplatData；坐标系扩展记录（RDF / RUB 原样保留，其它系名抛错）；SH 向量数表照抄 Radix，SPZ 坐标系名表经 Radix `axes.ts:28-45` 转自 nianticlabs/spz。头注 `src/splats/SplatSpzLoader.ts:1`，参数语义注释 `:25-27` |
 | `src/splats/SplatSortKeys.ts` | `src/core/sort.ts` | 3DGS 排序键：距离 → IEEE 754 位模式 → 单调整数 q，键 = `(2^bits − 1) ^ q`，键升序即从远到近（back-to-front）；非有限 / 负距离收进无效键（全 1），独占最高 8 位数字位。头注 `src/splats/SplatSortKeys.ts:1`，键构造说明 `:6-8`、`:31` |
+| `src/splats/SplatParams.ts` | `src/render/splatParams.ts` | 3DGS 单帧可调参数接口与缺省参数值（缺省值照搬 Radix，数值出处 `splatParams.ts:101-123`）以及 uniform 契约常量（如排序分块 256 B 步长）；本文件原缺 MIT 声明，本任务已在文件头补上。头注 `src/splats/SplatParams.ts:3-4` |
 | `src/splats/SplatWords.ts` | `src/render/projection.tsl.ts`、`src/core/encoding.ts` | 投影字编解码的 JS 参考实现（每高斯 4×u32 = 16 B：16 位定点 NDC、20 位深度、12 位角度 / log 尺度、8 位不透明度、扩展 RGB），与 GPU 内核逐字段对应。头注 `src/splats/SplatWords.ts:1` |
 | `src/splats/SplatProjectReference.ts` | Radix 的 TSL EWA 投影实现（头注未指名具体源文件） | EWA 投影的 JS 参考实现（设计稿 §4.5 八步：协方差 → 视空间 → 雅可比 → 低通补偿 → 椭圆界 → 球谐 → 剔除 → 编码），作 WGSL 投影内核的对照答案；与 Radix 的口径差异（米制深度、未移植 LoD 拉伸 / preBlurAmount / minContribution / 景深）列在头注。头注 `src/splats/SplatProjectReference.ts:1-11` |
 | `src/shaders/SplatProjectShader.ts` | `src/render/projections.tsl.ts` 等 | WGSL compute 投影内核：每线程一个高斯，产出 16 B 投影字 + 24 位排序键；常量与位域在 WGSL 注释里逐个标注 Radix 行号（如 `projection.tsl.ts:466-546`、`gpu/encoding.tsl.ts:37-61`）。头注 `src/shaders/SplatProjectShader.ts:1`、WGSL 内 `:16-19` |

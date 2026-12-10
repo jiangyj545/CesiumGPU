@@ -1,6 +1,7 @@
 // SplatParams：3DGS 可调参数、缺省参数与常量（波 1B Task 8）。
 // 消费方：Task 9 投影参考实现（params 逐字段读取）、波 2 SplatPass（写 SplatFrameParams uniform）。
 // 数值出处：Radix `src/render/splatParams.ts:101-123`（本仓参考副本在 .omc/tmp/radix）。
+// 缺省参数值摘自 sparkjsdev/radix `src/render/splatParams.ts`，MIT，Copyright © 2026 WORLD LABS TECHNOLOGIES, INC.
 
 /**
  * 3DGS 单帧可调参数（CPU 侧单一来源）。写入 SplatFrameParams uniform 时按契约拼 vec4：

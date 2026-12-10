@@ -111,13 +111,17 @@ third-party sources:
 12. Radix — https://github.com/sparkjsdev/radix
     (local reference copy ".omc/tmp/radix/", commit
     3239102c2fc7208ce4c0d82328c3f7b1f22d4605)
-    Copyright © 2026 WORLD LABS TECHNOLOGIES, INC. Licensed under the MIT License.
+    License: MIT, Copyright © 2026 WORLD LABS TECHNOLOGIES, INC. (the MIT
+    License text is reproduced verbatim below).
     Used for: 3D Gaussian splatting port (wave 1B). The following src files are
     ports of Radix modules, or faithful implementations of their algorithms, as
-    declared in each file header:
+    declared in each file header (source module in parentheses):
+    Files:
       src/splats/SplatPlyLoader.ts (src/core/ply.ts)
       src/splats/SplatSpzLoader.ts (src/core/spz.ts)
       src/splats/SplatSortKeys.ts (src/core/sort.ts)
+      src/splats/SplatParams.ts (src/render/splatParams.ts:101-123; the MIT
+        header declaration was added to this file by this notice's change)
       src/splats/SplatWords.ts (src/render/projection.tsl.ts, src/core/encoding.ts)
       src/splats/SplatProjectReference.ts (EWA projection written against the
         Radix TSL implementation; no specific source file is named in its
