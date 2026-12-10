@@ -1,5 +1,6 @@
 // SplatPass 骨架（Task 14）：空集合零命令、生命周期、帧缓冲容量与布局契约。
 // Task 15：投影 / 绘制参数 / 绘制编码、静态相机短路、线性输出三态与绘制管线缓存。
+// Task 16：压缩三内核 + 三趟基数排序的派发次序与组 2 绑定轮换。
 import { describe, expect, it } from 'vitest';
 import { Cartesian3 } from '../../src/math/Cartesian3';
 import { Matrix4 } from '../../src/math/Matrix4';
@@ -10,6 +11,7 @@ import {
   makeSplatHarness,
   makeStubModel,
   type BGLRecord,
+  type DispatchRecord,
   type PipelineLayoutRecord,
   type PipelineRecord,
   type SplatHarness,
@@ -41,7 +43,7 @@ function sizeOf(h: SplatHarness, label: string): number | undefined {
 }
 
 /** 一次 execute 的全部 compute 派发（跨 compute pass 展平）。 */
-function dispatchList(h: SplatHarness): Array<{ pipeline: string; kind: string; x: number }> {
+function dispatchList(h: SplatHarness): DispatchRecord[] {
   return h.computePasses.flatMap((p) => p.dispatches);
 }
 
@@ -374,7 +376,7 @@ describe('SplatPass 投影 / 绘制编码（Task 15）', () => {
     expect(u[13]).toBe(100); // flags.y = N
   });
 
-  it('分块参数：A 行 = scale·axisFix·M₃、nRow = A⁻¹、offsetM 米制、info = (base,count,shDegree,0)', () => {
+  it('分块参数：A 行 = scale·M₃·axisFix、nRow = A⁻¹、offsetM 米制、info = (base,count,shDegree,0)', () => {
     const h = makeSplatHarness();
     const modelMatrix = Matrix4.fromUniformScale(2);
     h.collection.add(makeStubModel(100, 2, { modelMatrix, center: [10, 20, 30] }) as unknown as SplatModel);
@@ -382,7 +384,7 @@ describe('SplatPass 投影 / 绘制编码（Task 15）', () => {
     h.pass.execute(h.encoder, h.target, 0);
     const bytes = writeAt(h, 'Splat.chunkParams', 0);
     const f = new Float32Array(bytes.buffer, bytes.byteOffset, 32);
-    // A = (scale × EARTH_SCALE) · axisFix · M₃ = 2·I；nRow = A⁻¹ 的行 = 0.5·I
+    // A = (scale × EARTH_SCALE) · M₃ · axisFix = 2·I；nRow = A⁻¹ 的行 = 0.5·I
     expect(f[0]).toBeCloseTo(2, 9); expect(f[1]).toBe(0); expect(f[2]).toBe(0); expect(f[3]).toBe(0);
     expect(f[5]).toBeCloseTo(2, 9);
     expect(f[10]).toBeCloseTo(2, 9);
@@ -696,6 +698,95 @@ describe('SplatPass 布局契约（R26 / R34 按类裁剪）', () => {
     const g3 = h.bindGroupLayouts.find((b) => b.label === 'Splat.BG.G3.chunk')!;
     expect(g3.entries.map((e) => e.binding)).toEqual([0, 1, 2]);
     expect(g3.entries.map((e) => e.buffer?.hasDynamicOffset)).toEqual([true, true, true]);
+  });
+});
+
+describe('SplatPass 压缩与基数排序编码（Task 16）', () => {
+  function encodedWith(count: number): SplatHarness {
+    const h = makeSplatHarness();
+    h.collection.add(model(count));
+    h.pass.updateCamera(h.camera);
+    h.pass.execute(h.encoder, h.target, 0);
+    return h;
+  }
+
+  it('排序编码次序固定：投影 → 压缩 3 → 写派发尺寸 → 三趟 → 写绘制尺寸；只有直方图与散射间接派发', () => {
+    const h = encodedWith(5000); // 容量 6144 = 3 × 2048
+    const ds = dispatchList(h).map((d) => `${d.pipeline}:${d.kind === 'indirect' ? 'I' : d.x}`);
+    expect(ds).toEqual([
+      'project:1024',
+      'compact_counts:3', 'compact_scan:1', 'compact_scatter:3', 'write_dispatch_args:1',
+      'radix_histogram:I', 'radix_block_scan:256', 'radix_scatter:I',
+      'radix_histogram:I', 'radix_block_scan:256', 'radix_scatter:I',
+      'radix_histogram:I', 'radix_block_scan:256', 'radix_scatter:I',
+      'write_draw_args:1',
+    ]);
+    // 间接派发的目标缓冲只能是 dispatchArgs（R34：它不绑进直方图 / 散射的绑定组）
+    const indirect = dispatchList(h).filter((d) => d.kind === 'indirect');
+    expect(indirect.map((d) => d.pipeline)).toEqual([
+      'radix_histogram', 'radix_scatter', 'radix_histogram', 'radix_scatter',
+      'radix_histogram', 'radix_scatter',
+    ]);
+    expect(indirect.every((d) => d.buffer === h.bufferByLabel('Splat.dispatchArgs'))).toBe(true);
+  });
+
+  it('压缩按 ceil(N / 2048) 定尺寸：N = 100 时压缩三派发都是 1 个工作组', () => {
+    const h = encodedWith(100);
+    const compact = dispatchList(h)
+      .filter((d) => d.pipeline.startsWith('compact_') || d.pipeline === 'write_dispatch_args');
+    expect(compact.map((d) => [d.pipeline, d.kind, d.x])).toEqual([
+      ['compact_counts', 'direct', 1],
+      ['compact_scan', 'direct', 1],
+      ['compact_scatter', 'direct', 1],
+      ['write_dispatch_args', 'direct', 1],
+    ]);
+  });
+
+  it('三趟的组 2 绑定组依次带 passShift0 / 8 / 16；压缩那一步 dst 是 cKeys / cValues', () => {
+    const h = encodedWith(100);
+    // 组 2 的绑定次序：投影（空组）→ 压缩（一次复用）→ 写派发尺寸 → 三趟各（直方图 / 块间扫描 / 散射）→ 写绘制尺寸
+    const g2 = h.computePasses[0].boundGroups
+      .filter((b) => b.index === 2)
+      .map((b) => (b.group as { label?: string }).label);
+    expect(g2).toEqual([
+      'Splat.BG.Empty',
+      'Splat.BG.G2.compact',
+      'Splat.BG.G2.args',
+      'Splat.BG.G2.radix0', 'Splat.BG.G2.blockScan', 'Splat.BG.G2.radix0',
+      'Splat.BG.G2.radix8', 'Splat.BG.G2.blockScan', 'Splat.BG.G2.radix8',
+      'Splat.BG.G2.radix16', 'Splat.BG.G2.blockScan', 'Splat.BG.G2.radix16',
+      'Splat.BG.G2.args',
+    ]);
+    const bindingLabel = (bgLabel: string, binding: number): string | undefined => {
+      const bg = h.bindGroups.find((b) => b.label === bgLabel)!;
+      return bufferLabel(bg.entries.find((e) => e.binding === binding)!);
+    };
+    expect(['radix0', 'radix8', 'radix16'].map((s) => bindingLabel(`Splat.BG.G2.${s}`, 7)))
+      .toEqual(['Splat.passShift0', 'Splat.passShift8', 'Splat.passShift16']);
+    expect([2, 3].map((binding) => bindingLabel('Splat.BG.G2.compact', binding)))
+      .toEqual(['Splat.cKeys', 'Splat.cValues']);
+    // 第 1 / 3 趟 dst = sortedKeys / order；第 2 趟 dst 回到 cKeys / cValues（与表一致）
+    expect([2, 3].map((b) => bindingLabel('Splat.BG.G2.radix0', b)))
+      .toEqual(['Splat.sortedKeys', 'Splat.order']);
+    expect([2, 3].map((b) => bindingLabel('Splat.BG.G2.radix8', b)))
+      .toEqual(['Splat.cKeys', 'Splat.cValues']);
+    expect([2, 3].map((b) => bindingLabel('Splat.BG.G2.radix16', b)))
+      .toEqual(['Splat.sortedKeys', 'Splat.order']);
+  });
+
+  it('dispatchArgs 只被参数组绑定；静态短路帧整段 compute（含排序）跳过', () => {
+    const h = encodedWith(5000);
+    const owners = h.bindGroups
+      .filter((bg) => (bg.label ?? '').startsWith('Splat.BG.G2')
+        && bg.entries.some((e) => bufferLabel(e) === 'Splat.dispatchArgs'))
+      .map((bg) => bg.label);
+    expect(owners).toEqual(['Splat.BG.G2.args']);
+
+    h.resetRecords();
+    h.pass.execute(h.encoder, h.target, 0); // 相机与集合不变 → 投影 / 压缩 / 排序全部不派发
+    expect(dispatchList(h)).toHaveLength(0);
+    expect(h.renderPasses).toHaveLength(1);
+    expect(h.renderPasses[0].draws).toHaveLength(1);
   });
 });
 
