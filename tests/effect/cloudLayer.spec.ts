@@ -505,7 +505,9 @@ describe('LightingShader 云影变体', () => {
     ]).size).toBe(8);
     // 云影循环替换正确：仅第 0 盏光乘因子。
     expect(LIGHTING_SHADER_CLOUD).toContain('shadowFactor = cloudShadowFactor(worldPos);');
-    expect(LIGHTING_SHADER_SHADOW_CLOUD).toContain('cssmShadowFactor(worldPos, normal, viewDist)\n        * cloudShadowFactor(worldPos);');
+    // wave3-shadow S3：CSSM 接收点由 worldPos 纹素改为深度重建的相机相对位置 relEye
+    //（签名 px, relEye, normal, viewDist）；云影因子仍读 worldPos、保持乘法形式。
+    expect(LIGHTING_SHADER_SHADOW_CLOUD).toContain('cssmShadowFactor(in.pos.xy, relEye, normal, viewDist)\n        * cloudShadowFactor(worldPos);');
   });
 
   it('锚点漂移抛错（禁止静默产出错误 shader）', () => {

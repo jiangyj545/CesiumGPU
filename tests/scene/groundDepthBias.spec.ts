@@ -29,6 +29,7 @@ import {
   isNearGround,
 } from '../../src/scene/groundDepthBias';
 import { GBUFFER_SHADER } from '../../src/shaders/GBufferShader';
+import { SHADOW_GROUND_BIAS_FLAG_WRITTEN } from '../../src/shadow/shadowGroundBias';
 import { PICK_ID_TEST_SHADER, PICK_SHADER } from '../../src/shaders/PickShader';
 import {
   TRANSPARENT_ACCUMULATION_SHADER,
@@ -466,5 +467,31 @@ describe('④ Primitive：开关经模型 UBO 闲置槽 data[39] 下发，其余
     prim.groundDepthBias = false;
     expect(modelUboWrite(prim, writes).count).toBe(initial + 2);
     expect(modelUboWrite(prim, writes).data[39]).toBe(0);
+  });
+});
+
+// ── ⑤ G-Buffer 位置纹理 w：地表深度偏置标志位（第③波第 3 轮末版）─────────────────────────────
+// 阴影接收端靠这一个位精确识别「被深度偏置过的图元」，不再用距离差阈值推断（首版被真机证伪：
+// 正常像素 2–7% 误判）。w 此前恒为 1.0，唯一消费者是光照 pass 的「背景」判定（< 0.5）——
+// 0.75 仍 ≥ 0.5，语义不变。**五个片元入口都必须写**，漏一个，那种图元上的影子就整体错位约 1.5 m。
+describe('⑤ G-Buffer 位置纹理 w：地表深度偏置标志位（0.75 = 偏置 / 1.0 = 普通）', () => {
+  it('五个片元入口都写 select(1.0, 0.75, model.originLo.w > 0.5)；写死 w = 1.0 的旧行一处不剩；0.75 由 TS 常量插值', () => {
+    const line = 'out.worldPos = vec4<f32>(in.worldPosition, select(1.0, 0.75, model.originLo.w > 0.5));';
+    expect(SHADOW_GROUND_BIAS_FLAG_WRITTEN).toBe(0.75);
+    expect(GBUFFER_SHADER.split(line).length - 1).toBe(5);
+    expect(GBUFFER_SHADER).not.toContain('vec4<f32>(in.worldPosition, 1.0)');
+    for (const entry of ['fs_main', 'fs_globe', 'fs_terrain', 'fs_terrain_unlit', 'fs_unlit']) {
+      const at = GBUFFER_SHADER.indexOf(`fn ${entry}(`);
+      expect(at, `${entry} 存在`).toBeGreaterThan(0);
+      expect(GBUFFER_SHADER.slice(at, at + 1400), `${entry} 写标志位`).toContain(line);
+    }
+    // 0.75 与 1.0 都落在「有几何」一侧：着色器里不许出现「w 等于 1.0」式的判定
+    expect(GBUFFER_SHADER).not.toMatch(/worldPos\s*\.w\s*[=!]=/);
+    const src = readFileSync(join(__dirname, '../../src/shaders/GBufferShader.ts'), 'utf8');
+    expect(src).toContain('select(1.0, ${SHADOW_GROUND_BIAS_FLAG_WRITTEN}, model.originLo.w > 0.5)');
+    expect(src).toContain("from '../shadow/shadowGroundBias'");
+    // 拾取 / 透明着色器不写位置纹理：标志位只在 G-Buffer 这一处产生
+    expect(PICK_SHADER).not.toContain('select(1.0, 0.75, model.originLo.w > 0.5)');
+    expect(TRANSPARENT_COMPOSITE_SHADER).not.toContain('select(1.0, 0.75, model.originLo.w > 0.5)');
   });
 });

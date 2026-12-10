@@ -6,18 +6,22 @@ import { Primitive } from '../scene/Primitive';
 import { Cartesian3 } from '../math/Cartesian3';
 import { Matrix4 } from '../math/Matrix4';
 import { SHADOW_DEPTH_SHADER } from '../shaders/ShadowShader';
+import { snapCascadeBox, splitDoubleSingle } from './shadowMath';
 
 /**
  * ShadowMap — A1 CSSM 级联阴影管理器（引擎首个阴影系统）。
  *
  * 职责：
  *  1. 级联分割（视锥自适应，米制约定 → 归一化世界换算 `/EARTH_SCALE`）。
- *  2. 太阳方向正交矩阵拟合（光源视锥角点拟合 + 纹素对齐 + 近平面沿太阳
- *     方向拉宽一个 span，防止高于地表的 caster 被近平面裁掉）。
+ *  2. 太阳方向正交矩阵拟合（光源视锥角点拟合 + 世界稳定的纹素对齐 + 近平面沿太阳
+ *     方向拉宽一个 span，防止高于地表的 caster 被近平面裁掉）。第③波起一份拟合出两套
+ *     矩阵：绝对坐标的 `viewProjAbs`（裁剪视锥 + 接收端旧字段）和无平移的 `rotProj` +
+ *     double-single 中心（caster / 接收端的精确路径，见 {@link fitLightOrtho}）。
  *  3. 深度渲染：3 层 depth32float 纹理数组，每级联一个 depth-only render
  *     pass（无颜色目标、无 fragment 阶段）；caster 按该级联的光源视锥裁剪
  *     （{@link ShadowMap.casterCulling}，缺省开；包围球完全在盒外的不进深度 pass）。
- *  4. receiver 绑定：uniform（3×view-proj + 分割 + 纹素 + 参数）、
+ *  4. receiver 绑定：uniform（v2 = 512 B：旧字段 3×view-proj + 分割 + 纹素 + 参数，
+ *     新字段 3×无平移矩阵 + 相机到级联中心的向量 + 滤波参数 + 深度范围）、
  *     2d-array 视图、comparison 采样器，供 LightingPass 组 2 采样。
  *
  * 挂载（Scene.render，Lighting 之前）：
@@ -28,11 +32,64 @@ import { SHADOW_DEPTH_SHADER } from '../shaders/ShadowShader';
  * 失败仅记录并强制 `enabled = false`，整帧零污染（无阴影 = 零回归）。
  */
 
-/** Receiver 组 2 UBO 大小（3×mat4 = 192 + 3×vec4 = 48 → 240，对齐到 256）。 */
-export const SHADOW_RECEIVER_UBO_SIZE = 256;
+/**
+ * Receiver 组 2 UBO 大小（v2 = 512 B）。前 240 B 是第③波之前的旧字段（@0..@239：海面特效
+ * OceanFFTShader 里那份接收端拷贝与向后兼容都在读，取值算法不变），其后是精确路径 + PCSS
+ * 的新字段。全部成员是 vec4 / mat4x4；布局单一来源 {@link SHADOW_RECEIVER_OFFSETS}，
+ * 与 ShadowShader.SHADOW_RECEIVER_MODULE 的 ShadowUniforms 逐成员对应。
+ */
+export const SHADOW_RECEIVER_UBO_SIZE = 512;
 
-/** 每级联光源 view-proj 在共享 UBO 中的步长（minUniformBufferOffsetAlignment 安全值）。 */
+/**
+ * 组 0 每级联的 ShadowView 大小：lightRotProj（@0，64 B）+ centerHi（@64）+ centerLo（@80）。
+ * bind group 按 size 绑定这一段；UBO 步长仍是 256 B（CAM_UBO_STRIDE），其后不写、保持 0。
+ */
+export const SHADOW_VIEW_UBO_SIZE = 96;
+
+/**
+ * Receiver UBO 各成员的字节偏移（必须与 SHADOW_RECEIVER_MODULE 的 ShadowUniforms 一致；
+ * tests/shadow/shadowShader.spec 用 WGSL 布局计算器对账）。
+ */
+export const SHADOW_RECEIVER_OFFSETS = {
+  cascadeMatrix: 0,    // array<mat4x4<f32>, 3>  绝对光源 view-proj（旧接收端 / 海面用）
+  splitEnds: 192,      // vec4  级联远边界（归一化）
+  texelSizes: 208,     // vec4  每级联纹素世界尺寸（归一化）
+  params: 224,         // vec4  enabled / depthBias / normalOffsetScale / mapSize
+  cascadeRotProj: 240, // array<mat4x4<f32>, 3>  无平移的光源矩阵（精确路径）
+  camToCenter: 432,    // array<vec4<f32>, 3>     xyz = 相机位置 − 级联中心；w = slopeBiasTexels（三个级联同值）
+  params2: 480,        // vec4  滤波 / softness / maxRadiusTexels / depthBiasMeters（**米**）
+  zRanges: 496,        // vec4  xyz = 每级联 zFar − zNear（**归一化**）；w = EARTH_SCALE（米 / 归一化）
+} as const;
+
+/** 每级联光源矩阵在共享 UBO 中的步长（minUniformBufferOffsetAlignment 安全值）。 */
 const CAM_UBO_STRIDE = 256;
+
+/**
+ * 第③波新增参数的缺省值：类属性的初值，也是 updateFrame 夹取时的回退值。
+ * 设计稿 S4 / S5：位置精确后 0.05 m 的世界单位偏置只需盖住光栅化舍入；
+ * softness 0.08 = 半影半宽约为接收点离遮挡体距离的 8%；maxRadiusTexels 16 = 搜索 / 滤波
+ * 半径上限（纹素）；slopeBiasTexels 1.25 = 斜率偏置的纹素倍数（取值依据见类属性注释）。
+ */
+export const SHADOW_DEFAULTS = {
+  depthBiasMeters: 0.05,
+  softness: 0.08,
+  maxRadiusTexels: 16,
+  slopeBiasTexels: 1.25,
+} as const;
+
+/**
+ * 旧数值字段的缺省值（`depthBias` / `normalOffsetScale`，第③波之前就有）：类属性的初值，也是
+ * updateFrame 写 UBO 前的防护回退值（非有限 / 负数 → 缺省；不改用户设的属性、不抛）。
+ */
+export const SHADOW_LEGACY_DEFAULTS = {
+  depthBias: 0.0006,
+  normalOffsetScale: 1.0,
+} as const;
+
+/** 新增参数的夹取：非有限 / 越界 → 缺省值（只作用于写进 UBO 的值，不抛、不改用户属性）。 */
+function paramOrDefault(value: number, min: number, max: number, fallback: number): number {
+  return Number.isFinite(value) && value >= min && value <= max ? value : fallback;
+}
 
 export const SHADOW_CASCADE_COUNT = 3;
 
@@ -45,7 +102,11 @@ export interface ShadowReceiverBinding {
   ubo: GPUBuffer;
   /** 3 层 depth32float 纹理的 2d-array 视图。 */
   textureView: GPUTextureView;
-  /** PCF comparison 采样器（compare: 'less'）。 */
+  /**
+   * 比较采样器：createSampler({ compare: 'less' })，没给 magFilter / minFilter → WebGPU 缺省
+   * nearest。每次深度比较只有 0 / 1（没有硬件双线性插值）。改成 linear 过滤是后续项（会改变
+   * 全部偏置调参，需重扫验收 S2）。
+   */
   comparisonSampler: GPUSampler;
 }
 
@@ -68,12 +129,116 @@ export function computeCascadeSplitEnds(
   return [e0, e1, e2];
 }
 
-/** 级联拟合输出。 */
+/**
+ * 级联拟合输出（v2，第③波）。一份拟合出两套矩阵：
+ *  - `viewProjAbs`：绝对坐标的 view-proj——caster 级联裁剪的视锥 + 接收端 UBO 的旧字段
+ *    cascadeMatrix（算法语义同旧：同样的角点、同样的每侧 5% 外扩，区别只是中心被取整了
+ *    不到半格）；
+ *  - `rotProj` + `centerHi` / `centerLo`：无平移的光源矩阵 + double-single 中心，给 caster
+ *    与接收端的精确路径（小量相乘，不再有「约 1 的大数相乘相消」的米级深度噪声）。
+ */
 export interface LightOrthoFit {
-  /** 正交光源 view-proj（列主序，WebGPU NDC z ∈ [0,1]）。 */
-  viewProj: Matrix4;
-  /** 该级联一个纹素对应的世界尺寸（归一化单位，normal-offset 用）。 */
+  /** 无平移的光源矩阵 = 正交投影 × 光源旋转（xy 偏移相对 c′；f64 相乘后转 f32）。 */
+  rotProj: Matrix4;
+  /** 绝对光源 view-proj = rotProj × T(−c′)（f64 相乘后转 f32；列主序，NDC z ∈ [0,1]）。 */
+  viewProjAbs: Matrix4;
+  /** 世界稳定对齐后的级联中心 c′（f64）。 */
+  center: Cartesian3;
+  /** c′ 的 double-single 高位（f32）。 */
+  centerHi: [number, number, number];
+  /** c′ 的低位（c′ − 高位；上传时再舍入到 f32）。 */
+  centerLo: [number, number, number];
+  /** 该级联 x 向一个纹素对应的世界尺寸（归一化单位，normal-offset 用）。 */
   texelWorld: number;
+  /** y 向纹素尺寸（归一化单位；正交盒 x / y 跨度不同时与 texelWorld 略有差别）。 */
+  texelWorldY: number;
+  /** 归一化深度范围 zFar − zNear（世界单位偏置 / 深度差换算成米用）。 */
+  zRange: number;
+  /** 光传播方向（世界，单位向量）= 正交基的 z 轴；接收端算斜率偏置（N·L）用。 */
+  lightDir: Cartesian3;
+}
+
+/** f64 的 4×4 矩阵乘（列主序 16 元；累加顺序 k = 0 → 3，与 buildCameraRtcTail 相同）。 */
+function multiplyMatrices64(a: readonly number[], b: readonly number[]): number[] {
+  const r = new Array<number>(16).fill(0);
+  for (let c = 0; c < 4; c++) {
+    for (let row = 0; row < 4; row++) {
+      let s = 0;
+      for (let k = 0; k < 4; k++) s += a[k * 4 + row] * b[c * 4 + k];
+      r[c * 4 + row] = s;
+    }
+  }
+  return r;
+}
+
+/**
+ * 纯几何 — 把视锥角点拟合到光源正交盒（设计稿 S1）。
+ *
+ * 角点均值 / 每侧 5% 外扩 / 世界稳定的纹素对齐见 {@link snapCascadeBox}（纯数学，可单独
+ * 测）：下沿向下取整到整格、上沿 = 下沿 + mapSize 格，跨度不随相机平移变，所以**纹素恒等于
+ * 网格步长**（`texelWorld === snapCascadeBox().gridX`）；网格步长本身只取固定阶梯上的值
+ * （每级 +5.9%，第 2 轮修复 C），相机的微小运动不再改变步长——阴影纹素在世界空间不爬动。
+ * 近 / 远平面沿光轴的拉宽同旧：
+ * `zNear = lzMin − spanZ`、`zFar = lzMax + 0.5·spanZ`（caster 头顶空间）。矩阵全部 f64 相乘后
+ * 转 f32：
+ *  - rotProj：光源视图（基向量作行、平移列 = 0）× 正交投影（偏移相对 c′，都是小数）；
+ *  - viewProjAbs：rotProj × T(−c′)——线性 3×4 部分与 rotProj 逐位相同，平移列是 O(1e4) 的
+ *    大数（绝对坐标路径固有的舍入，所以精确路径不读它）；
+ *  - center：c′ 的 double-single 拆分（fround 高位 + f64 相减的低位）。
+ */
+export function fitLightOrtho(
+  corners: Cartesian3[],
+  basis: { x: Cartesian3; y: Cartesian3; z: Cartesian3 },
+  mapSize: number,
+): LightOrthoFit {
+  const box = snapCascadeBox(corners, basis, mapSize);
+  const { lxMin, lxMax, lyMin, lyMax, lzMin, lzMax } = box;
+
+  // 近平面沿太阳方向拉宽一整个 span（caster 头顶空间），远平面再放宽半 span。
+  const spanZ = Math.max(lzMax - lzMin, 1e-9);
+  const zNear = lzMin - spanZ;
+  const zFar  = lzMax + spanZ * 0.5;
+
+  const wx = lxMax - lxMin;
+  const wy = lyMax - lyMin;
+  const wz = zFar - zNear;
+
+  // 光源旋转（列主序）：基向量作行 → rot[col*4+row]；平移列 = 0。
+  const rot = [
+    basis.x.x, basis.y.x, basis.z.x, 0,
+    basis.x.y, basis.y.y, basis.z.y, 0,
+    basis.x.z, basis.y.z, basis.z.z, 0,
+    0, 0, 0, 1,
+  ];
+  // 正交投影 → WebGPU NDC z ∈ [0,1]：z' = (lz − zNear)/(zFar − zNear)；xy 偏移相对 c′。
+  const ortho = [
+    2 / wx, 0, 0, 0,
+    0, 2 / wy, 0, 0,
+    0, 0, 1 / wz, 0,
+    -(lxMax + lxMin) / wx, -(lyMax + lyMin) / wy, -zNear / wz, 1,
+  ];
+
+  const rotProj64 = multiplyMatrices64(ortho, rot);
+  const [ccx, ccy, ccz] = box.center;
+  // rotProj × T(−c′)：只有平移列变（= rotProj 的三行各自点乘 −c′）。
+  const viewProjAbs64 = multiplyMatrices64(rotProj64, [
+    1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -ccx, -ccy, -ccz, 1,
+  ]);
+
+  const [hiX, loX] = splitDoubleSingle(ccx);
+  const [hiY, loY] = splitDoubleSingle(ccy);
+  const [hiZ, loZ] = splitDoubleSingle(ccz);
+  return {
+    rotProj: Matrix4.fromArray(rotProj64),
+    viewProjAbs: Matrix4.fromArray(viewProjAbs64),
+    center: new Cartesian3(ccx, ccy, ccz),
+    centerHi: [hiX, hiY, hiZ],
+    centerLo: [loX, loY, loZ],
+    texelWorld: box.texelX,
+    texelWorldY: box.texelY,
+    zRange: wz,
+    lightDir: basis.z,
+  };
 }
 
 /** 纯几何 — 太阳方向正交基。z = 光传播方向（太阳→场景，同 DirectionalLight.direction）。 */
@@ -124,78 +289,6 @@ export function computeCascadeCorners(
   }
 }
 
-/** 纯几何 — 把 8 角点拟合到光源正交盒：10% 外扩 + 纹素对齐 + 近平面拉宽。 */
-export function fitLightOrtho(
-  corners: Cartesian3[],
-  basis: { x: Cartesian3; y: Cartesian3; z: Cartesian3 },
-  mapSize: number,
-): LightOrthoFit {
-  const n = corners.length;
-  let cx = 0, cy = 0, cz = 0;
-  for (const c of corners) { cx += c.x; cy += c.y; cz += c.z; }
-  cx /= n; cy /= n; cz /= n;
-
-  let lxMin = Infinity, lxMax = -Infinity;
-  let lyMin = Infinity, lyMax = -Infinity;
-  let lzMin = Infinity, lzMax = -Infinity;
-  for (const c of corners) {
-    const dx = c.x - cx, dy = c.y - cy, dz = c.z - cz;
-    const lx = basis.x.x * dx + basis.x.y * dy + basis.x.z * dz;
-    const ly = basis.y.x * dx + basis.y.y * dy + basis.y.z * dz;
-    const lz = basis.z.x * dx + basis.z.y * dy + basis.z.z * dz;
-    if (lx < lxMin) lxMin = lx; if (lx > lxMax) lxMax = lx;
-    if (ly < lyMin) lyMin = ly; if (ly > lyMax) lyMax = ly;
-    if (lz < lzMin) lzMin = lz; if (lz > lzMax) lzMax = lz;
-  }
-
-  // 10% 外扩（每侧 5%）吸收 caster 半径与球面凸出。
-  const padX = (lxMax - lxMin) * 0.05;
-  const padY = (lyMax - lyMin) * 0.05;
-  lxMin -= padX; lxMax += padX;
-  lyMin -= padY; lyMax += padY;
-
-  // 纹素对齐：抑制相机移动时阴影边缘闪烁。
-  let texelWorld = (lxMax - lxMin) / mapSize;
-  lxMin = Math.floor(lxMin / texelWorld) * texelWorld;
-  lxMax = Math.ceil(lxMax / texelWorld) * texelWorld;
-  const texelY = (lyMax - lyMin) / mapSize;
-  lyMin = Math.floor(lyMin / texelY) * texelY;
-  lyMax = Math.ceil(lyMax / texelY) * texelY;
-  texelWorld = (lxMax - lxMin) / mapSize;
-
-  // 近平面沿太阳方向拉宽一整个 span（caster 头顶空间），远平面再放宽半 span。
-  const spanZ = Math.max(lzMax - lzMin, 1e-9);
-  const zNear = lzMin - spanZ;
-  const zFar  = lzMax + spanZ * 0.5;
-
-  // 光源视图（列主序）：基向量作行 → m[col*4+row]。
-  const v = new Float32Array(16);
-  v[0] = basis.x.x; v[1] = basis.y.x; v[2]  = basis.z.x; v[3]  = 0;
-  v[4] = basis.x.y; v[5] = basis.y.y; v[6]  = basis.z.y; v[7]  = 0;
-  v[8] = basis.x.z; v[9] = basis.y.z; v[10] = basis.z.z; v[11] = 0;
-  v[12] = -(basis.x.x * cx + basis.x.y * cy + basis.x.z * cz);
-  v[13] = -(basis.y.x * cx + basis.y.y * cy + basis.y.z * cz);
-  v[14] = -(basis.z.x * cx + basis.z.y * cy + basis.z.z * cz);
-  v[15] = 1;
-
-  // 正交投影 → WebGPU NDC z ∈ [0,1]：z' = (lz - zNear)/(zFar - zNear)。
-  const wx = lxMax - lxMin;
-  const wy = lyMax - lyMin;
-  const wz = zFar - zNear;
-  const p = new Float32Array(16);
-  p[0]  = 2 / wx;
-  p[5]  = 2 / wy;
-  p[10] = 1 / wz;
-  p[12] = -(lxMax + lxMin) / wx;
-  p[13] = -(lyMax + lyMin) / wy;
-  p[14] = -zNear / wz;
-  p[15] = 1;
-
-  const viewProj = Matrix4.multiply(
-    Matrix4.fromArray(p), Matrix4.fromArray(v), new Matrix4());
-  return { viewProj, texelWorld };
-}
-
 /**
  * caster 包围球的保守余量（归一化单位 = 4 m / EARTH_SCALE）。视锥平面存成 f32，归一化
  * 坐标下相对误差约 1e-7（≈0.6 m）；级联盒 10 km 时平面常数的舍入再差到米级。球测试
@@ -242,11 +335,58 @@ export class ShadowMap {
   /** 每级联阴影图边长（像素）。改动后下一次 prepare 重建纹理。 */
   mapSize = 2048;
 
-  /** 深度偏移（归一化深度单位，占级联 z 跨度比例）。 */
-  depthBias = 0.0006;
+  /**
+   * 深度偏移（归一化深度单位，占级联 z 跨度比例）。只给读旧字段的接收端用（海面特效
+   * OceanFFTShader 里那份拷贝）；光照 pass 的精确路径用 {@link ShadowMap.depthBiasMeters}。
+   * updateFrame 写 UBO 前防护：非有限 / 负数 → 用 {@link SHADOW_LEGACY_DEFAULTS} 的缺省
+   * （不改本属性、不抛）。
+   */
+  depthBias: number = SHADOW_LEGACY_DEFAULTS.depthBias;
 
-  /** Normal-offset 强度（纹素倍数）。 */
-  normalOffsetScale = 2.0;
+  /**
+   * 深度偏移（米，世界单位）——精确路径的偏置。三个级联口径一致；位置重建精确后只需盖住
+   * 光栅化舍入，0.05 m 足够（设计稿 S4）。updateFrame 夹取：非有限 / 不在 [0, 100] → 缺省。
+   */
+  depthBiasMeters: number = SHADOW_DEFAULTS.depthBiasMeters;
+
+  /**
+   * Normal-offset 强度（纹素倍数）：沿地表法线把采样点抬离表面，斜面自阴影的主防线。
+   * 第③波缺省 2 → 1：按 135 页机位的实测纹素（级联 0 约 0.155 m、级联 1 约 1.07 m），2 个纹素
+   * 是 0.31 m / 2.1 m，接触处漏光明显（随视场与机位变，以所在级联的实际纹素为准）。
+   * updateFrame 写 UBO 前防护：非有限 / 负数 → 用 {@link SHADOW_LEGACY_DEFAULTS} 的缺省
+   * （不改本属性、不抛）。
+   */
+  normalOffsetScale: number = SHADOW_LEGACY_DEFAULTS.normalOffsetScale;
+
+  /**
+   * 软阴影滤波档：`'pcss'`（缺省，接触硬化：按接收点离遮挡体的距离定半影宽度）或
+   * `'pcf3x3'`（低开销的 3×3 PCF）。updateFrame 只认这两个字面量，其余值按 `'pcss'`。
+   */
+  filter: 'pcf3x3' | 'pcss' = 'pcss';
+
+  /**
+   * PCSS 柔度：半影半宽 ≈ softness × 接收点离遮挡体的距离（米）。0.08 时 20 m 高的楼在
+   * 45° 太阳下、离楼 20 m 处半影约 1.6 m。updateFrame 夹取：非有限 / 不在 [0, 1] → 缺省。
+   */
+  softness: number = SHADOW_DEFAULTS.softness;
+
+  /**
+   * PCSS 遮挡体搜索与滤波的半径上限（纹素）。updateFrame 夹取：非有限 / 不在 [1, 64] → 缺省。
+   * 最坏 12 + 22 = 34 次采样 / 像素；没搜到遮挡体时早退为一次中心比较采样（第 4 轮 E：不再直接判全亮）。
+   */
+  maxRadiusTexels: number = SHADOW_DEFAULTS.maxRadiusTexels;
+
+  /**
+   * 斜率缩放的深度偏置（纹素倍数）：阴影图一个纹素跨过斜面产生的深度差 ≈ 纹素 × tanθ，受光面
+   * 越斜自阴影越多——偏置里加「纹素米数 × slopeBiasTexels × tanθ」（tanθ 夹到 8，覆盖到约 7°
+   * 太阳高度角；常量 SHADOW_SLOPE_TAN_CLAMP 在 shadowMath.ts），与恒定偏置、
+   * 法线偏移叠加。打包在接收端 UBO 的 camToCenter[ci].w（三个级联同值）。updateFrame 夹取：
+   * 非有限 / 不在 [0, 4] → 缺省。
+   *
+   * 缺省 1.25（第 4 轮 D；原 1.0）：真机上 1.0 时太阳 10° 的地面自投影麻点还剩 0.007%–0.017%，
+   * 1.25–1.5 清干净；接触缝隙的代价 45° / 20° 为 0、10° ≤ 0.06 纹素。
+   */
+  slopeBiasTexels: number = SHADOW_DEFAULTS.slopeBiasTexels;
 
   /**
    * caster 级联视锥裁剪开关（缺省 true）：每个级联用本帧的光源正交 view-proj 提一次
@@ -273,7 +413,11 @@ export class ShadowMap {
   private _prepared = false;
   private _failed = false;
 
-  /** 每帧矩阵与参数（updateFrame 更新；execute/receiver UBO 消费）。 */
+  /**
+   * 每帧矩阵与参数（updateFrame 更新；execute / receiver UBO 消费）。`_viewProjs[i]` 是
+   * 绝对坐标的 view-proj（fitLightOrtho 的 viewProjAbs）：裁剪视锥 + 接收端旧字段 cascadeMatrix；
+   * `_camData` 每级联 64 float 里只有前 24 个有值（rotProj 16 + centerHi 4 + centerLo 4）。
+   */
   private readonly _viewProjs: Matrix4[] = [
     new Matrix4(), new Matrix4(), new Matrix4(),
   ];
@@ -322,7 +466,10 @@ export class ShadowMap {
    */
   debugCastersCulled = 0;
 
-  /** 改变阴影图分辨率（256–8192）。立即退役旧纹理，下一次 execute 前重建。 */
+  /**
+   * 改变阴影图分辨率（256–8192，四舍五入到整数）。只置「需要重建」标志：旧纹理要到下一次
+   * execute → prepare 才退役并重建（同尺寸且本就不需要重建时早退，什么都不做）。
+   */
   setMapSize(px: number): void {
     const s = Math.min(Math.max(Math.round(px), 256), 8192);
     if (s === this.mapSize && !this._needsRebuild) return;
@@ -348,21 +495,47 @@ export class ShadowMap {
 
     const basis = computeLightBasis(dir);
 
+    // 第③波新增参数夹取：非有限 / 越界 → 缺省；filter 只认 'pcf3x3'，其余一律按 'pcss'。
+    const filterMode = this.filter === 'pcf3x3' ? 0 : 1;
+    const softness = paramOrDefault(this.softness, 0, 1, SHADOW_DEFAULTS.softness);
+    const maxRadiusTexels = paramOrDefault(this.maxRadiusTexels, 1, 64, SHADOW_DEFAULTS.maxRadiusTexels);
+    const depthBiasMeters = paramOrDefault(this.depthBiasMeters, 0, 100, SHADOW_DEFAULTS.depthBiasMeters);
+    const slopeBiasTexels = paramOrDefault(this.slopeBiasTexels, 0, 4, SHADOW_DEFAULTS.slopeBiasTexels);
+
+    // Receiver UBO 载荷（布局见 SHADOW_RECEIVER_MODULE 文档 / SHADOW_RECEIVER_OFFSETS）。
+    // 先清零：新字段里的逐级联量在下面的循环里写，旧字段与 params2 / zRanges 在循环后写。
+    const rx = this._rxData;
+    rx.fill(0);
+    const rotProj0 = SHADOW_RECEIVER_OFFSETS.cascadeRotProj / 4;
+    const camToCenter0 = SHADOW_RECEIVER_OFFSETS.camToCenter / 4;
+    const zRanges0 = SHADOW_RECEIVER_OFFSETS.zRanges / 4;
+    const camPos = camera.position;
+
     for (let i = 0; i < SHADOW_CASCADE_COUNT; i++) {
       const nN = (i === 0 ? 0 : this._splitEndsM[i - 1]) / Camera.EARTH_SCALE;
       const fN = this._splitEndsM[i] / Camera.EARTH_SCALE;
       computeCascadeCorners(camera, nN, fN, this._corners);
       const fit = fitLightOrtho(this._corners, basis, this.mapSize);
-      this._viewProjs[i] = fit.viewProj;
+      this._viewProjs[i] = fit.viewProjAbs;
       this._texelSizes[i] = fit.texelWorld;
-      // 写入步长必须与 bind group 的 256B 偏移一致（= 64 float），否则
-      // 级联 1/2 的 bind group 读到零矩阵，深度图恒空。
-      this._camData.set(fit.viewProj.values, i * (CAM_UBO_STRIDE / 4));
+      // 组 0（ShadowView，96 B）= rotProj 16 + centerHi 4 + centerLo 4。写入步长必须与 bind
+      // group 的 256B 偏移一致（= 64 float），否则级联 1/2 的 bind group 读到零矩阵，深度图恒空。
+      const cam0 = i * (CAM_UBO_STRIDE / 4);
+      this._camData.set(fit.rotProj.values, cam0);
+      this._camData.set(fit.centerHi, cam0 + 16);
+      this._camData.set(fit.centerLo, cam0 + 20);
+      // 接收端新字段：无平移的光源矩阵、相机 → 级联中心的向量（f64 相减后转 f32：小量，
+      // 不带绝对坐标的量化噪声；w = 斜率偏置，三个级联同值）、该级联的归一化深度范围。
+      rx.set(fit.rotProj.values, rotProj0 + i * 16);
+      rx[camToCenter0 + i * 4]     = camPos.x - fit.center.x;
+      rx[camToCenter0 + i * 4 + 1] = camPos.y - fit.center.y;
+      rx[camToCenter0 + i * 4 + 2] = camPos.z - fit.center.z;
+      rx[camToCenter0 + i * 4 + 3] = slopeBiasTexels;
+      rx[zRanges0 + i] = fit.zRange;
     }
 
-    // Receiver UBO 载荷（布局见 SHADOW_RECEIVER_MODULE 文档）。
-    const rx = this._rxData;
-    rx.fill(0);
+    // 旧字段（@0..@239）：索引与取值算法同第③波之前——海面特效里那份旧接收端
+    // （OceanFFTShader 的 ShadowUniforms，240 B）还在读它们；合法入参下逐位不变。
     rx.set(this._viewProjs[0].values, 0);
     rx.set(this._viewProjs[1].values, 16);
     rx.set(this._viewProjs[2].values, 32);
@@ -374,9 +547,20 @@ export class ShadowMap {
     rx[53] = this._texelSizes[1];
     rx[54] = this._texelSizes[2];
     rx[56] = 1.0; // params.x enabled（receiverBinding 已含开关闸，双保险）
-    rx[57] = this.depthBias;
-    rx[58] = this.normalOffsetScale;
+    // 旧字段里的两个数值参数同样防护（非有限 / 负数 → 类属性初值；不改用户属性、不抛）：它们原先
+    // 直接写入，赋 NaN / −1 会原样进 UBO——海面那份旧接收端拿 NaN 的 normalOffsetScale 算
+    // offsetPos 会整片 NaN、阴影全丢。合法值（含 0）照写，旧字段对合法入参逐位不变。
+    rx[57] = paramOrDefault(this.depthBias, 0, Number.POSITIVE_INFINITY, SHADOW_LEGACY_DEFAULTS.depthBias);
+    rx[58] = paramOrDefault(this.normalOffsetScale, 0, Number.POSITIVE_INFINITY, SHADOW_LEGACY_DEFAULTS.normalOffsetScale);
     rx[59] = this.mapSize;
+
+    // params2 = 滤波档 / 柔度 / 半径上限（纹素）/ 世界单位偏置（米）；
+    // zRanges.w = EARTH_SCALE（着色器把归一化纹素尺寸换成米用）。
+    rx[SHADOW_RECEIVER_OFFSETS.params2 / 4]     = filterMode;
+    rx[SHADOW_RECEIVER_OFFSETS.params2 / 4 + 1] = softness;
+    rx[SHADOW_RECEIVER_OFFSETS.params2 / 4 + 2] = maxRadiusTexels;
+    rx[SHADOW_RECEIVER_OFFSETS.params2 / 4 + 3] = depthBiasMeters;
+    rx[zRanges0 + 3] = es;
   }
 
   /**
@@ -385,8 +569,10 @@ export class ShadowMap {
    * 按身份复用其 BGL1，Primitive 的模型 bind group 才能跨管线共用。
    *
    * caster 裁剪（`casterCulling`）：每个级联只提一次视锥（不是每个 caster 一次），矩阵
-   * 就是本帧 `updateFrame` 拟合、GPU 正在用的那份 `_viewProjs[i]`；`updateFrame` 没跑过
-   * 时是全零矩阵——提出来平面系数全 0，球测试恒真，只会多画。
+   * 就是本帧 `updateFrame` 拟合的绝对坐标 view-proj（`_viewProjs[i]` = fitLightOrtho 的
+   * `viewProjAbs`）。深度 pass 的着色器画的是同一个盒的无平移版（组 0 的 `rotProj` +
+   * double-single 中心），两者只差 f32 舍入。`updateFrame` 没跑过时 `_viewProjs` 是全零
+   * 矩阵——提出来平面系数全 0，球测试恒真，只会多画。
    */
   execute(
     encoder: GPUCommandEncoder,
@@ -497,6 +683,8 @@ export class ShadowMap {
         size: SHADOW_RECEIVER_UBO_SIZE,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
       });
+      // 比较采样器：没给 magFilter / minFilter → WebGPU 缺省 nearest，每次比较只有 0 / 1（不是
+      // 硬件双线性比较）。改成 linear 过滤是后续项（会改变全部偏置调参，需重扫验收 S2）。
       this._comparisonSampler = this._context.createSampler({ compare: 'less' });
 
       const shader = device.createShaderModule({
@@ -536,7 +724,8 @@ export class ShadowMap {
         },
       });
 
-      // 每级联一个相机 bind group：同一 UBO 的 256B 对齐偏移。
+      // 每级联一个光源 bind group：同一 UBO 的 256B 对齐偏移，绑 96 B 的 ShadowView
+      // （rotProj + centerHi + centerLo）。size 写小了着色器会读到零中心——RTC 图元整片跑偏。
       const layout = this._pipeline.getBindGroupLayout(0);
       for (let i = 0; i < SHADOW_CASCADE_COUNT; i++) {
         this._camBGs[i] = device.createBindGroup({
@@ -544,7 +733,7 @@ export class ShadowMap {
           layout,
           entries: [{
             binding: 0,
-            resource: { buffer: this._camUBO, offset: i * CAM_UBO_STRIDE, size: 64 },
+            resource: { buffer: this._camUBO, offset: i * CAM_UBO_STRIDE, size: SHADOW_VIEW_UBO_SIZE },
           }],
         });
       }

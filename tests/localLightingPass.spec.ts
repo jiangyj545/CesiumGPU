@@ -714,7 +714,8 @@ describe('injectLocalLightCore / injectSsaoCore', () => {
       bad.push(...wgslGuard(out, label));
       if (!braceBalanced(out + TAIL_LDR)) bad.push(`${label} 花括号不配平`);
       for (const [name, needle] of [
-        ['CSSM 循环', 'cssmShadowFactor(worldPos, normal, viewDist)'],
+        // wave3-shadow S3：接收点改为深度重建的相机相对位置 relEye（签名 px, relEye, normal, viewDist）
+        ['CSSM 循环', 'cssmShadowFactor(in.pos.xy, relEye, normal, viewDist)'],
         ['云影', 'cloudShadowFactor(worldPos)'],
         ['AP 雾', 'if (aerialParams.strength > 0.0) {'],
         ['局部光累加', 'color += evaluateLocalLightsWGSL('],
