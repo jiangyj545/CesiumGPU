@@ -98,7 +98,7 @@ Lighting 里完成，没有独立的接收 pass。详见 [shadows.md](./shadows.
 
 | Pass | 文件 | 职责 | 关键资源 |
 |---|---|---|---|
-| G-Buffer | `src/scene/passes/GBufferPass.ts` | 收集不透明几何的 albedo / normal / worldPos + 深度 | 3 张 MRT 颜色纹理 + depth32float；`beginRenderPass(encoder)` 由 Scene 驱动 |
+| G-Buffer | `src/scene/passes/GBufferPass.ts` | 收集不透明几何的 albedo / normal / worldPos + 深度 | 3 张 MRT 颜色纹理 + depth32float；`beginRenderPass(encoder)` 由 Scene 驱动；worldPos 的 w 通道承载地表深度偏置量，见本节末的取值表 |
 | Lighting | `src/scene/passes/LightingPass.ts` | 延迟光照（Blinn-Phong、大气边缘、tonemap/gamma），输出到 swap-chain | 读 G-Buffer 三张纹理；`updateLights(lights)` 每帧同步灯光 |
 | Overlay | `src/scene/passes/OverlayPass.ts` | Entity 的点/标注 billboard（屏幕空间），深度测试 | 读 G-Buffer 深度 + 文字图集纹理；已实现 `IPass` |
 | Transparent | `src/scene/passes/TransparentPass.ts` | WBOIT 两段式：accumulation + composite；可选第三段「压顶混合」（`Primitive.blendOnTop`，合成之后按普通 alpha 混合画在全部 WBOIT 层之上）；lit 半透明图元的光向 = 场景首盏方向光（`setLightDirection(lights[0].direction)`，第 3 组 UBO；未提供时回退固定光向 (0.5, 1.0, 0.3)；只用 `lights[0]`、不计 `intensity` / `color`；unlit 图元与实体折线不读光） | rgba16float 加权色 + r8unorm 透明度乘积；`depthReadOnly` 只读深度 |
@@ -107,6 +107,25 @@ Lighting 里完成，没有独立的接收 pass。详见 [shadows.md](./shadows.
 | Pick | `src/picking/PickPass.ts` | id-encode 渲染 + 1×1 回读，GPU 拾取 | rgba8unorm 拾取纹理 + worldPos 回读 |
 
 管线演进：主管线 4 pass 尚未迁移到 `IPass`（`GBufferPass` / `LightingPass` / `TransparentPass` 标记为 future，深度耦合 `Scene.render()` 编排）；**特效层已全面 `IPass` 化**——新增渲染能力优先实现 `IPass` 挂 `scene.effects`（见 [effects.md](./effects.md) 第 9 节）。
+
+**G-Buffer 位置纹理（worldPos，rgba32float）的 w 通道取值表**（跨模块契约：`xyz` 是归一化 ECEF 位置，`w` 自
+第③波起不再恒为 1.0——新增读这张纹理的代码先对照本表，改取值前先过一遍下面的全部读者）：
+
+| w | 含义 | 谁写的 |
+|---|---|---|
+| `0` | 背景：该像素没有不透明几何（渲染通道每帧清成 0） | `GBufferPass` 渲染通道的清空值 |
+| `(0.5, 0.87]` | 开了**地表深度偏置**的图元（贴地的实体线 / 面、原点离地 100 m 以内的 `Model`，见 [shadows.md](./shadows.md) 第 1 节）的像素：`w − 0.5 = min(δ × 8, 0.37)`，δ = 本片元实际施加的偏置量（深度单位，逐顶点求值后按屏幕线性插值）；`w` 恰为 `0.87` = 编码被钳 | `GBufferShader` 的五个片元入口（`gbufGroundBiasW`，漏一个那种图元上的影子就整体错位约 1.5 m） |
+| `1.0` | 其余不透明几何（开关关着，或偏置量为 0） | 同上 |
+
+| 读者 | 怎么用 w | 为什么不受影响 |
+|---|---|---|
+| `LightingShader` | `fs_main`：`w < 0.5` = 背景，走天空分支；带阴影的变体：`w < 0.875` = 偏置像素，按 w 闭式反解出真实视深再查阴影图 | 偏置像素的 w 最小约 `0.500002`，与 `1.0` 同在「有几何」一侧 |
+| `WeatherFxShader` | `wp.w > 0.5` = 有几何（算雨雪离该像素的距离） | 同上 |
+| `VideoProjection` | `wp.w < 0.5` 即 `discard`（背景不投视频） | 同上 |
+| `TAAShader` / `OceanFFTShader` / `UnderwaterFogShader` / `PickPass` | 只读 `xyz`（重投影 / 海面的不透明场景遮挡源 / 水下雾的场景位置 / 拾取回读） | 不读 w；`PickPass` 在 TAA 开启时的自建附件写 `vec4(worldPosition, 1.0)` |
+
+常量、WGSL 与 CPU 镜像的单一事实来源是 `src/shadow/shadowGroundBias.ts`；编码 / 反解与 WGSL 文本由
+`tests/shadow/shadowGroundBias.spec.ts` 钉住。SSAO 不绑这张纹理（中心位置由深度重建）。
 
 ## 3. 拾取路径（PickPass）
 
