@@ -6,7 +6,7 @@ import { Matrix4 } from '../../src/math/Matrix4';
 import { Camera } from '../../src/scene/Camera';
 import { SplatCollection } from '../../src/splats/SplatCollection';
 import { SPLAT_CHUNK, SPLAT_SH_WORDS } from '../../src/splats/SplatData';
-import type { SplatShDegree } from '../../src/splats/SplatData';
+import type { SplatData, SplatShDegree } from '../../src/splats/SplatData';
 import type { SplatGpuChunk, SplatRenderable } from '../../src/splats/SplatModel';
 import type { GBufferPass } from '../../src/scene/passes/GBufferPass';
 import { SplatPass } from '../../src/scene/passes/SplatPass';
@@ -49,6 +49,8 @@ export interface PipelineRecord {
   label: string;
   entryPoint?: string;
   layout: PipelineLayoutRecord;
+  /** 原始描述符（渲染管线断言深度 / 混合 / cullMode 用）。 */
+  descriptor?: Record<string, unknown>;
 }
 
 export interface BindGroupRecord {
@@ -72,7 +74,12 @@ export interface RenderPassRecord {
   pipeline: string | null;
   boundGroups: BoundGroupRecord[];
   draws: Array<Record<string, unknown>>;
+  /** setIndexBuffer 记录（绘制编码断言用）。 */
+  indexBuffer?: { buffer: unknown; format: string };
 }
+
+/** writeBuffer 的一次调用（含偏移；chunkParams 每块一次、偏移 = 块序号 × 256）。 */
+export interface WriteRecord { label: string; offset: number; data: Uint8Array; }
 
 export interface SplatHarness {
   pass: SplatPass;
@@ -91,6 +98,8 @@ export interface SplatHarness {
   renderPasses: RenderPassRecord[];
   /** 标签 → 最近一次 writeBuffer 的字节副本。 */
   writes: Map<string, Uint8Array>;
+  /** 全部 writeBuffer 调用（标签 + 偏移 + 字节副本，按调用顺序）。 */
+  writeCalls: WriteRecord[];
   bindGroupEntries(bg: unknown): Map<number, GPUBindGroupEntry['resource']>;
   bufferByLabel(label: string): FakeBuffer | undefined;
   resetRecords(): void;
@@ -125,8 +134,20 @@ function pipelineName(pipeline: unknown): string {
   return name.replace(/^Splat\./, '');
 }
 
+/** 假模型可调的摆放参数（Task 15 的分块参数断言用；缺省单位阵 / 按米直读）。 */
+export interface StubModelOptions {
+  modelMatrix?: Matrix4;
+  scale?: number;
+  axisFix?: readonly number[];
+  center?: readonly [number, number, number];
+}
+
 /** 构造一个只读的 SplatRenderable 桩：恒就绪 / 可见，按 SPLAT_CHUNK 切分假 GPU 分块。 */
-export function makeStubModel(count: number, degree: SplatShDegree): SplatRenderable {
+export function makeStubModel(
+  count: number,
+  degree: SplatShDegree,
+  options: StubModelOptions = {},
+): SplatRenderable {
   const chunks: SplatGpuChunk[] = [];
   for (let start = 0, index = 0; start < count; start += SPLAT_CHUNK, index++) {
     const c = Math.min(SPLAT_CHUNK, count - start);
@@ -137,17 +158,28 @@ export function makeStubModel(count: number, degree: SplatShDegree): SplatRender
       sh: fakeBuffer(`Splat.chunkSh#${index}`, shSize) as unknown as GPUBuffer,
     });
   }
+  // show 是可写属性：真实 SplatModel 翻转 show 会通知集合递增版本（静态短路重投影的依据）。
+  let show = true;
+  let notify: (() => void) | null = null;
   const model = {
     isReady: true,
-    show: true,
+    get show(): boolean { return show; },
+    set show(value: boolean) {
+      if (show === value) return;
+      show = value;
+      notify?.();
+    },
     splatCount: count,
-    data: null,
+    data: {
+      maxShDegree: degree,
+      center: options.center ?? [0, 0, 0],
+    } as unknown as SplatData,
     gpu: { chunks },
-    modelMatrix: Matrix4.identity(),
-    scale: 1 / Camera.EARTH_SCALE,
-    axisFix: [1, 0, 0, 0, 1, 0, 0, 0, 1] as readonly number[],
-    _attach(_notify: () => void): void { /* mock */ },
-    _detach(): void { /* mock */ },
+    modelMatrix: options.modelMatrix ?? Matrix4.identity(),
+    scale: options.scale ?? 1 / Camera.EARTH_SCALE,
+    axisFix: options.axisFix ?? ([1, 0, 0, 0, 1, 0, 0, 0, 1] as readonly number[]),
+    _attach(n: () => void): void { notify = n; },
+    _detach(): void { notify = null; },
   };
   return model as unknown as SplatRenderable;
 }
@@ -165,6 +197,7 @@ export function makeSplatHarness(options: SplatHarnessOptions = {}): SplatHarnes
   const computePasses: ComputePassRecord[] = [];
   const renderPasses: RenderPassRecord[] = [];
   const writes = new Map<string, Uint8Array>();
+  const writeCalls: WriteRecord[] = [];
   const entryMaps = new WeakMap<object, Map<number, GPUBindGroupEntry['resource']>>();
 
   const device = {
@@ -189,6 +222,7 @@ export function makeSplatHarness(options: SplatHarnessOptions = {}): SplatHarnes
     }) => {
       const record: PipelineRecord = {
         kind: 'compute', label: d.label ?? '', entryPoint: d.compute.entryPoint, layout: d.layout,
+        descriptor: d as unknown as Record<string, unknown>,
       };
       pipelines.push(record);
       return record;
@@ -199,7 +233,7 @@ export function makeSplatHarness(options: SplatHarnessOptions = {}): SplatHarnes
     }) => {
       const record: PipelineRecord = {
         kind: 'render', label: d.label ?? '', entryPoint: d.fragment?.entryPoint ?? d.vertex.entryPoint,
-        layout: d.layout,
+        layout: d.layout, descriptor: d as unknown as Record<string, unknown>,
       };
       pipelines.push(record);
       return record;
@@ -218,8 +252,10 @@ export function makeSplatHarness(options: SplatHarnessOptions = {}): SplatHarnes
     deviceLost: options.deviceLost ?? false,
     drawingBufferWidth: 1000,
     drawingBufferHeight: 1000,
-    writeBuffer: (buffer: FakeBuffer, _offset: number, data: BufferSource) => {
-      writes.set(buffer.label, toBytes(data));
+    writeBuffer: (buffer: FakeBuffer, offset: number, data: BufferSource) => {
+      const bytes = toBytes(data);
+      writes.set(buffer.label, bytes);
+      writeCalls.push({ label: buffer.label, offset, data: bytes });
     },
   };
 
@@ -233,7 +269,10 @@ export function makeSplatHarness(options: SplatHarnessOptions = {}): SplatHarnes
 
   const target = {} as GPUTextureView;
   const depthView = {} as GPUTextureView;
-  const gbuffer = { getDepthView: () => depthView } as unknown as GBufferPass;
+  const gbuffer = {
+    textures: { depthView },
+    getDepthView: () => depthView,
+  } as unknown as GBufferPass;
   // 相机 UBO 由 Scene 传入（不属于 pass 自建缓冲），不记入 buffers。
   const cameraBuffer = fakeBuffer('Scene.CameraUBO', 336, 0x40 | 0x8) as unknown as GPUBuffer;
   const collection = new SplatCollection();
@@ -264,7 +303,7 @@ export function makeSplatHarness(options: SplatHarnessOptions = {}): SplatHarnes
       renderPasses.push(record);
       return {
         setPipeline(pipeline: unknown) { record.pipeline = pipelineName(pipeline); },
-        setIndexBuffer() { /* mock */ },
+        setIndexBuffer(buffer: unknown, format: string) { record.indexBuffer = { buffer, format }; },
         setBindGroup(index: number, group: unknown, offsets?: readonly number[]) {
           record.boundGroups.push({ index, group, ...(offsets !== undefined ? { offsets } : {}) });
         },
@@ -299,6 +338,7 @@ export function makeSplatHarness(options: SplatHarnessOptions = {}): SplatHarnes
     computePasses,
     renderPasses,
     writes,
+    writeCalls,
     bindGroupEntries: (bg: unknown) => entryMaps.get(bg as object) ?? new Map(),
     bufferByLabel: (label: string) => {
       for (let i = buffers.length - 1; i >= 0; i--) if (buffers[i].label === label) return buffers[i].buffer;
@@ -309,6 +349,7 @@ export function makeSplatHarness(options: SplatHarnessOptions = {}): SplatHarnes
       computePasses.length = 0;
       renderPasses.length = 0;
       writes.clear();
+      writeCalls.length = 0;
     },
   };
 }
