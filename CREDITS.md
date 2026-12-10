@@ -75,6 +75,12 @@ CesiumGPU 是**独立实现的 WebGPU 三维球引擎**：
 | `public/data/model/CesiumMilkTruck/`（含 CesiumMilkTruck-kmc 变体）与 `tilesets/demo/CesiumMilkTruck_l0/l1.glb` | CesiumJS SampleData 的 CesiumMilkTruck 模型；Apache-2.0（同上核实） |
 | `public/data/gltf/groundvehicle.gltf`、`public/data/model/GroundVehicle/GroundVehicle.glb` | CesiumJS SampleData 的 GroundVehicle 模型；gltf 内嵌 `copyright: "Copyright 2018 Analytical Graphics"`（本地文件核实）；Apache-2.0（同上核实） |
 
+### SharedTestModels 3DGS 样例（CC0 1.0）
+
+| 仓库内文件 | 说明 |
+|---|---|
+| `public/data/splats/scarf_v3.spz`（3D 高斯泼溅样例，SPZ 版本 3，180,345 个高斯，5,228,213 字节；随附 `public/data/splats/README.txt`） | 出处：SharedTestModels（https://github.com/raymondyfei/SharedTestModels ）。本文件取自 Radix 示例镜像 `https://storage.googleapis.com/forge-dev-public/asundqui/radix/261015/spz/scarf_v3.spz`（Radix 仓库 `examples/spz/catalog.ts` 把这批样例标注为「来自 SharedTestModels 的 CC0 样例」）——即「出自 SharedTestModels」是经 Radix 目录注释转述的间接出处：2026-12-10 核对时上游仓库文件树里没有 `scarf_v3.spz`，仓库里的 `scarf.spz` 是 SPZ 版本 4 编码、同为 180,345 个高斯，本文件是版本 3 编码。许可 CC0 1.0 Universal（2026-12-10 核对：上游仓库 `LICENSE` 是 CC0 1.0 的法律文本，Statement of Purpose 与第 1–4 节齐全；与 Creative Commons 官方 `legalcode.txt` 逐词比对，缺官方文本开头的标题与「非律师事务所」声明段，另有 3 处措辞差异，明细见 `NOTICE` 第 11 条） |
+
 ### EarthView-CesiumModelTool 转换模型（来源未记录）
 
 | 仓库内文件 | 说明 |
