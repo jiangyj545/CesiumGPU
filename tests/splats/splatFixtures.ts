@@ -220,3 +220,118 @@ export async function buildSplatSpz(spec: BuildSplatSpzSpec): Promise<ArrayBuffe
 
 // v1 中心的 f16 编码复用引擎实现（ESM import 提升到模块顶部执行）。
 import { f32ToF16Bits } from '../../src/splats/SplatData';
+
+// —— SplatModel / SplatCollection 夹具（Task 13）：synthRaw / makeContext / makeHost ——
+// node 环境无 WebGPU 全局枚举 —— 与 tests/effect/bowSpray.spec.ts 同款补桩。
+// 放在模块体（而非 spec 顶层）：ESM import 先于导入方语句执行，本文件被 spec
+// 导入时桩已就位，之后 spec 调用的 uploadSplatData 才读 GPUBufferUsage。
+const fixtureGlobals = globalThis as unknown as Record<string, unknown>;
+fixtureGlobals.GPUBufferUsage ??= { STORAGE: 128, UNIFORM: 64, COPY_DST: 8, COPY_SRC: 4, VERTEX: 32 };
+
+import type { Context } from '../../src/renderer/Context';
+import { SplatCollection } from '../../src/splats/SplatCollection';
+import type { SplatRawInput, SplatShDegree } from '../../src/splats/SplatData';
+
+/**
+ * 合成 n 个高斯的原始数组：位置按 (i mod 周期) 铺开保证包围盒非退化，
+ * 旋转取单位四元数，尺度 / 颜色 / 不透明度定值；阶 > 0 时给满额 shRest。
+ */
+export function synthRaw(n: number, degree: SplatShDegree): SplatRawInput {
+  const positions = new Float32Array(n * 3);
+  const scales = new Float32Array(n * 3);
+  const rotations = new Float32Array(n * 4);
+  const rgb = new Float32Array(n * 3);
+  const opacity = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    positions[i * 3] = (i % 17) * 0.5;
+    positions[i * 3 + 1] = ((i * 7) % 13) * 0.25;
+    positions[i * 3 + 2] = ((i * 3) % 11) * 0.125;
+    scales[i * 3] = 0.01;
+    scales[i * 3 + 1] = 0.02;
+    scales[i * 3 + 2] = 0.03;
+    rotations[i * 4 + 3] = 1; // w = 1，其余 0
+    rgb[i * 3] = 0.5;
+    rgb[i * 3 + 1] = 0.5;
+    rgb[i * 3 + 2] = 0.5;
+    opacity[i] = 0.9;
+  }
+  let shRest: Float32Array | null = null;
+  if (degree > 0) {
+    const perSplat = 3 * ((degree + 1) * (degree + 1) - 1);
+    shRest = new Float32Array(n * perSplat);
+    for (let i = 0; i < shRest.length; i++) shRest[i] = ((i % 7) - 3) / 8;
+  }
+  return { positions, scales, rotations, rgb, opacity, shDegree: degree, shRest };
+}
+
+/** 记录型 mock 缓冲：只记 label / size / usage 与 destroy 调用。 */
+export class SplatMockBuffer {
+  destroyed = false;
+  constructor(readonly label: string, readonly size: number, readonly usage: number) {}
+  destroy(): void {
+    this.destroyed = true;
+  }
+}
+
+export interface SplatMockDevice {
+  readonly limits: { maxStorageBufferBindingSize: number };
+  readonly buffers: SplatMockBuffer[];
+  readonly writes: Array<{ label: string; offset: number; byteLength: number }>;
+  createBuffer(descriptor: { label?: string; size: number; usage: number }): SplatMockBuffer;
+}
+
+export interface SplatMockContext {
+  readonly device: SplatMockDevice;
+  writeBuffer(buffer: SplatMockBuffer, offset: number, data: ArrayBufferView | ArrayBuffer): void;
+}
+
+/** 记录型 mock Context：createBuffer 只记账，writeBuffer 只记长度（不碰真 GPU）。 */
+export function makeContext(options: { maxStorageBufferBindingSize?: number } = {}): SplatMockContext {
+  const buffers: SplatMockBuffer[] = [];
+  const writes: Array<{ label: string; offset: number; byteLength: number }> = [];
+  const device: SplatMockDevice = {
+    limits: { maxStorageBufferBindingSize: options.maxStorageBufferBindingSize ?? 134217728 },
+    buffers,
+    writes,
+    createBuffer(descriptor) {
+      const buffer = new SplatMockBuffer(descriptor.label ?? '', descriptor.size, descriptor.usage);
+      buffers.push(buffer);
+      return buffer;
+    },
+  };
+  const context: SplatMockContext = {
+    device,
+    writeBuffer(buffer, offset, data) {
+      writes.push({ label: buffer.label, offset, byteLength: data.byteLength });
+    },
+  };
+  return context;
+}
+
+/** SplatSceneHost 的测试宿主：_context（mock）+ 空集合 + 计数版 TAA 通知。 */
+export interface SplatTestHost {
+  readonly _context: Context;
+  readonly splats: SplatCollection;
+  readonly device: SplatMockDevice;
+  readonly taaCalls: number;
+  taa: { notifyContentChange(): void };
+}
+
+export function makeHost(options: { maxStorageBufferBindingSize?: number } = {}): SplatTestHost {
+  const ctx = makeContext(options);
+  let taaCalls = 0;
+  const host = {
+    _context: ctx as unknown as Context,
+    splats: new SplatCollection(),
+    device: ctx.device,
+    taa: {
+      notifyContentChange() {
+        taaCalls++;
+      },
+    },
+    get taaCalls() {
+      return taaCalls;
+    },
+  };
+  return host;
+}
