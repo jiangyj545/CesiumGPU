@@ -91,6 +91,8 @@ export class AutoQualityRuntime {
   private _applied: QualityRung | null = null;
   private _renderScale = 1;
   private _baseShadowSize = 0;
+  /** 建当前阶梯时的宿主阴影开关（_start / _installLadder 记下；运行期间每帧比对，变了就换阶梯）。 */
+  private _shadowEnabledSeen = false;
   private _ladder: QualityRung[] = [];
   private _measureUntilMs = 0;
   private _lastStepAtMs = 0;
@@ -258,12 +260,13 @@ export class AutoQualityRuntime {
 
   /**
    * 显示循环每个 rAF 一次（出帧与否都调）。关闭时首行早退，剩余成本为零。
-   * 顺序：① 时间线断裂 → ② 帧样本 → ③ 测量窗 → 记忆 → ④ 出帧才评估。
+   * 顺序：⓪ 宿主阴影开关 → ① 时间线断裂 → ② 帧样本 → ③ 测量窗 → 记忆 → ④ 出帧才评估。
    */
   endFrame(nowMs: number, info: AutoQualityFrameInfo): void {
     if (!this._enabled) return;
     this._ensureStarted();
     if (!this._started) return; // 已开启但 device 未初始化：等 device 就绪后的下一次点名再启动
+    this._syncShadowSwitch(); // ⓪ 阴影开关变了才换阶梯（没变 = 零动作）；出帧与否都查，换完自己请求帧
     const canvas = this._host.canvas;
     if (canvas && (canvas.width !== this._lastW || canvas.height !== this._lastH)) {
       this._lastW = canvas.width;
@@ -316,6 +319,7 @@ export class AutoQualityRuntime {
     const now = performance.now();
     const shadow = this._host.shadow;
     this._baseShadowSize = shadow.mapSize; // 开启时的阴影图边长 = 基准（关闭时恒回它）
+    this._shadowEnabledSeen = shadow.enabled; // 之后每帧比对宿主开关：变了就换阶梯（基准不动）
     this._ladder = buildQualityLadder({
       maxSseScale: this._maxSseScale,
       minRenderScale: this._minRenderScale,
@@ -382,14 +386,47 @@ export class AutoQualityRuntime {
     host.requestRender(); // RRM 下让新系数下一帧就参与选层
   }
 
-  /** 换阶梯：保留下标（控制器钳到新长度），并把新含义的当前档重新下发，宿主与控制器保持一致。 */
+  /**
+   * 换阶梯：保留下标（控制器钳到新长度），并把新含义的当前档重新下发，宿主与控制器保持一致。
+   * 入参阶梯恒按宿主当前的阴影开关生成（两个 setter 与 _syncShadowSwitch 都经 _shadowConfig），
+   * 所以装的时候把开关记进 _shadowEnabledSeen：下一帧的开关比对不会把同一次换阶梯再做一遍。
+   * **日志盲区（第③波 I3 复审）**：本文件不写业务日志；若阴影开关的变化恰好被一次
+   * `_installLadder` 吸收（页面先改 `shadow.enabled`、再调 `enabled` / `maxSseScale` /
+   * `minRenderScale` 的 setter，或 `_start()` 读到新开关），下一帧 `_syncShadowSwitch` 比对不出
+   * 变化、**不再单独留一次帧路径记录**。排查「阶梯里有没有阴影档 / 下发对不对」看 `shadowScale`
+   * 与 `shadow.mapSize` 的实测值（或在此处临时加日志），别只查帧循环。
+   */
   private _installLadder(ladder: QualityRung[]): void {
     this._ladder = ladder;
+    this._shadowEnabledSeen = this._host.shadow.enabled;
     if (!this._started) return; // 未开启：开启时按当时的阴影状态重建
     const now = performance.now();
     this._controller.setLadder(ladder, now);
     const rung = ladder[this._controller.rung];
     if (rung) this._applyRung(rung, now);
+  }
+
+  /**
+   * 宿主阴影开关与建当前阶梯时不一致（页面在自动画质运行期间才开 / 关阴影，例如 ?autoq=1 的页面
+   * 在 init 末尾才 `shadow.enabled = true`）→ 按新状态换阶梯：保留下标、把新含义的当前档重新下发，
+   * 语义同 maxSseScale / minRenderScale 的 setter。
+   * - 基准 _baseShadowSize 不动——它就是「自动画质启动时的阴影图边长」。阴影关闭期间运行时不管
+   *   阴影图，宿主的 mapSize 可能被缩过、也可能被页面改过，都不能当成基准。
+   * - 关着时重建出的阶梯没有阴影档，_applyRung 不碰阴影图（当前档 shadowScale 回到 1 算恢复，恒执行）；
+   *   之后阴影再开 → 再重建 → 当前档的 shadowScale ≠ 1 就按「基准 × shadowScale」下发一次。
+   * - 没变 = 零动作（不重建、不记日志、不请求帧）。
+   */
+  private _syncShadowSwitch(): void {
+    const enabled = this._host.shadow.enabled;
+    const seen = this._shadowEnabledSeen;
+    if (enabled === seen) return;
+    // 已开启：_shadowConfig 的基准即 _baseShadowSize（启动时的快照）
+    this._installLadder(buildQualityLadder({
+      maxSseScale: this._maxSseScale,
+      minRenderScale: this._minRenderScale,
+      ...this._shadowConfig(),
+    }));
+    this._logOwn(`shadow enabled ${seen} → ${enabled}: ladder rebuilt (${this._ladder.length} rungs)`);
   }
 
   /** 生成阶梯用的阴影信息：开启期间用开启时的基准；否则取宿主当前值。 */
