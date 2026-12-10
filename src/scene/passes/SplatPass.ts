@@ -7,6 +7,8 @@
 //  · R34：不申请 maxStorageBuffersPerShaderStage；布局按内核类裁剪（组 1 两个变体 + 投影专用
 //    变体、组 2 四个变体、排序管线不带组 3，每阶段存储 ≤ 8）。绘制用单独的只读组 1。
 //  · 帧缓冲容量 = 可见总数向上取整到 SPLAT_SORT_BLOCK；只增不减；words 超设备上限即抛错。
+//  · 调试探针（Task 18；正常渲染不走）：debugSort / debugProject / debugModelFrames——在独立 encoder
+//    上编码同一套内核，拷进 MAP_READ 暂存回读。它们复用帧缓冲，所以会覆盖帧路径的缓冲内容。
 
 import type { Context } from '../../renderer/Context';
 import { Camera } from '../Camera';
@@ -61,6 +63,23 @@ interface SplatFrameBuffers {
   frameParams: GPUBuffer;
   chunkParams: GPUBuffer;
   placeholder: readonly [GPUBuffer, GPUBuffer];
+}
+
+/**
+ * 一块的 CPU 侧参数（全部是落成 f32 的值）：写 chunkParams 与 debugModelFrames 共用同一份中间结果。
+ * a / n 的每行 4 个 f32（第 4 位恒 0），offset 4 个 f32（第 4 位恒 0）。
+ */
+interface SplatChunkFrame {
+  /** 全局起始下标与块内个数（info.x / info.y）。 */
+  base: number;
+  count: number;
+  shDegree: number;
+  /** A = (scale × EARTH_SCALE) · M₃ · axisFix 的三行（数据单位 → 米）。 */
+  a: readonly [Float32Array, Float32Array, Float32Array];
+  /** A⁻¹ 的三行（方向向量回数据坐标系）。 */
+  n: readonly [Float32Array, Float32Array, Float32Array];
+  /** offsetM = (模型重定心原点 − 相机位置) × EARTH_SCALE（米）。 */
+  offset: Float32Array;
 }
 
 /** 一次建好、随缓冲容量增长只重建缓冲与绑定组（布局 / 管线复用）。 */
@@ -139,6 +158,8 @@ export class SplatPass implements IPass, TargetFormatAware {
   private _fingerprint: Float32Array | null = null;
   private _fingerprintVersion = -1;
   private _fingerprintCapacity = -1;
+  /** 最近一次写 chunkParams 用的每块 CPU 参数（debugModelFrames 原样取用，不重算）。 */
+  private _chunkFrames: readonly SplatChunkFrame[] | null = null;
 
   private _layouts: SplatLayouts | null = null;
   /** 编码时消费；与布局分开守卫（布局成功、管线失败不留半状态）。 */
@@ -207,12 +228,7 @@ export class SplatPass implements IPass, TargetFormatAware {
     if (this._destroyed || this._context.deviceLost) return;
 
     const visible = this._collection.visible();
-    let visibleSplats = 0;
-    let chunkCount = 0;
-    for (const model of visible) {
-      visibleSplats += model.splatCount;
-      chunkCount += SplatPass._chunkCountOf(model);
-    }
+    const { splats: visibleSplats, chunks: chunkCount } = SplatPass._visibleTotals(visible);
     if (visibleSplats === 0) return;
 
     this._ensureResources(visibleSplats, chunkCount);
@@ -221,7 +237,9 @@ export class SplatPass implements IPass, TargetFormatAware {
     if (!camera || !buffers) return;
 
     this._writeFrameParams(buffers, visibleSplats);
-    this._writeChunkParams(visible, camera, buffers);
+    const chunkFrames = this._buildChunkFrames(visible, camera);
+    this._writeChunkParams(chunkFrames, buffers);
+    this._chunkFrames = chunkFrames;
 
     const fingerprint = this._cameraFingerprint(camera);
     const version = this._collection.version;
@@ -262,32 +280,44 @@ export class SplatPass implements IPass, TargetFormatAware {
   }
 
   /**
-   * 每块参数（SplatChunkParams，128 B / 块，步长 256 B，按可见顺序连续写入）：
+   * 每块参数（SplatChunkParams，128 B / 块，步长 256 B，按可见顺序连续写入）。值全部取自
+   * {@link _buildChunkFrames} 的同一份中间结果（debugModelFrames 给参考实现的也是它）：
    *   A = (scale × EARTH_SCALE) · M₃ · axisFix（数据单位 → 米）；
    *   nRow = A⁻¹ 的行（方向向量用逆矩阵，R23）；
    *   offsetM = (originWorld − camera.position) × EARTH_SCALE，平移在 f64 里组合；
    *   info = (全局起始下标, 块内个数, 球谐阶, 0)。
    */
-  private _writeChunkParams(visible: readonly SplatModel[], camera: Camera, buffers: SplatFrameBuffers): void {
+  private _writeChunkParams(frames: readonly SplatChunkFrame[], buffers: SplatFrameBuffers): void {
+    for (let chunkIndex = 0; chunkIndex < frames.length; chunkIndex++) {
+      const frame = frames[chunkIndex];
+      const data = new ArrayBuffer(CHUNK_PARAMS_STRUCT_BYTES);
+      const f = new Float32Array(data);
+      const u = new Uint32Array(data);
+      f.set(frame.a[0], 0); f.set(frame.a[1], 4); f.set(frame.a[2], 8);
+      f.set(frame.n[0], 12); f.set(frame.n[1], 16); f.set(frame.n[2], 20);
+      f.set(frame.offset, 24);
+      u[28] = frame.base; u[29] = frame.count; u[30] = frame.shDegree; u[31] = 0;
+      this._context.writeBuffer(buffers.chunkParams, chunkIndex * SPLAT_CHUNK_PARAM_BYTES, data);
+    }
+  }
+
+  /**
+   * 每块 CPU 参数（按可见顺序；每模型的各块共用同一组 A / A⁻¹ / offsetM，info 的起始下标跨块累加）。
+   * 每帧重算——offsetM 依赖相机位置。
+   */
+  private _buildChunkFrames(visible: readonly SplatModel[], camera: Camera): SplatChunkFrame[] {
+    const frames: SplatChunkFrame[] = [];
     let base = 0;
-    let chunkIndex = 0;
     for (const model of visible) {
       const chunks = SplatPass._chunksOf(model);
       const { a, n, offset } = SplatPass._modelChunkMatrices(model, camera);
       const shDegree = model.data?.maxShDegree ?? 0;
       for (const chunk of chunks) {
-        const data = new ArrayBuffer(CHUNK_PARAMS_STRUCT_BYTES);
-        const f = new Float32Array(data);
-        const u = new Uint32Array(data);
-        f.set(a[0], 0); f.set(a[1], 4); f.set(a[2], 8);
-        f.set(n[0], 12); f.set(n[1], 16); f.set(n[2], 20);
-        f.set(offset, 24);
-        u[28] = base; u[29] = chunk.count; u[30] = shDegree; u[31] = 0;
-        this._context.writeBuffer(buffers.chunkParams, chunkIndex * SPLAT_CHUNK_PARAM_BYTES, data);
+        frames.push({ base, count: chunk.count, shDegree, a, n, offset });
         base += chunk.count;
-        chunkIndex++;
       }
     }
+    return frames;
   }
 
   /** 可见模型的分块（未就绪模型不该出现在 visible 里；缺分块直接报错，不静默画空）。 */
@@ -422,6 +452,20 @@ export class SplatPass implements IPass, TargetFormatAware {
     visible: readonly SplatModel[],
     visibleSplats: number,
   ): void {
+    const pass = encoder.beginComputePass({ label: 'Splat.Compute' });
+    this._encodeProject(pass, visible);
+    this._encodeSort(pass, visibleSplats);
+    this._encodeDrawArgs(pass);
+    pass.end();
+  }
+
+  /** 编码前的资源守卫：布局 / 管线 / 绑定组 / 缓冲四件套齐备才返回，否则是内部错误。 */
+  private _requireResources(): {
+    buffers: SplatFrameBuffers;
+    layouts: SplatLayouts;
+    pipelines: SplatPipelines;
+    groups: SplatBindGroups;
+  } {
     const buffers = this._buffers;
     const layouts = this._layouts;
     const pipelines = this._pipelines;
@@ -429,8 +473,16 @@ export class SplatPass implements IPass, TargetFormatAware {
     if (!buffers || !layouts || !pipelines || !groups) {
       throw new Error('SplatPass: 内部错误——编码前资源未就绪');
     }
+    return { buffers, layouts, pipelines, groups };
+  }
+
+  /**
+   * 投影段（上面 ①；debugProject 复用）：逐可见块投影，组 3 动态偏移 = [0, 0, 块序号 × 256]。
+   * 组 3 的分块绑定组按块现建（依赖每帧可见分块）。
+   */
+  private _encodeProject(pass: GPUComputePassEncoder, visible: readonly SplatModel[]): void {
+    const { buffers, layouts, pipelines, groups } = this._requireResources();
     const device = this._context.device;
-    const pass = encoder.beginComputePass({ label: 'Splat.Compute' });
     pass.setPipeline(pipelines.project);
     pass.setBindGroup(0, groups.camera);
     pass.setBindGroup(1, groups.g1Project);
@@ -456,10 +508,17 @@ export class SplatPass implements IPass, TargetFormatAware {
         chunkIndex++;
       }
     }
+  }
 
-    // 压缩：组 2 = bgComp（0/1 占位 → 2/3 = cKeys/cValues，6 = blockOffsets）。
-    // 三个内核共用同一绑定组；compact_scan 是单工作组带进位扫描，另外两个按块派发。
-    const blockCount = Math.ceil(visibleSplats / SPLAT_SORT_BLOCK);
+  /**
+   * 压缩 + 排序段（上面 ②–④；debugSort 复用）：inputCount = keysRaw 里的输入总数 N
+   * （frame.flags.y 必须已是它——核内以它定边界）。
+   * 压缩：组 2 = bgComp（0/1 占位 → 2/3 = cKeys/cValues，6 = blockOffsets）。
+   * 三个内核共用同一绑定组；compact_scan 是单工作组带进位扫描，另外两个按块派发。
+   */
+  private _encodeSort(pass: GPUComputePassEncoder, inputCount: number): void {
+    const { buffers, pipelines, groups } = this._requireResources();
+    const blockCount = Math.ceil(inputCount / SPLAT_SORT_BLOCK);
     pass.setPipeline(pipelines.compactCounts);
     pass.setBindGroup(0, groups.camera);
     pass.setBindGroup(1, groups.g1Compact);
@@ -496,13 +555,16 @@ export class SplatPass implements IPass, TargetFormatAware {
       pass.setBindGroup(2, groups.g2Radix[i]);
       pass.dispatchWorkgroupsIndirect(buffers.dispatchArgs, 0);
     }
+  }
 
+  /** 末位 ⑤（debugSort 也走）：write_draw_args 读压缩后的 splatCount[0]，写 drawArgs。 */
+  private _encodeDrawArgs(pass: GPUComputePassEncoder): void {
+    const { pipelines, groups } = this._requireResources();
     pass.setPipeline(pipelines.writeDrawArgs);
     pass.setBindGroup(0, groups.camera);
     pass.setBindGroup(1, groups.g1Sort);
     pass.setBindGroup(2, groups.g2Args);
     pass.dispatchWorkgroups(1, 1, 1);
-    pass.end();
   }
 
   /** render pass：只读重挂 G-Buffer 深度（不设 depthLoadOp / depthStoreOp），一次间接绘制。 */
@@ -565,6 +627,147 @@ export class SplatPass implements IPass, TargetFormatAware {
     return { visibleModels: visible.length, visibleSplats, capacity: this._capacity };
   }
 
+  /**
+   * 调试探针（Task 18）：按 keys.length 备好帧缓冲、跑「压缩 + 三趟基数排序 + write_draw_args」，回读排序结果。
+   * 正常渲染不走。keys 写进 Splat.keysRaw，frame.flags.y = keys.length（其余帧参数取当前值 / 缺省值，
+   * 核内以 flags.y 定边界）；在独立 encoder 上编码与 execute 同一段排序内核，把 sortedKeys / order /
+   * splatCount 拷进 MAP_READ 暂存，一次 submit 后 mapAsync。返回的 keys / values 是整段回读
+   * （长度 = 容量），只有前 count 个有效。
+   * 副作用（显式声明）：覆盖帧路径的 keysRaw / cKeys / cValues / sortedKeys / order / splatCount /
+   * dispatchArgs / drawArgs / frameParams。静态短路指纹在入口与返回前各标脏一次：入口那次让 submit
+   * 之后插进来的帧不拿旧指纹直接画；返回前那次是因为等回读的这几帧会重算并把指纹重新置成有效
+   * （它们算的是测试键），不再标脏的话画面会一直停在这份结果上，直到相机 / 模型集变化。
+   */
+  async debugSort(keys: Uint32Array): Promise<{ keys: Uint32Array; values: Uint32Array; count: number }> {
+    this._assertDebuggable('debugSort');
+    const n = keys.length;
+    // N = 0 也要有帧缓冲（压缩内核按容量块数空转、写出 count = 0）：容量至少一块。
+    this._ensureResources(Math.max(n, 1), 1);
+    const buffers = this._buffers;
+    if (!buffers) throw new Error('SplatPass: 内部错误——debugSort 帧缓冲未创建');
+    this._fingerprint = null;
+    this._writeFrameParams(buffers, n);
+    // 拷一份再上传：入参可能是 SharedArrayBuffer 上的视图（queue.writeBuffer 不收），类型上也收口成
+    // ArrayBuffer 视图（同 SplatModel.asBufferSource 的理由）。
+    const input = new Uint32Array(n);
+    input.set(keys);
+    this._context.writeBuffer(buffers.keysRaw, 0, input);
+
+    const encoder = this._context.device.createCommandEncoder({ label: 'Splat.debugSort' });
+    const pass = encoder.beginComputePass({ label: 'Splat.Compute.debugSort' });
+    this._encodeSort(pass, n);
+    this._encodeDrawArgs(pass);
+    pass.end();
+    const [sortedKeys, order, splatCount] = await this._submitReadback(encoder, [
+      { buffer: buffers.sortedKeys, bytes: this._capacity * SORT_BYTES_PER_SPLAT },
+      { buffer: buffers.order, bytes: this._capacity * SORT_BYTES_PER_SPLAT },
+      { buffer: buffers.splatCount, bytes: 4 },
+    ]);
+    this._fingerprint = null;
+    return { keys: sortedKeys, values: order, count: splatCount[0] };
+  }
+
+  /**
+   * 调试探针（Task 18）：对当前可见模型与当前相机编码一次投影，回读投影字与排序键（长度 = 容量）。
+   * 正常渲染不走。帧参数与每块参数走 execute 的同一段代码（同一次调用里 debugModelFrames 给出的
+   * 就是写进 chunkParams 的那一份），独立 encoder 上只编码投影段，把 Splat.words / Splat.keysRaw
+   * 整个容量拷进 MAP_READ 暂存，一次 submit 后 mapAsync。被剔除的高斯只写无效键，投影字保持原值。
+   * 副作用（显式声明）：覆盖帧路径的 words / keysRaw / frameParams / chunkParams——同相机下内容与
+   * 正常帧相同，但静态短路指纹同样在入口与返回前各标脏一次（口径同 debugSort），下一帧 execute 重算。
+   * 没有可见模型 / 未 updateCamera 时抛错。
+   */
+  async debugProject(): Promise<{ words: Uint32Array; keys: Uint32Array }> {
+    this._assertDebuggable('debugProject');
+    const visible = this._collection.visible();
+    const { splats: visibleSplats, chunks: chunkCount } = SplatPass._visibleTotals(visible);
+    if (visibleSplats === 0) throw new Error('SplatPass: debugProject 没有可见的高斯模型');
+    const camera = this._camera;
+    if (!camera) throw new Error('SplatPass: debugProject 需要 updateCamera 过的相机（Scene 每帧会调）');
+    this._ensureResources(visibleSplats, chunkCount);
+    const buffers = this._buffers;
+    if (!buffers) throw new Error('SplatPass: 内部错误——debugProject 帧缓冲未创建');
+    this._fingerprint = null;
+
+    this._writeFrameParams(buffers, visibleSplats);
+    const chunkFrames = this._buildChunkFrames(visible, camera);
+    this._writeChunkParams(chunkFrames, buffers);
+    this._chunkFrames = chunkFrames;
+
+    const encoder = this._context.device.createCommandEncoder({ label: 'Splat.debugProject' });
+    const pass = encoder.beginComputePass({ label: 'Splat.Compute.debugProject' });
+    this._encodeProject(pass, visible);
+    pass.end();
+    const [words, keys] = await this._submitReadback(encoder, [
+      { buffer: buffers.words, bytes: this._capacity * WORDS_BYTES_PER_SPLAT },
+      { buffer: buffers.keysRaw, bytes: this._capacity * SORT_BYTES_PER_SPLAT },
+    ]);
+    this._fingerprint = null;
+    return { words, keys };
+  }
+
+  /**
+   * 调试探针（Task 18）：本帧 CPU 侧给各可见块算出的模型参数（与写进 chunkParams 的值逐位一致），供 P2 构造参考输入。
+   * 原样取出最近一次 execute / debugProject 写 chunkParams 用的那份中间结果（f32 落值，不重算）：
+   * a / ainv 是行主序 3×3（a = 数据单位 → 米，ainv = a⁻¹），offsetM 单位米。还没有算过任何一帧
+   * 的参数（未 updateCamera）时返回空数组。
+   */
+  debugModelFrames(): Array<{
+    base: number;
+    count: number;
+    shDegree: number;
+    a: number[];
+    ainv: number[];
+    offsetM: [number, number, number];
+  }> {
+    const rows = (m: readonly [Float32Array, Float32Array, Float32Array]): number[] => [
+      ...m[0].subarray(0, 3), ...m[1].subarray(0, 3), ...m[2].subarray(0, 3),
+    ];
+    return (this._chunkFrames ?? []).map((frame) => ({
+      base: frame.base,
+      count: frame.count,
+      shDegree: frame.shDegree,
+      a: rows(frame.a),
+      ainv: rows(frame.n),
+      offsetM: [frame.offset[0], frame.offset[1], frame.offset[2]],
+    }));
+  }
+
+  /** 调试探针的前置：destroy / 设备丢失后不可用（execute 是静默早退，探针要明确报错）。 */
+  private _assertDebuggable(label: string): void {
+    if (this._destroyed || this._context.deviceLost) {
+      throw new Error(`SplatPass: ${label} 在 destroy / 设备丢失之后不可用`);
+    }
+  }
+
+  /**
+   * 调试回读（Task 18；正常渲染不走）：把若干缓冲段各拷进一块 MAP_READ 暂存，finish + 一次 submit，
+   * mapAsync 后拷出成新的 Uint32Array（暂存随即销毁）。调用方只管往 encoder 里编码。
+   */
+  private _submitReadback(
+    encoder: GPUCommandEncoder,
+    copies: readonly { buffer: GPUBuffer; bytes: number }[],
+  ): Promise<Uint32Array[]> {
+    const device = this._context.device;
+    const stagings = copies.map((copy) => {
+      const size = Math.ceil(copy.bytes / 4) * 4;
+      const staging = device.createBuffer({
+        label: 'Splat.debugReadback',
+        size,
+        usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+      });
+      encoder.copyBufferToBuffer(copy.buffer, 0, staging, 0, size);
+      return staging;
+    });
+    device.queue.submit([encoder.finish()]);
+    return Promise.all(stagings.map(async (staging) => {
+      await staging.mapAsync(GPUMapMode.READ);
+      const out = new Uint32Array(staging.getMappedRange().slice(0));
+      staging.unmap();
+      staging.destroy();
+      return out;
+    }));
+  }
+
   destroy(): void {
     if (this._destroyed) return;
     this._destroyed = true;
@@ -580,11 +783,23 @@ export class SplatPass implements IPass, TargetFormatAware {
     this._fingerprint = null;
     this._fingerprintVersion = -1;
     this._fingerprintCapacity = -1;
+    this._chunkFrames = null;
   }
 
   /** 可见模型的分块数（就绪模型带 GPU 分块；没有时按 SPLAT_CHUNK 推算）。 */
   private static _chunkCountOf(model: SplatModel): number {
     return model.gpu?.chunks.length ?? Math.ceil(model.splatCount / SPLAT_CHUNK);
+  }
+
+  /** 可见总数与总分块数（execute 与 debugProject 共用；两处都必须按同一口径备资源）。 */
+  private static _visibleTotals(visible: readonly SplatModel[]): { splats: number; chunks: number } {
+    let splats = 0;
+    let chunks = 0;
+    for (const model of visible) {
+      splats += model.splatCount;
+      chunks += SplatPass._chunkCountOf(model);
+    }
+    return { splats, chunks };
   }
 
   /** 容量只增不减：同一可见规模直接复用；增长时先校验上限再重建缓冲与绑定组。 */
@@ -806,7 +1021,8 @@ export class SplatPass implements IPass, TargetFormatAware {
     const keysRaw = this._createBuffer('Splat.keysRaw', capacity * SORT_BYTES_PER_SPLAT, debugUsage);
     const cKeys = this._createBuffer('Splat.cKeys', capacity * SORT_BYTES_PER_SPLAT, sortUsage);
     const cValues = this._createBuffer('Splat.cValues', capacity * SORT_BYTES_PER_SPLAT, sortUsage);
-    const sortedKeys = this._createBuffer('Splat.sortedKeys', capacity * SORT_BYTES_PER_SPLAT, sortUsage);
+    // sortedKeys 带 COPY_SRC：三趟排序的最终落点，调试回读（debugSort）要拷出来。
+    const sortedKeys = this._createBuffer('Splat.sortedKeys', capacity * SORT_BYTES_PER_SPLAT, debugUsage);
     const order = this._createBuffer('Splat.order', capacity * SORT_BYTES_PER_SPLAT, debugUsage);
     const blockHistograms = this._createBuffer('Splat.blockHistograms', 256 * blockCount * 4, sortUsage);
     const digitTotals = this._createBuffer('Splat.digitTotals', 256 * 4, sortUsage);
