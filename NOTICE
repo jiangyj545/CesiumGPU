@@ -81,16 +81,24 @@ third-party sources:
     ArcGIS WorldElevation3D (reference page only).
 
 11. SharedTestModels 3D Gaussian Splatting sample (asset)
-    License: CC0 1.0 Universal (https://creativecommons.org/publicdomain/zero/1.0/).
+    License: recorded as CC0 1.0 Universal
+    (https://creativecommons.org/publicdomain/zero/1.0/), on the evidence
+    below; the license of the file itself was not verified directly.
     Files: public/data/splats/scarf_v3.spz (see public/data/splats/README.txt).
-    Provenance: the file was taken from a Radix-hosted sample mirror,
-    https://storage.googleapis.com/forge-dev-public/asundqui/radix/261015/spz/scarf_v3.spz,
-    whose catalog (radix examples/spz/catalog.ts) labels these samples as
-    "CC0 samples from github.com/raymondyfei/SharedTestModels". Checked
-    2026-12-10: the upstream repository has no scarf_v3.spz; its scarf.spz
-    is an SPZ version 4 encoding with the same Gaussian count (180,345),
-    while this file is the version 3 encoding -- so the SharedTestModels
-    origin is attributed through the Radix catalog.
+    Provenance (checked 2026-12-10):
+      - The file is byte-identical to the object at
+        https://storage.googleapis.com/forge-dev-public/asundqui/radix/261015/spz/scarf_v3.spz
+        (sha256 and md5 match; the md5 also matches the server's x-goog-hash).
+      - That address comes from radix (sparkjsdev/radix, commit 3239102)
+        examples/spz/catalog.ts, whose first line reads "CC0 samples from
+        github.com/raymondyfei/SharedTestModels" and whose "scarf-v3" entry
+        names scarf_v3.spz.
+      - The SharedTestModels repository has no scarf_v3.spz; its scarf.spz is
+        an SPZ version 4 encoding with the same Gaussian count (180,345),
+        while this file is the version 3 encoding (whether both files show
+        the same scene was not verified).
+      The SharedTestModels origin is therefore attributed through the Radix
+      catalog, not by a same-named file in that repository.
     Verified via: the upstream LICENSE file, fetched from the GitHub API
     (contents/LICENSE), is the CC0 1.0 legal text (Statement of Purpose and
     sections 1-4 complete). A word-by-word comparison with the Creative
