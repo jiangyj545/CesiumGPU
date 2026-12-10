@@ -6,6 +6,7 @@ import {
 import {
   decodeNdc,
   decodeDepth20,
+  decodeAngle12,
   decodeExtRgb,
   decodeLogScale12,
 } from '../../src/splats/SplatWords';
@@ -28,7 +29,8 @@ import type { SplatShDegree } from '../../src/splats/SplatData';
 //    basis[1] = 0.4886025·z → 系数应放系数 1 的 g，即 [0,0,0, 0,1,0, 0,0,0]。
 // 4. 镜像用例缺 offset：a = diag(1,1,−1) 同时变换位置（p_rel = A·p + offsetM），数据点
 //    (0,0,−10) 落到 (0,0,+10) 相机背后被剔除。补 offsetM = [0,0,−20] 把 p_rel 送回
-//    (0,0,−10)，方向 −normalize(p_rel) = (0,0,1) 不变，镜像变号的断言意图不变。
+//    (0,0,−10)；此时 normalize(p_rel) = (0,0,−1)，dir_obj = A⁻¹·(0,0,−1) = (0,0,+1)，
+//    镜像变号的断言意图不变。
 // 5. 球谐方向约定按裁定 R22/R23（2026-12-10）：dir = normalize(ainv·normalize(p_rel))，即
 //    相机→高斯（Radix/INRIA 口径）；世界→数据坐标系用 A⁻¹（方向向量不用转置逆，那是法线的）。
 //    输入字段随之由 ainvT 改名 ainv；旋转用例专门区分 ainv 与 (ainv)ᵀ（镜像矩阵区分不了）。
@@ -43,6 +45,7 @@ interface SplatFixture {
   scale: number[];
   opacity: number;
   rgb: number[];
+  quat?: readonly number[];
 }
 
 interface Over {
@@ -52,6 +55,10 @@ interface Over {
   ainv?: readonly number[];
   offsetM?: readonly [number, number, number];
   blurAmount?: number;
+  maxPixelRadius?: number;
+  minPixelRadius?: number;
+  invEarthScale?: number;
+  viewRotProj?: readonly number[];
 }
 
 const splat = (over: Partial<SplatFixture> = {}): SplatFixture => ({
@@ -72,10 +79,11 @@ const makeInput = (s: SplatFixture, over: Over = {}): SplatProjectionInput => {
   statics[4] = s.scale[0];
   statics[5] = s.scale[1];
   statics[6] = s.scale[2];
-  statics[8] = 0;
-  statics[9] = 0;
-  statics[10] = 0;
-  statics[11] = 1;
+  const q = s.quat ?? [0, 0, 0, 1]; // 四元数标量在后 (x, y, z, w)
+  statics[8] = q[0];
+  statics[9] = q[1];
+  statics[10] = q[2];
+  statics[11] = q[3];
   statics[12] = s.rgb[0];
   statics[13] = s.rgb[1];
   statics[14] = s.rgb[2];
@@ -88,11 +96,15 @@ const makeInput = (s: SplatFixture, over: Over = {}): SplatProjectionInput => {
     offsetM: over.offsetM ?? ORIGIN,
     view: ID4,
     proj: PROJ,
-    viewRotProj: PROJ,
+    viewRotProj: over.viewRotProj ?? PROJ,
+    invEarthScale: over.invEarthScale ?? 1,
     viewport: [1000, 1000],
-    params: over.blurAmount === undefined
-      ? SPLAT_DEFAULT_PARAMS
-      : { ...SPLAT_DEFAULT_PARAMS, blurAmount: over.blurAmount },
+    params: {
+      ...SPLAT_DEFAULT_PARAMS,
+      ...(over.blurAmount === undefined ? {} : { blurAmount: over.blurAmount }),
+      ...(over.maxPixelRadius === undefined ? {} : { maxPixelRadius: over.maxPixelRadius }),
+      ...(over.minPixelRadius === undefined ? {} : { minPixelRadius: over.minPixelRadius }),
+    },
   };
 };
 
@@ -164,5 +176,54 @@ describe('投影参考实现', () => {
       expect(r.key).toBe(splatInvalidKey(24));
       expect(r.words).toBeNull();
     }
+  });
+  it('A：无球谐时基色也钳 0——负基色 (−0.5,0.2,0.2) → r = 0、g = 0.2（w2 = 0x68cccc00）', () => {
+    const r = projectSplatReference(makeInput(splat({ rgb: [-0.5, 0.2, 0.2] })));
+    const rgb = decodeExtRgb(r.words!.w2);
+    expect(rgb[0]).toBe(0);
+    expect(rgb[1]).toBeCloseTo(0.2, 2);
+    expect(r.words!.w2).toBe(0x68cccc00);
+  });
+  it('B1：裁剪坐标乘 invEarthScale——归一化单位矩阵与米制矩阵结果一致（近面剔除也一致）', () => {
+    const R = 6378137;
+    // 归一化单位的投影矩阵：焦距无量纲不变，near 平移项按长度单位缩放（−0.1/R）。
+    const projNorm = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, -1, 0, 0, -0.1 / R, 0];
+    const base = projectSplatReference(makeInput(splat()));
+    const norm = projectSplatReference(makeInput(splat(), { invEarthScale: 1 / R, viewRotProj: projNorm }));
+    expect(norm.words).toEqual(base.words); // z = −10：两种单位下投影字逐位相同
+    // 近面 0.1 m 之内（z = −0.05）：两种单位下都应被近面剔除。实现若忽略 invEarthScale，
+    // 归一化矩阵配米制位置会把 −0.05 误判为可见。
+    const baseNear = projectSplatReference(makeInput(splat({ pos: [0, 0, -0.05] })));
+    const normNear = projectSplatReference(makeInput(splat({ pos: [0, 0, -0.05] }), {
+      invEarthScale: 1 / R,
+      viewRotProj: projNorm,
+    }));
+    expect(baseNear.words).toBeNull();
+    expect(normNear.words).toBeNull();
+  });
+  it('B2：maxPixelRadius = 0 按字面封零（不是「不设上限」）→ 两轴尺度码均为 1（2⁻⁴），不剔除', () => {
+    const r = projectSplatReference(makeInput(splat(), { maxPixelRadius: 0 }));
+    expect(r.words).not.toBeNull(); // minPixelRadius = 0 时 0 >= 0 放行（与 WGSL 内核逐分支一致）
+    expect(decodeLogScale12((r.words!.w3 >>> 8) & 0xfff)).toBe(2 ** -4);
+    expect(decodeLogScale12((r.words!.w3 >>> 20) & 0xfff)).toBe(2 ** -4);
+    // 对照：minPixelRadius = 0.5 时两轴 0 < 0.5 → 剔除分支仍在。
+    const culledRun = projectSplatReference(makeInput(splat(), { maxPixelRadius: 0, minPixelRadius: 0.5 }));
+    expect(culledRun.words).toBeNull();
+  });
+  it('B3：4 阶球谐（24 个非直流系数）参与投影——k = 19 的 r 通道贡献 0.1057855·8', () => {
+    const sh4 = new Array<number>(72).fill(0);
+    sh4[19 * 3] = 1; // 系数 19（l = 4, m = 0）；dir_obj = (0,0,−1) → basis[19] = 0.1057855·8
+    const r = projectSplatReference(makeInput(splat({ rgb: [0.5, 0.5, 0.5] }), { shRest: sh4, shDegree: 4 }));
+    expect(decodeExtRgb(r.words!.w2)[0]).toBeCloseTo(0.5 + 0.1057855 * 8, 2);
+  });
+  it('B4：shRest 不足以覆盖阶数 → 直接抛错（不做静默截断）', () => {
+    expect(() => projectSplatReference(makeInput(splat(), { shRest: [1, 0, 0], shDegree: 3 }))).toThrow();
+  });
+  it('C9：非轴对齐椭圆——绕视线轴转 30° 的各向异性高斯 → 角度字 ≈ π/6', () => {
+    const h = Math.PI / 12; // 半角 15°
+    const quat = [0, 0, Math.sin(h), Math.cos(h)]; // 绕 z 轴 +30°（标量在后）
+    const r = projectSplatReference(makeInput(splat({ scale: [0.02, 0.01, 0.01], quat })));
+    const angle = decodeAngle12((r.words!.w1 >>> 20) & 0xfff);
+    expect(Math.abs(angle - Math.PI / 6)).toBeLessThanOrEqual(Math.PI / 4096); // 一个量化步长
   });
 });
