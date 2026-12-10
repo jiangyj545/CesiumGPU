@@ -84,7 +84,13 @@ function parsePlyHead(head: string): ParsedHead {
       }
       format = f[1];
     } else if (f[0] === 'element') {
-      elements.push({ name: f[1] as string, count: Number(f[2]), properties: [], recordSize: 0, hasList: false });
+      // I2：计数必须是非负安全整数，否则 Number() 得 NaN 会静默产出空数据、报错拖到 SplatPass
+      const raw = f[2];
+      const count = Number(raw);
+      if (!Number.isSafeInteger(count) || count < 0) {
+        throw new Error(`PLY element ${f[1]} 的数量 "${raw}" 不是非负安全整数`);
+      }
+      elements.push({ name: f[1] as string, count, properties: [], recordSize: 0, hasList: false });
     } else if (f[0] === 'property') {
       const el = elements[elements.length - 1];
       if (el === undefined) throw new Error('PLY property 出现在任何 element 之前');

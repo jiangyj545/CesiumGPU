@@ -144,6 +144,11 @@ export function buildSplatData(
   raw: SplatRawInput,
   meta: { coordinateSystem: string | null; source: SplatData['source'] },
 ): SplatData {
+  // I1 / Ruling R15：声明了球谐阶数却没给 shRest 是自相矛盾输入——静默产出「maxShDegree>0
+  // 但 sh 全空」的数据只会把真正的报错拖到渲染端，这里在入口直接拒绝。
+  if (raw.shDegree > 0 && raw.shRest === null) {
+    throw new Error('buildSplatData：声明了球谐阶数（shDegree > 0）却没给 shRest 系数');
+  }
   const statics = new Float32Array(count * SPLAT_STATIC_FLOATS);
 
   // 包围盒中心：各轴 (min + max) / 2，全程 f64

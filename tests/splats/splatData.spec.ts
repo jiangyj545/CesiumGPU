@@ -119,4 +119,11 @@ describe('buildSplatData：重定心与交错布局', () => {
       expect(Math.abs(out[i] - shRest[i]) / Math.abs(shRest[i])).toBeLessThanOrEqual(2 ** -10);
     }
   });
+
+  it('shDegree > 0 而 shRest 缺省（null）→ throw，拒绝自相矛盾输入（R15）', () => {
+    expect(() => buildSplatData(1, {
+      positions: [1, 2, 3], scales: [1, 1, 1], rotations: [0, 0, 0, 1],
+      rgb: [1, 1, 1], opacity: [1], shDegree: 1, shRest: null,
+    }, { coordinateSystem: null, source: { format: 'ply' } })).toThrow(/shRest/);
+  });
 });

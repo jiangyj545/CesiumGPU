@@ -835,7 +835,7 @@ export class Scene {
     this._pickPass = null;
     this._ssaoPass?.destroy();
     this._ssaoPass = null;
-    // 高斯泼溅：模型 GPU 缓冲随集合释放；pass 已在上面 _renderPasses 循环里 destroy。
+    // 高斯泼溅：模型 GPU 缓冲随集合释放；pass 将在下方 _renderPasses 循环里 destroy。
     // 必须早于 `_taa = null`：SplatModel.destroy 会经 taa getter 通知，若 _taa 已为 null，
     // 惰性 getter 会在销毁过程中重建一个 TaaController。
     this.splats.destroy();

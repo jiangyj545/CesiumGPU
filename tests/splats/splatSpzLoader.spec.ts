@@ -1,7 +1,7 @@
 // SplatSpzLoader 测试（Task 4）：容器识别、v1/v2/v3/v4 解码算式、坐标系记录、球谐封顶与进度回调。
 import { describe, expect, it } from 'vitest';
 import { parseSplatSpz } from '../../src/splats/SplatSpzLoader';
-import { unpackShF16 } from '../../src/splats/SplatData';
+import { SPLAT_SH_WORDS, f32ToF16Bits, unpackShF16 } from '../../src/splats/SplatData';
 import { SAMPLE_SPZ, buildSplatSpz } from './splatFixtures';
 
 const CS = 0.28209479177387814 / 0.15;
@@ -68,6 +68,44 @@ describe('SPZ 解码', () => {
     const full = await parseSplatSpz(buf);
     expect(full.maxShDegree).toBe(1);
     expect(d.statics).toEqual(full.statics);
+  });
+
+  it('4 阶文件以 maxShDegree: 3 解码（scarf_v3 生产截断路径）：sh 长度 / 系数 3k+c 逐位落位 / 与直接 3 阶文件逐元素相等（I3）', async () => {
+    // 72 个 SH 字节（24 向量 × RGB），系数优先；(b−128)/128 对全部字节值都是 f16 精确值，可逐位比对
+    const sh4a = [0, 1, 255, 129, 200, 128, 10, 56, 127, 200, 1, 0, 255, 129, 128, 10, 56, 127,
+      0, 1, 255, 129, 200, 128, 10, 56, 127, 200, 1, 0, 255, 129, 128, 10, 56, 127,
+      0, 1, 255, 129, 200, 128, 10, 56, 127, 200, 1, 0, 255, 129, 128, 10, 56, 127,
+      0, 1, 255, 129, 200, 128, 10, 56, 127, 200, 1, 0, 255, 129, 128, 10, 56, 127];
+    const sh4b = [...sh4a].reverse();
+    const sh3a = sh4a.slice(0, 45);
+    const sh3b = sh4b.slice(0, 45);
+    const splats4 = [
+      { ...SAMPLE_SPZ.splats[0], sh: sh4a },
+      { ...SAMPLE_SPZ.splats[1], sh: sh4b },
+    ];
+    const splats3 = [
+      { ...SAMPLE_SPZ.splats[0], sh: sh3a },
+      { ...SAMPLE_SPZ.splats[1], sh: sh3b },
+    ];
+    const buf4 = await buildSplatSpz({ ...SAMPLE_SPZ, version: 3, shDegree: 4, splats: splats4 });
+    const buf3 = await buildSplatSpz({ ...SAMPLE_SPZ, version: 3, shDegree: 3, splats: splats3 });
+    const d4 = await parseSplatSpz(buf4, { maxShDegree: 3 });
+    const d3 = await parseSplatSpz(buf3, { maxShDegree: 3 });
+    // ① 截断后 sh 长度 = count × SPLAT_SH_WORDS[3]
+    expect(d4.maxShDegree).toBe(3);
+    expect(d4.sh).toHaveLength(2 * SPLAT_SH_WORDS[3]);
+    // ② 系数按 SPZ 系数优先 RGB（3k+c）落位：系数 v 在字 v>>1（v 偶 = 低 16 位），逐位比对期望半精度值
+    for (const [idx, bytes] of [[0, sh4a], [1, sh4b]] as const) {
+      for (let v = 0; v < 45; v++) {
+        const word = d4.sh[idx * SPLAT_SH_WORDS[3] + (v >>> 1)];
+        const got = (v & 1) === 0 ? word & 0xffff : word >>> 16;
+        expect(got).toBe(f32ToF16Bits((bytes[v] - 128) / 128));
+      }
+      // 第 45 个半字槽（字 22 高 16 位）是打包空位，必须为 0
+      expect(d4.sh[idx * SPLAT_SH_WORDS[3] + 22] >>> 16).toBe(0);
+    }
+    // ③ 与「同数据直接造 shDegree: 3 文件、maxShDegree: 3 解码」的 sh 逐元素相等
+    expect(d4.sh).toEqual(d3.sh);
   });
 
   it('NGSP 容器（开头即未压缩的 NGSP 魔数）→ throw；段长度不足 → throw', async () => {
