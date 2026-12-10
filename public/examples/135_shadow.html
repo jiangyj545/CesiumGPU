@@ -1,0 +1,514 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 135：级联阴影（CSSM + PCSS 软阴影） - CesiumGPU</title>
+  <style>
+    .cg-panel{position:absolute;top:52px;right:12px;z-index:9000;width:288px;max-height:calc(100% - 150px);
+      overflow:auto;padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 6px;color:#9fd0ff}
+    .cg-panel h2{font-size:13px;margin:10px 0 4px;color:#7fb8ff;font-weight:600}
+    .cg-panel .hint{font-size:12px;line-height:1.5;color:#8fa8c8;margin:0 0 8px}
+    .cg-panel label{display:flex;align-items:center;gap:8px;margin:4px 0}
+    .cg-panel input[type=range]{flex:1;min-width:0}
+    .cg-panel select{background:#12233a;color:#d8e8ff;border:1px solid rgba(120,180,255,.3);
+      border-radius:4px;padding:2px 6px;flex:1;min-width:0}
+    .cg-panel .val{min-width:52px;text-align:right;color:#8fc7ff;font-variant-numeric:tabular-nums}
+    .cg-panel .metrics{margin-top:8px;padding:8px;background:rgba(20,38,62,.65);border-radius:6px;
+      font-size:12px;white-space:pre-line;color:#a9c8ea}
+    .cg-hud{position:absolute;top:12px;left:12px;z-index:9000;max-width:calc(100% - 330px);
+      padding:5px 12px;background:rgba(0,0,0,.62);border-radius:6px;color:#8ecafc;
+      font:12px/1.5 Consolas,Monaco,monospace;white-space:nowrap;overflow:hidden;pointer-events:none}
+  </style>
+</head>
+<body style="margin:0;background:#000">
+  <div id="cesiumContainer" style="position:absolute;inset:0"></div>
+  <div class="cg-panel">
+    <h1>135 级联阴影（CSSM + PCSS）</h1>
+    <p class="hint">物体挡住太阳光的地方就是影子。引擎把相机前方分成近 / 中 / 远三段（级联），每段用一张
+      「从太阳看过去的深度图」记录谁挡光；地面像素拿自己的位置去查这张图，被挡就压暗。
+      PCSS 档按「离遮挡物多远」自动放宽影子边缘（接触硬化），3×3 PCF 是固定宽度的低开销档。</p>
+    <label><input type="checkbox" id="shadowChk" checked /> 启用阴影 <code>scene.shadow.enabled</code>（S）</label>
+    <label><input type="checkbox" id="taaChk" /> 启用 TAA <code>scene.taa.enabled</code></label>
+    <h2>太阳</h2>
+    <label>高度角<input type="range" id="sunEl" min="1" max="90" step="0.5" value="45" /><span class="val" id="sunElVal">45°</span></label>
+    <label>方位角<input type="range" id="sunAz" min="0" max="360" step="1" value="225" /><span class="val" id="sunAzVal">225°</span></label>
+    <h2>阴影参数</h2>
+    <label>滤波<select id="filterSel">
+      <option value="pcf3x3">3×3 PCF（低开销）</option>
+      <option value="pcss" selected>PCSS 软阴影</option>
+    </select></label>
+    <label>softness<input type="range" id="soft" min="0" max="1" step="0.005" value="0.08" /><span class="val" id="softVal">0.080</span></label>
+    <label>深度偏置 m<input type="range" id="bias" min="0" max="0.5" step="0.005" value="0.05" /><span class="val" id="biasVal">0.050 m</span></label>
+    <label>法线偏移<input type="range" id="noff" min="0" max="4" step="0.1" value="1" /><span class="val" id="noffVal">1.0</span></label>
+    <label>斜率偏置<input type="range" id="sbias" min="0" max="4" step="0.05" value="1.25" /><span class="val" id="sbiasVal">1.25</span></label>
+    <label>阴影图<select id="mapSel">
+      <option value="1024">1024</option>
+      <option value="2048" selected>2048</option>
+      <option value="4096">4096</option>
+    </select></label>
+    <p class="hint">softness：影子边缘半宽 ≈ 该值 × 离遮挡物的距离。深度偏置 / 法线偏移 / 斜率偏置是压「阴影痤疮」
+      （表面误遮自己出麻点）的三道防线，调大后物体根部会漏光。</p>
+    <h2>机位</h2>
+    <label>机位<select id="camSel"></select></label>
+    <p class="hint">快捷键：S 开关阴影、F 切滤波。验收接口 <code>window.__shadow</code>：
+      setSunElevation / setSunAzimuth / setCamera / setCameraAt / setFilter / state。</p>
+    <div class="metrics" id="metrics">初始化中…</div>
+  </div>
+  <div class="cg-hud" id="hud">shadow --</div>
+  <script src="./js/demo-utils.js"></script>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+
+    const DEG = Math.PI / 180;
+    /** 站点（上海附近）。场景全部建在它的局部东北天坐标系里：x = 东、y = 北、z = 天，单位米。 */
+    const SITE = { lon: 121.499, lat: 31.239 };
+    /** 显式平地的顶面在 WGS84 椭球面上方的高度（米）。 */
+    const GROUND_LIFT_M = 0.3;
+    const RE = engine.Camera.EARTH_SCALE; // 归一化 ECEF：1 单位 = WGS84 赤道半径（米）
+    const E2 = 1 - engine.Camera.WGS84_POLAR_RATIO * engine.Camera.WGS84_POLAR_RATIO;
+
+    /** 平地顶面中心 P0（归一化 ECEF，f64）与站点的大地东 / 北 / 天单位向量。 */
+    const P0 = [0, 0, 0];
+    engine.ecefFromLonLatHeight(SITE.lon, SITE.lat, GROUND_LIFT_M, P0);
+    const sLon = Math.sin(SITE.lon * DEG), cLon = Math.cos(SITE.lon * DEG);
+    const sLat = Math.sin(SITE.lat * DEG), cLat = Math.cos(SITE.lat * DEG);
+    const E = [-sLon, cLon, 0];
+    const N = [-sLat * cLon, -sLat * sLon, cLat];
+    const U = [cLat * cLon, cLat * sLon, sLat];
+
+    /** 局部偏移（米）→ 相对 P0 的归一化 ECEF 偏移（小量，f32 无损）。 */
+    function rel(e, n, u) {
+      return [
+        (E[0] * e + N[0] * n + U[0] * u) / RE,
+        (E[1] * e + N[1] * n + U[1] * u) / RE,
+        (E[2] * e + N[2] * n + U[2] * u) / RE,
+      ];
+    }
+    /** 局部偏移（米）→ 绝对归一化 ECEF。 */
+    function world(e, n, u) {
+      const r = rel(e, n, u);
+      return [P0[0] + r[0], P0[1] + r[1], P0[2] + r[2]];
+    }
+    /** 绝对归一化 ECEF → 局地（相对 P0，米）。 */
+    function toLocal(w) {
+      const d = [w[0] - P0[0], w[1] - P0[1], w[2] - P0[2]];
+      return [
+        (d[0] * E[0] + d[1] * E[1] + d[2] * E[2]) * RE,
+        (d[0] * N[0] + d[1] * N[1] + d[2] * N[2]) * RE,
+        (d[0] * U[0] + d[1] * U[1] + d[2] * U[2]) * RE,
+      ];
+    }
+
+    /** 盒体角点：序号 i = (x 取正 ? 1 : 0) | (y 取正 ? 2 : 0) | (z 取上 ? 4 : 0)。 */
+    function boxCorners(cx, cy, sx, sy, z0, z1) {
+      const out = [];
+      for (let i = 0; i < 8; i++) {
+        out.push([cx + (i & 1 ? sx / 2 : -sx / 2), cy + (i & 2 ? sy / 2 : -sy / 2), i & 4 ? z1 : z0]);
+      }
+      return out;
+    }
+    /** 盒体的 5 个面（无底面）：[角点 ×4（从外侧看逆时针 = 引擎正面约定）, 法向 x y z]。 */
+    const BOX_FACES = [
+      [4, 5, 7, 6, 0, 0, 1], // 顶
+      [0, 1, 5, 4, 0, -1, 0], // 南
+      [1, 3, 7, 5, 1, 0, 0], // 东
+      [3, 2, 6, 7, 0, 1, 0], // 北
+      [2, 0, 4, 6, -1, 0, 0], // 西
+    ];
+    /** 单个逆时针四边形（法向朝天），如平地。 */
+    const QUAD_FACE = [[0, 1, 2, 3, 0, 0, 1]];
+    const localNormal = (f) => [f[4], f[5], f[6]];
+    const worldNormal = (f) => [
+      E[0] * f[4] + N[0] * f[5] + U[0] * f[6],
+      E[1] * f[4] + N[1] * f[5] + U[1] * f[6],
+      E[2] * f[4] + N[2] * f[5] + U[2] * f[6],
+    ];
+
+    /**
+     * 角点 + 面 → Primitive 交错缓冲（8 float / 顶点：position / normal / uv）。
+     * positions[i] 是第 i 个角点在该图元坐标形态下的位置；法向由 toNormal 从面定义给出。
+     */
+    function buildMesh(positions, faces, toNormal) {
+      const verts = [];
+      const idx = [];
+      for (const f of faces) {
+        const base = verts.length / 8;
+        const n = toNormal(f);
+        for (let k = 0; k < 4; k++) {
+          const p = positions[f[k]];
+          verts.push(p[0], p[1], p[2], n[0], n[1], n[2], k === 1 || k === 2 ? 1 : 0, k >= 2 ? 1 : 0);
+        }
+        idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+      }
+      return { vertices: new Float32Array(verts), indices: new Uint32Array(idx) };
+    }
+
+    /**
+     * 按坐标形态建图元并加入场景：
+     *  - 'abs'    绝对归一化 ECEF 顶点（flag 0：无 origin、单位模型矩阵）；
+     *  - 'origin' 顶点 = 相对 P0 的偏移 + origin（flag 1，ExtrudedGeometry / Model 的常见形态）；
+     *  - 'matrix' 顶点 = 局部米制坐标，模型矩阵 = 东北天基 / RE + P0（flag 2，须带 f64 平移旁车）。
+     */
+    function makePrimitive(context, scene, mesh, form, color, extra = {}) {
+      const options = { vertices: mesh.vertices, indices: mesh.indices, color, ...extra };
+      if (form === 'origin') options.origin = [P0[0], P0[1], P0[2]];
+      if (form === 'matrix') options.transSplit = true;
+      const prim = new engine.Primitive(context, options);
+      if (form === 'matrix') {
+        // 3×3 = 东北天基 / RE（局部米 → 归一化 ECEF）；平移列 = P0，并交出 f64 原值供 hi/lo 拆分
+        const v = prim.modelMatrix.values;
+        v.set([E[0] / RE, E[1] / RE, E[2] / RE, 0, N[0] / RE, N[1] / RE, N[2] / RE, 0,
+          U[0] / RE, U[1] / RE, U[2] / RE, 0, P0[0], P0[1], P0[2], 1]);
+        prim.modelMatrix.setExactTranslation([P0[0], P0[1], P0[2]]);
+      }
+      scene.addPrimitive(prim);
+      return prim;
+    }
+
+    /** 示例主体：平地 + 远场底衬 + 6 个 caster（三盒 / 矮墙 / 细高柱 / 长墙）+ 面板 + window.__shadow。 */
+    function demo(viewer) {
+      const scene = viewer.scene;
+      const shadow = scene.shadow;
+      const add = (mesh, form, color, extra) => makePrimitive(viewer.context, scene, mesh, form, color, extra);
+
+      // ── 远场底衬：贴着 WGS84 椭球的同心环带（unlit 暗灰）。不投影、不走光照，只填满地平线以内
+      //   的地面——不挂影像时底座是 128×64 的粗多面体椭球，本地比真椭球面低约 0.5 km，光有平地
+      //   会像悬空的一块板。环带比平地低 0.2 m，平地范围内被平地盖住。
+      const RHO = engine.Camera.WGS84_POLAR_RATIO;
+      const SEG = 64;
+      const RADII = [150, 320, 700, 1500, 3000, 6000, 12000, 25000, 50000, 1e5, 2e5, 4e5, 8e5, 1.5e6, 2.5e6];
+      const onEllipsoid = (r, a) => {
+        const q = world(r * Math.cos(a), r * Math.sin(a), -GROUND_LIFT_M);
+        // 沿地心径向压回椭球面（x² + y² + z²/ρ² = 1）再抬 0.1 m
+        const k = (1 + 0.1 / RE) / Math.sqrt(q[0] * q[0] + q[1] * q[1] + (q[2] * q[2]) / (RHO * RHO));
+        return [q[0] * k - P0[0], q[1] * k - P0[1], q[2] * k - P0[2]];
+      };
+      const apronV = [], apronI = [];
+      for (let ri = 0; ri < RADII.length - 1; ri++) {
+        for (let s = 0; s < SEG; s++) {
+          const a0 = (s / SEG) * 2 * Math.PI, a1 = ((s + 1) / SEG) * 2 * Math.PI;
+          const quad = [onEllipsoid(RADII[ri], a0), onEllipsoid(RADII[ri + 1], a0),
+            onEllipsoid(RADII[ri + 1], a1), onEllipsoid(RADII[ri], a1)];
+          const base = apronV.length / 8;
+          for (let k = 0; k < 4; k++) {
+            apronV.push(...quad[k], U[0], U[1], U[2], k === 1 || k === 2 ? 1 : 0, k >= 2 ? 1 : 0);
+          }
+          apronI.push(base, base + 1, base + 2, base, base + 2, base + 3);
+        }
+      }
+      add({ vertices: new Float32Array(apronV), indices: new Uint32Array(apronI) }, 'origin',
+        new engine.Color(0.16, 0.17, 0.19, 1), { unlit: true });
+
+      // ── 显式平地：600 m × 600 m 受光四边形（lit、浅灰、origin RTC），顶面在椭球面 +0.3 m；不是 caster
+      const HALF = 300;
+      const groundCorners = [[-HALF, -HALF, 0], [HALF, -HALF, 0], [HALF, HALF, 0], [-HALF, HALF, 0]];
+      const ground = add(buildMesh(groundCorners.map((c) => rel(c[0], c[1], c[2])), QUAD_FACE, worldNormal),
+        'origin', new engine.Color(0.82, 0.82, 0.80, 1));
+
+      // ── 三个 4×4×4 m 盒（中心距 16 m = 净距 12 m），同一组几何、三种坐标形态 ──────────────
+      // 绝对坐标顶点上传成 f32 时落在约 0.38 m 的格点上（|坐标| ≈ 0.45–0.73 的 ULP），盒子的角点
+      // 带 ±0.19 m 舍入。B / C 若用理想盒，三者的影子会因几何本身相差 7%–15%（45° / 70° 太阳下
+      // 可见影带只有 4 m / 1.5 m 宽），比较就不只反映坐标形态了。所以先把 A 的舍入结果算出来，
+      // B / C 用同一组角点整体平移——三盒逐点同几何，差别只剩坐标形态（也就是验收要比的东西）。
+      // A_TWEAK 是数值搜索选的落点（在盒子真实位置 x = −16 处搜，格点相位随位置变）：舍入后侧壁
+      // 倾斜 ≤ 0.10 m、底面全在地表以下 0.15–0.30 m（不悬空）、顶面 3.95–4.10 m。
+      const A_TWEAK = [0.032, -0.032, -0.10];
+      const idealA = boxCorners(-16 + A_TWEAK[0], A_TWEAK[1], 4, 4, A_TWEAK[2], 4 + A_TWEAK[2]);
+      const snappedA = idealA.map((c) => {
+        const w = world(c[0], c[1], c[2]).map(Math.fround); // 与 Float32Array 上传同款的舍入
+        return { world: w, local: toLocal(w) };
+      });
+      const shifted = (dx) => snappedA.map((s) => [s.local[0] + dx, s.local[1], s.local[2]]);
+      const boxAbs = add(buildMesh(snappedA.map((s) => s.world), BOX_FACES, worldNormal), 'abs',
+        new engine.Color(0.88, 0.36, 0.30, 1));
+      const boxRtc = add(buildMesh(shifted(16).map((c) => rel(c[0], c[1], c[2])), BOX_FACES, worldNormal),
+        'origin', new engine.Color(0.30, 0.62, 0.90, 1));
+      const boxMatrix = add(buildMesh(shifted(32), BOX_FACES, localNormal), 'matrix',
+        new engine.Color(0.95, 0.80, 0.30, 1));
+
+      // ── 其余 caster（都是 origin RTC）：2 m 高矮墙（接触阴影）、2×2×20 m 细高柱（软阴影）、
+      //   50 m × 6 m 长墙（离站点 225 m，影子横跨 250 m 级联边界）
+      const rtcCorners = (cx, cy, sx, sy, z0, z1) =>
+        boxCorners(cx, cy, sx, sy, z0, z1).map((c) => rel(c[0], c[1], c[2]));
+      const lowWall = add(buildMesh(rtcCorners(0, -12, 10, 1, 0, 2), BOX_FACES, worldNormal), 'origin',
+        new engine.Color(0.74, 0.74, 0.78, 1));
+      const pillar = add(buildMesh(rtcCorners(0, 16, 2, 2, 0, 20), BOX_FACES, worldNormal), 'origin',
+        new engine.Color(0.56, 0.36, 0.76, 1));
+      const longWall = add(buildMesh(rtcCorners(0, 225, 50, 1, 0, 6), BOX_FACES, worldNormal), 'origin',
+        new engine.Color(0.70, 0.70, 0.72, 1));
+      for (const p of [boxAbs, boxRtc, boxMatrix, lowWall, pillar, longWall]) shadow.addCaster(p);
+
+      // ── 太阳 = 场景首盏方向光。DirectionalLight.direction 是「光的传播方向」（太阳 → 场景）：
+      //   光照着色器取 L = normalize(-direction)，ShadowMap.computeLightBasis 也按传播方向建光源基。
+      const sun = scene.lights[0];
+      sun.intensity = 1.2;
+      sun.ambientIntensity = 0.35;
+      let sunElevation = 45; // 高度角（度）：0 = 地平线，90 = 天顶
+      let sunAzimuth = 225; // 方位角（度）：自北顺时针；225 = 西南 → 影子朝东北（oblique 机位朝北，影子不被盒子自己挡住）
+      function applySun() {
+        const el = sunElevation * DEG, az = sunAzimuth * DEG;
+        const toSun = [Math.cos(el) * Math.sin(az), Math.cos(el) * Math.cos(az), Math.sin(el)]; // 局地「指向太阳」
+        sun.direction = [
+          -(E[0] * toSun[0] + N[0] * toSun[1] + U[0] * toSun[2]),
+          -(E[1] * toSun[0] + N[1] * toSun[1] + U[1] * toSun[2]),
+          -(E[2] * toSun[0] + N[2] * toSun[1] + U[2] * toSun[2]),
+        ]; // 取负 = 传播方向
+      }
+      // ── 机位（局部东北天，米）。hpr = [heading, pitch, roll]（度，语义同 camera.setView）；
+      //   look = 注视点（局部米）。级联按「相机到像素的直线距离」选，缺省 250 / 1500 / 10000 m。
+      const CAMERAS = {
+        top: { pos: [0, 2, 60], hpr: [0, -90, 0], what: '正上方俯视三盒（级联 0）' },
+        oblique: { pos: [0, -55, 20], hpr: [0, -30, 0], what: '斜视 30°，约 60 m（级联 0）' },
+        grazing: { pos: [0, -60, 5.2], hpr: [0, -5, 0], what: '掠射 5°（级联 0）' },
+        pillar: { pos: [0, -36, 30], look: [0, 16, 10], what: '细高柱，60 m 斜视（级联 0）' },
+        seam: { pos: [0, 457.63, 100], look: [0, 228.5, 0], what: '长墙影子跨 250 m 边界' },
+        seamFar: { pos: [0, 1642.71, 500], look: [0, 228.5, 0], what: '长墙影子跨 1.5 km 边界' },
+        far1: { pos: [0, -692.82, 400], hpr: [0, -30, 0], what: '三盒在级联 1（约 800 m）' },
+        far2: { pos: [0, -3464.1, 2000], hpr: [0, -30, 0], what: '三盒在级联 2（约 4 km）' },
+      };
+
+      /**
+       * 局部偏移（米）→ camera.setView 的 { lon, lat, height }（度 / 米）。
+       * Camera.resolveDestination 的反解：椭球面点按径向 ×(1 + h/a) 抬高，所以先用径向的地心纬度
+       * 反推大地纬度，再用该纬度处椭球面的地心半径换算高度。
+       */
+      function geo(e, n, u) {
+        const p = world(e, n, u);
+        const lat = Math.atan(p[2] / Math.hypot(p[0], p[1]) / (1 - E2));
+        const s = Math.sin(lat);
+        const surfaceR = Math.hypot(Math.cos(lat), (1 - E2) * s) / Math.sqrt(1 - E2 * s * s);
+        return {
+          lon: Math.atan2(p[1], p[0]) / DEG,
+          lat: lat / DEG,
+          height: (Math.hypot(p[0], p[1], p[2]) / surfaceR - 1) * RE,
+        };
+      }
+
+      let cameraKind = 'oblique';
+      let lastView = null;
+
+      /** 把机位写进相机并记下入参（state().camera 的来源）。pos = [东, 北, 天]（米），orientation 为弧度。 */
+      function applyView(kind, pos, orientation) {
+        const destination = geo(pos[0], pos[1], pos[2]);
+        cameraKind = kind;
+        lastView = { kind, destination, orientation };
+        viewer.camera.setView({ destination, orientation });
+        return state();
+      }
+
+      /** 切机位：kind ∈ CAMERAS 的键，未知名字抛 RangeError。返回最新 state()。 */
+      function setCamera(kind) {
+        const spec = CAMERAS[kind];
+        if (!spec) throw new RangeError(`setCamera: 未知机位 '${kind}'，可用：${Object.keys(CAMERAS).join(' / ')}`);
+        const [e, n, u] = spec.pos;
+        const look = spec.look;
+        return applyView(kind, spec.pos, look
+          ? {
+              heading: Math.atan2(look[0] - e, look[1] - n),
+              pitch: -Math.atan2(u - look[2], Math.hypot(look[0] - e, look[1] - n)),
+              roll: 0,
+            }
+          : { heading: spec.hpr[0] * DEG, pitch: spec.hpr[1] * DEG, roll: spec.hpr[2] * DEG });
+      }
+
+      /**
+       * 自定义机位（给验收拼「机位 × 级联」矩阵用）：pos = [东, 北, 天]（米，相对平地中心），
+       * hpr = [heading, pitch, roll]（度，语义同 camera.setView）。
+       */
+      function setCameraAt(pos, hpr = [0, -90, 0], kind = 'custom') {
+        const finite3 = (a) => Array.isArray(a) && a.length === 3 && a.every(Number.isFinite);
+        if (!finite3(pos) || !finite3(hpr)) {
+          throw new TypeError('setCameraAt: pos = [东, 北, 天]（米）、hpr = [heading, pitch, roll]（度），都要是有限数字');
+        }
+        return applyView(kind, pos, { heading: hpr[0] * DEG, pitch: hpr[1] * DEG, roll: hpr[2] * DEG });
+      }
+
+      /** 当前状态快照（验收脚本用）。camera = 最近一次 setCamera 的入参（弧度）+ 相机位置（归一化 ECEF）。 */
+      function state() {
+        const c = viewer.camera.position;
+        return {
+          enabled: shadow.enabled,
+          filter: shadow.filter,
+          softness: shadow.softness,
+          maxRadiusTexels: shadow.maxRadiusTexels,
+          depthBiasMeters: shadow.depthBiasMeters,
+          normalOffsetScale: shadow.normalOffsetScale,
+          slopeBiasTexels: shadow.slopeBiasTexels,
+          mapSize: shadow.mapSize,
+          casters: shadow.casterCount,
+          splitsM: Array.from(shadow.splitEndsMetres),
+          sunElevation,
+          sunAzimuth,
+          camera: lastView && {
+            kind: lastView.kind,
+            destination: lastView.destination,
+            orientation: lastView.orientation,
+            position: [c.x, c.y, c.z],
+          },
+        };
+      }
+
+      /** 太阳高度角（度）：夹到 [1, 90]。非有限数字抛 TypeError。 */
+      function setSunElevation(deg) {
+        if (!Number.isFinite(deg)) throw new TypeError('setSunElevation: 需要有限数字（度）');
+        sunElevation = Math.min(Math.max(deg, 1), 90);
+        applySun();
+      }
+      /** 太阳方位角（度，自北顺时针）：归到 [0, 360)。 */
+      function setSunAzimuth(deg) {
+        if (!Number.isFinite(deg)) throw new TypeError('setSunAzimuth: 需要有限数字（度）');
+        sunAzimuth = ((deg % 360) + 360) % 360;
+        applySun();
+      }
+      /** 软阴影滤波档：'pcf3x3'（低开销）或 'pcss'（接触硬化）；其它值抛 RangeError。 */
+      function setFilter(mode) {
+        if (mode !== 'pcf3x3' && mode !== 'pcss') throw new RangeError("setFilter: 只接受 'pcf3x3' / 'pcss'");
+        shadow.filter = mode;
+      }
+      const $ = (id) => document.getElementById(id);
+      const camSel = $('camSel');
+      for (const k of Object.keys(CAMERAS)) {
+        const option = document.createElement('option');
+        option.value = k;
+        option.textContent = `${k} · ${CAMERAS[k].what}`;
+        camSel.appendChild(option);
+      }
+
+      /** 引擎状态 → 面板显示（外部接口改过参数后面板跟着走；初值取自引擎，页面不另抄缺省）。 */
+      function syncPanel() {
+        $('shadowChk').checked = shadow.enabled;
+        $('taaChk').checked = scene.taa.enabled;
+        $('sunEl').value = String(sunElevation);
+        $('sunAz').value = String(sunAzimuth);
+        $('sunElVal').textContent = `${sunElevation}°`;
+        $('sunAzVal').textContent = `${sunAzimuth}°`;
+        $('filterSel').value = shadow.filter;
+        $('soft').value = String(shadow.softness);
+        $('softVal').textContent = shadow.softness.toFixed(3);
+        $('bias').value = String(shadow.depthBiasMeters);
+        $('biasVal').textContent = `${shadow.depthBiasMeters.toFixed(3)} m`;
+        $('noff').value = String(shadow.normalOffsetScale);
+        $('noffVal').textContent = shadow.normalOffsetScale.toFixed(1);
+        // 回退值与引擎缺省（SHADOW_DEFAULTS.slopeBiasTexels = 1.25）一致；步长 0.05 才能表示 1.25
+        $('sbias').value = String(shadow.slopeBiasTexels ?? 1.25);
+        $('sbiasVal').textContent = (shadow.slopeBiasTexels ?? 1.25).toFixed(2);
+        $('mapSel').value = String(shadow.mapSize);
+        if (CAMERAS[cameraKind]) camSel.value = cameraKind; // 自定义机位（setCameraAt）保留下拉框原选项
+      }
+
+      /** 面板控件 → 引擎状态。 */
+      function applyPanel() {
+        shadow.enabled = $('shadowChk').checked;
+        scene.taa.enabled = $('taaChk').checked;
+        setSunElevation(Number($('sunEl').value));
+        setSunAzimuth(Number($('sunAz').value));
+        setFilter($('filterSel').value);
+        shadow.softness = Number($('soft').value);
+        shadow.depthBiasMeters = Number($('bias').value);
+        shadow.normalOffsetScale = Number($('noff').value);
+        shadow.slopeBiasTexels = Number($('sbias').value);
+        shadow.setMapSize(Number($('mapSel').value));
+        syncPanel();
+      }
+
+      for (const id of ['shadowChk', 'taaChk', 'sunEl', 'sunAz', 'filterSel', 'soft', 'bias', 'noff', 'sbias', 'mapSel']) {
+        $(id).addEventListener('input', applyPanel);
+        $(id).addEventListener('change', applyPanel);
+      }
+      camSel.addEventListener('change', () => setCamera(camSel.value));
+
+      // 键盘：S 开关阴影 / F 切滤波
+      window.addEventListener('keydown', (e) => {
+        if (e.repeat) return;
+        if (e.code === 'KeyS') {
+          shadow.enabled = !shadow.enabled;
+          syncPanel();
+        } else if (e.code === 'KeyF') {
+          setFilter(shadow.filter === 'pcss' ? 'pcf3x3' : 'pcss');
+          syncPanel();
+        }
+      });
+
+      // 顶部小字 + 面板读数：每 0.5 s 刷新一次 state()；有页面错误时 HUD 红字
+      const hud = $('hud');
+      let frameCount = 0;
+      viewer.preRender = () => { frameCount += 1; }; // 只计帧，不动相机
+      function updateReadout() {
+        const s = state();
+        const errs = Array.isArray(window.__errors) ? window.__errors.length : 0;
+        const taaOn = scene.taa.enabled ? 'ON' : 'OFF';
+        const splits = s.splitsM.map((v) => Math.round(v)).join('/');
+        hud.textContent =
+          `阴影 ${s.enabled ? 'ON' : 'OFF'} · ${s.filter} soft ${s.softness.toFixed(2)} · ` +
+          `bias ${s.depthBiasMeters.toFixed(2)} m · noff ${s.normalOffsetScale.toFixed(1)} · ${s.mapSize}² ×3 · ` +
+          `级联 ${splits} m · 太阳 ${s.sunElevation}°/${s.sunAzimuth}° · ${s.camera.kind} · ` +
+          `TAA ${taaOn} · errors ${errs}`;
+        hud.style.color = errs > 0 ? '#ff6369' : '#8ecafc';
+        $('metrics').textContent =
+          `阴影: ${s.enabled ? '开' : '关'} · caster ${s.casters} 个 · 滤波 ${s.filter}（softness ${s.softness.toFixed(2)}）\n` +
+          `偏置: 深度 ${s.depthBiasMeters.toFixed(3)} m / 法线 ${s.normalOffsetScale.toFixed(1)} 纹素 / 斜率 ${(s.slopeBiasTexels ?? 1.25).toFixed(2)} 纹素\n` +
+          `阴影图: ${s.mapSize}² × 3 级联 · 显存 ${(3 * s.mapSize * s.mapSize * 4 / 1048576).toFixed(0)} MB\n` +
+          `级联远边界: ${s.splitsM.map((v) => Math.round(v)).join(' / ')} m\n` +
+          `太阳: 高度 ${s.sunElevation}° / 方位 ${s.sunAzimuth}° · TAA ${taaOn ? '开' : '关'} · errors ${errs}`;
+      }
+      setInterval(updateReadout, 500);
+
+      shadow.enabled = true;
+      applySun();
+      setCamera('oblique');
+      syncPanel();
+      updateReadout();
+
+      // 验收 / 自动化接口（名字固定）：机位、太阳、滤波都从这里远程驱动
+      window.__shadow = {
+        viewer, scene, shadow,
+        prims: { boxAbs, boxRtc, boxMatrix, lowWall, pillar, longWall, ground },
+        setSunElevation, setSunAzimuth, setCamera, setCameraAt, setFilter, state,
+        /** 改阴影图边长（像素；256–8192，越界由引擎夹取）。 */
+        setMapSize(px) {
+          if (!Number.isFinite(px)) throw new TypeError('setMapSize: 需要有限数字（像素）');
+          shadow.setMapSize(px);
+          syncPanel();
+        },
+        /** 开 / 关 TAA。 */
+        setTaa(on) {
+          scene.taa.enabled = Boolean(on);
+          syncPanel();
+        },
+        /** 已编码的帧数（viewer.preRender 调用次数）——等稳用。 */
+        get frames() { return frameCount; },
+      };
+    }
+
+    // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return）────────
+    (async () => {
+      let viewer;
+      window.viewer = null; // debug hook for QA probes
+      window.__shadow = null;
+      try {
+        ({ viewer } = await DemoUtils.startup({
+          engine,
+          view: null, // demo 内自行 setView
+          imagery: 'none', // 不挂影像 / 地形：场景只有显式平地与 caster
+          title: '135 · 级联阴影（CSSM + PCSS）',
+        }));
+      } catch (err) {
+        window.__DEMO_OK = false;
+        return; // 错误面板已由 DemoUtils 显示（无 WebGPU 环境属正常降级）
+      }
+      try {
+        window.viewer = viewer; // debug hook for QA probes
+        demo(viewer);
+        DemoUtils.showCode(demo, '135 · 级联阴影 · 核心代码');
+        window.__DEMO_OK = true; // 初始化 + 场景构建 + caster 注册 + UI 绑定全部成功
+      } catch (err) {
+        window.__DEMO_OK = false;
+        DemoUtils.showError('示例逻辑执行失败', err);
+      }
+    })();
+  </script>
+</body>
+</html>

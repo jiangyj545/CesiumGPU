@@ -29,6 +29,8 @@
     <label>点光颜色<input type="range" id="ptHue" min="0" max="360" step="1" value="36" /><span class="val" id="ptHueVal">36°</span></label>
     <label>聚光强度<input type="range" id="spInt" min="0" max="10" step="0.1" value="4" /><span class="val" id="spIntVal">4.0</span></label>
     <label>半球光强度<input type="range" id="hemiInt" min="0" max="1.2" step="0.05" value="0.5" /><span class="val" id="hemiIntVal">0.50</span></label>
+    <h2>级联阴影（楼宇投影）</h2>
+    <label><input type="checkbox" id="shadowChk" checked /> 楼宇阴影 <code>scene.shadow.enabled</code></label>
     <h2>SSAO 屏幕空间环境光遮蔽</h2>
     <label><input type="checkbox" id="ssaoChk" /> 启用 SSAO <code>scene.ssao.enabled</code></label>
     <label>采样半径<input type="range" id="ssaoR" min="2" max="48" step="0.5" value="32" /><span class="val" id="ssaoRVal">32.0 m</span></label>
@@ -98,6 +100,7 @@
       // ── 楼群：灰色 ExtrudedGeometry 真实 3D 建筑，受光由 LightingPass 逐像素计算 ──
       // （不再 CPU 逐栋着色：楼面朝向 / 高度 / 与光源的距离不同，受光自然不同）
       const buildingColor = new engine.Color(0.62, 0.66, 0.72, 1.0);
+      const buildings = [];
       for (let gx = -2; gx <= 2; gx++) {
         for (let gy = -2; gy <= 2; gy++) {
           const lon = centerLon + gx * 0.0018;
@@ -118,14 +121,18 @@
             flattened: true,
             origin,
           });
-          viewer.scene.addPrimitive(new engine.Primitive(viewer.context, {
+          const building = new engine.Primitive(viewer.context, {
             vertices: geo.vertices,
             indices: geo.indices,
             color: buildingColor,
             origin,
-          }));
+          });
+          viewer.scene.addPrimitive(building);
+          buildings.push(building);
         }
       }
+      // 楼宇阴影：楼群（带 origin 的 RTC 图元）注册为 caster——开阴影后楼旁 / 楼间的影像地面上出现投影
+      for (const b of buildings) viewer.scene.shadow.addCaster(b);
 
       // ── 局部光源（scene.localLights，惰性管理器；单位 = 归一化 ECEF）──────────
       const lightMgr = viewer.scene.localLights;
@@ -205,6 +212,7 @@
         ptLight.color = hueToRgb(Number($('ptHue').value));
         spotLight.intensity = Number($('spInt').value);
         lightMgr.hemisphere.intensity = Number($('hemiInt').value);
+        viewer.scene.shadow.enabled = $('shadowChk').checked;
 
         ssao.enabled = $('ssaoChk').checked;
         ssao.radius = Number($('ssaoR').value);
@@ -237,13 +245,13 @@
         const ubo = engine.LOCAL_LIGHT_UBO_BYTES;
         $('metrics').textContent =
           `局部光 UBO: ${ubo} B (${lightMgr.list.length} 盏局部光 + 半球光) | ` +
-          `局部光照: ${viewer.scene.localLightingEnabled ? '开' : '关'}\n` +
+          `局部光照: ${viewer.scene.localLightingEnabled ? '开' : '关'} | 楼宇阴影: ${viewer.scene.shadow.enabled ? '开' : '关'}\n` +
           `SSAO: ${ssao.enabled ? `开 r=${ssao.radius.toFixed(1)} m ×${ssao.intensity.toFixed(2)}` : '关'}` +
           `${ssao.preview ? '（预览）' : ''} | 半球核 ${kernel.length / 4} 样本\n` +
           `当前滤镜: ${postFx.preset} | 读场景色: ${readScene ? '开' : '关'} | 曝光: ${postFx.exposure.toFixed(2)} EV`;
       }
 
-      for (const id of ['llChk', 'ssaoChk', 'ssaoPrev', 'presetSel', 'readSceneChk']) $(id).onchange = syncUi;
+      for (const id of ['llChk', 'ssaoChk', 'ssaoPrev', 'presetSel', 'readSceneChk', 'shadowChk']) $(id).onchange = syncUi;
       for (const id of ['ptInt', 'ptRange', 'ptHue', 'spInt', 'hemiInt', 'ssaoR', 'ssaoI',
         'intSlider', 'expSlider', 'vigSlider']) $(id).oninput = syncUi;
       syncUi();
