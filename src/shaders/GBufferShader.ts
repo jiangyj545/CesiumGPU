@@ -1,5 +1,5 @@
 import { GROUND_DEPTH_BIAS_WGSL } from '../scene/groundDepthBias';
-import { SHADOW_GROUND_BIAS_FLAG_WRITTEN } from '../shadow/shadowGroundBias';
+import { SHADOW_GROUND_BIAS_WGSL } from '../shadow/shadowGroundBias';
 
 /**
  * 地球表面标记：`fs_globe` 片段入口写进法线 RT 的 w 通道（rgba16float）。
@@ -105,6 +105,7 @@ struct DrapeParams {
 @group(2) @binding(15) var<uniform> drape : DrapeParams;
 
 ${GROUND_DEPTH_BIAS_WGSL}
+${SHADOW_GROUND_BIAS_WGSL}
 
 // ── Vertex I/O ────────────────────────────────────────────────────────────────
 
@@ -119,6 +120,10 @@ struct VertexOutput {
   @location(0) worldPosition      : vec3<f32>,
   @location(1) worldNormal        : vec3<f32>,
   @location(2) uv                 : vec2<f32>,
+  // 本顶点施加的地表深度偏置量（深度单位；没偏置 = 0）。**必须 @interpolate(linear)**（屏幕线性，
+  // 不做透视校正）：片元深度 = 屏幕线性插值的 depth − 屏幕线性插值的 δ，片元实际施加的偏置量就是
+  // Σλ·δ——阴影接收端据此闭式精确反解（第③波第 3 轮末版）。透视校正会把近顶点的 δ 放大。
+  @location(3) @interpolate(linear) groundBiasDelta : f32,
 }
 
 @vertex
@@ -169,7 +174,9 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     out.clipPosition  = camera.viewRotProj * vec4<f32>(pRelEye, 1.0);
   }
   // 地表图元深度偏置（开关 = model.originLo.w > 0.5）：三条裁剪路径之后统一施加——
-  // 只动裁剪 z，屏幕位置与 worldPosition 不变。
+  // 只动裁剪 z，屏幕位置与 worldPosition 不变。同时把本顶点的偏置量带出去（裁剪 w 不受偏置影响，
+  // 放在施加偏置之前取）；开关关闭时 varying 恒 0（片元端 δ ≤ 0 → 位置纹理 w 写 1.0）。
+  out.groundBiasDelta = select(0.0, groundDepthBiasStdWgsl(out.clipPosition.w, camera.nearFar.x, camera.nearFar.y), model.originLo.w > 0.5);
   out.clipPosition = groundDepthBiasClip(out.clipPosition, camera.nearFar.x, camera.nearFar.y, model.originLo.w > 0.5);
   return out;
 }
@@ -178,11 +185,12 @@ fn vs_main(in: VertexInput) -> VertexOutput {
 // Target 0: albedo       (rgba8unorm)
 // Target 1: normal       (rgba16float) — world-space normal in [−1,1]
 // Target 2: worldPos     (rgba32float) — world-space position（xyz）
-//   w 通道 = 地表深度偏置标志（第③波第 3 轮）：0.75 = 本图元开了地表深度偏置（阴影接收端要补偿），
-//   1.0 = 普通图元；背景像素（没画到）的 w 是纹理清空值 0。**五个片元入口都必须走同一个表达式**
-//   select(1.0, 0.75, model.originLo.w > 0.5)——漏一个，那种图元上的影子就整体错位约 1.5 m。
-//   0.75 / 1.0 在 f32 里都精确；全仓按 0.5 判「有几何 / 背景」的消费者（光照 pass 的
-//   worldPos4.w < 0.5、WeatherFx 的 wp.w > 0.5、VideoProjection 的 wp.w < 0.5）语义不变。
+//   w 通道 = 本片元实际施加的地表深度偏置量 δ 的编码（第③波第 3 轮末版）：没偏置 1.0；偏置像素
+//   0.5 + min(δ·8, 0.37) ∈ (0.5, 0.87]（δ 来自 @interpolate(linear) 的 varying，见 VertexOutput；缩放 8 让
+//   远场下限 4·ULP 的编码恰好精确，见 src/shadow/shadowGroundBias.ts）；
+//   背景（没画到）的 w 是纹理清空值 0。**五个片元入口都写 gbufGroundBiasW(in.groundBiasDelta)**
+//   ——漏一个，那种图元上的影子就整体错位约 1.5 m。按 0.5 分「有几何 / 背景」的消费者（光照 pass 的
+//   worldPos4.w < 0.5、WeatherFx 的 wp.w > 0.5、VideoProjection 的 wp.w < 0.5）语义不变（偏置像素 ≥ 0.50006）。
 
 struct GBufferOutput {
   @location(0) albedo   : vec4<f32>,
@@ -199,7 +207,7 @@ fn fs_main(in: VertexOutput) -> GBufferOutput {
 
   out.albedo   = texColor;
   out.normal   = vec4<f32>(normalize(in.worldNormal), 1.0);
-  out.worldPos = vec4<f32>(in.worldPosition, select(1.0, ${SHADOW_GROUND_BIAS_FLAG_WRITTEN}, model.originLo.w > 0.5));
+  out.worldPos = vec4<f32>(in.worldPosition, gbufGroundBiasW(in.groundBiasDelta));
 
   return out;
 }
@@ -219,7 +227,7 @@ fn fs_globe(in: VertexOutput) -> GBufferOutput {
 
   out.albedo   = texColor;
   out.normal   = vec4<f32>(normalize(in.worldNormal), ${GLOBE_SURFACE_MARKER});
-  out.worldPos = vec4<f32>(in.worldPosition, select(1.0, ${SHADOW_GROUND_BIAS_FLAG_WRITTEN}, model.originLo.w > 0.5));
+  out.worldPos = vec4<f32>(in.worldPosition, gbufGroundBiasW(in.groundBiasDelta));
 
   return out;
 }
@@ -286,7 +294,7 @@ fn fs_terrain(in: VertexOutput) -> GBufferOutput {
 
   out.albedo   = drapeColor(in.uv, du, dv);
   out.normal   = vec4<f32>(normalize(in.worldNormal), ${GLOBE_SURFACE_MARKER});
-  out.worldPos = vec4<f32>(in.worldPosition, select(1.0, ${SHADOW_GROUND_BIAS_FLAG_WRITTEN}, model.originLo.w > 0.5));
+  out.worldPos = vec4<f32>(in.worldPosition, gbufGroundBiasW(in.groundBiasDelta));
 
   return out;
 }
@@ -301,7 +309,7 @@ fn fs_terrain_unlit(in: VertexOutput) -> GBufferOutput {
 
   out.albedo   = drapeColor(in.uv, du, dv);
   out.normal   = vec4<f32>(vec3<f32>(0.0), 0.0);  // zero normal = unlit marker
-  out.worldPos = vec4<f32>(in.worldPosition, select(1.0, ${SHADOW_GROUND_BIAS_FLAG_WRITTEN}, model.originLo.w > 0.5));
+  out.worldPos = vec4<f32>(in.worldPosition, gbufGroundBiasW(in.groundBiasDelta));
 
   return out;
 }
@@ -319,7 +327,7 @@ fn fs_unlit(in: VertexOutput) -> GBufferOutput {
 
   out.albedo   = texColor;
   out.normal   = vec4<f32>(vec3<f32>(0.0), 0.0);  // zero normal = unlit marker
-  out.worldPos = vec4<f32>(in.worldPosition, select(1.0, ${SHADOW_GROUND_BIAS_FLAG_WRITTEN}, model.originLo.w > 0.5));
+  out.worldPos = vec4<f32>(in.worldPosition, gbufGroundBiasW(in.groundBiasDelta));
 
   return out;
 }

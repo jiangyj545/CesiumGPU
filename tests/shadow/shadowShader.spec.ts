@@ -283,29 +283,36 @@ describe('T5 接收模块 SHADOW_RECEIVER_MODULE', () => {
     expect(cssmIgn(12.5, 7.5)).toBeCloseTo(52.9829189 * (0.06711056 * 12.5 + 0.00583715 * 7.5) % 1, 15);
   });
 
-  it('地表深度偏置（第③波第 3 轮，末版 = G-Buffer 标志位）：接收模块原样并入 SHADOW_GROUND_BIAS_WGSL，声明先于 fs_main 的调用', () => {
+  it('地表深度偏置（第③波第 3 轮末版 = 闭式精确反解）：接收模块原样并入 SHADOW_GROUND_BIAS_WGSL，声明先于 fs_main 的调用', () => {
     const m = SHADOW_RECEIVER_MODULE;
-    // 整段原样并入：算式 / 常量 / 残余兜底阈值的唯一事实来源是 src/shadow/shadowGroundBias.ts
+    // 整段原样并入：编码常量 / 写端 gbufGroundBiasW / 读端 cssmUndoGroundBias 的唯一事实来源是
+    // src/shadow/shadowGroundBias.ts（写端函数在这里未被调用，WGSL 允许）
     expect(m).toContain(SHADOW_GROUND_BIAS_WGSL);
-    expect(count(m, 'fn cssmGroundBiasStd(')).toBe(1);
+    expect(count(m, 'fn gbufGroundBiasW(')).toBe(1);
     expect(count(m, 'fn cssmUndoGroundBias(')).toBe(1);
-    expect(count(m, 'const cssmGroundBiasResidualLimit')).toBe(1);
+    expect(m).toContain('fn cssmUndoGroundBias(viewDepthBiased: f32, w: f32, near: f32, far: f32) -> f32 {');
+    // 编码被钳位的像素（w 恰为钳位值）走名义反解：两条辅助函数都在片段里
     expect(m).toContain('fn cssmGroundBiasStd(near: f32, far: f32, viewDepth: f32) -> f32 {');
-    expect(m).toContain('fn cssmUndoGroundBias(near: f32, far: f32, viewDepthBiased: f32) -> f32 {');
-    // 首版的距离差阈值常量与采纳保险都已删除（标志位不需要它们）
-    expect(m).not.toContain('cssmGroundBiasDetectDist');
-    expect(m).not.toContain('acceptGroundBiasCorrection');
+    expect(m).toContain('fn cssmUndoGroundBiasNominal(viewDepthBiased: f32, near: f32, far: f32) -> f32 {');
+    expect(count(m, 'const cssmGroundBiasWClampMax')).toBe(1);
+    for (const name of ['cssmGroundBiasWBase', 'cssmGroundBiasWScale', 'cssmGroundBiasWClamp', 'cssmGroundBiasWClampMax', 'cssmGroundBiasFlagMax']) {
+      expect(count(m, `const ${name}:`), name).toBe(1);      // 带冒号：WClamp 与 WClampMax 不互相误计
+    }
+    // 前两版的东西都已删除：名义偏置量的两步迭代 / 距离差阈值 / 残余兜底 / 采纳保险
+    for (const gone of ['cssmGroundBiasDetectDist', 'cssmGroundBiasResidual', 'acceptGroundBiasCorrection']) {
+      expect(m, gone).not.toContain(gone);
+    }
     // 不把图元着色器那一段（GROUND_DEPTH_BIAS_WGSL：含 groundDepthBiasClip 与全大写常量名）整段带进来
     expect(blankWgslComments(m)).not.toContain('fn groundDepthBiasClip(');
     expect(m).not.toContain('GROUND_DEPTH_BIAS_WGSL');
     for (const code of [LIGHTING_SHADER_SHADOW, LIGHTING_SHADER_SHADOW_CLOUD_HDR]) {
       // 调用方是 fs_main 里的 LOOP_SHADOWED：WGSL 要求声明先于使用
-      const use = code.indexOf('cssmUndoGroundBias(camera.nearFar.x, camera.nearFar.y, distS)');
+      const use = code.indexOf('viewDepthS = cssmUndoGroundBias(distS, worldS4.w, camera.nearFar.x, camera.nearFar.y);');
       expect(use, 'LOOP_SHADOWED 调用 cssmUndoGroundBias').toBeGreaterThan(0);
       expect(code.indexOf('fn cssmUndoGroundBias(')).toBeLessThan(use);
-      expect(code.indexOf('const cssmGroundBiasResidualLimit')).toBeLessThan(code.indexOf('> cssmGroundBiasResidualLimit);'));
-      expect(count(code, 'fn cssmGroundBiasStd(')).toBe(1);
+      expect(code.indexOf('const cssmGroundBiasFlagMax')).toBeLessThan(code.indexOf('if (worldS4.w < cssmGroundBiasFlagMax) {'));
       expect(count(code, 'fn cssmUndoGroundBias(')).toBe(1);
+      expect(count(code, 'fn gbufGroundBiasW(')).toBe(1);
     }
   });
 

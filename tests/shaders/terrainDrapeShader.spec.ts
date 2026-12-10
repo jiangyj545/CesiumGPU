@@ -67,8 +67,9 @@ describe('fs_terrain / fs_terrain_unlit：入口与输出约定', () => {
   });
 
   it('fs_terrain 的三个输出与 fs_globe 完全一致：albedo = 采样色、法线 w = 地表标记、worldPos（含偏置标志位）', () => {
-    // 位置纹理 w：0.75 = 开了地表深度偏置 / 1.0 = 普通（第③波第 3 轮；五个片元入口同一表达式）
-    const flagWrite = 'out.worldPos = vec4<f32>(in.worldPosition, select(1.0, 0.75, model.originLo.w > 0.5));';
+    // 位置纹理 w：本片元实际施加的地表深度偏置量的编码（第③波第 3 轮末版；没偏置 1.0；五个片元
+    // 入口同一表达式 gbufGroundBiasW(in.groundBiasDelta)）
+    const flagWrite = 'out.worldPos = vec4<f32>(in.worldPosition, gbufGroundBiasW(in.groundBiasDelta));';
     const body = fnBody(blanked, 'fs_terrain');
     expect(body).toContain('out.albedo   = drapeColor(in.uv, du, dv);');
     expect(body).toContain(`out.normal   = vec4<f32>(normalize(in.worldNormal), ${GLOBE_SURFACE_MARKER});`);
@@ -80,7 +81,7 @@ describe('fs_terrain / fs_terrain_unlit：入口与输出约定', () => {
   });
 
   it('fs_terrain_unlit 与 fs_unlit 同约定：零法线 = unlit 标记', () => {
-    const flagWrite = 'out.worldPos = vec4<f32>(in.worldPosition, select(1.0, 0.75, model.originLo.w > 0.5));';
+    const flagWrite = 'out.worldPos = vec4<f32>(in.worldPosition, gbufGroundBiasW(in.groundBiasDelta));';
     const body = fnBody(blanked, 'fs_terrain_unlit');
     expect(body).toContain('out.albedo   = drapeColor(in.uv, du, dv);');
     expect(body).toContain('out.normal   = vec4<f32>(vec3<f32>(0.0), 0.0);');

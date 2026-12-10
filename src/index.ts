@@ -530,16 +530,19 @@ export type {
   ShadowCasterView,
   ShadowReceiverLookup,
 } from './shadow/shadowMath';
-// 地表深度偏置的接收端补偿（第③波第 3 轮）：G-Buffer 标志位常量 + WGSL 片段 + 逐步 f32 的 CPU 镜像
+// 地表深度偏置的接收端反解（第③波第 3 轮）：G-Buffer 把片元实际偏置量编码进位置纹理 w，
+// 这里有编码常量 + WGSL 片段 + 逐步 f32 的 CPU 镜像
 export {
-  SHADOW_GROUND_BIAS_FLAG_WRITTEN,
-  SHADOW_GROUND_BIAS_FLAG_THRESHOLD,
-  SHADOW_GROUND_BIAS_RESIDUAL_LIMIT_METRES,
+  SHADOW_GROUND_BIAS_FLAG_MAX,
   SHADOW_GROUND_BIAS_WGSL,
-  groundBiasResidualFallback,
-  isGroundBiasFlagged,
+  SHADOW_GROUND_BIAS_W_BASE,
+  SHADOW_GROUND_BIAS_W_CLAMP,
+  SHADOW_GROUND_BIAS_W_CLAMP_MAX,
+  SHADOW_GROUND_BIAS_W_SCALE,
+  gbufGroundBiasW,
   shadowGroundBiasStd,
-  shadowUndoGroundBias,
+  shadowUndoGroundBiasExact,
+  shadowUndoGroundBiasNominal,
 } from './shadow/shadowGroundBias';
 
 // ═══════════════════════════════════════════════════════════════════════════

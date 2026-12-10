@@ -124,8 +124,13 @@ function wgslFloatLiteral(value: number, name: string): string {
 }
 
 /**
- * 拼进三个图元着色器的 WGSL：模块级常量 + `groundDepthBiasClip`。各着色器只 import
- * 这一份，不要出现手写副本。
+ * 拼进三个图元着色器的 WGSL：模块级常量 + `groundDepthBiasStdWgsl` + `groundDepthBiasClip`。
+ * 各着色器只 import 这一份，不要出现手写副本。
+ *
+ * 第③波第 3 轮末版把偏置量拆成按顶点求值的 `groundDepthBiasStdWgsl`（深度单位）：G-Buffer 顶点
+ * 着色器用它把「本顶点实际施加的偏置量」原样带出去（屏幕线性插值的 varying，再编码进位置纹理
+ * 的 w），光照端闭式精确反解——不再按名义偏置量反推。`groundDepthBiasClip` 与拆分前**逐分支
+ * 等价**：旧的三个早退条件 ⇔ 偏置量为 0（`viewZ·viewZ` 下溢 → inf → `!(inf < f32 最大值)` → 0，同旧）。
  */
 export const GROUND_DEPTH_BIAS_WGSL = /* wgsl */`// ── 地表图元深度偏置 ───────────────────────────────────────────────────────────
 // 单一事实来源：src/scene/groundDepthBias.ts（下面的字面量由 TS 常量插值生成）。
@@ -136,20 +141,27 @@ const GROUND_DEPTH_BIAS_MIN_METRES: f32 = ${wgslFloatLiteral(GROUND_DEPTH_BIAS_M
 const GROUND_DEPTH_BIAS_EARTH_SCALE: f32 = ${wgslFloatLiteral(Measure.EARTH_SCALE, 'Measure.EARTH_SCALE')};
 const GROUND_DEPTH_BIAS_STD_DEPTH_ULP: f32 = ${wgslFloatLiteral(STD_DEPTH_ULP, 'STD_DEPTH_ULP')};
 
-// 在顶点着色器产出裁剪坐标的最后一步调用：enabled = model.originLo.w > 0.5。
-// 返回值的 xy / w 原样（屏幕位置不动），只有 z 朝相机（变小）偏移。
-fn groundDepthBiasClip(clip: vec4<f32>, near: f32, far: f32, enabled: bool) -> vec4<f32> {
-  if (!enabled) { return clip; }
-  let z = clip.w;                        // 透视投影：clip.w = 视空间深度
-  if (!(z > 0.0)) { return clip; }       // 相机背后 / NaN：不偏置
-  if (!(near > 0.0) || !(far > near)) { return clip; }  // 退化相机：同 CPU 侧返回 0
+// 每顶点的深度偏置量（深度单位 [0, 1] 上的量）：viewZ = 裁剪 w = 视空间深度。退化入参返回 0。
+// G-Buffer 顶点着色器另外把它原样带出去给阴影接收端（GBufferShader 的 groundBiasDelta）。
+fn groundDepthBiasStdWgsl(viewZ: f32, near: f32, far: f32) -> f32 {
+  if (!(viewZ > 0.0) || !(near > 0.0) || !(far > near)) { return 0.0; }   // 相机背后 / NaN / 退化相机
   let b = near * far / (far - near);
   let bias = max(GROUND_DEPTH_BIAS_QUANTA * GROUND_DEPTH_BIAS_STD_DEPTH_ULP,
-                 (GROUND_DEPTH_BIAS_MIN_METRES / GROUND_DEPTH_BIAS_EARTH_SCALE) * b / (z * z));
-  // z·z 下溢成 0 时上式溢出成 inf（far = +inf 时 b 成 NaN）——退化顶点不偏置，
+                 (GROUND_DEPTH_BIAS_MIN_METRES / GROUND_DEPTH_BIAS_EARTH_SCALE) * b / (viewZ * viewZ));
+  // viewZ·viewZ 下溢成 0 时上式溢出成 inf（far = +inf 时 b 成 NaN）——退化顶点不偏置，
   // 同 CPU 侧「结果非有限返回 0」。WGSL 没有 isFinite：与 f32 最大值比较，inf 与
   // NaN 都不满足「小于」。
-  if (!(bias < 3.40282346638528859e38)) { return clip; }
+  if (!(bias < 3.40282346638528859e38)) { return 0.0; }
+  return bias;
+}
+
+// 在顶点着色器产出裁剪坐标的最后一步调用：enabled = model.originLo.w > 0.5。
+// 返回值的 xy / w 原样（屏幕位置不动），只有 z 朝相机（变小）偏移；偏置量为 0
+//（含退化入参）原样返回。
+fn groundDepthBiasClip(clip: vec4<f32>, near: f32, far: f32, enabled: bool) -> vec4<f32> {
+  if (!enabled) { return clip; }
+  let bias = groundDepthBiasStdWgsl(clip.w, near, far);
+  if (bias == 0.0) { return clip; }
   var c = clip;
   c.z = c.z - bias * clip.w;             // depth = clip.z / clip.w：深度偏 bias ⇔ clip.z 偏 bias·clip.w；z 变小 = 更近
   return c;
