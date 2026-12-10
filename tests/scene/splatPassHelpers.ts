@@ -59,7 +59,13 @@ export interface BindGroupRecord {
   entries: readonly GPUBindGroupEntry[];
 }
 
-export interface DispatchRecord { pipeline: string; kind: 'direct' | 'indirect'; x: number; }
+export interface DispatchRecord {
+  pipeline: string;
+  kind: 'direct' | 'indirect';
+  x: number;
+  /** 间接派发的目标缓冲（direct 派发没有；Task 16 断言它指向 Splat.dispatchArgs）。 */
+  buffer?: unknown;
+}
 
 export interface BoundGroupRecord { index: number; group: unknown; offsets?: readonly number[]; }
 
@@ -291,8 +297,8 @@ export function makeSplatHarness(options: SplatHarnessOptions = {}): SplatHarnes
         dispatchWorkgroups(x: number) {
           record.dispatches.push({ pipeline: current ?? '', kind: 'direct', x });
         },
-        dispatchWorkgroupsIndirect(_buffer: unknown, offset: number) {
-          record.dispatches.push({ pipeline: current ?? '', kind: 'indirect', x: offset });
+        dispatchWorkgroupsIndirect(buffer: unknown, offset: number) {
+          record.dispatches.push({ pipeline: current ?? '', kind: 'indirect', x: offset, buffer });
         },
         end() { /* mock */ },
       };

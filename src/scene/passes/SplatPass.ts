@@ -1,6 +1,6 @@
-// SplatPass：3D 高斯泼溅渲染 pass——资源、布局、缓冲、每帧参数与投影 / 绘制编码（波 2）。
-// execute：确保资源就绪 → 写帧参数 / 每块参数 → 投影（静态相机短路）+ write_draw_args
-// → 只读重挂深度后间接绘制。压缩与基数排序的派发由 Task 16 在投影与绘制参数之间插入。
+// SplatPass：3D 高斯泼溅渲染 pass——资源、布局、缓冲、每帧参数与投影 / 排序 / 绘制编码（波 2）。
+// execute：确保资源就绪 → 写帧参数 / 每块参数 → 投影 + 压缩 + 三趟基数排序 + 参数内核
+// （静态相机短路）+ 只读重挂深度后间接绘制。
 //
 // 硬约束（真机实测 / 评审裁定）：
 //  · R26：本机适配器 maxBindGroups = 4，所有 compute 管线布局最多 4 个组槽，空槽放空 BGL。
@@ -198,8 +198,8 @@ export class SplatPass implements IPass, TargetFormatAware {
    * 首行判 destroyed / 设备丢失 / 可见总数为 0：对 encoder 零命令、不建资源。
    * 有可见模型时确保帧缓冲就绪（容量只增不减），然后每帧写参数并编码：
    *   ① writeBuffer（帧参数 + 每块参数，始终写）
-   *   ② compute pass：逐可见块投影 → write_draw_args（Task 16 会在两者之间插入排序；
-   *      静态相机短路时整段跳过）
+   *   ② compute pass：逐可见块投影 → 压缩三内核 → 三趟基数排序 → write_draw_args
+   *      （静态相机短路时整段跳过）
    *   ③ render pass：只读重挂深度 → drawIndexedIndirect（始终画）
    * 未 updateCamera 时（Scene 尚未接线的调用方）只完成资源准备、不编码。
    */
@@ -228,7 +228,7 @@ export class SplatPass implements IPass, TargetFormatAware {
     // 绘制管线在 beginRenderPass 之前建（pass 内不再编译 / 建管线对象）
     const drawPipeline = this._getDrawPipeline();
     if (!this._fingerprintMatches(fingerprint, version)) {
-      this._encodeCompute(encoder, visible);
+      this._encodeCompute(encoder, visible, visibleSplats);
       this._fingerprint = fingerprint;
       this._fingerprintVersion = version;
       this._fingerprintCapacity = this._capacity;
@@ -263,7 +263,7 @@ export class SplatPass implements IPass, TargetFormatAware {
 
   /**
    * 每块参数（SplatChunkParams，128 B / 块，步长 256 B，按可见顺序连续写入）：
-   *   A = (scale × EARTH_SCALE) · axisFix · M₃（数据单位 → 米）；
+   *   A = (scale × EARTH_SCALE) · M₃ · axisFix（数据单位 → 米）；
    *   nRow = A⁻¹ 的行（方向向量用逆矩阵，R23）；
    *   offsetM = (originWorld − camera.position) × EARTH_SCALE，平移在 f64 里组合；
    *   info = (全局起始下标, 块内个数, 球谐阶, 0)。
@@ -407,10 +407,21 @@ export class SplatPass implements IPass, TargetFormatAware {
   }
 
   /**
-   * compute pass：逐可见块投影（组 3 动态偏移 = [0, 0, 块序号 × 256]）→ write_draw_args。
-   * Task 16 会在两者之间插入压缩 / 三趟基数排序的派发。
+   * compute pass（静态相机短路时整段跳过）：
+   *   ① 逐可见块投影（组 3 动态偏移 = [0, 0, 块序号 × 256]）；
+   *   ② 压缩三内核（块内计数 → 带进位扫描（写 splatCount[0]）→ 按输入顺序散射）；
+   *   ③ write_dispatch_args 写间接派发尺寸 dispatchArgs = [ceil(count / 2048), 1, 1]；
+   *   ④ 三趟 LSD 基数排序（8 位 / 趟）：直方图 / 散射走间接派发，块间扫描每 digit 一个工作组；
+   *   ⑤ write_draw_args 写绘制参数（末位）。
+   * 压缩的派发尺寸用 ceil(N / 2048)：核内以 frame.flags.y = N 定边界（R34），这是恰好够用的块数；
+   * 容量可能因前几帧更大的模型而更大，按容量派发只会多做空块。直方图 / 散射在 dispatch 里不绑
+   * dispatchArgs（R34 的裁剪布局），所以只能 dispatchWorkgroupsIndirect。
    */
-  private _encodeCompute(encoder: GPUCommandEncoder, visible: readonly SplatModel[]): void {
+  private _encodeCompute(
+    encoder: GPUCommandEncoder,
+    visible: readonly SplatModel[],
+    visibleSplats: number,
+  ): void {
     const buffers = this._buffers;
     const layouts = this._layouts;
     const pipelines = this._pipelines;
@@ -445,6 +456,47 @@ export class SplatPass implements IPass, TargetFormatAware {
         chunkIndex++;
       }
     }
+
+    // 压缩：组 2 = bgComp（0/1 占位 → 2/3 = cKeys/cValues，6 = blockOffsets）。
+    // 三个内核共用同一绑定组；compact_scan 是单工作组带进位扫描，另外两个按块派发。
+    const blockCount = Math.ceil(visibleSplats / SPLAT_SORT_BLOCK);
+    pass.setPipeline(pipelines.compactCounts);
+    pass.setBindGroup(0, groups.camera);
+    pass.setBindGroup(1, groups.g1Compact);
+    pass.setBindGroup(2, groups.g2Compact);
+    pass.dispatchWorkgroups(blockCount, 1, 1);
+    pass.setPipeline(pipelines.compactScan);
+    pass.dispatchWorkgroups(1, 1, 1);
+    pass.setPipeline(pipelines.compactScatter);
+    pass.dispatchWorkgroups(blockCount, 1, 1);
+
+    // 间接定尺寸：dispatchArgs = [ceil(压缩后 count / 2048), 1, 1]。
+    pass.setPipeline(pipelines.writeDispatchArgs);
+    pass.setBindGroup(0, groups.camera);
+    pass.setBindGroup(1, groups.g1Sort);
+    pass.setBindGroup(2, groups.g2Args);
+    pass.dispatchWorkgroups(1, 1, 1);
+
+    // 三趟 LSD 基数排序：组 2 每趟换一组（radix0/8/16），块间扫描换 bgBlockScan。
+    // 直方图与散射的 dispatch 里不绑 dispatchArgs，尺寸只能从间接参数读。
+    for (let i = 0; i < groups.g2Radix.length; i++) {
+      pass.setPipeline(pipelines.radixHistogram);
+      pass.setBindGroup(0, groups.camera);
+      pass.setBindGroup(1, groups.g1Sort);
+      pass.setBindGroup(2, groups.g2Radix[i]);
+      pass.dispatchWorkgroupsIndirect(buffers.dispatchArgs, 0);
+      pass.setPipeline(pipelines.radixBlockScan);
+      pass.setBindGroup(0, groups.camera);
+      pass.setBindGroup(1, groups.g1Sort);
+      pass.setBindGroup(2, groups.g2BlockScan);
+      pass.dispatchWorkgroups(256, 1, 1);
+      pass.setPipeline(pipelines.radixScatter);
+      pass.setBindGroup(0, groups.camera);
+      pass.setBindGroup(1, groups.g1Sort);
+      pass.setBindGroup(2, groups.g2Radix[i]);
+      pass.dispatchWorkgroupsIndirect(buffers.dispatchArgs, 0);
+    }
+
     pass.setPipeline(pipelines.writeDrawArgs);
     pass.setBindGroup(0, groups.camera);
     pass.setBindGroup(1, groups.g1Sort);
