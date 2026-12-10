@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { Camera } from '../../src/scene/Camera';
 import { SPLAT_CHUNK, SPLAT_SH_WORDS, buildSplatData } from '../../src/splats/SplatData';
 import { SplatModel, resolveAxisFix, uploadSplatData } from '../../src/splats/SplatModel';
-import { SAMPLE_SPZ, buildSplatSpz, makeContext, makeHost, synthRaw } from './splatFixtures';
+import { SAMPLE_SPZ, asContext, buildSplatSpz, makeContext, makeHost, synthRaw } from './splatFixtures';
 
 describe('SplatModel 生命周期', () => {
   it('缺省 scale = 1 / EARTH_SCALE；加载后进入集合、可见；show 翻转让版本递增', async () => {
@@ -105,7 +105,7 @@ describe('uploadSplatData', () => {
   it('分块：SPLAT_CHUNK + 5 个高斯 → 2 块，缓冲字节数精确', () => {
     const n = SPLAT_CHUNK + 5;
     const data = buildSplatData(n, synthRaw(n, 1), { coordinateSystem: null, source: { format: 'ply' } });
-    const { chunks } = uploadSplatData(makeContext(), data);
+    const { chunks } = uploadSplatData(asContext(makeContext()), data);
     expect(chunks.map((c) => c.count)).toEqual([SPLAT_CHUNK, 5]);
     expect(chunks.map((c) => c.statics.size)).toEqual([SPLAT_CHUNK * 64, 5 * 64]);
     expect(chunks.map((c) => c.sh.size)).toEqual([
@@ -117,7 +117,7 @@ describe('uploadSplatData', () => {
   it('阶 0：sh 是每块 4 字节占位缓冲；用途 STORAGE | COPY_DST；占位不上传', () => {
     const data = buildSplatData(3, synthRaw(3, 0), { coordinateSystem: null, source: { format: 'ply' } });
     const ctx = makeContext();
-    const { chunks } = uploadSplatData(ctx, data);
+    const { chunks } = uploadSplatData(asContext(ctx), data);
     expect(chunks.map((c) => c.sh.size)).toEqual([4]);
     const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
     expect(chunks.every((c) => c.statics.usage === usage)).toBe(true);
@@ -130,7 +130,7 @@ describe('uploadSplatData', () => {
   it('空模型：chunks = []，不创建任何缓冲', () => {
     const ctx = makeContext();
     const data = buildSplatData(0, synthRaw(0, 0), { coordinateSystem: null, source: { format: 'ply' } });
-    const { chunks } = uploadSplatData(ctx, data);
+    const { chunks } = uploadSplatData(asContext(ctx), data);
     expect(chunks).toEqual([]);
     expect(ctx.device.buffers).toHaveLength(0);
     expect(ctx.device.writes).toHaveLength(0);
@@ -139,7 +139,7 @@ describe('uploadSplatData', () => {
   it('超上限 → throw，报错写明上限，且不创建任何缓冲', () => {
     const ctx = makeContext({ maxStorageBufferBindingSize: 1024 });
     const data = buildSplatData(100, synthRaw(100, 0), { coordinateSystem: null, source: { format: 'ply' } });
-    expect(() => uploadSplatData(ctx, data)).toThrow(/1024/);
+    expect(() => uploadSplatData(asContext(ctx), data)).toThrow(/1024/);
     expect(ctx.device.buffers).toHaveLength(0);
   });
 });

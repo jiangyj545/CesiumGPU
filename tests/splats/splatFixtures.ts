@@ -285,6 +285,14 @@ export interface SplatMockContext {
   writeBuffer(buffer: SplatMockBuffer, offset: number, data: ArrayBufferView | ArrayBuffer): void;
 }
 
+/**
+ * 把 mock Context 收口成引擎 `Context` 类型：mock 只实现被调用的成员
+ * （device / writeBuffer），传给要求真实 `Context` 的 API 时用本助手显式断言。
+ */
+export function asContext(mock: SplatMockContext): Context {
+  return mock as unknown as Context;
+}
+
 /** 记录型 mock Context：createBuffer 只记账，writeBuffer 只记长度（不碰真 GPU）。 */
 export function makeContext(options: { maxStorageBufferBindingSize?: number } = {}): SplatMockContext {
   const buffers: SplatMockBuffer[] = [];
@@ -321,7 +329,7 @@ export function makeHost(options: { maxStorageBufferBindingSize?: number } = {})
   const ctx = makeContext(options);
   let taaCalls = 0;
   const host = {
-    _context: ctx as unknown as Context,
+    _context: asContext(ctx),
     splats: new SplatCollection(),
     device: ctx.device,
     taa: {
