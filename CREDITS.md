@@ -135,5 +135,6 @@ CesiumGPU 是**独立实现的 WebGPU 三维球引擎**：
 | 6 | geojson/json 数据（china.geojson、buildings.geojson、flights.json、deqing.json 等）与 skybox/图片素材 | `public/data/` 目录盘点，文件内无版权字段 | 各文件来源与许可证 |
 | 7 | mapbox_glyphs 字形 pbf（Arial Unicode MS Regular） | `public/data/json/mapbox_glyphs/` 目录盘点 | 字体许可（Arial Unicode MS 属商业字体家族） |
 | 8 | Saltline 上游是否补发 LICENSE | `.omc/tmp/saltline/` 本地副本；GitHub 镜像仓库文件列表仅 README.md + index.html（repo-listing.json 核实） | 若上游补发许可证，重新评估「技巧提炼」的定位 |
+| 9 | `public/data/splats/scarf_v3.spz` 自身许可（未直接核实） | 间接依据只有两条：上游数据合集 SharedTestModels 的 `LICENSE` 是 CC0 1.0 文本；Radix 提交 `3239102` 的 `examples/spz/catalog.ts` 把这批样例标注为 CC0（见表 2 SharedTestModels 节） | 向 SharedTestModels 或 Radix 维护者确认该镜像文件的许可，或换成上游仓库里可直接核实的文件 |
 
 > 维护者补充来源后，请同步更新本文件与 `NOTICE`。
