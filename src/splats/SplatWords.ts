@@ -45,9 +45,10 @@ export function decodeFixed16(code: number): number {
   return (code / 65535) * (2 * NDC_RANGE) - NDC_RANGE;
 }
 
-/** NDC 打包成一个字：低 16 位 x、高 16 位 y。 */
+/** NDC 打包成一个字：低 16 位 x、高 16 位 y；>>> 0 归一化成 uint32（y 码 ≥ 0x8000 时
+ * `<< 16` 会置符号位把字顶成负 int32，GPU / 参考是 uint 语义）。 */
 export function encodeNdc(x: number, y: number): number {
-  return encodeFixed16(x) | (encodeFixed16(y) << 16);
+  return (encodeFixed16(x) | (encodeFixed16(y) << 16)) >>> 0;
 }
 
 /** encodeNdc 的逆。 */

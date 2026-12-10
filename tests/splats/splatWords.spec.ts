@@ -20,7 +20,8 @@ import {
 // `src/render/projection.tsl.ts:466-546` 与 `src/core/encoding.ts:232-259`。
 // 编写前已逐项对照参考算法手工验算；唯一偏离：logScale12 往返取样值简报写 0.01，
 // 落在可表示范围 [2^-4, 2^12] 之外（钳位解码 2^-4 = 0.0625，相对误差 5.25 > 0.0014，
-// 实测确认），按参考算法为准换成 0.1（范围内，实测误差 0.0012，紧贴量化上限）。
+// 实测确认），按参考算法为准换成 0.1（范围内，实测误差 0.0013509，几乎顶满量化上限
+// ——半码步 2^(8/4094)−1 ≈ 0.0013543，该点 log2 恰落舍入边界附近）。
 describe('定点与位域编解码', () => {
   it('fixed16：范围 [-2, 2]；0 → 32768；±2 → 65535 / 0；越界钳位', () => {
     expect(encodeFixed16(0)).toBe(32768);
@@ -35,6 +36,14 @@ describe('定点与位域编解码', () => {
     expect(decodeNdc(w)[1]).toBeCloseTo(0.5, 4);
     expect(w & 0xffff).toBe(encodeFixed16(-0.25));
     expect(w >>> 16).toBe(encodeFixed16(0.5));
+    // 整字 uint32 语义（评审补）：y 码 ≥ 0x8000 时高半字置符号位，整字不得变负
+    expect(encodeNdc(0, 0.5)).toBe(0x9fff8000);
+    for (let i = 0; i <= 100; i++) {
+      for (let j = 0; j <= 100; j++) {
+        const full = encodeNdc(-2 + (4 * i) / 100, -2 + (4 * j) / 100);
+        expect(Number.isInteger(full) && full >= 0 && full < 2 ** 32).toBe(true);
+      }
+    }
   });
   it('depth20：1 米 → 0x70000 且精确往返；100 米精确；任意深度相对误差 ≤ 3.1e-5', () => {
     expect(encodeDepth20(-1)).toBe(0x70000);
