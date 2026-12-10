@@ -121,3 +121,82 @@ describe('投影内核 WGSL（Task 10）', () => {
     expect(body.search(/words\[|keysRaw\[/)).toBeGreaterThan(guard);
   });
 });
+
+// ── Task 11：压缩 + LSD 基数排序内核（SPLAT_SORT_WGSL = SPLAT_WGSL_COMMON + 8 个入口）──
+import { SPLAT_SORT_WGSL } from '../../src/shaders/SplatSortShader';
+
+describe('压缩与基数排序内核 WGSL（Task 11）', () => {
+  // 公共段之后的内核文本（公共段自己由上面的用例兜底）
+  const kernel = SPLAT_SORT_WGSL.slice(SPLAT_WGSL_COMMON.length);
+
+  it('资源声明与契约表逐项一致；8 个入口点的名字与工作组大小逐字照简报', () => {
+    expect(resources(SPLAT_SORT_WGSL)).toEqual(COMPUTE_EXPECTED);
+    expect(entries(SPLAT_SORT_WGSL)).toEqual([
+      'compute compact_counts 256 1 1', 'compute compact_scan 256 1 1', 'compute compact_scatter 256 1 1',
+      'compute radix_histogram 256 1 1', 'compute radix_block_scan 256 1 1', 'compute radix_scatter 256 1 1',
+      'compute write_dispatch_args 1 1 1', 'compute write_draw_args 1 1 1',
+    ]);
+  });
+
+  it('内核拼在公共段之后，不另起全局资源 / 管线常量；工作组共享内存 ≤ 16 KB', () => {
+    expect(SPLAT_SORT_WGSL.startsWith(SPLAT_WGSL_COMMON), '内核必须拼在公共段之后（绑定契约单一来源）').toBe(true);
+    expect(kernel).not.toMatch(/@group\(/);
+    expect(kernel).not.toMatch(/\boverride\b/);
+    // 模块里全部 var<workgroup> 数组的字节合计（按入口点静态使用量只会更小）：
+    // 缓冲长度写的是 const 名，先解析 const 表再换算。
+    // 缺省上限 16 KB；散射内核用到 2048×4 + 3×256×4 = 11,264 B
+    const consts = new Map(
+      [...kernel.matchAll(/const (\w+): u32 = (\d+)u;/g)].map((m) => [m[1], Number(m[2])]),
+    );
+    const bytes = [...kernel.matchAll(/var<workgroup>\s+\w+\s*:\s*array<[^;]*,\s*(\w+)>/g)]
+      .reduce((sum, m) => sum + 4 * (consts.get(m[1]) ?? Number(m[1])), 0);
+    expect(bytes).toBeGreaterThan(0);
+    expect(bytes).toBeLessThanOrEqual(16 * 1024);
+  });
+
+  it('每块 2048 键、移位只读 passShift、压缩与参数内核的写出照简报', () => {
+    const block = /const BLOCK_KEYS: u32 = (\d+)u;/.exec(kernel)?.[1];
+    expect(Number(block), 'BLOCK_KEYS 必须等于 SPLAT_SORT_BLOCK（256 线程 × 每线程 8 键）').toBe(SPLAT_SORT_BLOCK);
+    // 直方图与散射各读一次；写死 0 / 8 / 16 会让三趟排同一个字节
+    expect(kernel.match(/passShift\[0\]/g) ?? []).toHaveLength(2);
+    expect(kernel).toMatch(/splatCount\[0\] = carry;/);   // compact_scan 的 0 号线程写压缩后的可见数
+    expect(kernel).toMatch(/dstKeys\[at\] = keysRaw\[i\];/);
+    expect(kernel).toMatch(/dstValues\[at\] = i;/);         // 保持输入顺序
+    const quads = /const QUADS_PER_INSTANCE: u32 = (\d+)u;/.exec(kernel)?.[1];
+    expect(Number(quads)).toBe(SPLAT_QUADS_PER_INSTANCE);   // drawArgs = [6144, ceil(count / 1024), 0, 0, 0]
+  });
+
+  it('三个不变量各有对应行：直方图布局、散射目标公式、稳定的块内拆分', () => {
+    // 直方图布局 blockHistograms[digit * numBlocks + block]（rank = digit）
+    expect(kernel).toMatch(/blockHistograms\[lid \* numBlocks \+ wid\.x\] = atomicLoad\(&digitCounts\[lid\]\);/);
+    // 散射目标 dst = binOffsets[digit] + blockHistograms[digit * numBlocks + block] + 块内名次
+    expect(kernel).toMatch(
+      /let dst = binOffsets\[digit\] \+ blockHistograms\[digit \* numBlocks \+ wid\.x\] \+ \(p - digitStart\[digit\]\);/);
+    // 块内名次来自 8 次稳定的一位拆分（低位到高位、0 在前），所以散射入口里不该有原子操作
+    const scatter = /fn radix_scatter\([\s\S]*?\n\}/.exec(kernel)?.[0] ?? '';
+    expect(scatter).toMatch(/for \(var bit = 0u; bit < RADIX_BITS; bit = bit \+ 1u\)/);
+    expect(scatter).not.toMatch(/atomic/);
+  });
+
+  it('输入总数 N 走 frame.flags.y（裁定 R34）；压缩内核不碰 splatCount[0] 以外的计数与 dispatchArgs', () => {
+    // Radix 用独立的 n uniform 当输入总数（WgpuCompact.ts:39）；本仓按 R34 用 SplatFrameParams.flags.y 的
+    // 保留分量，SplatPass 每帧写 uniform 时一并写（flags.x 的 bit0 仍是线性输出）。三个压缩内核统一从那里读。
+    expect(kernel.match(/let n = frame\.flags\.y;/g) ?? [], '压缩三内核各读一次 frame.flags.y').toHaveLength(3);
+    // 只解析代码、不看注释里的叙述
+    const code = kernel.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+    const compact = /fn compact_counts\([\s\S]*?fn radix_histogram/.exec(code)?.[0] ?? '';
+    // splatCount[0] 在压缩内核里只被写一次（compact_scan 的输出），不再当输入
+    expect(compact.match(/splatCount\[0\]/g) ?? [], '压缩内核里 splatCount[0] 只当输出').toHaveLength(1);
+    expect(compact).toMatch(/splatCount\[0\] = carry;/);
+    expect(compact).not.toMatch(/dispatchArgs/);   // R34：不再用 dispatchArgs[3] 暂存输入总数
+    // 间接参数内核只写 dispatchArgs[0..2]
+    const args = /fn write_dispatch_args\(\)[\s\S]*?\n\}/.exec(code)?.[0] ?? '';
+    expect(args).not.toMatch(/dispatchArgs\[3\]/);
+    expect(args).toMatch(/dispatchArgs\[0\] = \(count \+ BLOCK_KEYS - 1u\) \/ BLOCK_KEYS;/);
+    expect(args).toMatch(/dispatchArgs\[1\] = 1u;/);
+    expect(args).toMatch(/dispatchArgs\[2\] = 1u;/);
+    const draw = /fn write_draw_args\(\)[\s\S]*?\n\}/.exec(code)?.[0] ?? '';
+    expect(draw).toMatch(/drawArgs\[0\] = QUADS_PER_INSTANCE \* 6u;/);
+    expect(draw).toMatch(/drawArgs\[1\] = \(count \+ QUADS_PER_INSTANCE - 1u\) \/ QUADS_PER_INSTANCE;/);
+  });
+});
