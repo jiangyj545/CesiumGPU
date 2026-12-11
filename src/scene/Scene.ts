@@ -6,6 +6,8 @@ import { GBufferPass } from './passes/GBufferPass';
 import { LightingPass } from './passes/LightingPass';
 import { TransparentPass } from './passes/TransparentPass';
 import { BackgroundPass } from './passes/BackgroundPass';
+import { SplatPass } from './passes/SplatPass';
+import { SplatCollection } from '../splats/SplatCollection';
 import { Color } from '../math/Color';
 import {
   Primitive,
@@ -44,6 +46,8 @@ import { TAAPass } from './passes/TAAPass';
  *  2. LightingPass    → reads G-Buffer, outputs lit opaque scene
  *     BackgroundPass  → paints scene.backgroundColor on pixels with no geometry
  *                      (depth == clear value); skipped entirely when the color is black
+ *     SplatPass       → 3D Gaussian splats (between Background and Overlay; empty
+ *                      collection = zero commands)
  *  3. OverlayPass     → entity billboards (before transparent so WBOIT blends
  *     over the billboards)
  *  4. TransparentPass → WBOIT accumulation + composite over the opaque result
@@ -54,6 +58,8 @@ export class Scene {
   readonly camera: Camera;
   readonly globe: Globe;
   readonly primitives: PrimitiveCollection;
+  /** 3D 高斯泼溅模型集合（SplatPass 每帧读 visible()；模型经 SplatModel 构造时自动加入）。 */
+  readonly splats: SplatCollection = new SplatCollection();
 
   /** 特效统一挂载点（T3.1）：Transparent composite 之后逐个 execute。 */
   readonly effects: EffectManager = new EffectManager();
@@ -236,10 +242,12 @@ export class Scene {
   private _transparentPass: TransparentPass | null = null;
   /** 背景色 pass（{@link backgroundColor}；缺省黑时 execute 早退，不分配任何 GPU 资源）。 */
   private _backgroundPass: BackgroundPass | null = null;
+  /** 3D 高斯泼溅 pass（Background 之后、Overlay 之前；空集合时 execute 零命令）。 */
+  private _splatPass: SplatPass | null = null;
 
   /**
    * Frame pipeline: render()/resize()/destroy() walk this array in order
-   * (gbuffer → lighting → [background] → overlay → transparent).  Populated in initialize().
+   * (gbuffer → lighting → [background] → [splat] → overlay → transparent).  Populated in initialize().
    */
   private _renderPasses: IPass[] = [];
 
@@ -452,6 +460,17 @@ export class Scene {
       // 缺省黑时它永远不编码命令、也不建管线 / UBO。目标格式由 render 每帧下发。
       this._backgroundPass = new BackgroundPass(this._context, this._gbufferPass);
 
+      // 3D 高斯泼溅 pass：Background 之后、Overlay 之前（画在 TAA resolve 之前）。
+      // 构造 / prepare 不建资源；首次 execute 遇到可见模型才建（空集合零命令）。
+      // 相机 UBO 与 G-Buffer / Transparent 共用同一缓冲；目标格式与抖动由 render 每帧下发。
+      this._splatPass = new SplatPass(
+        this._context,
+        this._gbufferPass,
+        this._cameraUniformBuffer!,
+        this.splats,
+        this._sceneColorFormat
+      );
+
       // Transparent pass (accumulation + composite encapsulated in execute)
       // 第 6 参 = _sceneColorFormat（composite 目标）；accum/reveal 是内部
       // 纹理（rgba16float / r8unorm）不受影响。LDR 切换经 setTargetFormat。
@@ -490,6 +509,7 @@ export class Scene {
         this._gbufferPass,
         this._lightingPass,
         this._backgroundPass,
+        this._splatPass,
         this._overlayPass,
         this._transparentPass,
       ];
@@ -656,7 +676,7 @@ export class Scene {
     // binding 8）；关 → 摘除（null === null 早退，零开销）──────────────────
     this._syncLocalLighting();
 
-    // ── Pass loop: gbuffer → lighting → overlay → transparent ─────────────
+    // ── Pass loop: gbuffer → lighting → [background] → [splat] → [overlay] → transparent ─────
     const swapChainView = ctx.getCurrentTextureView();
     const time = performance.now() / 1000;
     // Dynamic Entity properties (CallbackProperty positions / model / path):
@@ -743,8 +763,16 @@ export class Scene {
     this._backgroundPass?.setToneMapped(
       !(this.postProcess.enabled && this.postProcess.toneMapping === 'none'),
     );
+    // 3D 高斯泼溅（Task 17）：目标格式 / 线性输出与 Background 同源；抖动必须是给
+    // Transparent / Overlay / effects 的同一份 jitter 对象——静态相机指纹含抖动，
+    // 否则开 TAA 时投影字按未抖动矩阵算出的 NDC 会与 G-Buffer 错位。
+    this._splatPass?.setTargetFormat(effectTargetFormat);
+    this._splatPass?.setToneMapped(
+      !(this.postProcess.enabled && this.postProcess.toneMapping === 'none'),
+    );
+    this._splatPass?.setCameraJitter(jitter);
 
-    // ── Pass loop: gbuffer → (SSAO) → lighting → [overlay] → transparent ─────
+    // ── Pass loop: gbuffer → (SSAO) → lighting → [background] → [splat] → [overlay] → transparent ─────
     // TAA 开时 Overlay 延后到 resolve 之后执行（文字不进历史 = 结构上不可能拖影）；
     // 第 4 参 = 要跳过的 pass（undefined = 不跳，旧路径逐字不变）。
     const deferredOverlay = taaOn ? this._overlayPass : null;
@@ -807,6 +835,10 @@ export class Scene {
     this._pickPass = null;
     this._ssaoPass?.destroy();
     this._ssaoPass = null;
+    // 高斯泼溅：模型 GPU 缓冲随集合释放；pass 将在下方 _renderPasses 循环里 destroy。
+    // 必须早于 `_taa = null`：SplatModel.destroy 会经 taa getter 通知，若 _taa 已为 null，
+    // 惰性 getter 会在销毁过程中重建一个 TaaController。
+    this.splats.destroy();
     // TAA：释放 self-owned RT / 管线 / UBO，控制器随场景丢弃（纯 CPU 状态）。
     this._taaPassInstance?.destroy();
     this._taaPassInstance = null;
@@ -831,6 +863,7 @@ export class Scene {
     this._overlayPass     = null;
     this._transparentPass = null;
     this._backgroundPass  = null;
+    this._splatPass = null;
     this.globe.destroy();
     this.primitives.removeAll();
     this._cameraUniformBuffer?.destroy();
@@ -1040,6 +1073,9 @@ export class Scene {
 
   /** The G-Buffer pass (null before initialize()). */
   get gbufferPass(): GBufferPass | null { return this._gbufferPass; }
+
+  /** The 3D 高斯泼溅 pass (null before initialize() / after destroy()). */
+  get splatPass(): SplatPass | null { return this._splatPass; }
 
   /** The shared opaque render pipeline used by the G-Buffer pass (null before initialize()). */
   getOpaquePipeline(): GPURenderPipeline | null { return this._opaquePipeline; }

@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>3D 高斯泼溅 · CesiumGPU 示例</title>
+  <script src="./js/demo-utils.js"></script>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:300px;max-width:430px;
+      background:rgba(8,20,36,.82);border:1px solid rgba(90,160,255,.35);border-radius:10px;
+      padding:12px 14px;color:#dce8f8;font-size:12px;backdrop-filter:blur(4px);}
+    .cg-panel h1{font-size:15px;color:#8ecafc;margin-bottom:4px;font-weight:600;}
+    .cg-panel .desc{font-size:12px;line-height:1.6;color:#9db4d0;margin-bottom:8px;}
+    .cg-panel #controls{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;}
+    .cg-panel #controls button{padding:5px 12px;font-size:12px;cursor:pointer;color:#cfe4ff;
+      background:rgba(40,80,150,.5);border:1px solid rgba(90,160,255,.4);border-radius:6px;}
+    .cg-panel #controls button:hover{background:rgba(60,110,180,.75);}
+    .cg-panel #controls button.active{background:rgba(30,140,90,.85);border-color:#4ade80;}
+    .cg-panel #result{font:12px/1.7 Consolas,Monaco,monospace;color:#b5e3a8;
+      white-space:pre-wrap;background:rgba(0,0,0,.25);border-radius:6px;padding:6px 8px;margin-top:6px;}
+  </style>
+</head>
+<body>
+  <div id="cesiumContainer"></div>
+  <div class="cg-panel">
+    <h1>136 · 3D 高斯泼溅</h1>
+    <div class="desc">
+      3D 高斯泼溅（3DGS）：用几十万个带颜色、带不透明度的各向异性「高斯椭球」表达实测场景，
+      每帧在 GPU 上投影到屏幕、按深度由远到近排序后叠加。本页加载一份 SPZ 样例（围巾，
+      18 万个高斯），按 glTF 同款的 y-up 修正摆到地面，放大到包围球直径约 30 m。
+    </div>
+    <div id="controls"></div>
+    <div id="result">加载样例中…</div>
+  </div>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+
+    async function demo(viewer, engine) {
+      const result = document.getElementById('result');
+      const controls = document.getElementById('controls');
+
+      // ── URL 参数（自动化验收脚本的驱动接口，缺省全关）────────────────
+      const params = new URLSearchParams(location.search);
+      const flags = {
+        taa: params.get('taa') === '1',         // ?taa=1：TAA 时域抗锯齿
+        hdr: params.get('hdr') === '1',         // ?hdr=1：HDR 后处理链
+        tmNone: params.get('tm') === 'none',    // ?tm=none：色调映射直通（配合 ?hdr=1）
+        hidden: params.get('hidden') === '1',   // ?hidden=1：加载后不显示（抓基线帧用）
+      };
+      if (flags.taa) viewer.scene.taa.enabled = true;
+      if (flags.hdr) viewer.scene.postProcess.enabled = true;
+      if (flags.tmNone) viewer.scene.postProcess.toneMapping = 'none';
+
+      // ── 站点与机位（相机先就位，样例随后出现）──────────────────────────
+      // 站点：北京奥林匹克森林公园一带的平地（本页不挂地形，地面就是椭球面 + 卫星影像）。
+      // 站点高度：样例原点在围巾主体（源坐标半径 < 1.1 的 99.9%）的中心附近，主体沿数据 y 向下
+      // 探到 -0.63 × 3.990417 = -2.51 m；站点抬高 2.6 m 让主体底面离地约 0.1 m。
+      const SITE = { lon: 116.3868, lat: 40.0025, h: 2.6 };
+      const site = engine.Cartesian3.fromDegrees(SITE.lon, SITE.lat, SITE.h);
+      // 围巾正面（源坐标 +z）经 y-up 修正后朝南；相机放在南偏西、俯角 30°、距注视点 14 m
+      viewer.camera.lookAt(site, new engine.HeadingPitchRange(
+        engine.CesiumMath.toRadians(210), engine.CesiumMath.toRadians(-30), 14));
+
+      // ── 摆放：RUB（x 右、y 上、z 后）→ ENU（x 东、y 北、z 上）────────────
+      // 与 glTF 一样先做 y-up 修正（数据 +y → 天顶，数据 +z 正面 → 南），再绕天顶转 -60°：
+      // 把围巾的长轴转成横平，初始机位下投影最紧凑（整幅在画内，模型占屏约 23%）
+      const enu = engine.Transforms.eastNorthUpToFixedFrame(site);
+      const yUpFix = engine.Matrix4.fromRotationX(Math.PI / 2);
+      const yawFix = engine.Matrix4.fromRotationZ(engine.CesiumMath.toRadians(-60));
+      const localFix = engine.Matrix4.multiply(yawFix, yUpFix, new engine.Matrix4());
+      const model = await engine.SplatModel.fromUrlAsync({
+        url: '/data/splats/scarf_v3.spz',
+        scene: viewer.scene,
+        modelMatrix: engine.Matrix4.multiply(enu, localFix, new engine.Matrix4()),
+        // scale 的单位是「归一化 ECEF / 数据单位」，括号里是「每数据单位多少米」。
+        // scarf_v3.spz 的 boundsRadius = 3.7590（数据单位；2026-12-10 真机加载时打印）：
+        // 让包围球直径约 30 m → 15 / 3.7590 = 3.990417
+        scale: 3.990417 / engine.Camera.EARTH_SCALE,
+        show: !flags.hidden,
+      });
+      await model.readyPromise;
+      window.__splat = model;                   // 验收脚本用
+
+      // ── 控件 ────────────────────────────────────────────────────────
+      const showBtn = document.createElement('button');
+      controls.appendChild(showBtn);
+      function refresh() {
+        showBtn.textContent = `泼溅: ${model.show ? '开' : '关'}`;
+        showBtn.classList.toggle('active', model.show);
+        const pp = viewer.scene.postProcess;
+        result.textContent =
+          `高斯数: ${model.splatCount.toLocaleString('en-US')}   球谐: ${model.data.maxShDegree} 阶` +
+          `（样例原生 4 阶，缺省封顶 3 阶）\n` +
+          `坐标系: ${model.data.coordinateSystem}（y 向上）→ ENU（z 向上）\n` +
+          `包围球直径: ${(2 * model.data.boundsRadius * model.scale * engine.Camera.EARTH_SCALE).toFixed(1)} m` +
+          `（每数据单位 ${(model.scale * engine.Camera.EARTH_SCALE).toFixed(6)} m）\n` +
+          `TAA: ${viewer.scene.taa.enabled ? '开' : '关'} · HDR 后处理: ${pp.enabled ? '开' : '关'}` +
+          ` · 色调映射: ${pp.enabled ? pp.toneMapping : '-'}\n` +
+          `提示: 左键拖动旋转、滚轮缩放、右键平移`;
+      }
+      showBtn.addEventListener('click', () => {
+        model.show = !model.show;
+        refresh();
+      });
+      refresh();
+    }
+
+    // ── 标准启动模板 ────────────────────────────────────────────────
+    (async () => {
+      let viewer;
+      try {
+        ({ viewer } = await DemoUtils.startup({
+          engine,
+          view: [116.3868, 40.0025, 1500],
+          imagery: 'tianditu',
+          title: '136 · 3D 高斯泼溅',
+        }));
+      } catch (err) {
+        window.__DEMO_OK = false;
+        return;
+      }
+      try {
+        await demo(viewer, engine);
+        DemoUtils.showCode(demo, '136 3D 高斯泼溅 · 核心代码');
+        window.__DEMO_OK = true;
+      } catch (err) {
+        window.__DEMO_OK = false;
+        DemoUtils.showError('示例逻辑执行失败', err);
+      }
+    })();
+  </script>
+</body>
+</html>

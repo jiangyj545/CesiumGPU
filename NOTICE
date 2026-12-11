@@ -80,6 +80,85 @@ third-party sources:
     img_w imagery tiles, local Mapnik tile service, ASTER GDEM elevation data,
     ArcGIS WorldElevation3D (reference page only).
 
+11. SharedTestModels 3D Gaussian Splatting sample (asset)
+    License: recorded as CC0 1.0 Universal
+    (https://creativecommons.org/publicdomain/zero/1.0/), on the evidence
+    below; the license of the file itself was not verified directly.
+    Files: public/data/splats/scarf_v3.spz (see public/data/splats/README.txt).
+    Provenance (checked 2026-12-10):
+      - The file is byte-identical to the object at
+        https://storage.googleapis.com/forge-dev-public/asundqui/radix/261015/spz/scarf_v3.spz
+        (sha256 and md5 match; the md5 also matches the server's x-goog-hash).
+      - That address comes from radix (sparkjsdev/radix, commit 3239102)
+        examples/spz/catalog.ts, whose first line reads "CC0 samples from
+        github.com/raymondyfei/SharedTestModels" and whose "scarf-v3" entry
+        names scarf_v3.spz.
+      - The SharedTestModels repository has no scarf_v3.spz; its scarf.spz is
+        an SPZ version 4 encoding with the same Gaussian count (180,345),
+        while this file is the version 3 encoding (whether both files show
+        the same scene was not verified).
+      The SharedTestModels origin is therefore attributed through the Radix
+      catalog, not by a same-named file in that repository.
+    Verified via: the upstream LICENSE file, fetched from the GitHub API
+    (contents/LICENSE), is the CC0 1.0 legal text (Statement of Purpose and
+    sections 1-4 complete). A word-by-word comparison with the Creative
+    Commons legalcode.txt found only these differences: the official title
+    line and the "not a law firm" notice are absent, three wording variants
+    ("updated" instead of "successor"; no trailing "and any national
+    implementations thereof" in item 1.vii; an extra "whether" in 4(b)), and
+    a closing link line.
+
+12. Radix — https://github.com/sparkjsdev/radix
+    (local reference copy ".omc/tmp/radix/", commit
+    3239102c2fc7208ce4c0d82328c3f7b1f22d4605)
+    License: MIT, Copyright © 2026 WORLD LABS TECHNOLOGIES, INC. (the MIT
+    License text is reproduced verbatim below).
+    Used for: 3D Gaussian splatting port (wave 1B). The following src files are
+    ports of Radix modules, or faithful implementations of their algorithms, as
+    declared in each file header (source module in parentheses):
+    Files:
+      src/splats/SplatPlyLoader.ts (src/core/ply.ts)
+      src/splats/SplatSpzLoader.ts (src/core/spz.ts)
+      src/splats/SplatSortKeys.ts (src/core/sort.ts)
+      src/splats/SplatParams.ts (src/render/splatParams.ts:101-123; the MIT
+        header declaration was added to this file by this notice's change)
+      src/splats/SplatWords.ts (src/render/projection.tsl.ts, src/core/encoding.ts)
+      src/splats/SplatProjectReference.ts (EWA projection written against the
+        Radix TSL implementation; no specific source file is named in its
+        header)
+      src/shaders/SplatProjectShader.ts (src/render/projections.tsl.ts and
+        related)
+      src/shaders/SplatSortShader.ts (src/wgpu/WgpuCompact.ts,
+        WgpuRadixSort.ts, WgpuSplatSorter.ts, workgroupScan.ts)
+      src/shaders/SplatDrawShader.ts (src/render/splatDraw.ts,
+        src/render/projections.tsl.ts, src/render/projection.tsl.ts)
+    Verified via: the local reference copy ".omc/tmp/radix/LICENSE", which is the
+    MIT License text reproduced verbatim below.
+    The MIT License requires that this copyright and permission notice be
+    included in all copies or substantial portions of the Software.
+
+    The MIT License
+
+    Copyright © 2026 WORLD LABS TECHNOLOGIES, INC.
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+    THE SOFTWARE.
+
 Other assets of unrecorded origin (geojson/json datasets, skybox and image
 files, Mapbox SDF glyph fonts) are listed in CREDITS.md as pending
 confirmation.
