@@ -37,3 +37,4 @@ scarf_v3.spz —— 3D 高斯泼溅（3DGS）示例资产
   出处：SharedTestModels（经 Radix 示例镜像，间接出处）
   许可：CC0 1.0 Universal（https://creativecommons.org/publicdomain/zero/1.0/ ）
         依据第 2、3 条；未直接核实，见「未核实」A。
+  若权利人提出异议，本项目将立即移除该文件并替换为可核实许可的样例。
