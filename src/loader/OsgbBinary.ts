@@ -61,8 +61,20 @@ const BYTE_ALIGNMENT = 4;
 const MAX_STRING_BYTES = 1 << 24;
 const FILE_HEADER_BYTES = 16;
 
-const TEXT_ENCODER = new TextEncoder();
-const TEXT_DECODER = new TextDecoder('utf-8');
+let textEncoder: TextEncoder | undefined;
+let textDecoder: TextDecoder | undefined;
+function getTextEncoder(): TextEncoder {
+  if (textEncoder === undefined) {
+    textEncoder = new TextEncoder();
+  }
+  return textEncoder;
+}
+function getTextDecoder(): TextDecoder {
+  if (textDecoder === undefined) {
+    textDecoder = new TextDecoder('utf-8');
+  }
+  return textDecoder;
+}
 
 export class OsgbError extends Error {
   constructor(message: string) {
@@ -287,7 +299,7 @@ class Reader {
     }
     const raw = this.bytes(length, 'string');
     this.skipPadding(length);
-    return TEXT_DECODER.decode(raw);
+    return getTextDecoder().decode(raw);
   }
 
   /** 长度为 `length` 的字节块之后的 '\0' 补齐。 */
@@ -344,7 +356,7 @@ class Writer {
   }
 
   string(value: string): void {
-    const raw = TEXT_ENCODER.encode(value);
+    const raw = getTextEncoder().encode(value);
     this.u32(raw.byteLength);
     this.bytesAligned(raw);
   }
@@ -946,7 +958,7 @@ export function readOsgbObject(buffer: ArrayBuffer): OsgbObject {
 
 /** 识别文本 `.osg` / `.osgt` 变体，否则按截断 / 非 OSGB 报错。 */
 function detectTextOrTruncated(bytes: Uint8Array): string {
-  const head = TEXT_DECODER.decode(bytes.subarray(0, Math.min(16, bytes.byteLength)));
+  const head = getTextDecoder().decode(bytes.subarray(0, Math.min(16, bytes.byteLength)));
   if (head.length > 0 && /^[\x20-\x7e\r\n\t«»]+$/.test(head)) {
     const shown = head.replace(/\s+/g, ' ').trim();
     return `OsgbBinary: 疑似文本 .osg / .osgt 变体（开头 "${shown}"），本读取器只解析二进制 .osgb——请用 osgconv 转为 .osgb`;

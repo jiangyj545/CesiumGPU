@@ -34,7 +34,13 @@ export interface MvtTileResult {
   layers: Record<string, MvtLayerResult>;
 }
 
-const textDecoder = new TextDecoder('utf-8');
+let textDecoder: TextDecoder | undefined;
+function getTextDecoder(): TextDecoder {
+  if (textDecoder === undefined) {
+    textDecoder = new TextDecoder('utf-8');
+  }
+  return textDecoder;
+}
 
 class ProtobufReader {
   private readonly _buf: Uint8Array;
@@ -116,7 +122,7 @@ class ProtobufReader {
   }
 
   readString(): string {
-    return textDecoder.decode(this.readBytes());
+    return getTextDecoder().decode(this.readBytes());
   }
 
   readPackedVarints(): number[] {

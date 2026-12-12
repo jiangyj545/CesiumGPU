@@ -85,6 +85,30 @@ describe('pngEncoder（零依赖 Worker PNG 编码器 → pngjs 独立解码逐�
     }
   });
 
+  it('模块顶层不依赖 TextDecoder（懒初始化：加载零副作用，首次非空编码才创建并复用）', async () => {
+    const OrigTextDecoder = globalThis.TextDecoder;
+    vi.resetModules();
+    vi.stubGlobal('TextDecoder', undefined);
+    try {
+      const mod = await import('../../src/sensors/pngEncoder');
+      expect(mod.bytesToBase64(new Uint8Array(0))).toBe('');
+
+      let ctorCalls = 0;
+      class SpyTextDecoder extends OrigTextDecoder {
+        constructor(label?: string, options?: TextDecoderOptions) {
+          super(label, options);
+          ctorCalls += 1;
+        }
+      }
+      vi.stubGlobal('TextDecoder', SpyTextDecoder);
+      expect(mod.bytesToBase64(new Uint8Array([72, 105]))).toBe('SGk=');
+      expect(mod.bytesToBase64(new Uint8Array([1, 2, 3]))).toBe('AQID');
+      expect(ctorCalls).toBe(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it.each<PngFilterType>([0, 1, 2, 3, 4])(
     'filter=%i 编码经 pngjs 解码逐字节相等（含奇宽 13×11）',
     async (filter) => {
