@@ -300,7 +300,13 @@ const B64_CODES = new Uint8Array(64);
   for (let i = 0; i < 64; i++) B64_CODES[i] = alphabet.charCodeAt(i);
 }
 const EQ_CODE = 61; // '='
-const asciiDecoder = new TextDecoder('ascii');
+let asciiDecoder: TextDecoder | undefined;
+function getAsciiDecoder(): TextDecoder {
+  if (asciiDecoder === undefined) {
+    asciiDecoder = new TextDecoder('ascii');
+  }
+  return asciiDecoder;
+}
 
 /**
  * 高性能 Uint8Array → Base64 字符串（零临时字符串拼接、无参数栈溢出）。
@@ -338,7 +344,7 @@ export function bytesToBase64(bytes: Uint8Array): string {
     out[di++] = EQ_CODE;
   }
 
-  return asciiDecoder.decode(out);
+  return getAsciiDecoder().decode(out);
 }
 
 /** 将 RGBA/BGRA 像素编码为 `data:image/png;base64,...`。 */

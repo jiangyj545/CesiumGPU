@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { TileKey } from '../src/imagery/TileKey';
 import {
   buildWmsTileUrl,
@@ -207,5 +207,35 @@ describe('WmsWmtsProvider, DggsGrid & MvtDecoder', () => {
 
     // 截断缓冲抛清晰错误而非死循环
     expect(() => decodeMvt(tileBytes.subarray(0, 6), 12, 3349, 1682)).toThrow();
+  });
+
+  it('MvtDecoder 模块顶层不依赖 TextDecoder（懒初始化：加载零副作用，首次解码字符串才创建并复用）', async () => {
+    const OrigTextDecoder = globalThis.TextDecoder;
+    vi.resetModules();
+    vi.stubGlobal('TextDecoder', undefined);
+    try {
+      const mod = await import('../src/dataSource/MvtDecoder');
+
+      let ctorCalls = 0;
+      class SpyTextDecoder extends OrigTextDecoder {
+        constructor(label?: string, options?: TextDecoderOptions) {
+          super(label, options);
+          ctorCalls += 1;
+        }
+      }
+      vi.stubGlobal('TextDecoder', SpyTextDecoder);
+      const layerPayload = [
+        ...pbFieldVarint(15, 2),
+        ...pbString(1, 'roads'),
+        ...pbString(3, 'title'),
+        ...pbFieldVarint(5, 4096),
+      ];
+      const tile = new Uint8Array(pbFieldBytes(3, layerPayload));
+      const res = mod.decodeMvt(tile, 0, 0, 0);
+      expect(res.layers.roads?.name).toBe('roads');
+      expect(ctorCalls).toBe(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

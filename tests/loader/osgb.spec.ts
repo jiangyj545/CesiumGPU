@@ -268,6 +268,51 @@ describe('OsgbBinary – 基础类型双向往返', () => {
     expect(osgbIsA(mt, 'osg::Group')).toBe(true);
     expect(osgbIsA(mt, 'osg::PagedLOD')).toBe(false);
   });
+
+  it('模块顶层不依赖 TextEncoder / TextDecoder（懒初始化：加载零副作用，首次编解码才创建并复用）', async () => {
+    const OrigTextEncoder = globalThis.TextEncoder;
+    const OrigTextDecoder = globalThis.TextDecoder;
+    vi.resetModules();
+    vi.stubGlobal('TextEncoder', undefined);
+    vi.stubGlobal('TextDecoder', undefined);
+    try {
+      const mod = await import('../../src/loader/OsgbBinary');
+
+      let encCalls = 0;
+      let decCalls = 0;
+      class SpyTextEncoder extends OrigTextEncoder {
+        constructor() {
+          super();
+          encCalls += 1;
+        }
+      }
+      class SpyTextDecoder extends OrigTextDecoder {
+        constructor(label?: string, options?: TextDecoderOptions) {
+          super(label, options);
+          decCalls += 1;
+        }
+      }
+      vi.stubGlobal('TextEncoder', SpyTextEncoder);
+      vi.stubGlobal('TextDecoder', SpyTextDecoder);
+
+      const obj: OsgbObject = {
+        className: 'osg::Group',
+        properties: [{ name: 'Name', value: '懒加载组' }],
+      };
+      const bytes = mod.writeOsgbObject(obj);
+      const back = mod.readOsgbObject(toBuffer(bytes));
+      expect(back.className).toBe('osg::Group');
+      expect(back.properties.find((p) => p.name === 'Name')?.value).toBe('懒加载组');
+      // 触发 detectTextOrTruncated 分支，同样复用同一 TextDecoder
+      const textBytes = new OrigTextEncoder().encode('osg::Group {}');
+      expect(() => mod.readOsgbObject(toBuffer(textBytes))).toThrow(/文本 .osg \/ .osgt 变体/);
+      expect(encCalls).toBe(1);
+      expect(decCalls).toBe(1);
+    } finally {
+      vi.stubGlobal('TextEncoder', OrigTextEncoder);
+      vi.stubGlobal('TextDecoder', OrigTextDecoder);
+    }
+  });
 });
 
 describe('OsgbBinary – 错误输入', () => {
