@@ -43,6 +43,8 @@
  * DemoUtils.showBadge(text)                   右下角徽标（startup 的 title 用它实现）
  * DemoUtils.toast(text)                       顶部轻提示
  * DemoUtils.createFPS() -> { stop() }         FPS HUD（requestAnimationFrame 计数）
+ * DemoUtils.whenSceneReady(viewer, opts?) -> Promise<result|null>
+ *                                             等首屏就绪（viewer.scene.whenReady 薄封装）
  * DemoUtils.highlight(code) -> html           JS 语法高亮（门户与代码面板共用）
  * DemoUtils.probeUrl(url) -> Promise<boolean> URL 可用性探测（HEAD 不 ok/抛错且非 404 → GET 复核；两次都 no-store 绕过缓存）
  * DemoUtils.IMAGERY_PRESETS                   底图预设参数表（tianditu 预置带 detectPlaceholderTile
@@ -406,6 +408,9 @@
    * @param {number[]|null} [options.view=DEFAULT_VIEW] 初始视角 [经度,纬度,高度m]，传 null 跳过
    * @param {boolean} [options.fps=true] 是否注入 FPS HUD
    * @param {string} [options.title] 右下角示例名徽标
+   * @param {boolean} [options.waitForScene=false] startup 返回前等首屏就绪（结果另置 window.__SCENE_READY；
+   *        window.__ready 的语义与时机不变）
+   * @param {number} [options.readyTimeoutMs=20000] waitForScene 的超时（毫秒）
    * @returns {Promise<{viewer: object, engine: object}>}
    * @throws 初始化失败时显示错误面板并向上抛出原始错误
    * 自动化协议：成功收尾置 window.__ready = true，失败早退保持 false（见文件头协议说明）。
@@ -544,7 +549,26 @@
       }, 30000);
     }
     global.__ready = true; // harness 协议：引擎初始化全部成功（此后 demo 逻辑错误仍会进 __errors）
+    // 可选：等首屏瓦片稳下来再返回（缺省关）。__ready 语义与时机不动，结果另置 __SCENE_READY。
+    if (opts.waitForScene) {
+      global.__SCENE_READY = await whenSceneReady(viewer, {
+        timeoutMs: opts.readyTimeoutMs === undefined ? 20000 : opts.readyTimeoutMs,
+      });
+    }
     return { viewer: viewer, engine: engine };
+  }
+
+  /**
+   * 等待场景就绪（`viewer.scene.whenReady` 的薄封装；老引擎 / 无 scene 时返回 null）。
+   * Promise 永不 reject，超时 / 销毁 / 停滞见引擎 SceneReadyResult。
+   * @param {object} viewer
+   * @param {object} [options] 引擎 SceneReadyOptions
+   * @returns {Promise<object|null>}
+   */
+  function whenSceneReady(viewer, options) {
+    var scene = viewer && viewer.scene;
+    if (!scene || typeof scene.whenReady !== 'function') return Promise.resolve(null);
+    return scene.whenReady(options);
   }
 
   /**
@@ -630,6 +654,7 @@
     showBadge: showBadge,
     toast: toast,
     createFPS: createFPS,
+    whenSceneReady: whenSceneReady,
     highlight: highlight,
     probeUrl: probeUrl,
     IMAGERY_PRESETS: IMAGERY_PRESETS,
