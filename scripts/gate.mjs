@@ -10,10 +10,12 @@
  *   8 P 核 + 12 E 核）忙时会被调度到 E 核而假超时（实测 100–2600 ms）；把 vitest 钉在 P 核就稳定
  *   （同一棵树 23 s 全绿）。
  *
- * 用法：node scripts/gate.mjs [--no-pin] [--affinity <hex>] [--skip-lint] [--skip-test] [--skip-tsc]
+ * 用法：node scripts/gate.mjs [--no-pin] [--affinity <hex>] [--skip-lint] [--skip-test] [--skip-tsc] [--skip-api-surface]
  *   --no-pin        不钉核（非 Windows 自动不钉）
  *   --affinity <hex> 自定义亲和掩码（缺省：Windows 且逻辑处理器 ≥ 24 时用 0xFFFF = 前 16 个逻辑核）
- * 退出码：三步全过 0，否则 1。日志落在 .omc/tmp/gate/（仓库内被 git 忽略的临时目录）。
+ *   --skip-api-surface  跳过导出面变更报告（非阻断步骤，见下）
+ * 四步：真 tsc、eslint、api-surface 导出面变更报告（非阻断：只提示，基线不存在时跳过）、vitest 全量。
+ * 退出码：三个阻断步全过 0，否则 1。日志落在 .omc/tmp/gate/（仓库内被 git 忽略的临时目录）。
  */
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -81,6 +83,24 @@ if (!has('--skip-lint')) {
     tail(log, 16);
     return r.status ?? 1;
   });
+}
+
+// ── 2.5 api-surface 导出面变更报告（非阻断：只打印，不影响退出码）────────────
+// 基线由 `npm run api:snapshot` 生成；不存在时静默跳过。
+if (!has('--skip-api-surface')) {
+  const baseline = path.join(ROOT, 'scripts', 'api-surface', 'baseline.json');
+  if (fs.existsSync(baseline)) {
+    step('api-surface report（非阻断）', () => {
+      const log = path.join(LOG_DIR, `api-surface-${stamp}.log`);
+      const r = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'api-surface', 'snapshot.mjs'), 'report', '--baseline', baseline], { cwd: ROOT, encoding: 'utf8' });
+      const lines = ((r.stdout ?? '') + (r.stderr ?? '')).trimEnd().split('\n');
+      fs.writeFileSync(log, lines.join('\n') + '\n');
+      // 变更很多时也不能把 Added / Removed 分组标题截掉：短输出全打，长输出打「头 + 省略行数 + 尾」
+      const show = lines.length <= 40 ? lines : [...lines.slice(0, 16), `  …（中间 ${lines.length - 24} 行省略，完整输出见 ${log}）`, ...lines.slice(-8)];
+      if (show.length) process.stdout.write(show.map((l) => `  | ${l}`).join('\n') + '\n');
+      return 0; // 非阻断：导出面变化只提示，不判失败
+    });
+  }
 }
 
 // ── 3. vitest 全量 ────────────────────────────────────────────────────────────
