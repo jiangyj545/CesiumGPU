@@ -12,6 +12,10 @@ import { wgslLoaderPlugin } from './vite.plugins';
  * ```
  */
 export default defineConfig({
+  // 库构建不拷贝 public/：那是示例页与演示数据（331 MB / 2352 文件），
+  // 库产物没有任何代码读它们；不关掉会把整棵 public/ 塞进 dist-lib/。
+  // 开发服务器走 vite.config.ts，public/ 行为不变。
+  publicDir: false,
   plugins: [wgslLoaderPlugin()],
   build: {
     outDir: 'dist-lib',
