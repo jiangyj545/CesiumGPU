@@ -22,6 +22,9 @@
     "gate": "node scripts/gate.mjs",
     "docs:api": "typedoc",
     "build:lib": "vite build --config vite.lib.config.ts && tsc -p tsconfig.lib.json",
+    "api:snapshot": "node scripts/api-surface/snapshot.mjs snapshot --out scripts/api-surface/baseline.json",
+    "api:report": "node scripts/api-surface/snapshot.mjs report --baseline scripts/api-surface/baseline.json",
+    "smoke:lib": "node scripts/smoke-lib-consumer.mjs",
     "parity": "node scripts/cesium-parity/run.mjs",
     "parity:all": "node scripts/cesium-parity/run.mjs --groups camera,flick,ctrl,terrain",
     "parity:shots": "node scripts/cesium-parity/run.mjs --groups shots"
