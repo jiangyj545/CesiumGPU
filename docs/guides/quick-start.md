@@ -160,6 +160,15 @@ interface ViewerOptions {
 - 一个页面可以创建多个 `Viewer`，但每个 Viewer 独占一个 `GPUDevice`，注意显存开销。
 - 页面卸载前调用 `viewer.destroy()` 释放 GPU 资源。
 
+首屏截图 / 采集前等场景稳下来（替代固定 `sleep`）：
+
+```typescript
+const r = await viewer.scene.whenReady({ timeoutMs: 20000 }); // 永不 reject
+if (!r.ready) console.warn('未就绪：', { timedOut: r.timedOut, stalled: r.stalled, pending: r.pendingTiles });
+```
+
+详见 [场景就绪信号](./readiness.md)。
+
 ---
 
 ## 5. 相机：setView 与 flyTo

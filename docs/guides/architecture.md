@@ -94,6 +94,11 @@ encoder 内先跑 3 个级联的 depth-only 深度 pass（`ShadowMap.execute`，
 随后 Lighting Pass 通过组 2（级联矩阵 / 阴影图 / 比较采样器）和组 1 的场景深度逐像素采样——接收端在
 Lighting 里完成，没有独立的接收 pass。详见 [shadows.md](./shadows.md)。
 
+**就绪信号（`scene.whenReady()`）不在管线内**：渲染循环内只在 `ctx.submit` 之后读几个计数（影像
+`completeness`、地形 / 瓦片集在途、TAA 收敛帧），不改任何 pass、不创建 GPU 资源、不发渲染命令；
+按需渲染时以「请求下一帧」的脏位泵瓦片上传。`scene.readiness` 可随时读，走同一条路径（可见影像层
+刚变化时会像下一帧渲染一样重建合成层）。详见 [readiness.md](./readiness.md)。
+
 ## 2. 各 Pass 职责
 
 | Pass | 文件 | 职责 | 关键资源 |

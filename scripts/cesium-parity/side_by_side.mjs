@@ -22,6 +22,28 @@ const ENGINE_SET_POSE = `((p) => { const v = window.viewer; const c = v.scene.ca
   c.setView({ destination: { lon: p.lon, lat: p.lat, height: p.height },
               orientation: { heading: p.heading * Math.PI / 180, pitch: p.pitch * Math.PI / 180, roll: 0 } }); return true; })(__P__)`;
 
+// 等引擎首屏/换机位后瓦片稳下来（替代固定 sleep）。超时沿用原固定等待的时长：
+// 首屏 15000 ms、每个机位 8000 ms（原来是死等这么久，现在通常提前返回；到点不抛错，只是不再等）。
+// 超时上限由调用方传入 timeoutMs（毫秒）。
+function engineWaitReadyExpr(timeoutMs) {
+  return `(async () => {
+  const s = window.viewer && window.viewer.scene;
+  if (!s || typeof s.whenReady !== 'function') return null;
+  const r = await s.whenReady({ timeoutMs: ${Number(timeoutMs)}, includeTerrain: true, includeTilesets: true });
+  return { ready: r.ready, timedOut: r.timedOut, stalled: r.stalled, pendingTiles: r.pendingTiles, waitedMs: r.waitedMs };
+})()`;
+}
+
+async function waitEngineReady(tab, label, timeoutMs) {
+  const r = await tab.js(engineWaitReadyExpr(timeoutMs), true);
+  if (r === null) {
+    console.warn(`[engine] ${label}: scene.whenReady 不可用（旧引擎？），未等待画面稳定`);
+  } else if (!r.ready) {
+    console.warn(`[engine] ${label}: 就绪未达成`, JSON.stringify(r));
+  }
+  return r;
+}
+
 async function shootSide(kind, url, outDir) {
   const tab = await openTab(url);
   const files = [];
@@ -31,7 +53,7 @@ async function shootSide(kind, url, outDir) {
       await tab.waitJs('window.__tilesLoaded() === true', 120);
     } else {
       if (!(await tab.waitJs('window.__DEMO_OK === true', 75))) throw new Error('引擎页未就绪（__DEMO_OK）');
-      await sleep(15000); // 地形/影像首轮流送
+      await waitEngineReady(tab, '首屏', 15000); // 地形/影像首轮流送（原固定等 15 s；按需渲染下 whenReady 会自己泵帧）
     }
     for (const [name, p] of Object.entries(POSES)) {
       await tab.keepAlive();
@@ -41,7 +63,7 @@ async function shootSide(kind, url, outDir) {
         await sleep(2000);
       } else {
         await tab.js(ENGINE_SET_POSE.replace('__P__', JSON.stringify(p)));
-        await sleep(8000); // 流送（引擎无 tilesLoaded 等价物；按经验 8 s）
+        await waitEngineReady(tab, name, 8000); // 流送（原固定等 8 s：就绪信号通常提前返回）
       }
       const file = resolve(outDir, `${name}_${kind}.png`);
       await tab.screenshot(file);

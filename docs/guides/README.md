@@ -19,6 +19,7 @@
 | 11 | [时域抗锯齿（TAA）](./taa.md) | `scene.taa`：抖动 + 历史加权 + 邻域裁剪，参数表 / 调试视图 / 栈序与已知限制 |
 | 12 | [级联阴影（Shadows）](./shadows.md) | `scene.shadow`：3 级联 CSSM、世界单位偏置、3×3 PCF / PCSS 软阴影，参数表 / 精度说明 / 已知限制 |
 | 13 | [3D 高斯泼溅（Splat）](./splat.md) | `SplatModel` / `scene.splats`：SPZ / PLY 加载、站点摆放、GPU 投影排序绘制、参数与已知限制 |
+| 14 | [场景就绪信号（Readiness）](./readiness.md) | `scene.whenReady()`：影像 / 地形 / 瓦片集 / TAA 的就绪判据、按需渲染泵帧、超时与停滞 |
 
 ## 其他文档
 

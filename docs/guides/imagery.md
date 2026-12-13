@@ -201,6 +201,9 @@ class ImageryLayerCollection {
 
 > 当前不透明渲染路径只合成**最顶层可见图层**；`ImageryLayer.alpha` 的逐层透明混合为后续合成 pass 预留。
 
+> 想等「首屏瓦片全部到位」而不是固定等 N 秒？用 `viewer.scene.whenReady()`——它的影像判据就是
+> `renderLayer.completeness.settled`（含在途下载 / 待上传 / 凑数瓦片），见[场景就绪信号](./readiness.md)。
+
 图层级属性在 `addImageryProvider` 的第二个参数或 `ImageryLayer` 构造时设置：
 
 ```typescript

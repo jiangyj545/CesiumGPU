@@ -35,6 +35,12 @@ import { LocalLightManager, LOCAL_LIGHT_UBO_BYTES, LOCAL_LIGHT_UBO_FLOATS } from
 import { SsaoPass, createDefaultSsaoSettings, type SsaoSettings } from './passes/SsaoPass';
 import type { SseScaledSource } from './SseScaledSource';
 import { AutoQualityRuntime } from './AutoQualityRuntime';
+import { SceneReadiness } from '../core/SceneReadiness';
+import type {
+  SceneReadyOptions,
+  SceneReadyResult,
+  SceneReadinessSnapshot,
+} from '../core/SceneReadiness';
 import { TaaController } from './TaaController';
 import { TAAPass } from './passes/TAAPass';
 
@@ -295,6 +301,12 @@ export class Scene {
   private _initPromise: Promise<void> | null = null;
   private _width  = 1;
   private _height = 1;
+  /** 已提交的渲染帧总数（render() 末尾 +1，含 `temporal:false` 的传感器帧）。 */
+  private _framesRendered = 0;
+  /** 已销毁（就绪信号的即时返回依据；destroy() 首行置位）。 */
+  private _destroyed = false;
+  /** 场景就绪信号（`scene.whenReady()` / `scene.readiness`；构造末尾接线）。 */
+  private readonly _readiness: SceneReadiness;
 
   constructor(context: Context) {
     this._context = context;
@@ -324,6 +336,81 @@ export class Scene {
       canvas: context.canvas,
       requestRender: () => this.requestRender(),
     });
+
+    // 就绪信号接线：只读计数 / 快照 + 泵帧钩子。构造期不碰 device（Globe/Camera 已就绪）。
+    // 快照在 `_destroyed` 后返回全零安全值，避免 destroy 后查询重建 TAA 控制器或触到已释放资源。
+    this._readiness = new SceneReadiness({
+      prepared: () => this._prepared,
+      destroyed: () => this._destroyed,
+      framesRendered: () => this._framesRendered,
+      imagery: () => {
+        // `renderLayer` 不是纯读：≥2 个可见影像层时，可见层的增删 / show 切换 / 栈序刚变化后的首次
+        // 读取会惰性重建合成层（新建的是纯 CPU 对象；旧合成层随之销毁、释放它的纹理）。这与下一帧
+        // globe.update 走的是同一条路径——不创建 GPU 资源、不发渲染命令，只是时点最多提前一帧。
+        // 合成层没有「免重建」的公开入口（`_compositeLayer` 私有），所以这里不做缓存读取。
+        const completeness = this._destroyed ? null : this.globe.layers.renderLayer?.completeness;
+        if (!completeness) {
+          return {
+            settled: true, selected: 0, own: 0, fallback: 0, missing: 0,
+            inFlight: 0, pendingUploads: 0, drapePending: 0, failed: 0,
+          };
+        }
+        return {
+          settled: completeness.settled,
+          selected: completeness.selected,
+          own: completeness.own,
+          fallback: completeness.fallback,
+          missing: completeness.missing,
+          inFlight: completeness.inFlight,
+          pendingUploads: completeness.pendingUploads,
+          drapePending: completeness.drapePending,
+          failed: completeness.failed,
+        };
+      },
+      terrain: () => {
+        const layer = this._destroyed ? null : this.globe.terrainLayer;
+        if (!layer) {
+          return { attached: false, settled: true, inFlight: 0, fallbackTiles: 0, pendingNotifications: 0 };
+        }
+        let fallbackTiles = 0;
+        for (const tile of layer.renderTiles) if (tile.ancestorLevels > 0) fallbackTiles++;
+        const inFlight = layer.stats.inFlightRequests;
+        const pendingNotifications = layer.pendingModifierNotifications;
+        return {
+          attached: true,
+          settled: inFlight === 0 && pendingNotifications === 0 && fallbackTiles === 0,
+          inFlight,
+          fallbackTiles,
+          pendingNotifications,
+        };
+      },
+      tilesets: () => {
+        let tracked = 0;
+        let requested = 0;
+        if (!this._destroyed) {
+          for (const source of this._lodSources) {
+            const stats = (source as { stats?: { requested?: unknown } }).stats;
+            if (stats && typeof stats.requested === 'number') {
+              tracked++;
+              requested += stats.requested;
+            }
+          }
+        }
+        return { tracked, requested, settled: requested === 0 };
+      },
+      taa: () => {
+        // 直接读 `_taa`：就绪查询不应惰性创建控制器（getter 会建）。
+        const taa = this._destroyed ? null : this._taa;
+        if (!taa) return { enabled: false, needsMoreFrames: false, contentAge: 0, settleFrames: 0 };
+        return {
+          enabled: taa.enabled,
+          needsMoreFrames: taa.needsMoreFrames(),
+          contentAge: taa.stats.contentAge,
+          settleFrames: taa.settleFrames,
+        };
+      },
+      requestFrame: () => this.requestRender(),
+    });
   }
 
   /**
@@ -351,6 +438,33 @@ export class Scene {
   /** P2-5：Viewer 注册的 requestRender 钩子。 */
   setRequestRenderHook(hook: (() => void) | null): void {
     this._requestRenderHook = hook;
+  }
+
+  /**
+   * 等待场景就绪：首帧已提交、影像选中瓦片全部到位（可选：地形/瓦片集/TAA 也到位）、
+   * 连续 `stableFrames` 帧稳定。返回的 Promise **永不 reject**——超时、销毁、停滞都
+   * 通过 {@link SceneReadyResult} 表达。可重复调用（每次独立计时）。
+   *
+   * 按需渲染（`requestRenderMode`）下本信号会自己请求帧（泵），直到就绪 / 超时 / 停滞。
+   * 判据与不含项见 `docs/guides/readiness.md`。
+   *
+   * @example
+   * ```js
+   * const r = await viewer.scene.whenReady({ timeoutMs: 20000 });
+   * if (r.ready) console.log('首屏就绪', r.waitedMs, 'ms');
+   * ```
+   */
+  whenReady(options?: SceneReadyOptions): Promise<SceneReadyResult> {
+    return this._readiness.whenReady(options);
+  }
+
+  /**
+   * 即时应答快照（与 {@link whenReady} 结果同结构）：不发请求帧、不注册等待者。
+   * `ready` 是「此刻判据全满足」的即时判定（不要求稳定帧）。只读各计数；唯一会动对象的地方
+   * 是读合成层（与下一帧渲染同路径，见构造函数里 imagery 数据源的注释）。
+   */
+  get readiness(): SceneReadinessSnapshot {
+    return this._readiness.snapshot();
   }
 
   /**
@@ -825,9 +939,15 @@ export class Scene {
     ctx.submit([encoder.finish()]);
     // 提交之后才能 mapAsync 回读（挂起映射的缓冲不能再当拷贝目的地）；顺带做一次队列探针
     this.autoQuality.afterFrameSubmit(aqSeq);
+    // 就绪信号采样点：本帧已提交（计数含 temporal:false 的传感器帧；传感器帧不采样不解锁）
+    this._framesRendered++;
+    this._readiness.onFrame(temporal);
   }
 
   destroy(): void {
+    // 就绪信号：先置销毁位并放行全部等待者（destroyed:true），再释放资源。
+    this._destroyed = true;
+    this._readiness.destroyAll();
     // 自动画质：释放时间戳查询集与 staging 缓冲（未开启 / 已释放时 no-op）
     this.autoQuality.destroy();
     this.shadow.destroy();
