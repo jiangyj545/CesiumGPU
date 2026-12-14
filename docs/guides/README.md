@@ -25,6 +25,7 @@
 
 - **API 参考** — [docs/api/index.html](../api/index.html)（由 `npm run docs:api` 从 `src/index.ts` 生成）
 - **设计决策（ADR）** — [docs/decisions/](../decisions/)：瓦片纹理池（0001）、GPU 拾取回读（0002）、compute 粒子（0003）、地形 Provider 双格式（0004）、影像破洞系统性修复（0005）
+- **文档一致性检查** — `node scripts/docs-check.mjs`（缺省仅提示；`--strict` 有问题退 1）：相对链接与标题锚点、`npm run` 脚本名、`cesiumgpu` 导入符号、仓库路径引用
 
 ## 示例
 
