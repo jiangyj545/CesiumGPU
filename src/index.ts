@@ -97,6 +97,14 @@ export type {
   SceneTilesetsReadiness,
   SceneTaaReadiness,
 } from './core/SceneReadiness';
+// 销毁诊断（初始化事务化 / 销毁幂等 / 销毁后诊断归零）：纯采集器 + 结构化快照
+export { SceneDiagnostics } from './core/SceneDiagnostics';
+export type {
+  SceneDiagnosticsSource,
+  SceneDiagnosticsSnapshot,
+  ScenePrimitiveCounts,
+} from './core/SceneDiagnostics';
+export type { ViewerDiagnosticsSnapshot } from './core/Viewer';
 export type { PropertyLike, PropertyOrValue } from './dataSource/CallbackProperty';
 export { HermiteSpline, CatmullRomSpline } from './math/Spline';
 

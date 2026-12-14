@@ -19,6 +19,7 @@ import type { Tileset3D } from '../tileset/Tileset3D';
 import type { TerrainLayer } from '../terrain/TerrainLayer';
 import { RenderScheduler } from './RenderScheduler';
 import { autoQualityFromUrl, effectiveDpr, type AutoQualityOptions } from './AutoQuality';
+import type { SceneDiagnosticsSnapshot } from './SceneDiagnostics';
 
 export interface ViewerOptions {
   /** GPU power preference. Default: 'high-performance' */
@@ -42,6 +43,26 @@ export interface ViewerOptions {
    * 简化语义）。默认 Infinity（永不，对齐 hexapod mapController）。
    */
   maximumRenderTimeChange?: number;
+}
+
+/**
+ * `viewer.getDiagnostics()` 返回的结构化快照：Viewer 侧运行状态 + 原样转发的
+ * {@link SceneDiagnosticsSnapshot}（含 `leaks` / `errors`）。任何生命周期阶段可调用。
+ */
+export interface ViewerDiagnosticsSnapshot {
+  viewer: {
+    /** Viewer 已销毁（`destroy()` 首行置位）。 */
+    destroyed: boolean;
+    /** 场景已 initialize 完成且未销毁（同 `scene.getDiagnostics().initialized`）。 */
+    initialized: boolean;
+    /** 是否启用按需渲染（`requestRenderMode`）。 */
+    requestRenderMode: boolean;
+    /** 渲染分辨率系数（自动画质下发 / 手动设置；1 = 不缩放）。 */
+    renderScale: number;
+    /** 最近一次统计的 FPS（未出帧时 0）。 */
+    fps: number;
+  };
+  scene: SceneDiagnosticsSnapshot;
 }
 
 /** 一次左键拖拽在 Viewer 侧的记录（几何状态在 {@link PanState}，CesiumJS spin3D 的 movement 逐事件喂给 Camera.spin3D）。 */
@@ -245,6 +266,25 @@ export class Viewer {
   /** The canvas input abstraction (T1.2). Null before {@link initialize}. */
   get screenSpaceEventHandler(): ScreenSpaceEventHandler | null { return this._handler; }
 
+  /**
+   * 结构化诊断快照：Viewer 侧状态 + `scene.getDiagnostics()` 转发。
+   * 纯只读采样（不创建资源、不请求帧），initialize 前 / destroy 后均可调用、不抛。
+   * destroy 后全部计数为 0（场景侧 `destroyed:true`、`leaks` 恒空）。
+   */
+  getDiagnostics(): ViewerDiagnosticsSnapshot {
+    const scene = this._scene.getDiagnostics();
+    return {
+      viewer: {
+        destroyed: this._destroyed,
+        initialized: scene.initialized,
+        requestRenderMode: this._requestRenderMode,
+        renderScale: this._renderScale,
+        fps: this._fps,
+      },
+      scene,
+    };
+  }
+
   // ── Initialization ────────────────────────────────────────────────────────
 
   /**
@@ -297,6 +337,8 @@ export class Viewer {
   destroy(): void {
     if (this._destroyed) return;
     this._destroyed = true;
+    this._fps = 0;          // 诊断契约：销毁后 viewer 侧统计归零（getDiagnostics 反映真实状态）
+    this._frameCount = 0;
     if (this._animFrameId !== null) cancelAnimationFrame(this._animFrameId);
     this._resizeObserver?.disconnect();
     this._resizeObserver = null;

@@ -2,8 +2,8 @@
   "schemaVersion": 1,
   "entry": "src/index.ts",
   "tsVersion": "5.9.3",
-  "generatedAt": "2026-12-13T07:25:50.873Z",
-  "exportCount": 1491,
+  "generatedAt": "2026-12-14T05:10:05.614Z",
+  "exportCount": 1489,
   "exports": [
     {
       "name": "ALL_PLOT_TYPES",
@@ -37,28 +37,28 @@
       "name": "AVG_EDGE_LENGTH_KM",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 2067,
+      "line": 1888,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
       "name": "AVG_EDGE_LENGTH_M",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 2069,
+      "line": 1890,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
       "name": "AVG_HEX_AREA_KM2",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 2063,
+      "line": 1884,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
       "name": "AVG_HEX_AREA_M2",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 2065,
+      "line": 1886,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
@@ -219,21 +219,21 @@
       "name": "BASE_CELL_DATA",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 2045,
+      "line": 1866,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
       "name": "BASE_CELL_NEIGHBORS",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 2041,
+      "line": 1862,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
       "name": "BASE_CELL_NEIGHBOR_ROT",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 2043,
+      "line": 1864,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
@@ -430,7 +430,7 @@
       "kind": "class",
       "file": "src/effect/BowSpray.ts",
       "line": 125,
-      "fingerprint": "57576ec87ba99e36"
+      "fingerprint": "3f8fa12f28156c98"
     },
     {
       "name": "BowSprayBoatState",
@@ -444,7 +444,7 @@
       "kind": "interface",
       "file": "src/effect/BowSpray.ts",
       "line": 49,
-      "fingerprint": "544602f4296974e8"
+      "fingerprint": "dbd18025af547e9d"
     },
     {
       "name": "BreachGrowthOptions",
@@ -472,7 +472,7 @@
       "kind": "class",
       "file": "src/effect/BreakSpray.ts",
       "line": 110,
-      "fingerprint": "5a32065d40bc856a"
+      "fingerprint": "6cc0e215aca0feab"
     },
     {
       "name": "BreakSprayBand",
@@ -486,7 +486,7 @@
       "kind": "interface",
       "file": "src/effect/BreakSpray.ts",
       "line": 51,
-      "fingerprint": "31b1254c7c043ae9"
+      "fingerprint": "589ecfe88a6d3408"
     },
     {
       "name": "BridgeLoadOptions",
@@ -1255,28 +1255,28 @@
       "name": "DIGIT_NEIGHBOR_A",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 2059,
+      "line": 1880,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
       "name": "DIGIT_NEIGHBOR_B",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 2061,
+      "line": 1882,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
       "name": "DIGIT_NEIGHBOR_CCW",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 2057,
+      "line": 1878,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
       "name": "DIGIT_NEIGHBOR_CW",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 2055,
+      "line": 1876,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
@@ -1438,7 +1438,7 @@
       "kind": "class",
       "file": "src/handler/DrawHandler.ts",
       "line": 75,
-      "fingerprint": "581fcf85b8fdc5b7"
+      "fingerprint": "3d832c6e519c81ee"
     },
     {
       "name": "DrawType",
@@ -1752,42 +1752,42 @@
       "name": "FACE_AXIS_AZIMUTH",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 2035,
+      "line": 1856,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
       "name": "FACE_CENTERS",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 2012,
+      "line": 1833,
       "fingerprint": "90e0235cc6aff027"
     },
     {
       "name": "FACE_IJK_TO_BASE_CELL",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 2037,
+      "line": 1858,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
       "name": "FACE_IJK_TO_BC_ROT",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 2039,
+      "line": 1860,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
       "name": "FACE_NEIGHBORS_INDEX",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 2049,
+      "line": 1870,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
       "name": "FACE_NEIGHBOR_TABLE",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 2047,
+      "line": 1868,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
@@ -2176,24 +2176,17 @@
       "fingerprint": "bb991a3ab269a0c2"
     },
     {
-      "name": "GRID_DISK_MAX_K",
-      "kind": "const",
-      "file": "src/analysis/H3Grid.ts",
-      "line": 997,
-      "fingerprint": "d5979bd9cbe95db8"
-    },
-    {
       "name": "GRID_DISTANCE_MAX_STEPS",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1069,
+      "line": 1018,
       "fingerprint": "a8bbe7928bc638aa"
     },
     {
       "name": "GRID_DISTANCE_PENTAGON_MAX_STEPS",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1074,
+      "line": 1023,
       "fingerprint": "8c975fa9b769014d"
     },
     {
@@ -2418,7 +2411,7 @@
       "kind": "class",
       "file": "src/tileset/GoogleTilesProvider.ts",
       "line": 48,
-      "fingerprint": "7a302c1b37d7d0ac"
+      "fingerprint": "4f06335107cbf377"
     },
     {
       "name": "GoogleTiles3DOptions",
@@ -2487,56 +2480,49 @@
       "name": "H3Aggregate",
       "kind": "interface",
       "file": "src/analysis/H3Grid.ts",
-      "line": 72,
+      "line": 63,
       "fingerprint": "8a285fef87ed32ef"
     },
     {
       "name": "H3GeoJsonPolygon",
       "kind": "type",
       "file": "src/analysis/H3Grid.ts",
-      "line": 85,
+      "line": 76,
       "fingerprint": "0dc604d2c9d658f1"
-    },
-    {
-      "name": "H3GridDiskDistances",
-      "kind": "interface",
-      "file": "src/analysis/H3Grid.ts",
-      "line": 999,
-      "fingerprint": "3a73224ca27273cb"
     },
     {
       "name": "H3LatLng",
       "kind": "interface",
       "file": "src/analysis/H3Grid.ts",
-      "line": 59,
+      "line": 50,
       "fingerprint": "d93c2b6154b3c1f1"
     },
     {
       "name": "H3LatLonPair",
       "kind": "type",
       "file": "src/analysis/H3Grid.ts",
-      "line": 64,
+      "line": 55,
       "fingerprint": "e2a393a98fb92a28"
     },
     {
       "name": "H3LineSegments",
       "kind": "interface",
       "file": "src/analysis/H3Grid.ts",
-      "line": 89,
+      "line": 80,
       "fingerprint": "9bf50a822337302a"
     },
     {
       "name": "H3Point",
       "kind": "interface",
       "file": "src/analysis/H3Grid.ts",
-      "line": 66,
+      "line": 57,
       "fingerprint": "445a3c7f4e689b0a"
     },
     {
       "name": "H3Polygon",
       "kind": "interface",
       "file": "src/analysis/H3Grid.ts",
-      "line": 80,
+      "line": 71,
       "fingerprint": "29d2f0e9a8a60d0c"
     },
     {
@@ -3096,7 +3082,7 @@
       "name": "LonLatToXyz",
       "kind": "type",
       "file": "src/analysis/H3Grid.ts",
-      "line": 87,
+      "line": 78,
       "fingerprint": "bae29b6c5ed65295"
     },
     {
@@ -3117,7 +3103,7 @@
       "name": "MAX_COORD_SUM",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 2051,
+      "line": 1872,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
@@ -3286,14 +3272,14 @@
       "kind": "class",
       "file": "src/scene/Model.ts",
       "line": 83,
-      "fingerprint": "f95fdca0bc9ad524"
+      "fingerprint": "69bec660c6e2e40e"
     },
     {
       "name": "ModelFromGltfOptions",
       "kind": "interface",
       "file": "src/scene/Model.ts",
       "line": 13,
-      "fingerprint": "e53ab4073c64e200"
+      "fingerprint": "d41e2e0ef0c4f786"
     },
     {
       "name": "ModificationHeightModifierOptions",
@@ -3692,14 +3678,14 @@
       "kind": "class",
       "file": "src/loader/OsgbTilesetProvider.ts",
       "line": 252,
-      "fingerprint": "3008b5f96c0ab237"
+      "fingerprint": "1f7d58117ed476b6"
     },
     {
       "name": "OsgbTilesetOptions",
       "kind": "interface",
       "file": "src/loader/OsgbTilesetProvider.ts",
       "line": 79,
-      "fingerprint": "2bbe22910c0d8996"
+      "fingerprint": "6d0fb366c961193e"
     },
     {
       "name": "OsgbTilesetStats",
@@ -3867,7 +3853,7 @@
       "kind": "interface",
       "file": "src/effect/ParticleSystem.ts",
       "line": 56,
-      "fingerprint": "347621b083e2a1d0"
+      "fingerprint": "cc1d3d4835b31501"
     },
     {
       "name": "ParticleOrigin",
@@ -3888,7 +3874,7 @@
       "kind": "class",
       "file": "src/effect/ParticleSystem.ts",
       "line": 104,
-      "fingerprint": "5f335971de03961b"
+      "fingerprint": "01c7c6f4f326ea4f"
     },
     {
       "name": "PartitionedWaylineOptions",
@@ -4468,7 +4454,7 @@
       "name": "SCALE_BY_RES",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 2053,
+      "line": 1874,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
@@ -4846,8 +4832,29 @@
       "name": "Scene",
       "kind": "class",
       "file": "src/scene/Scene.ts",
-      "line": 63,
-      "fingerprint": "3f2e5884c391c2d0"
+      "line": 65,
+      "fingerprint": "36ccb7a7dc1dcf7a"
+    },
+    {
+      "name": "SceneDiagnostics",
+      "kind": "class",
+      "file": "src/core/SceneDiagnostics.ts",
+      "line": 136,
+      "fingerprint": "d9c008be73862d97"
+    },
+    {
+      "name": "SceneDiagnosticsSnapshot",
+      "kind": "interface",
+      "file": "src/core/SceneDiagnostics.ts",
+      "line": 60,
+      "fingerprint": "f30990fae288177e"
+    },
+    {
+      "name": "SceneDiagnosticsSource",
+      "kind": "interface",
+      "file": "src/core/SceneDiagnostics.ts",
+      "line": 28,
+      "fingerprint": "b1dd98af184af7bc"
     },
     {
       "name": "SceneImageryReadiness",
@@ -4855,6 +4862,13 @@
       "file": "src/core/SceneReadiness.ts",
       "line": 27,
       "fingerprint": "6d1dd4628bc7b9f6"
+    },
+    {
+      "name": "ScenePrimitiveCounts",
+      "kind": "interface",
+      "file": "src/core/SceneDiagnostics.ts",
+      "line": 20,
+      "fingerprint": "cb36f0881c333bfc"
     },
     {
       "name": "SceneReadiness",
@@ -4987,7 +5001,7 @@
       "kind": "class",
       "file": "src/sensors/SensorCam.ts",
       "line": 589,
-      "fingerprint": "d1538a9928f9e23a"
+      "fingerprint": "b9a1b34f448e0fd1"
     },
     {
       "name": "SensorCamOptions",
@@ -5050,7 +5064,7 @@
       "kind": "class",
       "file": "src/sensors/SensorCam.ts",
       "line": 1717,
-      "fingerprint": "9296e9eb5b7081c0"
+      "fingerprint": "33a325d64e1ee720"
     },
     {
       "name": "SensorRecorderOptions",
@@ -5827,14 +5841,14 @@
       "kind": "class",
       "file": "src/tileset/Tileset3D.ts",
       "line": 155,
-      "fingerprint": "5c8b209c418683d9"
+      "fingerprint": "38f156220b5331d3"
     },
     {
       "name": "Tileset3DOptions",
       "kind": "interface",
       "file": "src/tileset/Tileset3D.ts",
       "line": 72,
-      "fingerprint": "73ca7cd81dc02ff5"
+      "fingerprint": "1a86a09c3ee7031a"
     },
     {
       "name": "Tileset3DStats",
@@ -5848,7 +5862,7 @@
       "kind": "class",
       "file": "src/tileset/TilesetModifier.ts",
       "line": 470,
-      "fingerprint": "8e09bcd8142f7c6d"
+      "fingerprint": "a07b204f8ae6f338"
     },
     {
       "name": "TilesetFlattenModifier",
@@ -6281,8 +6295,15 @@
       "name": "Viewer",
       "kind": "class",
       "file": "src/core/Viewer.ts",
-      "line": 74,
-      "fingerprint": "7f96546e0cb099e2"
+      "line": 95,
+      "fingerprint": "d05bd2aafa225bf8"
+    },
+    {
+      "name": "ViewerDiagnosticsSnapshot",
+      "kind": "interface",
+      "file": "src/core/Viewer.ts",
+      "line": 52,
+      "fingerprint": "07c9f5156d662270"
     },
     {
       "name": "ViewshedGrid",
@@ -6471,7 +6492,7 @@
       "kind": "class",
       "file": "src/effect/Weather.ts",
       "line": 100,
-      "fingerprint": "8f48764efe6493d8"
+      "fingerprint": "11c1365d2c72d1ba"
     },
     {
       "name": "WeatherArea",
@@ -6485,7 +6506,7 @@
       "kind": "interface",
       "file": "src/effect/Weather.ts",
       "line": 50,
-      "fingerprint": "0a7de6ac369be9c2"
+      "fingerprint": "6d5be20fb1590bab"
     },
     {
       "name": "WeatherType",
@@ -6778,7 +6799,7 @@
       "name": "aggregatePointsH3",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1950,
+      "line": 1771,
       "fingerprint": "92ec021d595de7d0"
     },
     {
@@ -6841,7 +6862,7 @@
       "name": "areNeighborCells",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1034,
+      "line": 983,
       "fingerprint": "a78adddd5b3b04e1"
     },
     {
@@ -6876,7 +6897,7 @@
       "name": "averageHexagonEdgeLengthKm",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1706,
+      "line": 1527,
       "fingerprint": "5f3339cc7415b84b"
     },
     {
@@ -7289,7 +7310,7 @@
       "name": "cellAreaKm2",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1701,
+      "line": 1522,
       "fingerprint": "9336ca6b79479569"
     },
     {
@@ -7303,35 +7324,35 @@
       "name": "cellToBoundary",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1330,
+      "line": 1279,
       "fingerprint": "5fc3af5963cfcdcc"
     },
     {
       "name": "cellToCenterChild",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 751,
+      "line": 742,
       "fingerprint": "9540996d0846a8fe"
     },
     {
       "name": "cellToChildPos",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 767,
+      "line": 758,
       "fingerprint": "a59ee1a84d9c8a4a"
     },
     {
       "name": "cellToChildren",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 747,
+      "line": 738,
       "fingerprint": "2ea364b015bf30da"
     },
     {
       "name": "cellToLatLng",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 688,
+      "line": 679,
       "fingerprint": "6b5fd1b4b58774a2"
     },
     {
@@ -7345,35 +7366,21 @@
       "name": "cellToParent",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 743,
+      "line": 734,
       "fingerprint": "54c705fc1493ce9b"
-    },
-    {
-      "name": "cellToVertex",
-      "kind": "function",
-      "file": "src/analysis/H3Grid.ts",
-      "line": 1531,
-      "fingerprint": "cde7bb104462b2ce"
-    },
-    {
-      "name": "cellToVertexes",
-      "kind": "function",
-      "file": "src/analysis/H3Grid.ts",
-      "line": 1527,
-      "fingerprint": "34f5a4668f626002"
     },
     {
       "name": "cellsToDirectedEdge",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1642,
+      "line": 1463,
       "fingerprint": "734f59c7227f5d2f"
     },
     {
       "name": "cellsToLineSegments",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1984,
+      "line": 1805,
       "fingerprint": "0f94e4ec5d2b72aa"
     },
     {
@@ -7401,7 +7408,7 @@
       "name": "childPosToCell",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 793,
+      "line": 784,
       "fingerprint": "cba58e41ed5ee450"
     },
     {
@@ -7457,7 +7464,7 @@
       "name": "compactCells",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1183,
+      "line": 1132,
       "fingerprint": "d64a057fc09c1dcf"
     },
     {
@@ -8115,14 +8122,14 @@
       "name": "directedEdgeToBoundary",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1654,
+      "line": 1475,
       "fingerprint": "8c239ebde70f78c5"
     },
     {
       "name": "directedEdgeToCells",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1608,
+      "line": 1429,
       "fingerprint": "1462238ceaff0de8"
     },
     {
@@ -8612,28 +8619,28 @@
       "name": "getBaseCellNumber",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 281,
+      "line": 272,
       "fingerprint": "65361f93a8699cef"
     },
     {
       "name": "getDirectedEdgeDestination",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1598,
+      "line": 1419,
       "fingerprint": "74ca0d5b2b1c1f26"
     },
     {
       "name": "getDirectedEdgeOrigin",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1594,
+      "line": 1415,
       "fingerprint": "a93f095a1673d39f"
     },
     {
       "name": "getResolution",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 278,
+      "line": 269,
       "fingerprint": "63307dd827c820ed"
     },
     {
@@ -8654,21 +8661,14 @@
       "name": "gridDisk",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 983,
+      "line": 969,
       "fingerprint": "9ae41719fb5e7573"
-    },
-    {
-      "name": "gridDiskDistances",
-      "kind": "function",
-      "file": "src/analysis/H3Grid.ts",
-      "line": 1011,
-      "fingerprint": "79adbb9b33159aa3"
     },
     {
       "name": "gridDistance",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1157,
+      "line": 1106,
       "fingerprint": "437f3593330b79c9"
     },
     {
@@ -8829,7 +8829,7 @@
       "name": "isPentagon",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 285,
+      "line": 276,
       "fingerprint": "d05bc94c46514731"
     },
     {
@@ -8843,29 +8843,22 @@
       "name": "isResClassIII",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 264,
+      "line": 255,
       "fingerprint": "5c31529ea54c02f6"
     },
     {
       "name": "isValidCell",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 259,
+      "line": 250,
       "fingerprint": "599833d1e43bd676"
     },
     {
       "name": "isValidDirectedEdge",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1589,
+      "line": 1410,
       "fingerprint": "7f1ee9c12a1c28e6"
-    },
-    {
-      "name": "isValidVertex",
-      "kind": "function",
-      "file": "src/analysis/H3Grid.ts",
-      "line": 1554,
-      "fingerprint": "8a8dff2aaa5e3ec5"
     },
     {
       "name": "j2000SecFromMs",
@@ -8920,7 +8913,7 @@
       "name": "latLngToCell",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 680,
+      "line": 671,
       "fingerprint": "5e8e1f7d5f25d6ec"
     },
     {
@@ -9214,7 +9207,7 @@
       "name": "originToDirectedEdges",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1615,
+      "line": 1436,
       "fingerprint": "be02110eab904cfe"
     },
     {
@@ -9480,7 +9473,7 @@
       "name": "polygonToCells",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1830,
+      "line": 1651,
       "fingerprint": "7a4b228bb4da6ae6"
     },
     {
@@ -9627,7 +9620,7 @@
       "name": "reverseDirectedEdge",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1622,
+      "line": 1443,
       "fingerprint": "0290bd0887c89571"
     },
     {
@@ -10257,7 +10250,7 @@
       "name": "uncompactCells",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1229,
+      "line": 1178,
       "fingerprint": "09a872c03ffa28ca"
     },
     {
@@ -10350,13 +10343,6 @@
       "file": "src/analysis/HydroAnalysis.ts",
       "line": 717,
       "fingerprint": "02f9d681d93b6789"
-    },
-    {
-      "name": "vertexToLatLng",
-      "kind": "function",
-      "file": "src/analysis/H3Grid.ts",
-      "line": 1543,
-      "fingerprint": "dd6cccc93f7ae562"
     },
     {
       "name": "viewFootprint",

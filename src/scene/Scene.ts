@@ -41,6 +41,8 @@ import type {
   SceneReadyResult,
   SceneReadinessSnapshot,
 } from '../core/SceneReadiness';
+import { SceneDiagnostics } from '../core/SceneDiagnostics';
+import type { SceneDiagnosticsSnapshot } from '../core/SceneDiagnostics';
 import { TaaController } from './TaaController';
 import { TAAPass } from './passes/TAAPass';
 
@@ -307,6 +309,8 @@ export class Scene {
   private _destroyed = false;
   /** 场景就绪信号（`scene.whenReady()` / `scene.readiness`；构造末尾接线）。 */
   private readonly _readiness: SceneReadiness;
+  /** 销毁诊断采集器（纯 CPU 只读采样；`getDiagnostics()` 的唯一实现）。 */
+  private readonly _diagnostics: SceneDiagnostics;
 
   constructor(context: Context) {
     this._context = context;
@@ -411,6 +415,31 @@ export class Scene {
       },
       requestFrame: () => this.requestRender(),
     });
+
+    // 销毁诊断：纯只读采样，构造期不碰 device。采样器如实读真实状态，不做 `_destroyed`
+    // 短路掩饰（掩饰会让 leaks 检测形同虚设）；「销毁后全零」由 destroy() 末尾的真实
+    // 清理保证（见 destroy 尾部）。私有字段判空，不触发惰性创建（localLights）。
+    this._diagnostics = new SceneDiagnostics({
+      destroyed: () => this._destroyed,
+      initialized: () => this._prepared,
+      renderPasses: () => this._renderPasses.length,
+      primitives: () => ({ opaque: this.primitives.opaque.length, transparent: this.primitives.transparent.length }),
+      entities: () => this.entities.length,
+      imageryLayers: () => this.globe.layers.length,
+      tilesets: () => this._lodSources.size,
+      splats: () => this.splats.list.length,
+      effects: () => this.effects.list.length,
+      localLights: () => (this._localLights ? this._localLights.list.length : 0),
+      postProcessStages: () => {
+        const pp = this._postProcess;
+        if (!pp || !pp.enabled) return 0;
+        return (pp.bloom.enabled ? 1 : 0) + (pp.lensFlare.enabled ? 1 : 0)
+          + (pp.godRays.enabled ? 1 : 0) + (pp.fxaa.enabled ? 1 : 0);
+      },
+      readinessWaiters: () => this._readiness.waiterCount,
+      taa: () => this._taa !== null,
+      shadow: () => this.shadow.enabled,
+    });
   }
 
   /**
@@ -465,6 +494,25 @@ export class Scene {
    */
   get readiness(): SceneReadinessSnapshot {
     return this._readiness.snapshot();
+  }
+
+  /**
+   * 结构化诊断快照（纯只读采样，不创建任何资源、不请求帧）。
+   *
+   * 契约：
+   * - `initialize()` 之前可调用（`initialized:false`，其余为 0 / false），不抛异常；
+   * - `destroy()` 之后全部计数为 0、标志为 false、`destroyed:true`，可重复调用；
+   * - 采样失败不抛——该字段给安全值并记入 `errors`；`destroyed` 后仍非零的字段
+   *   列进 `leaks`（真实场景恒空）。
+   *
+   * @example
+   * ```js
+   * viewer.scene.destroy();
+   * console.log(viewer.scene.getDiagnostics()); // { destroyed:true, renderPasses:0, … }
+   * ```
+   */
+  getDiagnostics(): SceneDiagnosticsSnapshot {
+    return this._diagnostics.snapshot();
   }
 
   /**
@@ -945,6 +993,7 @@ export class Scene {
   }
 
   destroy(): void {
+    if (this._destroyed) return; // 销毁幂等（同 Viewer.destroy）：二次调用完全 no-op
     // 就绪信号：先置销毁位并放行全部等待者（destroyed:true），再释放资源。
     this._destroyed = true;
     this._readiness.destroyAll();
@@ -990,6 +1039,13 @@ export class Scene {
     this.effects.destroy();
     // LOD 源注册表随场景清空（瓦片集 destroy 时各自注销，这里兜底）。
     this._lodSources.clear();
+    // 诊断契约：销毁后 getDiagnostics() 必须全零（leaks 恒空）。destroy 原本不清理的
+    // 骨架在这里补清——诊断采样如实读真实状态（不做 _destroyed 短路掩饰），泄漏必须真清。
+    this.entities.removeAll();    // EntityVisualizer 已在上方解绑销毁，清实体集合安全
+    this._localLights?.clear();   // 清列表；采样器读 _localLights 判空，置 null 后恒 0
+    this._localLights = null;
+    this.shadow.enabled = false;  // ShadowMap.destroy 不动 enabled 标志，这里复位
+    this._prepared = false;       // initialized 标志复位（否则采集器 leaks 报 'initialized'）
   }
 
   // ── Private ────────────────────────────────────────────────────────────────
