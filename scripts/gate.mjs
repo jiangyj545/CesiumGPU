@@ -10,12 +10,14 @@
  *   8 P 核 + 12 E 核）忙时会被调度到 E 核而假超时（实测 100–2600 ms）；把 vitest 钉在 P 核就稳定
  *   （同一棵树 23 s 全绿）。
  *
- * 用法：node scripts/gate.mjs [--no-pin] [--affinity <hex>] [--skip-lint] [--skip-test] [--skip-tsc] [--skip-api-surface]
+ * 用法：node scripts/gate.mjs [--no-pin] [--affinity <hex>] [--skip-lint] [--skip-test] [--skip-tsc] [--skip-imports] [--skip-docs] [--skip-api-surface]
  *   --no-pin        不钉核（非 Windows 自动不钉）
  *   --affinity <hex> 自定义亲和掩码（缺省：Windows 且逻辑处理器 ≥ 24 时用 0xFFFF = 前 16 个逻辑核）
+ *   --skip-imports      跳过依赖边界检查（阻断步骤）
+ *   --skip-docs         跳过文档一致性检查（非阻断步骤）
  *   --skip-api-surface  跳过导出面变更报告（非阻断步骤，见下）
- * 四步：真 tsc、eslint、api-surface 导出面变更报告（非阻断：只提示，基线不存在时跳过）、vitest 全量。
- * 退出码：三个阻断步全过 0，否则 1。日志落在 .omc/tmp/gate/（仓库内被 git 忽略的临时目录）。
+ * 六步：真 tsc、eslint、import-boundaries（阻断）、docs-check（非阻断）、api-surface 报告（非阻断）、vitest 全量。
+ * 退出码：四个阻断步全过 0，否则 1。日志落在 .omc/tmp/gate/（仓库内被 git 忽略的临时目录）。
  */
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -82,6 +84,44 @@ if (!has('--skip-lint')) {
     fs.writeFileSync(log, (r.stdout ?? '') + (r.stderr ?? ''));
     tail(log, 16);
     return r.status ?? 1;
+  });
+}
+
+// ── 2.2 import-boundaries 依赖边界（阻断：违规 / 无法解析 / 脚本缺失即失败）───
+if (!has('--skip-imports')) {
+  step('import-boundaries（scripts/check-imports.mjs）', () => {
+    const script = path.join(ROOT, 'scripts', 'check-imports.mjs');
+    if (!fs.existsSync(script)) throw new Error(`找不到 ${script}`);
+    const log = path.join(LOG_DIR, `imports-${stamp}.log`);
+    const r = spawnSync(process.execPath, [script], { cwd: ROOT, encoding: 'utf8' });
+    fs.writeFileSync(log, (r.stdout ?? '') + (r.stderr ?? ''));
+    tail(log, 20);
+    if (r.error) throw r.error;
+    return r.status ?? 1;
+  });
+}
+
+// ── 2.4 docs-check 文档一致性（非阻断：文档漂移只提示；工具自身崩溃/缺失不掩盖）
+if (!has('--skip-docs')) {
+  step('docs-check（非阻断）', () => {
+    const script = path.join(ROOT, 'scripts', 'docs-check.mjs');
+    if (!fs.existsSync(script)) {
+      process.stdout.write(`  警告：找不到 ${script}（可用 --skip-docs 跳过）\n`);
+      return 1;
+    }
+    const log = path.join(LOG_DIR, `docs-check-${stamp}.log`);
+    const r = spawnSync(process.execPath, [script], { cwd: ROOT, encoding: 'utf8' });
+    const lines = ((r.stdout ?? '') + (r.stderr ?? '')).trimEnd().split('\n');
+    fs.writeFileSync(log, lines.join('\n') + '\n');
+    const show = lines.length <= 40 ? lines : [...lines.slice(0, 16), `  …（中间 ${lines.length - 24} 行省略，完整输出见 ${log}）`, ...lines.slice(-8)];
+    if (show.length) process.stdout.write(show.map((l) => `  | ${l}`).join('\n') + '\n');
+    if (r.error) throw r.error;
+    // docs-check 非 strict 下文档漂移仍退 0；非 0（如退出码 2）代表脚本自身异常/参数错误，不吞成通过
+    if (r.status !== 0) {
+      process.stdout.write(`  docs-check 工具异常退出（code=${r.status}），完整日志见 ${log}\n`);
+      return r.status ?? 1;
+    }
+    return 0;
   });
 }
 

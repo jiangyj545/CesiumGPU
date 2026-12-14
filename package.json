@@ -25,6 +25,9 @@
     "api:snapshot": "node scripts/api-surface/snapshot.mjs snapshot --out scripts/api-surface/baseline.json",
     "api:report": "node scripts/api-surface/snapshot.mjs report --baseline scripts/api-surface/baseline.json",
     "smoke:lib": "node scripts/smoke-lib-consumer.mjs",
+    "diag:roundtrip": "node scripts/diag-roundtrip.mjs",
+    "docs:check": "node scripts/docs-check.mjs",
+    "imports:check": "node scripts/check-imports.mjs",
     "parity": "node scripts/cesium-parity/run.mjs",
     "parity:all": "node scripts/cesium-parity/run.mjs --groups camera,flick,ctrl,terrain",
     "parity:shots": "node scripts/cesium-parity/run.mjs --groups shots"

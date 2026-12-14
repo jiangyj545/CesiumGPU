@@ -1,0 +1,35 @@
+{
+  "_meta": {
+    "说明": "src/ 目录间依赖边界规则。每个 src 下一级目录是一个层。only = 该层允许 import 的目标层白名单，同层自依赖永远放行；@root 即 src 根下的 index.ts/main.ts 是公共出口，不设规则。forbid = 显式禁止列表，支持 !x 否定，如 [\"*\", \"!math\"] 表示除自身外全禁。allow = 文件级例外，必须带 reason；未命中的 allow 会在检查时提示可删除。匹配支持 * / ** / ? 通配。",
+    "生成方式": "规则由 scripts/check-imports.mjs --matrix 对 2026-12-14 的 src 实测矩阵归纳，入库时 0 违规。规则是守住现状，收紧或放宽都必须改本文件并跑 node scripts/check-imports.mjs 确认 0 违规、0 无法解析。",
+    "生成时统计": "291 个文件、1218 条内部依赖、159 组层对。"
+  },
+  "layers": {
+    "math": { "only": [], "note": "实测只 import 自己，14 条自依赖，纯函数叶子层" },
+    "physics": { "only": [], "note": "实测无任何内部依赖，单文件" },
+    "celestial": { "only": [], "note": "实测无任何内部依赖，单文件" },
+    "audio": { "only": [], "note": "实测只 import 自己；无跨层导入者（@root→audio=0，index.ts 未 re-export audio）" },
+    "ui": { "only": ["math"], "note": "实测只 import math，3 条" },
+    "renderer": { "only": ["math"], "note": "实测只 import math，2 条" },
+    "shaders": { "only": ["scene", "shadow"], "note": "实测只 import scene 与 shadow（GBuffer/ShadowShader 引 shadowGroundBias）" },
+    "dataSource": { "only": ["effect", "math"], "note": "实测 9 条自依赖加 effect 1 条 math 7 条" },
+    "imagery": { "only": ["core", "math", "renderer", "scene"], "note": "实测 23 条自依赖，跨层仅此 4 个" },
+    "loader": { "only": ["core", "math", "renderer", "scene", "tileset"], "note": "实测 11 条自依赖，跨层仅此 5 个" },
+    "picking": { "only": ["math", "renderer", "scene", "shaders", "tileset"], "note": "实测无自依赖，跨层仅此 5 个" },
+    "splats": { "only": ["loader", "math", "renderer", "scene"], "note": "实测 13 条自依赖，跨层仅此 4 个" },
+    "sensors": { "only": ["math", "media", "scene"], "note": "实测 12 条自依赖，跨层仅此 3 个" },
+    "terrain": { "only": ["analysis", "core", "math", "scene"], "note": "实测 12 条自依赖，跨层仅此 4 个" },
+    "shadow": { "only": ["analysis", "math", "renderer", "scene", "shaders"], "note": "实测 1 条自依赖，跨层仅此 5 个" },
+    "postprocessing": { "only": ["effect", "math", "renderer", "scene", "shaders"], "note": "实测 13 条自依赖，跨层仅此 5 个" },
+    "geometry": { "only": ["analysis", "effect", "math", "picking", "renderer", "scene", "terrain"], "note": "实测 22 条自依赖，跨层仅此 7 个" },
+    "media": { "only": ["analysis", "effect", "math", "renderer", "scene", "shaders", "terrain"], "note": "实测 8 条自依赖，跨层仅此 7 个" },
+    "handler": { "only": ["analysis", "core", "dataSource", "math", "scene"], "note": "实测无自依赖，跨层仅此 5 个" },
+    "analysis": { "only": ["effect", "math", "media", "physics", "renderer", "scene", "shaders", "terrain"], "note": "实测 13 条自依赖，跨层仅此 8 个" },
+    "effect": { "only": ["analysis", "geometry", "math", "media", "renderer", "scene", "shaders", "shadow", "terrain"], "note": "实测 24 条自依赖，扇出较大的层" },
+    "core": { "only": ["dataSource", "math", "media", "picking", "renderer", "scene", "terrain", "tileset"], "note": "实测 4 条自依赖，含 Viewer 对 scene 的 7 条依赖" },
+    "scene": { "only": ["analysis", "core", "dataSource", "effect", "geometry", "imagery", "loader", "math", "picking", "postprocessing", "renderer", "shaders", "shadow", "splats", "terrain"], "note": "实测 73 条自依赖，扇出最大的集成层" },
+    "tileset": { "only": ["analysis", "core", "loader", "math", "picking", "renderer", "scene", "terrain"], "note": "实测 18 条自依赖，跨层仅此 8 个" },
+    "spikes": { "only": ["analysis", "core", "dataSource", "effect", "handler", "imagery", "math", "picking", "renderer", "scene"], "note": "演示页层，可依赖大部分引擎层，但不碰 audio/celestial/physics/ui/shaders/shadow/splats 等" }
+  },
+  "allow": []
+}
