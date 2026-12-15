@@ -1,18 +1,32 @@
 /**
  * sensorWorkerPool.ts —— SensorCam 异步编码 Worker 池。
  *
- * - 浏览器环境：通过 Vite 标准 `new Worker(new URL('./sensorEncode.worker.ts', import.meta.url), { type: 'module' })`
+ * - 浏览器环境：用 Vite 的 `?worker&url`（经 import.meta.glob，避免静态导入带 query 的
+ *   specifier 被 scripts/check-imports.mjs 判为「无法解析」）拿到打包后的 Worker 资源地址，
+ *   再经 resolveWorkerUrl 以「库文件所在目录」为基准解析成绝对 URL
+ *   （子路径部署安全，可用 configureSensorWorkerUrl 显式覆盖），
  *   懒创建固定大小的 Worker 池（默认 2~4 个），支持多帧并行编码且所有原始缓冲零拷贝 transfer。
  * - Node / 无 Worker 环境：自动降级为同进程异步执行 `processEncodeJob`，保持单测与无 Worker 环境完全可用。
  */
 
 import { collectJobTransfers, processEncodeJob } from './sensorEncodeCore';
+import { resolveWorkerUrl, getSensorWorkerUrlOverride } from './workerUrl';
 import type {
   EncodeJobPayload,
   EncodeJobResult,
   EncodeWorkerMessage,
   EncodeWorkerResponse,
 } from './sensorEncodeCore';
+
+/**
+ * Vite 打包后的 Worker 资源地址（`?worker&url`）。键是 glob pattern 原文。
+ * - lib 构建：'./assets/sensorEncode.worker-<hash>.js'（相对字面量，见 vite.lib.config.ts）；
+ * - dev / 应用构建：'/src/...' 或 '/assets/...'（根绝对，resolveWorkerUrl 按模块基准解析后等价）。
+ */
+const SENSOR_WORKER_ASSET_URLS: Record<string, string> = import.meta.glob(
+  './sensorEncode.worker.ts',
+  { query: '?worker&url', import: 'default', eager: true },
+) as Record<string, string>;
 
 interface PendingTask {
   id: number;
@@ -103,11 +117,13 @@ export class SensorEncodeWorkerPool {
     }
 
     try {
+      const assetUrl = SENSOR_WORKER_ASSET_URLS['./sensorEncode.worker.ts'];
+      if (typeof assetUrl !== 'string' || assetUrl.length === 0) {
+        throw new Error('缺少 sensorEncode.worker 资源地址（Vite ?worker&url 导入未生成）');
+      }
+      const workerUrl = resolveWorkerUrl(assetUrl, getSensorWorkerUrlOverride());
       for (let i = 0; i < this._size; i++) {
-        const worker = new Worker(
-          new URL('./sensorEncode.worker.ts', import.meta.url),
-          { type: 'module' },
-        );
+        const worker = new Worker(workerUrl, { type: 'module' });
         const slot: WorkerSlot = { worker, busy: false, current: null };
         worker.onmessage = (ev: MessageEvent<EncodeWorkerResponse>) => {
           const resp = ev.data;

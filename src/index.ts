@@ -1372,3 +1372,10 @@ export * from './analysis/MachineryScenarios';
 export * from './analysis/TrackExtrapolation';
 export * from './analysis/CameraCoverage';
 export * from './analysis/RegionClip';
+// 库产物 Worker 资源 URL 解析（P-A2 子路径部署安全：默认基于库文件位置相对解析 + 显式覆盖）
+export {
+  resolveWorkerUrl,
+  configureSensorWorkerUrl,
+  getSensorWorkerUrlOverride,
+} from './sensors/workerUrl';
+export type { WorkerUrlEnvironment } from './sensors/workerUrl';

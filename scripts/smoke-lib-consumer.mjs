@@ -19,9 +19,11 @@
  * skipped（本平台跳过清理校验，未实测）。dist-lib 是固定共享输出，构建步骤
  * （不带 --no-build）会重建它——两个实例并发会互相覆盖；并发只允许 --no-build。
  *
- * 已知限制（既有打包行为，脚本不修只记录）：bundle 内 worker URL 是根绝对路径
- * /assets/sensorEncode.worker-*.js，子路径部署会 404；形态记录在
- * details.artifacts.workerUrl。
+ * Worker URL（P-A2 子路径部署安全）：两份 bundle 内都是相对字面量
+ * './assets/sensorEncode.worker-*.js'（运行时由 src/sensors/workerUrl.ts 以库文件所在
+ * 目录为基准解析，也可用 configureSensorWorkerUrl 覆盖）；artifacts 检查断言 ES/UMD
+ * 双双存在且非根绝对，形态记录在 details.artifacts.esWorkerUrl / umdWorkerUrl
+ * （workerUrl 保留为 ES 值）。
  *
  * 用法：node scripts/smoke-lib-consumer.mjs [--no-build] [--keep] [--self-test-early-fail]
  *   --no-build              跳过 build:lib，直接用现有 dist-lib
@@ -201,7 +203,13 @@ class Cdp {
 
   static connect(url) {
     return new Promise((resolve, reject) => {
-      const ws = new WebSocket(url);
+      // Node 22 起才有全局 WebSocket；老 Node 上显式报清晰错（ESLint no-undef 也认 globalThis 形式）。
+      const WS = globalThis.WebSocket;
+      if (typeof WS !== 'function') {
+        reject(new Error('当前 Node 没有全局 WebSocket（需 Node >= 22，或以 --experimental-websocket 运行）'));
+        return;
+      }
+      const ws = new WS(url);
       ws.addEventListener('open', () => resolve(new Cdp(ws)));
       ws.addEventListener('error', () => reject(new Error(`CDP 连接失败：${url}`)));
     });
@@ -646,16 +654,29 @@ async function main() {
       ? fs.readdirSync(path.join(DIST, 'assets')).filter((f) => /^sensorEncode\.worker-.*\.js$/.test(f))
       : [];
     const esText = fs.existsSync(ES_FILE) ? fs.readFileSync(ES_FILE, 'utf8') : '';
-    const workerUrl = (esText.match(/(["'`])([^"'`]*sensorEncode\.worker-[^"'`]*)\1/) || [])[2] || null;
+    const umdText = fs.existsSync(UMD_FILE) ? fs.readFileSync(UMD_FILE, 'utf8') : '';
+    const esWorkerUrl = (esText.match(/(["'`])([^"'`]*sensorEncode\.worker-[^"'`]*)\1/) || [])[2] || null;
+    const umdWorkerUrl = (umdText.match(/(["'`])([^"'`]*sensorEncode\.worker-[^"'`]*)\1/) || [])[2] || null;
+    const isRootAbsolute = (url) => (url ? url.startsWith('/') : null);
     result.details.artifacts = {
       es: fs.existsSync(ES_FILE), umd: fs.existsSync(UMD_FILE), types: fs.existsSync(TYPES_FILE), worker,
-      workerUrl,
-      workerUrlRootAbsolute: workerUrl ? workerUrl.startsWith('/') : null,
+      workerUrl: esWorkerUrl,
+      esWorkerUrl,
+      umdWorkerUrl,
+      workerUrlRootAbsolute: isRootAbsolute(esWorkerUrl),
+      esWorkerUrlRootAbsolute: isRootAbsolute(esWorkerUrl),
+      umdWorkerUrlRootAbsolute: isRootAbsolute(umdWorkerUrl),
     };
+    const workerUrlsRelative = esWorkerUrl !== null && umdWorkerUrl !== null
+      && !esWorkerUrl.startsWith('/') && !umdWorkerUrl.startsWith('/');
     result.checks.artifacts = result.details.artifacts.es && result.details.artifacts.umd
-      && result.details.artifacts.types && worker.length > 0;
+      && result.details.artifacts.types && worker.length > 0 && workerUrlsRelative;
     result.distLib = dirStats(DIST);
-    if (!result.checks.artifacts) throw new Error('dist-lib 缺产物（先跑 build:lib，或去掉 --no-build）');
+    if (!result.checks.artifacts) {
+      throw new Error(workerUrlsRelative
+        ? 'dist-lib 缺产物（先跑 build:lib，或去掉 --no-build）'
+        : `worker URL 非相对字面量（子路径部署会 404）：es=${esWorkerUrl} umd=${umdWorkerUrl}`);
+    }
 
     const sandbox = umdSandbox(UMD_FILE);
     result.details.umdEmptySandbox = sandbox;
