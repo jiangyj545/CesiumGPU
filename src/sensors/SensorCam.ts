@@ -385,6 +385,19 @@ export interface SensorCamOptions extends SensorCamParams {
    * RangeError；samples > 1 需要 OffscreenCanvas（子样本读回）。
    */
   motionBlur?: MotionBlurOptions;
+  /**
+   * 近平面覆盖（米，可选；缺省 undefined = 引擎动态 near 策略，逐位不变）。
+   * 贴地采集（如车载相机 0.12 m 高、需看清 1 m 内 15 mm 微障碍）时，引擎
+   * 动态 near 地板 3e-7≈1.9 m 会把近处地面/障碍近裁掉。设置后仅在本次
+   * capture 窗口内覆盖 Camera 近平面（depth 线性化用实际 near/far），
+   * finally 还原；传 null 等价缺省。非法值构造即抛 RangeError。
+   */
+  forceNearM?: number | null;
+  /**
+   * 远平面覆盖（米，可选；缺省 undefined = 引擎动态 far 策略，逐位不变）。
+   * 与 forceNearM 配对收紧 near/far 比值（如 0.05..500m），防止 24bit 深度量化崩塌。
+   */
+  forceFarM?: number | null;
 }
 
 /**
@@ -599,6 +612,10 @@ export class SensorCam {
   private readonly _workerPool: SensorEncodeWorkerPool;
   /** P2-17：运动模糊（null = 关闭 → 缺省路径逐位不变）。 */
   private readonly _motionBlur: MotionBlurOptions | null;
+  /** 近平面覆盖（米；null = 关闭 → 引擎动态 near 策略，逐位不变）。 */
+  private readonly _forceNearM: number | null;
+  /** 远平面覆盖（米；null = 关闭 → 引擎动态 far 策略，逐位不变）。 */
+  private readonly _forceFarM: number | null;
 
   /** 复用的 OffscreenCanvas（路径 A：WebGPU canvas → 2D drawImage → getImageData）。 */
   private _rgbCanvas: OffscreenCanvas | null = null;
@@ -628,6 +645,17 @@ export class SensorCam {
     this._pngCodec = options.pngCodec ?? 'auto';
     // P2-17：取值非法即构造失败（不静默降级为「不模糊」）；多子样本依赖 OffscreenCanvas 读回
     this._motionBlur = resolveMotionBlurOptions(options.motionBlur);
+    // 近平面覆盖（贴地采集）：缺省 null = 引擎动态 near 策略（零行为变化）
+    const fn = options.forceNearM ?? null;
+    if (fn !== null && (!Number.isFinite(fn) || fn <= 0)) {
+      throw new RangeError(`SensorCam.forceNearM 须为有限正数（米）或 null，实际 ${fn}`);
+    }
+    this._forceNearM = fn;
+    const ff = options.forceFarM ?? null;
+    if (ff !== null && (!Number.isFinite(ff) || ff <= 0)) {
+      throw new RangeError(`SensorCam.forceFarM 须为有限正数（米）或 null，实际 ${ff}`);
+    }
+    this._forceFarM = ff;
     if (this._motionBlur && this._motionBlur.samples > 1 && typeof OffscreenCanvas === 'undefined') {
       throw new Error('SensorCam.motionBlur: samples > 1 需要 OffscreenCanvas 读回子样本，当前环境不支持');
     }
@@ -702,7 +730,16 @@ export class SensorCam {
       far: cam.frustum.far,
     };
 
+    // 近平面覆盖（贴地采集，缺省关）：仅在本次采集窗口内生效，finally 还原。
+    // 必须在 try 之外声明（finally 要读到）；缺省 null 时不触碰相机字段。
+    const savedNearOverrideM = cam.nearOverrideM ?? null;
+    const savedFarOverrideM = cam.farOverrideM ?? null;
+    const nearOverrideApplied = this._forceNearM !== null;
+    const farOverrideApplied = this._forceFarM !== null;
+
     try {
+      if (nearOverrideApplied) cam.setNearOverrideM(this._forceNearM);
+      if (farOverrideApplied) cam.setFarOverrideM(this._forceFarM);
       // 在 render 那一刻同步取位姿与 tSim（任何 await 之前）
       const { pose, tCaptureSim: tSim } = snapPose();
 
@@ -759,6 +796,8 @@ export class SensorCam {
       }
     } finally {
       // ── 还原相机并释放 GPU 锁（无论成败；下一帧立即可开始 GPU 渲染）──
+      if (nearOverrideApplied) cam.setNearOverrideM(savedNearOverrideM);
+      if (farOverrideApplied) cam.setFarOverrideM(savedFarOverrideM);
       cam.position.x = saved.position.x;
       cam.position.y = saved.position.y;
       cam.position.z = saved.position.z;
@@ -1176,6 +1215,11 @@ export class SensorCam {
       this._applySensorPose(cam, opts.pose, w, h, opts.lockNearNorm, opts.lockFarNorm);
 
       const tRender0 = performance.now();
+      // 强制清空 PickPass 缓存：PickPass._cameraFingerprint() 对归一化坐标/矩阵做
+      // 位异或会截断小数为 0，相机小步移动（如地面车 0.3 m/帧）易误命中首帧缓存导致
+      // 整集 seg 与 bbox2d 冻结在首帧。SensorCam 每次采集必重绘当前帧的 pick 平面。
+      // （测试替身 PickPass 可能没有 invalidate：可选调用，不影响既有用例。）
+      if (pickPass && typeof pickPass.invalidate === 'function') pickPass.invalidate();
       const pickPromise = opts.wantSeg ? scene.pick(0, 0) : null;
       const w4log = (window as unknown as { __W4_CAMLOG?: unknown[] }).__W4_CAMLOG
         ?? ((window as unknown as { __W4_CAMLOG?: unknown[] }).__W4_CAMLOG = []);

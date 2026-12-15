@@ -194,6 +194,24 @@ export class Camera {
   /** World-space "right" vector. */
   right: Cartesian3;
 
+  /**
+   * 近平面覆盖（米，WGS84 大地高；null = 引擎动态 near/far 策略，缺省）。
+   * 仅供贴地传感器采集临时使用（如车载相机 0.12 m 高、需要看清 1 m 内的
+   * 15 mm 微障碍——动态 near 地板 3e-7≈1.9 m 会把这些几何近裁掉）。
+   * 默认 null 时 `_updateProjMatrix` 走原分支、逐位不变；SensorCam 在采集
+   * 窗口内经 {@link setNearOverrideM} 设置并在 finally 还原。
+   */
+  nearOverrideM: number | null = null;
+
+  /**
+   * 远平面覆盖（米，WGS84 大地高；null = 引擎动态 far 策略，缺省）。
+   * 与 {@link nearOverrideM} 配对使用：near 0.05–0.10 m 时动态 far≈127 km
+   * （far/near≈1.3–2.5×10⁶），会放大中远场深度量化步长（Δz∝z²/near）并在
+   * 远场线性化出现浮点相消；贴地采集把 far 收到 300–1000 m 可将比值压到
+   * ~10⁴，兼顾城市尺度覆盖与深度精度。默认 null 时走原分支、逐位不变。
+   */
+  farOverrideM: number | null = null;
+
   private _viewMatrix: Matrix4;
   private _projMatrix: Matrix4;
   private _viewProjMatrix: Matrix4;
@@ -424,6 +442,39 @@ export class Camera {
       }
     }
     this._viewDirty = true;
+  }
+
+  /**
+   * 设置/清除近平面覆盖（米）：设置后下一次投影求值按该值重建，清除后回到
+   * 动态 near 策略。供 SensorCam 采集窗口使用（调用方负责在 finally 还原）。
+   * nearM 非有限或 <= 0 时抛 RangeError（不静默降级）。
+   */
+  setNearOverrideM(nearM: number | null): void {
+    if (nearM !== null) {
+      if (!Number.isFinite(nearM) || nearM <= 0) {
+        throw new RangeError(`Camera.setNearOverrideM: nearM 须为 null 或有限正数（米），实际 ${nearM}`);
+      }
+      this.nearOverrideM = nearM;
+    } else {
+      this.nearOverrideM = null;
+    }
+    this._projDirty = true;
+  }
+
+  /**
+   * 设置/清除远平面覆盖（米）。语义同 {@link setNearOverrideM}：设置后下一次
+   * 投影求值按该值重建，清除后回到动态 far；非法值抛 RangeError。
+   */
+  setFarOverrideM(farM: number | null): void {
+    if (farM !== null) {
+      if (!Number.isFinite(farM) || farM <= 0) {
+        throw new RangeError(`Camera.setFarOverrideM: farM 须为 null 或有限正数（米），实际 ${farM}`);
+      }
+      this.farOverrideM = farM;
+    } else {
+      this.farOverrideM = null;
+    }
+    this._projDirty = true;
   }
 
   /**
@@ -2333,7 +2384,9 @@ export class Camera {
     // alt·0.1<0.15，near 逐位同旧值；仅 alt>1.5（>9,600 km 高轨）分支变化。
     // alt>0 时 near=alt·0.1 ≤ alt（到最近地表的距离），近平面永不越过
     // 最近表面，无近裁风险。
-    this.frustum.near = Math.min(0.15, Math.max(altitude * 0.1, 3e-7));
+    this.frustum.near = this.nearOverrideM !== null
+      ? Math.max(1e-10, Math.min(0.15, this.nearOverrideM / Camera.EARTH_SCALE))
+      : Math.min(0.15, Math.max(altitude * 0.1, 3e-7));
     // far 收紧（2026-11-04）：旧 max(near·2000, min(100, …)) 在全球机位给出
     // 100（≈63.8 万 km）——深度区间绝大部分浪费在不可见区，加深精度恶化。
     // 改为三项取大：
@@ -2347,11 +2400,15 @@ export class Camera {
     // 写入，无实体几何），SkyboxShader 全仓库无挂载点，无星空顶点体——
     // 没有绘制物依赖旧 far=100。near/far 比值：全球 3.96/0.15≈26:1。
     const horizonNorm = Math.sqrt((1 + altitude) * (1 + altitude) - 1);
-    this.frustum.far = Math.max(
+    const farDyn = Math.max(
       0.002,
       horizonNorm * 1.4,
       Math.min(altitude * 150 + 0.02, 0.05),
     );
+    // 远平面覆盖（贴地采集配对 near 覆盖）：必须 > near·1.5，防透视矩阵退化
+    this.frustum.far = this.farOverrideM !== null
+      ? Math.max(this.frustum.near * 1.5, this.farOverrideM / Camera.EARTH_SCALE)
+      : farDyn;
     // 位置快照：getter 据此判「海拔变了 → 投影失效」（见 _projPos 注释）
     this._projPos.x = this.position.x;
     this._projPos.y = this.position.y;
