@@ -45,7 +45,6 @@
     import * as engine from '/src/index.ts';
 
     async function demo(viewer, engine) {
-      const TDT_TK = '1006be64546f4c8fe11ea687163c54f7';
       const layers = viewer.globe.layers;
       const controls = document.getElementById('controls');
       const result = document.getElementById('result');
@@ -59,16 +58,29 @@
       });
 
       // ── 影像源定义：在线与离线源统一走 XyzImageryProvider ───────────
-      const SOURCES = [
-        { name: '天地图影像', make: () => engine.XyzImageryProvider.tianditu(TDT_TK, 'img') },
-        { name: '天地图矢量', make: () => engine.XyzImageryProvider.tianditu(TDT_TK, 'vec') },
-        { name: '天地图注记', make: () => engine.XyzImageryProvider.tianditu(TDT_TK, 'cva'), overlay: true },
+      // 天地图 token 运行时注入（见 docs/guides/quick-start.md「底图 token 配置」）。
+      // 未配置时不暴露天地图源（不传空串、不发 tk= 请求），初始底图回退高德卫星。
+      const tdtToken = DemoUtils.resolveTiandituToken();
+      const SOURCES = [];
+      if (tdtToken) {
+        const tk = tdtToken.token;
+        SOURCES.push(
+          { name: '天地图影像', make: () => engine.XyzImageryProvider.tianditu(tk, 'img') },
+          { name: '天地图矢量', make: () => engine.XyzImageryProvider.tianditu(tk, 'vec') },
+          { name: '天地图注记', make: () => engine.XyzImageryProvider.tianditu(tk, 'cva'), overlay: true },
+        );
+      } else {
+        const msg = '未配置天地图 token，已跳过天地图源，初始底图回退高德卫星；配置方法见 docs/guides/quick-start.md';
+        console.warn('[15_multiImagery] ' + msg);
+        DemoUtils.showNotice(msg);
+      }
+      SOURCES.push(
         { name: '离线Mapnik', make: () => new engine.XyzImageryProvider({
             url: 'http://localhost:8890/tiles/Mapnik/{z}/{x}/{y}.png',
             maximumLevel: 16, tileSize: 256 }) },
         { name: '高德卫星', make: () => new engine.XyzImageryProvider(DemoUtils.IMAGERY_PRESETS['gaode-sat']) },
         { name: 'OSM', make: () => new engine.XyzImageryProvider(DemoUtils.IMAGERY_PRESETS.osm) },
-      ];
+      );
 
       const nameOf = new Map();    // ImageryLayer -> 显示名
       const overlays = new Set();  // 注记类图层：切底图时保持叠加
@@ -159,12 +171,15 @@
         if (active) active.alpha = v;
       });
 
-      // ── 初始：天地图影像 + 注记叠加 ─────────────────────────────────
-      const imgLayer = layers.addImageryProvider(SOURCES[0].make());
-      nameOf.set(imgLayer, '天地图影像');
-      const ciaLayer = layers.addImageryProvider(SOURCES[2].make());
-      nameOf.set(ciaLayer, '天地图注记');
-      overlays.add(ciaLayer);
+      // ── 初始：有 token → 天地图影像 + 注记叠加；无 token → 回退高德卫星 ──
+      const initialSrc = tdtToken ? SOURCES[0] : SOURCES.find((s) => s.name === '高德卫星');
+      const imgLayer = layers.addImageryProvider(initialSrc.make());
+      nameOf.set(imgLayer, initialSrc.name);
+      if (tdtToken) {
+        const ciaLayer = layers.addImageryProvider(SOURCES[2].make());
+        nameOf.set(ciaLayer, SOURCES[2].name);
+        overlays.add(ciaLayer);
+      }
       active = imgLayer;
       refresh();
     }

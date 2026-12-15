@@ -250,6 +250,25 @@ viewer.globe.layers.remove(osmLayer);       // 移除并释放 GPU 纹理
 
 瓦片 LOD、纹理池、并发控制等调优参数（`maximumScreenSpaceError` / `uploadsPerFrame` / `textureCacheCapacity`）详见 [imagery.md](./imagery.md)。
 
+### 底图 token 配置
+
+示例页默认使用天地图卫星底图，需要浏览器端 token。**token 不入库**：示例页公共工具
+`public/examples/js/demo-utils.js` 里只保留 `tk={tdtToken}` 占位符，token 在运行时注入。
+按以下优先级从高到低解析，命中即用：
+
+| 优先级 | 方式 | 适用场景 |
+|---|---|---|
+| 1 | 示例页 URL 后追加 `?tdtToken=你的token` | 临时调试 / 单次分享 |
+| 2 | 同目录 `js/demo-config.js` 里设置 `window.CESIUMGPU_DEMO_CONFIG = { tiandituToken: '…' }` | 本机长期配置（推荐） |
+| 3 | 浏览器控制台执行 `localStorage.setItem('cesiumgpu.tdtToken', '你的token')` | 不想落地成文件 |
+
+方式 2 只需把模板 `public/examples/js/demo-config.example.js` 复制为 `js/demo-config.js`
+（与 `demo-utils.js` 同目录，已被 `.gitignore` 忽略、不会提交）；`demo-utils.js` 加载时会
+自动同步加载它，**不需要修改任何示例页**。
+
+三种方式都没有时示例不会中断：自动回退到不需要 token 的高德卫星底图，页面左下角显示一条可关闭
+的中文提示，并在控制台 `console.warn` 一次。
+
 ---
 
 ## 7. 添加实体

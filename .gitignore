@@ -50,3 +50,6 @@ public/examples/data/buildings/
 # 本地会话/校验临时产物（.claude worktrees、svgcheck 页面截图比对）
 .claude/
 svgcheck/
+
+# 示例页本机私有配置（底图 token 不入库；模板见 public/examples/js/demo-config.example.js）
+public/examples/js/demo-config.js

@@ -50,6 +50,18 @@
  * DemoUtils.IMAGERY_PRESETS                   底图预设参数表（tianditu 预置带 detectPlaceholderTile
  *                                             开关，由 startup() 换成引擎的占位图判定 isPlaceholderTile）
  * DemoUtils.DEFAULT_VIEW                      默认初始视角 [105, 36, 12_000_000]
+ * DemoUtils.resolveTiandituToken(env?)        解析天地图 token（纯函数；优先级 ?tdtToken= >
+ *                                             window.CESIUMGPU_DEMO_CONFIG.tiandituToken >
+ *                                             localStorage['cesiumgpu.tdtToken']）
+ * DemoUtils.resolveImageryPreset(name?, env?) 选实际底图预设（纯函数；无 token 回退 gaode-sat + 提示文案）
+ * DemoUtils.showNotice(text)                  左下角可关闭提示条（缺 token 回退高德卫星时使用）
+ *
+ * ── 底图 token 配置（不入库） ─────────────────────────────────
+ * 天地图 token 不写进本文件，tianditu 预设的 url 只保留 `tk={tdtToken}` 占位符。
+ * 本文件加载时会自动从同目录同步加载可选的 js/demo-config.js（本机私有、已 gitignore），
+ * 其内容形如 `window.CESIUMGPU_DEMO_CONFIG = { tiandituToken: '…' }`；模板见
+ * js/demo-config.example.js。三种配置方式的优先级与 startup() 的回退行为详见
+ * resolveTiandituToken / resolveImageryPreset 注释与 docs/guides/quick-start.md。
  *
  * ── 自动化 harness 协议（__ready / __errors） ─────────────────
  * 供无头浏览器/自动化脚本判稳使用；与各示例页自设的 __DEMO_OK 并存，
@@ -75,9 +87,11 @@
 
   /** 影像图层预设（与 src/spikes/*.ts 中已验证的 provider 参数一致） */
   var IMAGERY_PRESETS = {
-    // 天地图卫星影像（默认：官方服务、大陆网络稳定；key 与 01_imagery 页同款）
+    // 天地图卫星影像（默认：官方服务、大陆网络稳定）。tk 不入库：url 里只保留
+    // {tdtToken} 占位符，由 startup() 调 resolveImageryPreset() 用运行时 token 替换；
+    // 没配置 token 时回退到 gaode-sat 预设并在左下角提示。
     tianditu: {
-      url: 'https://t{s}.tianditu.gov.cn/DataServer?T=img_w&x={x}&y={y}&l={z}&tk=1006be64546f4c8fe11ea687163c54f7',
+      url: 'https://t{s}.tianditu.gov.cn/DataServer?T=img_w&x={x}&y={y}&l={z}&tk={tdtToken}',
       subdomains: ['0', '1', '2', '3', '4', '5', '6', '7'],
       maximumLevel: 18,
       tileSize: 256,
@@ -115,6 +129,144 @@
     },
   };
 
+  // ── 天地图 token 运行时解析（不入库） ──────────────────────────
+  /** 缺 token 时的回退预设名与提示文案（与 docs/guides/quick-start.md 的说明一致） */
+  var TOKEN_FALLBACK_PRESET = 'gaode-sat';
+  var TOKEN_MISSING_NOTICE =
+    '未配置天地图 token，已切换高德卫星底图；配置方法见 docs/guides/quick-start.md';
+
+  /**
+   * 从查询串读取一个 URL 参数（不依赖 URLSearchParams；百分号编码非法时按原样返回）。
+   * @param {string} search location.search 或完整 URL
+   * @param {string} name 参数名
+   * @returns {string} 命中返回值（可能为空串），未命中返回 ''
+   */
+  function readQueryParam(search, name) {
+    var query = String(search || '');
+    var q = query.indexOf('?');
+    if (q >= 0) query = query.slice(q + 1);
+    var hash = query.indexOf('#');
+    if (hash >= 0) query = query.slice(0, hash);
+    var parts = query.split('&');
+    for (var i = 0; i < parts.length; i++) {
+      var eq = parts[i].indexOf('=');
+      var key = eq >= 0 ? parts[i].slice(0, eq) : parts[i];
+      if (key !== name) continue;
+      var raw = eq >= 0 ? parts[i].slice(eq + 1) : '';
+      try {
+        return decodeURIComponent(raw.replace(/\+/g, ' '));
+      } catch (err) {
+        console.warn('[DemoUtils] URL 参数 ' + name + ' 百分号编码非法，按原样使用', err);
+        return raw;
+      }
+    }
+    return '';
+  }
+
+  /**
+   * 解析天地图 token（纯函数；env 供单测注入，缺省读运行环境）。
+   * 优先级（命中即用）：
+   *   1) URL 参数 ?tdtToken=...
+   *   2) window.CESIUMGPU_DEMO_CONFIG.tiandituToken（由可选 js/demo-config.js 设置）
+   *   3) localStorage['cesiumgpu.tdtToken']
+   * 全部为空/不可用返回 null（调用方按回退处理，不抛错）。
+   * @param {object} [env] { search?: string, config?: object|null, storage?: Storage|null }
+   * @returns {{ token: string, source: 'url'|'config'|'localStorage' } | null}
+   */
+  function resolveTiandituToken(env) {
+    var e = env || {};
+    var search = e.search !== undefined
+      ? String(e.search || '')
+      : (global.location && typeof global.location.search === 'string' ? global.location.search : '');
+    var config = e.config !== undefined ? e.config : global.CESIUMGPU_DEMO_CONFIG;
+    var storage = e.storage;
+    if (storage === undefined) {
+      try {
+        storage = global.localStorage;
+      } catch (err) {
+        // Chrome/Safari「阻止所有 Cookie」或沙箱 iframe 下，访问 window.localStorage
+        // 属性本身即抛 SecurityError：捕获 → 告警一次 → 视为无存储，继续回退（不白屏）。
+        console.warn('[DemoUtils] 访问 localStorage 失败，已按无存储处理', err);
+        storage = null;
+      }
+    }
+
+    var fromUrl = readQueryParam(search, 'tdtToken').trim();
+    if (fromUrl) return { token: fromUrl, source: 'url' };
+
+    if (config && typeof config === 'object') {
+      var fromConfig = typeof config.tiandituToken === 'string' ? config.tiandituToken.trim() : '';
+      if (fromConfig) return { token: fromConfig, source: 'config' };
+    }
+
+    if (storage && typeof storage.getItem === 'function') {
+      var fromStorage = '';
+      try {
+        var stored = storage.getItem('cesiumgpu.tdtToken');
+        fromStorage = typeof stored === 'string' ? stored.trim() : '';
+      } catch (err) {
+        // 隐私模式 / 禁用存储时 getItem 可能抛 SecurityError：告警后按「无 token」继续回退
+        console.warn('[DemoUtils] 读取 localStorage 天地图 token 失败', err);
+      }
+      if (fromStorage) return { token: fromStorage, source: 'localStorage' };
+    }
+    return null;
+  }
+
+  /**
+   * 把 token 填进预设 url 的 {tdtToken} 占位符（返回副本，不改原预设）。
+   * @param {object} preset
+   * @param {string} token
+   * @returns {object}
+   */
+  function withTiandituToken(preset, token) {
+    return Object.assign({}, preset, {
+      url: preset.url.replace('{tdtToken}', encodeURIComponent(token)),
+    });
+  }
+
+  /**
+   * 决定页面实际使用的底图预设（纯函数；env 同 resolveTiandituToken）。
+   * imagery 为 undefined 或 'tianditu'（含未知预设名，沿用旧版回退到 tianditu 的语义）时：
+   *   - 有 token → 天地图预设（url 写入真实 tk）
+   *   - 无 token → 回退 gaode-sat 预设，并带 notice 提示文案（不报错、不白屏）
+   * 其它已知预设（gaode-sat / gaode-vec / osm）原样返回，需要 token 时返回 null。
+   * @param {string} [imagery]
+   * @param {object} [env]
+   * @returns {{ presetName: string, preset: object, token: string|null,
+   *             tokenSource: string|null, notice: string|null }}
+   */
+  function resolveImageryPreset(imagery, env) {
+    var requested = imagery === undefined ? 'tianditu' : imagery;
+    var known = Object.prototype.hasOwnProperty.call(IMAGERY_PRESETS, requested);
+    if (requested === 'tianditu' || !known) {
+      var found = resolveTiandituToken(env);
+      if (found) {
+        return {
+          presetName: 'tianditu',
+          preset: withTiandituToken(IMAGERY_PRESETS.tianditu, found.token),
+          token: found.token,
+          tokenSource: found.source,
+          notice: null,
+        };
+      }
+      return {
+        presetName: TOKEN_FALLBACK_PRESET,
+        preset: IMAGERY_PRESETS[TOKEN_FALLBACK_PRESET],
+        token: null,
+        tokenSource: null,
+        notice: TOKEN_MISSING_NOTICE,
+      };
+    }
+    return {
+      presetName: requested,
+      preset: IMAGERY_PRESETS[requested],
+      token: null,
+      tokenSource: null,
+      notice: null,
+    };
+  }
+
   // ── 内部：样式注入（幂等） ─────────────────────────────────────
   var CSS_TEXT = [
     // 页面骨架：示例可独立打开（不经门户 iframe），必须自持全屏布局，
@@ -130,6 +282,15 @@
     'color:#8ecafc;font:12px/1.6 Consolas,Monaco,monospace;background:rgba(0,0,0,.7);',
     'border:1px solid rgba(255,255,255,.15);border-radius:6px;padding:6px 12px;',
     'pointer-events:none;text-align:right;white-space:pre;}',
+
+    // 左下角可关闭提示条（如缺天地图 token 回退高德卫星底图时显示）
+    '.cg-notice{position:fixed;bottom:12px;left:12px;z-index:9000;display:flex;align-items:center;',
+    'gap:10px;max-width:min(520px,calc(100% - 24px));background:rgba(44,30,6,.94);',
+    'border:1px solid rgba(255,196,84,.5);border-radius:6px;padding:8px 12px;',
+    'color:#ffd27d;font:12px/1.5 system-ui,sans-serif;box-shadow:0 4px 16px rgba(0,0,0,.5);}',
+    '.cg-notice button{flex-shrink:0;background:transparent;border:none;color:#ffd27d;',
+    'font:14px/1 system-ui,sans-serif;cursor:pointer;padding:0 2px;}',
+    '.cg-notice button:hover{color:#fff;}',
 
     '.cg-error{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);',
     'z-index:9100;max-width:70%;max-height:70%;overflow:auto;background:rgba(30,4,8,.92);',
@@ -320,6 +481,34 @@
     return el;
   }
 
+  // ── 左下角可关闭提示条 ────────────────────────────────────────
+  /**
+   * 左下角显示一条可关闭的中文提示条（同一时刻只保留一条）。
+   * 目前用于「未配置天地图 token，已切换高德卫星底图」的回退提示。
+   * @param {string} text
+   * @returns {HTMLElement|null} 非浏览器 / 尚无 body 时返回 null（不抛错）
+   */
+  function showNotice(text) {
+    if (typeof document === 'undefined' || !document || !document.body) return null;
+    injectStyleOnce();
+    var old = document.querySelector('.cg-notice');
+    if (old) old.remove();
+    var el = document.createElement('div');
+    el.className = 'cg-notice';
+    var span = document.createElement('span');
+    span.textContent = String(text);
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = '✕';
+    btn.title = '关闭';
+    btn.setAttribute('aria-label', '关闭提示');
+    btn.addEventListener('click', function () { el.remove(); });
+    el.appendChild(span);
+    el.appendChild(btn);
+    document.body.appendChild(el);
+    return el;
+  }
+
   // ── 轻量 toast ────────────────────────────────────────────────
   var toastTimer = 0;
   /**
@@ -487,10 +676,35 @@
       }
     } catch (gpuHookErr) { /* device 访问失败不阻塞示例 */ }
 
-    // 底图（默认天地图：官方服务在大陆网络最稳；高德/OSM 仍可显式指定）
+    // 底图（默认天地图：官方服务在大陆网络最稳；高德/OSM 仍可显式指定）。
+    // token 不入库：resolveImageryPreset 运行时把 token 写进 {tdtToken} 占位符；
+    // 没配置 token 时回退 gaode-sat 预设，左下角提示 + console.warn 一次。
     var imagery = opts.imagery === undefined ? 'tianditu' : opts.imagery;
     if (imagery !== 'none') {
-      var preset = IMAGERY_PRESETS[imagery] || IMAGERY_PRESETS['tianditu'];
+      var choice;
+      try {
+        choice = resolveImageryPreset(imagery);
+      } catch (presetErr) {
+        // 预设解析的任何异常都不让示例页白屏：回退 gaode-sat 预设 + console.error + 错误面板
+        //（showError 同步进 window.__errors，自动化 harness 协议仍可判失败）。
+        console.error('[DemoUtils] 底图预设解析失败，回退高德卫星', presetErr);
+        showError('底图预设解析失败，已回退高德卫星底图', presetErr);
+        choice = {
+          presetName: TOKEN_FALLBACK_PRESET,
+          preset: IMAGERY_PRESETS[TOKEN_FALLBACK_PRESET],
+          token: null,
+          tokenSource: null,
+          notice: null,
+        };
+      }
+      if (choice.notice) {
+        if (!startup._tokenFallbackWarned) {
+          startup._tokenFallbackWarned = true;
+          console.warn('[DemoUtils] ' + choice.notice);
+        }
+        showNotice(choice.notice);
+      }
+      var preset = choice.preset;
       if (typeof engine.XyzImageryProvider !== 'function') {
         console.error('[DemoUtils] engine.XyzImageryProvider 缺失，跳过底图加载');
       } else if (!viewer.globe || !viewer.globe.layers) {
@@ -646,17 +860,64 @@
     return getOk;
   }
 
+  // ── 可选配置加载：同目录 demo-config.js（本机私有，gitignored）─────
+  /**
+   * 自动加载与 demo-utils.js 同目录的 demo-config.js（本机私有配置，不入库）。
+   * 不改 139 个示例页：demo-utils.js 由各页以经典同步 <script> 引入，执行期用
+   * document.currentScript 取自身绝对 URL 推断同目录，再 document.write 同步插入
+   * <script>（解析期写入 → 解析器阻塞执行，保证先于页面 module 脚本里的 startup()
+   * 执行完毕，配置必已就绪）。
+   * 失败行为：文件不存在（404）只会触发脚本元素 error 事件，不抛 JS 错误、不弹错误
+   * 面板；demo-config.js 缺失时 window.CESIUMGPU_DEMO_CONFIG 为 undefined，按无 token
+   * 走回退。页面已手动引入 demo-config.js 时不重复加载；拿不到自身 URL（打包改名）时
+   * 直接跳过；解析结束后（defer / 动态加载）不能 document.write（会清空文档），改为
+   * async=false 动态插入。
+   */
+  function loadOptionalDemoConfig() {
+    if (typeof document === 'undefined' || !document) return;
+    if (typeof document.querySelectorAll !== 'function') return;
+    var scripts = document.querySelectorAll('script[src]');
+    var self = document.currentScript;
+    for (var i = 0; i < scripts.length; i++) {
+      var src = scripts[i].src || '';
+      if (/\/demo-config\.js(?:[?#]|$)/.test(src)) return; // 页面已手动引入，不重复加载
+      if (!self && /\/demo-utils\.js(?:[?#]|$)/.test(src)) self = scripts[i];
+    }
+    if (!self || !self.src) return;
+    var selfSrc = String(self.src);
+    var configUrl = selfSrc.replace(/\/demo-utils\.js(?:[?#].*)?$/, '/demo-config.js');
+    if (configUrl === selfSrc) return; // 文件名不是 demo-utils.js，无法推断同目录
+    if (document.readyState === 'loading' && typeof document.write === 'function') {
+      // 解析中：document.write 插入的经典脚本由解析器同步执行，时序有保证
+      document.write('<script src="' + configUrl.replace(/"/g, '%22') + '"><\/script>');
+      return;
+    }
+    // 解析已结束：document.write 会清空文档，只能动态插入；
+    // 读配置发生在各页的 startup()（module 脚本，晚于本脚本），实际仍先于读取。
+    if (document.head && typeof document.createElement === 'function') {
+      var el = document.createElement('script');
+      el.src = configUrl;
+      el.async = false;
+      document.head.appendChild(el);
+    }
+  }
+  loadOptionalDemoConfig();
+
   // ── 导出 ───────────────────────────────────────────────────────
   global.DemoUtils = {
     startup: startup,
     showCode: showCode,
     showError: showError,
     showBadge: showBadge,
+    showNotice: showNotice,
     toast: toast,
     createFPS: createFPS,
     whenSceneReady: whenSceneReady,
     highlight: highlight,
     probeUrl: probeUrl,
+    resolveTiandituToken: resolveTiandituToken,
+    resolveImageryPreset: resolveImageryPreset,
+    TOKEN_MISSING_NOTICE: TOKEN_MISSING_NOTICE,
     IMAGERY_PRESETS: IMAGERY_PRESETS,
     DEFAULT_VIEW: DEFAULT_VIEW,
   };

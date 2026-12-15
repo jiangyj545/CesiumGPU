@@ -184,6 +184,12 @@ describe('XyzImageryProvider：isPlaceholderTile 判定（requestTile 返回哨�
     expect(new XyzImageryProvider({ url: TILE_URL }).isPlaceholderTile).toBeUndefined();
   });
 
+  it('b. 预置：tianditu 工厂对 tk 做 encodeURIComponent（含 &/# 的 token 不破坏 url）', () => {
+    const url = XyzImageryProvider.tianditu('abc&d#e').url;
+    expect(url).toContain('T=img_w&x={x}&y={y}&l={z}&tk=abc%26d%23e');
+    expect(url).not.toContain('&tk=abc&');
+  });
+
   it('b. 静态属性 XyzImageryProvider.isUniformLightGreyTile 就是导出的判定函数（示例页经 engine 取用）', () => {
     expect(XyzImageryProvider.isUniformLightGreyTile).toBe(isUniformLightGreyTile);
   });

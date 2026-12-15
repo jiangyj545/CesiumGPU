@@ -19,6 +19,7 @@
 <div id="out">检测中…（需 WebGPU）</div>
 <div id="err"></div>
 <div class="hint">把本页截图发我，或照抄每行「路径 → 像素」结果。绿色=该路径健康，红色=该路径在你的 GPU 上拷出全零纹理。</div>
+<script src="./js/demo-utils.js"></script>
 <script type="module">
 const $ = s => document.querySelector(s);
 function row(name, ok, detail) {
@@ -115,9 +116,15 @@ async function main() {
     const { XyzImageryProvider } = await import('/src/imagery/XyzImageryProvider.ts');
     const { CompositeImageryProvider } = await import('/src/imagery/CompositeImageryProvider.ts');
     const { ImageryLayer } = await import('/src/imagery/ImageryLayer.ts');
-    const TK = '1006be64546f4c8fe11ea687163c54f7';
-    const img = new ImageryLayer({ provider: XyzImageryProvider.tianditu(TK, 'img') });
-    const cva = new ImageryLayer({ provider: XyzImageryProvider.tianditu(TK, 'cva') });
+    const tdt = DemoUtils.resolveTiandituToken();
+    if (!tdt) {
+      console.warn('[diag] 未配置天地图 token，路径 D 已跳过；配置方法见 docs/guides/quick-start.md');
+      row('D. 合成层实际产物', false, '未配置天地图 token，已跳过（配置方法见 docs/guides/quick-start.md）');
+      document.title = '诊断完成';
+      return;
+    }
+    const img = new ImageryLayer({ provider: XyzImageryProvider.tianditu(tdt.token, 'img') });
+    const cva = new ImageryLayer({ provider: XyzImageryProvider.tianditu(tdt.token, 'cva') });
     const comp = new CompositeImageryProvider([img, cva]);
     const t0 = performance.now();
     const prod = await comp.requestTile(new TileKey(2, 1, 1));

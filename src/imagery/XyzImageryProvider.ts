@@ -17,7 +17,7 @@ export interface XyzImageryProviderOptions {
   /**
    * 占位图判定（同步）：每张瓦片解码后调用，返回 true 表示这张图是「此级别下
    * 无影像」一类的占位图——`requestTile` 不把它交出去，改返
-   * {@link PLACEHOLDER_TILE}，影像层据此在该处停止细化。
+   * `PLACEHOLDER_TILE`，影像层据此在该处停止细化。
    *
    * 不配 = 不判定（OSM 等通用源没有这种占位图）。现成的判定见
    * {@link XyzImageryProvider.isUniformLightGreyTile}（天地图浅灰占位图）。
@@ -78,7 +78,8 @@ export class XyzImageryProvider implements ImageryProvider {
   static tianditu(tk: string, layer: 'img' | 'vec' | 'cia' | 'cva' = 'img'): XyzImageryProvider {
     return new XyzImageryProvider({
       // DataServer 形式：浏览器端 key（服务端 IP 校验会拒绝，必须浏览器 Referer/UA）
-      url:          `https://t{s}.tianditu.gov.cn/DataServer?T=${layer}_w&x={x}&y={y}&l={z}&tk=${tk}`,
+      // tk 转义与 demo-utils withTiandituToken 一致（十六进制 token 无行为变化）。
+      url:          `https://t{s}.tianditu.gov.cn/DataServer?T=${layer}_w&x={x}&y={y}&l={z}&tk=${encodeURIComponent(tk)}`,
       subdomains:   ['0', '1', '2', '3', '4', '5', '6', '7'],
       maximumLevel: 18,
       tileSize:     256,
@@ -110,7 +111,7 @@ export class XyzImageryProvider implements ImageryProvider {
    * Fetch one tile. Resolves `null` on network error, non-2xx status or
    * decode failure (errors are logged once per tile, never thrown).
    * 解码后的图被 {@link isPlaceholderTile} 判为占位图时改返
-   * {@link PLACEHOLDER_TILE}（这张图随即释放，不外传）。
+   * `PLACEHOLDER_TILE`（这张图随即释放，不外传）。
    */
   async requestTile(key: TileKey): Promise<ImageBitmap | typeof PLACEHOLDER_TILE | null> {
     // 位图引用放在 try 外：解码成功后若判定抛错，catch 里还能把它释放掉。

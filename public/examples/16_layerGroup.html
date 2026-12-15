@@ -43,7 +43,6 @@
     import * as engine from '/src/index.ts';
 
     async function demo(viewer, engine) {
-      const TDT_TK = '1006be64546f4c8fe11ea687163c54f7';
       const layers = viewer.globe.layers;
       const result = document.getElementById('result');
 
@@ -56,17 +55,29 @@
       });
 
       // ── 两组图层：组 = ImageryLayer 数组，组操作即批量操作 ──────────
+      // 天地图 token 运行时注入（见 docs/guides/quick-start.md「底图 token 配置」）。
+      // 未配置时不传空串、不挂天地图图层，给提示 + console.warn。
+      const tdtToken = DemoUtils.resolveTiandituToken();
+      if (!tdtToken) {
+        const msg = '未配置天地图 token，已跳过天地图图层；配置方法见 docs/guides/quick-start.md';
+        console.warn('[16_layerGroup] ' + msg);
+        DemoUtils.showNotice(msg);
+      }
       const baseGroup = [
         layers.addImageryProvider(
           new engine.XyzImageryProvider(DemoUtils.IMAGERY_PRESETS['gaode-sat'])),
-        layers.addImageryProvider(engine.XyzImageryProvider.tianditu(TDT_TK, 'cva')),
       ];
+      if (tdtToken) {
+        baseGroup.push(layers.addImageryProvider(engine.XyzImageryProvider.tianditu(tdtToken.token, 'cva')));
+      }
       const themeGroup = [
         layers.addImageryProvider(new engine.XyzImageryProvider({
           url: 'http://localhost:8890/tiles/Mapnik/{z}/{x}/{y}.png',
           maximumLevel: 16, tileSize: 256 })),
-        layers.addImageryProvider(engine.XyzImageryProvider.tianditu(TDT_TK, 'img')),
       ];
+      if (tdtToken) {
+        themeGroup.push(layers.addImageryProvider(engine.XyzImageryProvider.tianditu(tdtToken.token, 'img')));
+      }
       themeGroup.forEach((l) => { l.alpha = 0.6; });
 
       function bindGroup(grpElId, group, alphaId, alphaValId) {

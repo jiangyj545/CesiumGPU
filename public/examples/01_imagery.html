@@ -43,11 +43,20 @@
       const satLayer = layers.addImageryProvider(new engine.XyzImageryProvider(P['gaode-sat']));
       const vecLayer = layers.addImageryProvider(new engine.XyzImageryProvider(P['gaode-vec']));
       const osmLayer = layers.addImageryProvider(new engine.XyzImageryProvider(P.osm));
-      // 天地图卫星影像（浏览器端 key，Web-Mercator 瓦片）
-      const TDT_TK = '1006be64546f4c8fe11ea687163c54f7';
-      const tdtLayer = layers.addImageryProvider(engine.XyzImageryProvider.tianditu(TDT_TK, 'img'));
+      // 天地图卫星影像（token 运行时注入；见 docs/guides/quick-start.md「底图 token 配置」）。
+      // 未配置 token 时不传空串、不挂该层，给提示 + console.warn。
+      const tdtToken = DemoUtils.resolveTiandituToken();
+      const tdtLayer = tdtToken
+        ? layers.addImageryProvider(engine.XyzImageryProvider.tianditu(tdtToken.token, 'img'))
+        : null;
+      if (!tdtToken) {
+        const msg = '未配置天地图 token，已跳过天地图图层；配置方法见 docs/guides/quick-start.md';
+        console.warn('[01_imagery] ' + msg);
+        DemoUtils.showNotice(msg);
+      }
 
-      const NAMES = [[satLayer, '高德卫星'], [vecLayer, '高德矢量'], [osmLayer, 'OSM'], [tdtLayer, '天地图卫星']];
+      const NAMES = [[satLayer, '高德卫星'], [vecLayer, '高德矢量'], [osmLayer, 'OSM']];
+      if (tdtLayer) NAMES.push([tdtLayer, '天地图卫星']);
       const nameOf = (l) => NAMES.find(([x]) => x === l)[1];
       const result = document.getElementById('result');
       const controls = document.getElementById('controls');
@@ -114,8 +123,9 @@
         refresh();
       });
 
-      // 初始：独显天地图卫星（点其他按钮可切换对比）
-      for (const [l] of NAMES) l.show = l === tdtLayer;
+      // 初始：独显天地图卫星（点其他按钮可切换对比）；无 token 时回退独显高德卫星
+      const soloTarget = tdtLayer || satLayer;
+      for (const [l] of NAMES) l.show = l === soloTarget;
       refresh();
     }
 

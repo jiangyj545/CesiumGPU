@@ -21,15 +21,22 @@
     const useTerrain = q.get('terrain') === '1';
     // ?collision=0 → 关闭碰撞检测（Cesium 水下/地下导航的前提；默认 true 时 -5 m 一拖即被抬到地表 +1 m）
     const collisionOff = q.get('collision') === '0';
-    const imagery = new Cesium.UrlTemplateImageryProvider({
-      url: 'https://t{s}.tianditu.gov.cn/DataServer?T=img_w&x={x}&y={y}&l={z}&tk=1006be64546f4c8fe11ea687163c54f7',
+    // token 运行时注入（同 demo-utils resolveTiandituToken 优先级：
+    // ?tdtToken= > window.CESIUMGPU_DEMO_CONFIG.tiandituToken > localStorage）
+    const tdtToken = (q.get('tdtToken') || '').trim()
+      || (window.CESIUMGPU_DEMO_CONFIG && typeof window.CESIUMGPU_DEMO_CONFIG.tiandituToken === 'string'
+        ? window.CESIUMGPU_DEMO_CONFIG.tiandituToken.trim() : '')
+      || (() => { try { return (localStorage.getItem('cesiumgpu.tdtToken') || '').trim(); } catch (e) { console.warn('[cesium_input] 读取 localStorage 天地图 token 失败', e); return ''; } })();
+    if (!tdtToken) console.warn('[cesium_input] 未配置天地图 token，参照页不挂天地图底图；配置方法见 docs/guides/quick-start.md');
+    const imagery = tdtToken ? new Cesium.UrlTemplateImageryProvider({
+      url: 'https://t{s}.tianditu.gov.cn/DataServer?T=img_w&x={x}&y={y}&l={z}&tk=' + encodeURIComponent(tdtToken),
       subdomains: ['0','1','2','3','4','5','6','7'], maximumLevel: 18, credit: new Cesium.Credit(''),
-    });
+    }) : null;
     const opts = {
       animation: false, timeline: false, baseLayerPicker: false, geocoder: false, homeButton: false,
       sceneModePicker: false, navigationHelpButton: false, fullscreenButton: false, infoBox: false,
       selectionIndicator: false, shadows: false, terrainShadows: Cesium.ShadowMode.DISABLED,
-      baseLayer: new Cesium.ImageryLayer(imagery),
+      baseLayer: imagery ? new Cesium.ImageryLayer(imagery) : false,
       contextOptions: { webgl: { antialias: true } },
     };
     if (useTerrain) {
