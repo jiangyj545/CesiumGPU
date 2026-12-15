@@ -1,10 +1,12 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { gzipSync } from 'node:zlib';
 import {
   zigzagDecode,
   decompressGzip,
   decodeQuantizedMesh,
+  isGzipBytes,
 } from '../../src/terrain/QuantizedMeshDecoder';
+import { LocalQuantizedMeshProvider } from '../../src/terrain/LocalQuantizedMeshProvider';
 import {
   geographicTileBounds,
   ecefFromLonLatHeight,
@@ -477,6 +479,94 @@ describe('quantizedMeshDecoder', () => {
       expect(b1.west).toBe(0);
       expect(b1.east).toBe(180);
       expect(b1.north).toBe(90);
+    });
+  });
+
+  // 2026-12-15：7777 服务改为带 Content-Encoding: gzip（fetch 透明解压）→
+  // decodeTile 若仍无条件 gunzip 会二次解压失败（Chrome 报 TypeError: Failed to fetch）。
+  describe('decodeTile 按 gzip 魔数判定是否解压（Content-Encoding 双重解压回归）', () => {
+    const tile: SyntheticTile = {
+      center: [1.5, 2.5, 3.5],
+      vertices: [
+        { u: 0, v: 0, h: 0 },
+        { u: 32767, v: 0, h: 16383 },
+        { u: 0, v: 32767, h: 32767 },
+        { u: 32767, v: 32767, h: 16383 },
+      ],
+      indices: [0, 1, 2, 1, 3, 2],
+      minH: 100,
+      maxH: 1100,
+    };
+    const plain = () => packTile(tile);
+
+    function stubFetch(bodyForTile: Uint8Array, headers: Record<string, string>): void {
+      vi.stubGlobal('fetch', vi.fn(async (input: unknown) => {
+        const url = String(input);
+        if (url.endsWith('layer.json')) {
+          return new Response(JSON.stringify({ available: [] }), {
+            status: 200, headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(bodyForTile as unknown as BodyInit, { status: 200, headers });
+      }));
+    }
+
+    it('isGzipBytes：必须看满三字节 1f 8b 08（CM=deflate）；不足三字节为 false', () => {
+      const gz = new Uint8Array(gzipSync(Buffer.from(plain())));
+      expect(isGzipBytes(gz)).toBe(true);
+      expect(isGzipBytes(plain())).toBe(false);
+      expect(isGzipBytes(new Uint8Array([0x1f, 0x8b, 0x00]))).toBe(false); // 第 3 字节不是 deflate → 不是 gzip
+      expect(isGzipBytes(new Uint8Array([0x1f, 0x8b, 0x08]))).toBe(true);
+      expect(isGzipBytes(new Uint8Array([0x1f, 0x8b]))).toBe(false);
+      expect(isGzipBytes(new Uint8Array([0x1f]))).toBe(false);
+      expect(isGzipBytes(new Uint8Array([]))).toBe(false);
+    });
+
+    it('审查反例：明文瓦片头两字节恰为 1f 8b（centerX 低 16 位尾数）不得被误判为 gzip', async () => {
+      // 小端 f64 的前两字节 = 尾数低 16 位：构造首字节 0x1f、次字节 0x8b 的 centerX
+      const centerX = Buffer.from([0x1f, 0x8b, 0x00, 0, 0, 0, 0, 0x40]).readDoubleLE(0);
+      const colliding = packTile({ ...tile, center: [centerX, 2.5, 3.5] });
+      expect(colliding[0]).toBe(0x1f);
+      expect(colliding[1]).toBe(0x8b);
+      expect(isGzipBytes(colliding)).toBe(false);
+      expect(decodeQuantizedMesh(colliding, 10, 100, 200).minHeight).toBeCloseTo(100, 3);
+
+      // 走 provider 全链路：带 Content-Encoding: gzip（fetch 已解压）时必须解码成功而不是 null
+      stubFetch(colliding, { 'content-encoding': 'gzip' });
+      const provider = new LocalQuantizedMeshProvider({ url: 'http://test.local/{z}/{x}/{y}.terrain' });
+      const mesh = await provider.requestTileGeometry(10, 100, 200);
+      expect(mesh).not.toBeNull();
+      expect(mesh!.maxHeight).toBeCloseTo(1100, 3);
+      provider.destroy();
+    });
+
+    it('服务端带 Content-Encoding: gzip（fetch 已透明解压）：明文直接解码成功', async () => {
+      stubFetch(plain(), { 'content-encoding': 'gzip' });
+      // 注意：这里用 native Response 模拟「fetch 已解压后的明文」；显式加 content-encoding 头
+      // 只是证明 decodeTile 不再依赖该头，而是按字节魔数判定。
+      const provider = new LocalQuantizedMeshProvider({ url: 'http://test.local/{z}/{x}/{y}.terrain' });
+      const mesh = await provider.requestTileGeometry(10, 100, 200);
+      expect(mesh).not.toBeNull();
+      expect(mesh!.minHeight).toBeCloseTo(100, 3);
+      expect(mesh!.maxHeight).toBeCloseTo(1100, 3);
+      provider.destroy();
+    });
+
+    it('旧服务形态（无 Content-Encoding，裸 gzip 字节）：仍会解压并解码成功', async () => {
+      stubFetch(new Uint8Array(gzipSync(Buffer.from(plain()))), {});
+      const provider = new LocalQuantizedMeshProvider({ url: 'http://test.local/{z}/{x}/{y}.terrain' });
+      const mesh = await provider.requestTileGeometry(10, 100, 200);
+      expect(mesh).not.toBeNull();
+      expect(mesh!.minHeight).toBeCloseTo(100, 3);
+      provider.destroy();
+    });
+
+    it('反例（修复前必红）：对已解压明文再 gunzip 会失败 → 证明魔数判定不是空转', async () => {
+      await expect(decompressGzip(plain())).rejects.toThrow();
+    });
+
+    afterEach(() => {
+      vi.unstubAllGlobals();
     });
   });
 });

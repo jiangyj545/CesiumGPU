@@ -23,7 +23,7 @@ import {
   TerrainMeshData,
   type TerrainThroughputOptions,
 } from './TerrainProvider';
-import { decompressGzip, decodeQuantizedMesh } from './QuantizedMeshDecoder';
+import { decompressGzip, decodeQuantizedMesh, isGzipBytes } from './QuantizedMeshDecoder';
 
 /** layer.json available[] 的单条范围（startX..endX / startY..endY 均为闭区间）。 */
 interface CoverageRange {
@@ -88,7 +88,7 @@ export class LocalQuantizedMeshProvider extends HttpTerrainProviderBase {
 
   /**
    * 第十二案第五轮（选择级剪枝数据源）：纯覆盖判定，直接委托
-   * {@linkcode _inCoverage}（未就绪 → true 放行；z 超层 → false；null 层
+   * `_inCoverage`（未就绪 → true 放行；z 超层 → false；null 层
    * 防御 → true；闭区间扫描）。**不参和** super 的 TTL/maxLevel 逻辑——
    * 瞬态失败窗不得影响选择（剪掉子树=地形塌了 5s 又弹回）。
    */
@@ -174,14 +174,20 @@ export class LocalQuantizedMeshProvider extends HttpTerrainProviderBase {
     }
   }
 
+  /**
+   * 解码响应体。7777 服务（nginx）带 `Content-Encoding: gzip` 时 fetch 已透明解压，
+   * 直接解码；只有字节仍是 gzip（不带该头、直出 .terrain.gz 的旧形态）才再解压。
+   * 2026-12-15 实测根因：无条件二次 gunzip → 每块瓦片都 `TypeError: Failed to fetch`
+   * → 网格数恒 0 → `scene.whenReady({includeTerrain:true})` 判停滞（14_terrain 页）。
+   */
   protected override async decodeTile(
     response: Response,
     z: number,
     x: number,
     y: number
   ): Promise<TerrainMeshData | null> {
-    const compressed = new Uint8Array(await response.arrayBuffer());
-    const raw = await decompressGzip(compressed);
+    const body = new Uint8Array(await response.arrayBuffer());
+    const raw = isGzipBytes(body) ? await decompressGzip(body) : body;
     return decodeQuantizedMesh(raw, z, x, y);
   }
 }

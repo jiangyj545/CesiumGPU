@@ -82,6 +82,25 @@ export function zigzagDecode(encoded: number): number {
 }
 
 /**
+ * 按 gzip 魔数（RFC 1952：首三字节 0x1f 0x8b 0x08——依次是 ID1/ID2/CM，CM=08 即 deflate）
+ * 判定字节流是否仍是 gzip。
+ *
+ * 服务端带 `Content-Encoding: gzip` 时 fetch 会**透明解压**，`response.arrayBuffer()`
+ * 拿到的已是明文；不带该头直接吐 .terrain.gz 文件时拿到的仍是 gzip 字节。
+ * 解码前必须按实际字节判定，否则对明文再 gunzip 会被浏览器报成
+ * `TypeError: Failed to fetch`（DecompressionStream 流错误经 Response.arrayBuffer 上浮）。
+ *
+ * 必须看满 3 字节：明文 quantized-mesh 的头 8 字节是小端 f64 centerX，其低 16 位是任意
+ * 尾数——只看 2 字节时每块瓦片有 2^-16 概率「撞」成 1f 8b 被误判（省级数据集几乎必然命中），
+ * 该瓦片将永久解码失败；真实 gzip 流的 CM 恒为 08，加第三字节后误判率降到 2^-24。
+ */
+export function isGzipBytes(bytes: Uint8Array): boolean {
+  return (
+    bytes.length >= 3 && bytes[0] === 0x1f && bytes[1] === 0x8b && bytes[2] === 0x08
+  );
+}
+
+/**
  * Decompress gzip bytes via the native `DecompressionStream` (available in
  * browsers and Node 18+).
  */
