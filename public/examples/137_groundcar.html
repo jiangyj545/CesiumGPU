@@ -1,0 +1,1714 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 137：麦轮小车城市场景 GroundCar（T3）- CesiumGPU</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    :root {
+      --bg: #0b0f14; --panel: rgba(13,19,28,.88); --line: #1f2a37;
+      --text: #dbe4ee; --dim: #7a8a9c; --accent: #4cc2ff;
+      --danger: #ff5c6a; --warn: #ffb84c; --ok: #3ddc84;
+    }
+    html, body { width: 100%; height: 100%; overflow: hidden; }
+    body { background: var(--bg); color: var(--text);
+      font: 13px/1.6 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif; }
+    #cesiumContainer { position: fixed; inset: 0; }
+    .hud { position: fixed; z-index: 9000; background: var(--panel);
+      border: 1px solid var(--line); border-radius: 10px; backdrop-filter: blur(4px); }
+    .hud h2 { font-size: 13px; font-weight: 600; color: var(--accent);
+      letter-spacing: 1px; margin-bottom: 8px; }
+    /* 状态自检角 */
+    #statusCorner { top: 12px; left: 50%; transform: translateX(-50%);
+      padding: 6px 14px; font: 12.5px/1.7 Consolas, monospace; color: #b9c7d6;
+      display: flex; gap: 12px; align-items: center; white-space: nowrap; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--danger);
+      box-shadow: 0 0 7px var(--danger); flex: none; }
+    .dot.on { background: var(--ok); box-shadow: 0 0 7px var(--ok); }
+    .dot.done { background: var(--accent); box-shadow: 0 0 7px var(--accent); }
+    /* 模式徽标 */
+    #modeBadge { padding: 1px 10px; border-radius: 8px; font-weight: 600;
+      background: #12414f; color: var(--accent); }
+    /* 机位切换按钮 */
+    .camBtn { padding: 2px 9px; border-radius: 7px; cursor: pointer;
+      font: 12px/1.4 Consolas, monospace; color: var(--dim);
+      background: #131b25; border: 1px solid var(--line); }
+    .camBtn.on { background: #12414f; color: var(--accent); border-color: var(--accent); }
+    /* 右侧遥测卡 */
+    #carCard { top: 12px; right: 12px; width: 316px; padding: 12px; }
+    .row { display: flex; align-items: center; gap: 6px; margin-top: 5px;
+      font: 12px/1.55 Consolas, monospace; color: var(--dim); }
+    .row b { color: var(--text); font-weight: 500; }
+    .bar { flex: 1; height: 8px; border-radius: 4px; background: #0d1420;
+      border: 1px solid var(--line); overflow: hidden; min-width: 60px; }
+    .bar i { display: block; height: 100%; background: var(--ok); width: 0%; }
+    .bar i.blue { background: var(--accent); }
+    .badge { padding: 0 7px; border-radius: 7px; background: #141c26;
+      color: var(--dim); border: 1px solid var(--line); }
+    .badge.on { background: rgba(255,92,106,.22); color: var(--danger);
+      border-color: rgba(255,92,106,.65); }
+    .badge.ok { background: rgba(61,220,132,.16); color: var(--ok);
+      border-color: rgba(61,220,132,.5); }
+    .cardBtn { padding: 2px 10px; border-radius: 7px; cursor: pointer;
+      font: 12px/1.4 Consolas, monospace; color: var(--text);
+      background: #17222e; border: 1px solid var(--line); }
+    .cardBtn:disabled { color: var(--dim); cursor: default; opacity: .55; }
+    /* 底部事件流 */
+    #alertBar { left: 12px; right: 340px; bottom: 12px; height: 118px; padding: 10px 12px; }
+    #alertList { overflow: auto; height: 82px; font: 12px/1.75 Consolas, monospace; }
+    .ev { white-space: nowrap; color: var(--dim); }
+    .ev b { font-weight: 600; }
+    .ev-red { color: #ffb3ba; background: rgba(255,92,106,.10); border-radius: 4px; }
+    .ev-red b { color: var(--danger); }
+    .ev-orange { color: #ffd9a8; background: rgba(255,184,76,.08); border-radius: 4px; }
+    .ev-orange b { color: var(--warn); }
+    .ev-green { color: #b8f0cd; background: rgba(61,220,132,.08); border-radius: 4px; }
+    .ev-green b { color: var(--ok); }
+    /* 左下角图例 */
+    #legend { left: 12px; bottom: 142px; padding: 10px 12px; width: 264px;
+      font: 11.5px/1.7 Consolas, monospace; color: var(--dim); }
+    #legend .sw { display: inline-block; width: 14px; height: 9px; border-radius: 2px;
+      margin-right: 5px; vertical-align: -1px; border: 1px solid rgba(255,255,255,.22); }
+    #legend b { color: var(--text); font-weight: 500; }
+  </style>
+</head>
+<body>
+  <div id="cesiumContainer"></div>
+
+  <div class="hud" id="statusCorner">
+    <span class="dot" id="sseDot"></span><span id="sseText">初始化…</span>
+    <span id="modeBadge">MOCK</span>
+    <button class="camBtn on" id="btnChase" title="追尾机位（默认，快捷键 C 切换）">追尾机位</button>
+    <button class="camBtn" id="btnOnboard" title="车载机位（= 采集相机视角）">车载机位</button>
+    <span id="statSeed"></span><span id="statSimT"></span><span id="statFps"></span>
+  </div>
+
+  <div class="hud" id="carCard">
+    <h2>麦轮小车遥测</h2>
+    <div class="row">vx <b id="hVx">—</b> vy <b id="hVy">—</b> wz <b id="hWz">—</b></div>
+    <div class="row">roll <b id="hRoll">—</b> pitch <b id="hPitch">—</b> yaw <b id="hYaw">—</b></div>
+    <div class="row">轮速 FL <div class="bar"><i id="w0"></i></div> <b id="wv0">—</b></div>
+    <div class="row">轮速 FR <div class="bar"><i id="w1" class="blue"></i></div> <b id="wv1">—</b></div>
+    <div class="row">轮速 RL <div class="bar"><i id="w2" class="blue"></i></div> <b id="wv2">—</b></div>
+    <div class="row">轮速 RR <div class="bar"><i id="w3"></i></div> <b id="wv3">—</b></div>
+    <div class="row">状态
+      <span class="badge" id="bObstacle">无接触</span>
+      <span class="badge" id="bBelly">腹部接触</span>
+      <span class="badge" id="bTip">翻覆</span>
+      <span class="badge" id="bStuck">卡死</span></div>
+    <div class="row">位置 e <b id="hPosE">—</b> n <b id="hPosN">—</b> u <b id="hPosU">—</b></div>
+    <div class="row">微障碍 <b id="hObsCount">—</b> 接触 <b id="hObstacleId">—</b></div>
+    <div class="row">录制 <button class="cardBtn" id="btnStart">开始</button>
+      <button class="cardBtn" id="btnStop" disabled>停止</button>
+      <b id="recStat">—</b></div>
+  </div>
+
+  <div class="hud" id="legend">
+    <b>图例</b><br />
+    <span class="sw" style="background:rgba(255,140,30,.9)"></span>step 台阶（橙）<br />
+    <span class="sw" style="background:rgba(140,26,26,.9)"></span>mat 低摩擦垫（暗红）<br />
+    <span class="sw" style="background:rgba(184,148,76,.9)"></span>ramp 斜坡（土黄）<br />
+    <span class="sw" style="background:rgba(242,174,46,.9)"></span>bump 拱包（琥珀）<br />
+    <span class="sw" style="background:rgba(76,76,84,.9)"></span>cable 线缆（深灰）<br />
+    <b>橙色半透明盒</b> = 不可穿行障碍 AABB<br />
+    <b>绿点</b> = 终点 goal；<b>青条</b> = 车头前向标线
+  </div>
+
+  <div class="hud" id="alertBar">
+    <h2>事件流</h2>
+    <div id="alertList"><div class="ev">— 暂无事件 —</div></div>
+  </div>
+
+  <script src="./js/demo-utils.js"></script>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+
+    // ═══════════════════════════════════════════════════════════════════
+    // 137_groundcar — 麦轮小车城市场景可视化与合成数据采集
+    // （设计契约：D:\work\仿真\docs\groundcar-embodied-设计.md §6）
+    // 帧消费：90/102 页同款 SSE 链路 ?pose=sse&simUrl=&scenario=&seed=&spec=
+    //          （cmdLog 透传用于确定性回放）；无参数 → 内置 30s mock 演示
+    //          （1 m/s 沿 +E 依次跨越 cable→mat→ramp→bump→step）。
+    // 世界系：引擎真椭球归一化（flatFromLonLat 真椭球公式 / 城市白模
+    //         缺省非压扁路径 / setView 米制 ECEF）。车体/微障碍全部是
+    //         循环前预建的程序化 Primitive，运行期只写 modelMatrix。
+    // ═══════════════════════════════════════════════════════════════════
+
+    // ── URL 参数 ──
+    const urlQ = new URLSearchParams(location.search);
+    const POSE_SSE = urlQ.get('pose') === 'sse';
+    const SIM_URL = urlQ.get('simUrl') || 'http://localhost:8895';
+    const SCENARIO_PATH = urlQ.get('scenario') || '';
+    const URL_SEED = urlQ.get('seed') || '';
+    const CMD_LOG = urlQ.get('cmdLog') || '';
+    const URL_SPEED = urlQ.get('speed') || '';
+    const CAM0 = urlQ.get('cam') === 'onboard' ? 'onboard' : 'chase';
+    const URL_HZ = (() => { const v = Number(urlQ.get('hz')); return v > 0 ? v : 5; })();
+    const CAR_SCALE = (() => {
+      const v = Number(urlQ.get('carScale'));
+      return Number.isFinite(v) && v > 0 ? v : 1.0;
+    })();
+    const STEREO_M = Number(urlQ.get('stereo') || '');
+    const NORMAL_ON = urlQ.get('normal') === '1';
+    // forceNearM（可选）：单目采集相机的强制近平面（米）。相机高 0.18m / 俯角 8° /
+    // fovY 58° 时最近路面在 0.30m，缺省 0.10m 既不近裁 15mm 微障碍又留出近场精度余量；
+    // `?forceNear=0` 可回退引擎动态 near。
+    const FORCE_NEAR_M = (() => {
+      const raw = urlQ.get('forceNear');
+      if (raw === null) return 0.10;
+      const v = Number(raw);
+      return Number.isFinite(v) && v > 0 ? v : 0;
+    })();
+    // forceFarM（可选）：与 forceNearM 配对收紧采集相机远平面（米），将 far/near
+    // 比值压到 ~10,000（默认 1000m 覆盖 50×40 城市网格，同时避免 far≈127km 的远场
+    // 线性化相消）；`?forceFar=0` 回退引擎动态 far。
+    const FORCE_FAR_M = (() => {
+      const raw = urlQ.get('forceFar');
+      if (raw === null) return 1000;
+      const v = Number(raw);
+      return Number.isFinite(v) && v > 0 ? v : 0;
+    })();
+    const SPEC_DIR = 'D:\\work\\仿真\\scenario\\examples\\';   // 102 页同款
+    const SPEC_REF = urlQ.get('spec') || '';
+    // spec 支持三种形态：内联 JSON / http(s) URL / 绝对或裸文件名路径
+    let SCENARIO_SPEC = null;
+    if (SPEC_REF && SPEC_REF.trim().startsWith('{')) {
+      try { SCENARIO_SPEC = JSON.parse(SPEC_REF); }
+      catch (e) { console.warn('[137] spec 参数 JSON 解析失败，按 URL/路径重试:', e.message); }
+    }
+    // ?dr=<encodeURIComponent(JSON)>：域随机化参数（farm 透传，录进 stats 供对账）
+    const DR = (() => {
+      const raw = urlQ.get('dr');
+      if (!raw) return null;
+      try { return JSON.parse(raw); }
+      catch (e) { console.warn('[137] dr 参数解析失败，忽略（保持缺省渲染）:', e.message); return null; }
+    })();
+
+    // ── ENU 锚点：SSE 模式跟随 scenario origin，mock 保持页面常量 ──
+    let ORIGIN = { lon: 114.39, lat: 30.5, alt: 0 };
+    const COLS = 50, ROWS = 40, GAP = 11;       // 城市网格（90/97/102 同款）
+    let CITY_OFF = [0, 0];
+    const E2_W = 1 - (6356752.314245 ** 2) / (6378137 ** 2);
+    let sinLat0 = Math.sin(ORIGIN.lat * Math.PI / 180);
+    let M_PER_DEG_LAT = 6378137 * (1 - E2_W) / (1 - E2_W * sinLat0 * sinLat0) ** 1.5 * (Math.PI / 180);
+    let M_PER_DEG_LON = 6378137 / Math.sqrt(1 - E2_W * sinLat0 * sinLat0)
+      * Math.cos(ORIGIN.lat * Math.PI / 180) * (Math.PI / 180);
+    const enuToLonLat = (e, n) => ({
+      lon: ORIGIN.lon + e / M_PER_DEG_LON,
+      lat: ORIGIN.lat + n / M_PER_DEG_LAT,
+    });
+    const enuToLonLatAlt = (e, n, u) => ({ ...enuToLonLat(e, n), alt: ORIGIN.alt + u });
+    /** 经纬度（度）+ 绝对高度（米）→ ENU 米（enuToLonLat 的逆变换） */
+    const lonLatToEnu = (lon, lat, altM) => [
+      (lon - ORIGIN.lon) * M_PER_DEG_LON,
+      (lat - ORIGIN.lat) * M_PER_DEG_LAT,
+      altM - ORIGIN.alt,
+    ];
+
+    // ── 世界换算（引擎 2026-10-22 真椭球单一约定，102 页同款）──
+    const R_EARTH = engine.Cartesian3.EARTH_RADIUS;
+    const RU = 1 / R_EARTH;                      // 米 → 归一化世界单位
+    const W_RHO = 6356752.3142 / 6378137;
+    const W_E2 = 1 - W_RHO * W_RHO;
+    /** 大地经纬高（度/米）→ 真椭球归一化 ECEF（引擎 ecefFromLonLatHeight 同公式）。 */
+    const flatFromLonLat = (lonDeg, latDeg, hM) => {
+      const lon = lonDeg * Math.PI / 180, lat = latDeg * Math.PI / 180;
+      const sLat = Math.sin(lat);
+      const nLat = 1 / Math.sqrt(1 - W_E2 * sLat * sLat);
+      const s = 1 + hM / R_EARTH;
+      return new engine.Cartesian3(
+        nLat * Math.cos(lat) * Math.cos(lon) * s,
+        nLat * Math.cos(lat) * Math.sin(lon) * s,
+        nLat * (1 - W_E2) * sLat * s);
+    };
+    /** ORIGIN 处两系地表径向差（米）：真椭球单一约定下恒 0，保留以对齐 102 启动模板。 */
+    const flatDropM = () => {
+      const e = engine.Cartesian3.fromDegrees(ORIGIN.lon, ORIGIN.lat, 0);
+      const p = new engine.Cartesian3(e.x / R_EARTH, e.y / R_EARTH, e.z / R_EARTH);
+      return (engine.Camera.wgs84Radius(p) - engine.Camera.surfaceRadius(p)) * R_EARTH;
+    };
+
+    /** ENU 米（相对 origin）→ ECEF 米（102 页同款）——mock 位姿/微障碍统一入口。 */
+    function ecefOfEnu(e, n, u) {
+      const sl = Math.sin(ORIGIN.lat * Math.PI / 180), cl = Math.cos(ORIGIN.lat * Math.PI / 180);
+      const so = Math.sin(ORIGIN.lon * Math.PI / 180), co = Math.cos(ORIGIN.lon * Math.PI / 180);
+      const o = engine.Cartesian3.fromDegrees(ORIGIN.lon, ORIGIN.lat, ORIGIN.alt);
+      return new engine.Cartesian3(
+        o.x - so * e - sl * co * n + cl * co * u,
+        o.y + co * e - sl * so * n + cl * so * u,
+        o.z + cl * n + sl * u,
+      );
+    }
+
+    /** 四元数 [w,x,y,z] 旋转向量（90/102 页同款） */
+    function quatRotateVec(q, v) {
+      const [w, x, y, z] = q;
+      const tx = 2 * (y * v[2] - z * v[1]);
+      const ty = 2 * (z * v[0] - x * v[2]);
+      const tz = 2 * (x * v[1] - y * v[0]);
+      return [
+        v[0] + w * tx + (y * tz - z * ty),
+        v[1] + w * ty + (z * tx - x * tz),
+        v[2] + w * tz + (x * ty - y * tx),
+      ];
+    }
+    /** 四元数乘法 a⊗b（body→world 复合旋转） */
+    function quatMul(a, b) {
+      const [aw, ax, ay, az] = a, [bw, bx, by, bz] = b;
+      return [
+        aw * bw - ax * bx - ay * by - az * bz,
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+      ];
+    }
+    const normQuat = (q) => {
+      const l = Math.hypot(q[0], q[1], q[2], q[3]) || 1;
+      return [q[0] / l, q[1] / l, q[2] / l, q[3] / l];
+    };
+
+    /** ENU 点 → 真椭球大地 ENU 基矩阵（East/North/Up 单位列 + 归一化平移；
+     *  upM = 机体中心离地抬升）。平移列显式交 f64 原值（setExactTranslation），
+     *  否则原点被钉在 f32 格点上（102 页实测偏 0.14m）。 */
+    function enuFrame(e, n, u, upM = 0) {
+      const { lon, lat } = enuToLonLat(e, n);
+      const lonR = lon * Math.PI / 180, latR = lat * Math.PI / 180;
+      const sLon = Math.sin(lonR), cLon = Math.cos(lonR);
+      const sLat = Math.sin(latR), cLat = Math.cos(latR);
+      const t = flatFromLonLat(lon, lat, ORIGIN.alt + u + upM);
+      const enu = new engine.Matrix4();
+      const v = enu.values;                       // column-major
+      v[0] = -sLon;        v[1] = cLon;       v[2] = 0;      // East
+      v[4] = -sLat * cLon; v[5] = -sLat * sLon; v[6] = cLat;  // North
+      v[8] = cLat * cLon;  v[9] = cLat * sLon;  v[10] = sLat; // Up（大地地表法向）
+      v[12] = t.x; v[13] = t.y; v[14] = t.z; v[15] = 1;
+      enu.setExactTranslation([t.x, t.y, t.z]);
+      return enu;
+    }
+
+    // ── 车体与采集相机实参（设计契约 §1/§6；单位 = 米，body FLU）──
+    const CAR = {
+      L: 0.20, W: 0.18, H: 0.165, clearance: 0.005,   // 0.20×0.18×0.165m，底盘离地 5mm
+      wheelR: 0.040, wheelW: 0.030,
+      Lx: 0.0885, Ly: 0.0858,                          // 半轴距 / 半轮距（wheelbase 0.177 / track 0.1716）
+      lidarZ: 0.164,                                   // 雷达传感器帽中心高（契约 §6）
+      camOff: [0.12, 0, 0.18],                         // 采集相机安装点（车头前上方，车体盒外）
+      camTiltDeg: 8,                                   // 光轴前向俯角
+    };
+    const CAM_OFF = CAR.camOff;
+    const CAM_TILT = CAR.camTiltDeg * Math.PI / 180;
+    // FL, FR, RL, RR（body FLU：前 = +x，左 = +y）
+    const WHEEL_POS = [
+      [CAR.Lx, CAR.Ly], [CAR.Lx, -CAR.Ly], [-CAR.Lx, CAR.Ly], [-CAR.Lx, -CAR.Ly],
+    ];
+    const CAR_TOPZ = CAR.clearance + CAR.H;            // 底盘顶面 0.170m
+
+    // ── 运行状态 ──
+    let viewer = null;
+    let es = null;
+    let latest = null;                 // 最新帧（SSE 或 mock）
+    let demoT0 = 0;                    // mock 演示时钟起点（render tick 与采集位姿共用）
+    let sseState = 'idle', sseMsgCount = 0, badFrames = 0;
+    let camMode = CAM0;                // 'chase' | 'onboard'
+    let lastObstacleId = null;
+    const pendingEvents = [];          // 帧事件锁存（录制 onFrame 按采样窗口 splice 取走）
+    const evCounts = {};
+    const seenEvKeys = new Set();
+    const MAX_EV_LATCH = 400;
+    window.__POSE_DONE = false;        // done 事件置位（farm 录制窗口用）
+    window.__POSE_MANIFEST = null;
+
+    // ── 定时器 / 资源注册表（页面卸载时全部清掉）──
+    // 采集农场（batch/farm.js）收尾靠「关标签页 → Browser.close」：只要页面还挂着
+    // rAF 循环 / setInterval / EventSource，Chrome 目标就关不干净，进程拖到超时。
+    // 所有节拍统一经 every() 注册；__GROUNDCAR_DISPOSE / pagehide 统一释放。
+    const liveTimers = new Set();
+    function every(ms, fn) {
+      const h = setInterval(fn, ms);
+      liveTimers.add(h);
+      return h;
+    }
+    function clearEvery(h) {
+      if (h === null || h === undefined) return;
+      clearInterval(h);
+      liveTimers.delete(h);
+    }
+    let fpsRaf = 0;
+    function disposeGroundcar() {
+      if (window.__GROUNDCAR_DISPOSED) return;
+      window.__GROUNDCAR_DISPOSED = true;
+      try { closeSse(); } catch (e) { /* 已关闭 */ }
+      for (const h of liveTimers) clearInterval(h);
+      liveTimers.clear();
+      if (fpsRaf) cancelAnimationFrame(fpsRaf);
+      fpsRaf = 0;
+      // 仍在飞的采集帧让 recorder 自己收窗（失败也无所谓：页面正在卸载）
+      try {
+        const r = window.__SENSOR_RECORD;
+        if (r) {
+          const st = r.status();
+          if (st && (st.running || st.inFlight > 0)) void r.stop().catch(() => {});
+        }
+      } catch (e) { /* 录制器未初始化 */ }
+    }
+    window.__GROUNDCAR_DISPOSE = disposeGroundcar;
+    window.addEventListener('pagehide', disposeGroundcar);
+    window.addEventListener('beforeunload', disposeGroundcar);
+
+    // ── 内置 mock 演示（30s）：1 m/s 沿 +E 依次跨越
+    //    cable 8mm → mat 10mm → ramp 10° → bump 15mm → step 10mm ──
+    const MOCK = {
+      durationS: 30,
+      speedMs: 1.0,
+      goalE: 30,
+      obstacles: [
+        { id: 'cable', kind: 'cable', center_en: [6, 0], yaw_rad: 0, length_m: 0.008, width_m: 1.2, height_m: 0.008 },
+        { id: 'mat', kind: 'mat', center_en: [12, 0], yaw_rad: 0, length_m: 0.5, width_m: 1.2, height_m: 0.010, friction: 0.15 },
+        { id: 'ramp', kind: 'ramp', center_en: [18, 0], yaw_rad: 0, length_m: 0.5, width_m: 1.2, height_m: 0.09, slope_deg: 10 },
+        { id: 'bump', kind: 'bump', center_en: [24, 0], yaw_rad: 0, length_m: 0.03, width_m: 1.2, height_m: 0.015 },
+        { id: 'step', kind: 'step', center_en: [28, 0], yaw_rad: 0, length_m: 0.10, width_m: 1.2, height_m: 0.010 },
+      ],
+    };
+
+    /** mock 演示时钟（秒）：渲染节拍与采集位姿共用同一时间基准。
+     * 采集位姿若自己从 0 计时，相机会停在赛道起点、车体却已跑出数米——
+     * 采到的就是「前方的车屁股」（2026-12-14 实测根因）。 */
+    const mockClockS = () => Math.max(
+      0, Math.min((performance.now() - demoT0) / 1000, MOCK.durationS));
+
+    /** 当前生效的微障碍列表（SSE = scenario.ground_obstacles，mock = 内置剧本） */
+    function groundObstacles() {
+      if (POSE_SSE) {
+        return Array.isArray(SCENARIO_SPEC?.ground_obstacles) ? SCENARIO_SPEC.ground_obstacles : [];
+      }
+      return MOCK.obstacles;
+    }
+
+    /**
+     * 2.5D 解析表面采样（契约 §2.5D，与 sim-kernel physics 严格同源）：
+     * 局部 (u,v) = (e,n) 绕 −yaw_rad 旋转；五种 kind 的 z(u) 公式逐条对齐。
+     * 返回 { z, id }；z 为所有重叠障碍的最大高度（无 = 0），id 为最矮编号。
+     */
+    function surfaceSample(e, n, list) {
+      let z = 0, id = null;
+      for (const o of list) {
+        if (!o || !Array.isArray(o.center_en)) continue;
+        const yaw = Number.isFinite(o.yaw_rad) ? o.yaw_rad : 0;
+        const c = Math.cos(-yaw), s = Math.sin(-yaw);
+        const de = e - o.center_en[0], dn = n - o.center_en[1];
+        const u = de * c - dn * s;
+        const v = de * s + dn * c;
+        const L = Math.max(1e-6, Number(o.length_m) || 0);
+        const W = Math.max(1e-6, Number(o.width_m) || 0);
+        if (Math.abs(u) > L / 2 || Math.abs(v) > W / 2) continue;
+        const H = Math.max(0, Number(o.height_m) || 0);
+        let zi = 0;
+        if (o.kind === 'step' || o.kind === 'mat') {
+          zi = H;
+        } else if (o.kind === 'ramp') {
+          const slopeSet = Number.isFinite(o.slope_deg);
+          const tan = Math.tan((slopeSet ? o.slope_deg : 10) * Math.PI / 180);
+          const cap = slopeSet ? L * tan : Math.max(H, L * tan);
+          zi = Math.min(cap, (u + L / 2) * tan);
+        } else if (o.kind === 'bump') {
+          zi = Math.abs(u) <= H ? Math.sqrt(Math.max(0, H * H - u * u)) : 0;
+        } else if (o.kind === 'cable') {
+          const r = H / 2;
+          zi = Math.abs(u) <= r ? r + Math.sqrt(Math.max(0, r * r - u * u)) : 0;
+        }
+        if (zi > z) { z = zi; id = o.id ?? o.kind; }
+      }
+      return { z, id };
+    }
+
+    /** mock 四轮着地高度 / 机体位姿（pitch 抬头为正、roll 左侧抬高为正） */
+    function mockAttitudeAt(s) {
+      const e = MOCK.speedMs * s, n = 0;
+      const zs = WHEEL_POS.map(([dx, dy]) => surfaceSample(e + dx, n + dy, MOCK.obstacles).z);
+      const u = (zs[0] + zs[1] + zs[2] + zs[3]) / 4;
+      const pitch = Math.atan2((zs[0] + zs[1] - zs[2] - zs[3]) / 2, 2 * CAR.Lx);
+      const roll = Math.atan2((zs[0] + zs[2] - zs[1] - zs[3]) / 2, 2 * CAR.Ly);
+      return { e, n, u, pitch, roll, zs };
+    }
+
+    /** mock 帧（与 kernel groundcar 帧同形）：纯 t 函数 + 一次性事件 */
+    function mockFrame(tSimS) {
+      const s = Math.max(0, Math.min(tSimS, MOCK.durationS));
+      const att = mockAttitudeAt(s);
+      const d = 0.02;
+      const a0 = mockAttitudeAt(Math.max(0, s - d));
+      const a1 = mockAttitudeAt(Math.min(MOCK.durationS, s + d));
+      const dt = Math.max(1e-6, Math.min(MOCK.durationS, s + d) - Math.max(0, s - d));
+      const rollRate = (a1.roll - a0.roll) / dt;
+      const pitchRate = (a1.pitch - a0.pitch) / dt;
+      // body→ENU：Rz(0)⊗Ry(−pitch)⊗Rx(roll)；抬头 = 绕 +y 的负向旋转
+      const q = normQuat(quatMul(
+        [Math.cos(-att.pitch / 2), 0, Math.sin(-att.pitch / 2), 0],
+        [Math.cos(att.roll / 2), Math.sin(att.roll / 2), 0, 0],
+      ));
+      const wheelOmega = MOCK.speedMs / CAR.wheelR;     // 25 rad/s（ω_max 同值）
+      const wheelAngle = wheelOmega * s;
+      const ecef = ecefOfEnu(att.e, att.n, att.u);
+      const events = [];
+      if (!mockFrame._goalFired && s >= MOCK.durationS - 0.001) {
+        mockFrame._goalFired = true;
+        events.push({ t: +s.toFixed(3), type: 'groundcar_goal_reached', payload: { x_enu_m: MOCK.goalE } });
+      }
+      const obs = surfaceSample(att.e, att.n, MOCK.obstacles);
+      return {
+        sim_t_s: +s.toFixed(3), step: Math.round(s * 100), seq: Math.round(s * 100),
+        pos_ecef: [ecef.x, ecef.y, ecef.z],
+        pos_enu: [att.e, att.n, att.u],
+        quat: q,
+        vel_e: [MOCK.speedMs, 0, 0],
+        ang_rate_e: [rollRate, pitchRate, 0],
+        motor: [1, 1, 1, 1],
+        gravity: [0, 0, -9.81],
+        battery: 1.0,
+        groundcar: {
+          wheel_rad_s: [wheelOmega, wheelOmega, wheelOmega, wheelOmega],
+          wheel_angle_rad: [wheelAngle, wheelAngle, wheelAngle, wheelAngle],
+          omega_body: [rollRate, pitchRate, 0],
+          cmd_applied: [MOCK.speedMs, 0, 0],
+          belly_contact: false,
+          tipped: false,
+          stuck: false,
+          obstacle_id: obs.id,
+        },
+        events,
+      };
+    }
+
+    // ═══════════════ 帧消费 ═══════════════
+    function consumeFrame(f) {
+      if (!f) return;
+      const p = f.pos_enu;
+      if (!Array.isArray(p) || p.length < 3 || !p.every(Number.isFinite)) { badFrames += 1; return; }
+      sseMsgCount += 1;
+      latest = f;
+      if (f.groundcar && f.groundcar.obstacle_id) lastObstacleId = f.groundcar.obstacle_id;
+      handleEvents(f);
+    }
+
+    const tTag = (f) => `t=${(f.sim_t_s ?? 0).toFixed(1)}s`;
+    function fmtPayload(p) {
+      if (!p || typeof p !== 'object') return '';
+      const parts = Object.entries(p)
+        .filter(([, v]) => typeof v === 'number' || typeof v === 'string')
+        .map(([k, v]) => `${k}=${typeof v === 'number' ? Number(v.toFixed(3)) : v}`);
+      return parts.length ? `（${parts.join(' ')}）` : '';
+    }
+
+    function handleEvents(f) {
+      for (const e of (Array.isArray(f.events) ? f.events : [])) {
+        const type = e.type || 'unknown';
+        evCounts[type] = (evCounts[type] || 0) + 1;
+        const key = `${type}|${(f.sim_t_s ?? 0).toFixed(2)}|${e.payload ? JSON.stringify(e.payload) : ''}`;
+        if (seenEvKeys.has(key)) continue;
+        seenEvKeys.add(key);
+        if (seenEvKeys.size > 800) seenEvKeys.clear();
+        // 锁存给录制帧（FrameRecord.events）：t 用事件自身时刻，缺省取帧时刻
+        pendingEvents.push({
+          t: Number.isFinite(e.t) ? e.t : (f.sim_t_s ?? 0),
+          type,
+          ...(e.payload !== undefined ? { payload: e.payload } : {}),
+        });
+        while (pendingEvents.length > MAX_EV_LATCH) pendingEvents.shift();
+        const cls = /blocked|tipped|stuck|belly_contact/.test(type) ? 'ev-red'
+          : /goal_reached/.test(type) ? 'ev-green' : 'ev-orange';
+        pushAlert(e, `${type}${fmtPayload(e.payload)}`, tTag(f), cls);
+      }
+    }
+
+    // ═══════════════ SSE 接入（90/102 页同款协议）═══════════════
+    function closeSse() { if (es) { es.close(); es = null; } }
+    function connectSse() {
+      closeSse();
+      sseState = 'connecting';
+      pushAlert({ type: 'sys' }, `连接 ${SIM_URL}/stream …`, '', 'ev');
+      // 场景绝对路径 percent-encode（中文路径必须 encode）；跨源依赖 sim-kernel CORS。
+      // cmdLog：闭环会话录制的命令日志，kernel 侧逐 step 精确回放（闭合闭环/离线一致性）。
+      const url = `${SIM_URL}/stream?scenario=${encodeURIComponent(SCENARIO_PATH)}`
+        + (URL_SEED ? `&seed=${encodeURIComponent(URL_SEED)}` : '')
+        + (URL_SPEED ? `&speed=${encodeURIComponent(URL_SPEED)}` : '')
+        + (CMD_LOG ? `&cmdLog=${encodeURIComponent(CMD_LOG)}` : '');
+      es = new EventSource(url);
+      es.onopen = () => { if (sseState === 'connecting') sseState = 'online'; };
+      es.addEventListener('frame', (ev) => {
+        let f = null;
+        try { f = JSON.parse(ev.data); } catch (e) { badFrames += 1; return; }
+        // groundcar v1 单机：无 vehicle_id 或 0 = 主机；其余帧忽略（防御）
+        if (f && f.vehicle_id !== undefined && f.vehicle_id !== 0) return;
+        consumeFrame(f);
+      });
+      es.addEventListener('done', (ev) => {
+        try { window.__POSE_MANIFEST = JSON.parse(ev.data); } catch (e) { window.__POSE_MANIFEST = null; }
+        window.__POSE_DONE = true;
+        sseState = 'done';
+        closeSse();
+        pushAlert({ type: 'done' }, '仿真完成（done）', '', 'ev-green');
+      });
+      es.onerror = () => { if (es && sseState !== 'done') sseState = 'error'; };
+    }
+
+    // ═══════════════ 事件流 / HUD ═══════════════
+    const alertList = document.getElementById('alertList');
+    const nowClock = () => new Date().toTimeString().slice(0, 8);
+    function pushAlert(e, text, t, cls = 'ev') {
+      const el = document.createElement('div');
+      el.className = `ev ${cls}`;
+      el.textContent = `[${t || nowClock()}] ${text}`;
+      if (alertList.firstChild && alertList.firstChild.textContent === '— 暂无事件 —') {
+        alertList.textContent = '';
+      }
+      alertList.prepend(el);
+      while (alertList.children.length > 60) alertList.removeChild(alertList.lastChild);
+    }
+
+    const modeBadgeEl = document.getElementById('modeBadge');
+    const hVx = document.getElementById('hVx'), hVy = document.getElementById('hVy'),
+      hWz = document.getElementById('hWz');
+    const hRoll = document.getElementById('hRoll'), hPitch = document.getElementById('hPitch'),
+      hYaw = document.getElementById('hYaw');
+    const wBar = [0, 1, 2, 3].map((i) => document.getElementById('w' + i));
+    const wVal = [0, 1, 2, 3].map((i) => document.getElementById('wv' + i));
+    const bObstacle = document.getElementById('bObstacle'), bBelly = document.getElementById('bBelly'),
+      bTip = document.getElementById('bTip'), bStuck = document.getElementById('bStuck');
+    const hPosE = document.getElementById('hPosE'), hPosN = document.getElementById('hPosN'),
+      hPosU = document.getElementById('hPosU');
+    const hObsCount = document.getElementById('hObsCount'), hObstacleId = document.getElementById('hObstacleId');
+
+    /** 当前帧姿态角（deg）：roll/pitch 由 body 基反推（抬头/左倾为正），yaw 自东逆时针 */
+    function attitudeOf(f) {
+      const q = (Array.isArray(f.quat) && f.quat.length === 4) ? normQuat(f.quat) : [1, 0, 0, 0];
+      const fx = quatRotateVec(q, [1, 0, 0]);
+      const fy = quatRotateVec(q, [0, 1, 0]);
+      const yaw = Math.atan2(fx[1], fx[0]) * 180 / Math.PI;
+      const pitch = Math.asin(Math.max(-1, Math.min(1, fx[2]))) * 180 / Math.PI;
+      const roll = Math.atan2(fy[2], quatRotateVec(q, [0, 0, 1])[2] || 1) * 180 / Math.PI;
+      return { yaw, pitch, roll };
+    }
+
+    function refreshHud() {
+      modeBadgeEl.textContent = POSE_SSE
+        ? (sseState === 'online' || sseState === 'done' ? 'SSE' : 'SSE…')
+        : 'MOCK';
+      const f = latest;
+      if (!f) return;
+      const g = f.groundcar || null;
+      const cmd = g && Array.isArray(g.cmd_applied) ? g.cmd_applied : [0, 0, 0];
+      hVx.textContent = `${(cmd[0] ?? 0).toFixed(2)} m/s`;
+      hVy.textContent = `${(cmd[1] ?? 0).toFixed(2)} m/s`;
+      hWz.textContent = `${(cmd[2] ?? 0).toFixed(2)} rad/s`;
+      const att = attitudeOf(f);
+      hRoll.textContent = `${att.roll.toFixed(1)}°`;
+      hPitch.textContent = `${att.pitch.toFixed(1)}°`;
+      hYaw.textContent = `${att.yaw.toFixed(1)}°`;
+      const wr = g && Array.isArray(g.wheel_rad_s) ? g.wheel_rad_s : [0, 0, 0, 0];
+      for (let i = 0; i < 4; i++) {
+        const v = Number(wr[i]) || 0;
+        wBar[i].style.width = Math.min(100, Math.abs(v) / 25 * 100).toFixed(0) + '%';
+        wBar[i].style.background = v < -0.01 ? 'var(--warn)' : (i % 2 ? 'var(--accent)' : 'var(--ok)');
+        wVal[i].textContent = `${v.toFixed(1)}`;
+      }
+      const oid = g && g.obstacle_id ? g.obstacle_id : null;
+      if (oid) lastObstacleId = oid;
+      bObstacle.textContent = oid ? '接触中' : '无接触';
+      bObstacle.className = 'badge' + (oid ? ' on' : ' ok');
+      bBelly.className = 'badge' + (g && g.belly_contact ? ' on' : '');
+      bTip.className = 'badge' + (g && g.tipped ? ' on' : '');
+      bStuck.className = 'badge' + (g && g.stuck ? ' on' : '');
+      hPosE.textContent = f.pos_enu[0].toFixed(2);
+      hPosN.textContent = f.pos_enu[1].toFixed(2);
+      hPosU.textContent = f.pos_enu[2].toFixed(3);
+      hObsCount.textContent = String(groundObstacles().length);
+      hObstacleId.textContent = lastObstacleId || '—';
+    }
+
+    // ═══════════════ 几何工具（循环前预建图元用）═══════════════
+    /** 单位盒几何（97/90/102 同款手写 6 面盒，绕序对拍 cullMode:'back'） */
+    const unitBox = (() => {
+      const faces = [
+        { n: [0, 0, 1], v: [[-.5, -.5, .5], [.5, -.5, .5], [.5, .5, .5], [-.5, .5, .5]] },
+        { n: [0, 0, -1], v: [[.5, -.5, -.5], [-.5, -.5, -.5], [-.5, .5, -.5], [.5, .5, -.5]] },
+        { n: [1, 0, 0], v: [[.5, -.5, .5], [.5, -.5, -.5], [.5, .5, -.5], [.5, .5, .5]] },
+        { n: [-1, 0, 0], v: [[-.5, -.5, -.5], [-.5, -.5, .5], [-.5, .5, .5], [-.5, .5, -.5]] },
+        { n: [0, 1, 0], v: [[-.5, .5, .5], [.5, .5, .5], [.5, .5, -.5], [-.5, .5, -.5]] },
+        { n: [0, -1, 0], v: [[-.5, -.5, -.5], [.5, -.5, -.5], [.5, -.5, .5], [-.5, -.5, .5]] },
+      ];
+      const uv = [[0, 0], [1, 0], [1, 1], [0, 1]];
+      const verts = [], idx = [];
+      faces.forEach((fc, fi) => {
+        fc.v.forEach((p, i) => verts.push(...p, ...fc.n, uv[i][0], uv[i][1]));
+        const b = fi * 4;
+        idx.push(b, b + 1, b + 2, b, b + 2, b + 3);
+      });
+      return { vertices: new Float32Array(verts), indices: new Uint32Array(idx) };
+    })();
+
+    /**
+     * 2D 剖面（x-z 平面，CCW）沿 y ∈ [−span/2, span/2] 拉伸成实体几何。
+     * 绕序已按 cullMode:'back' 推导并对拍：侧墙 outward = (dz, 0, −dx)，
+     * 端盖 −y 面 fan (c, p_i, p_i+1)、+y 面反向 fan (c, p_i+1, p_i)。
+     * 顶点布局 [pos(3), normal(3), uv(2)]（引擎 Primitive 契约，stride 32B）。
+     */
+    function prismFromProfile(profile, span) {
+      const verts = [], idx = [];
+      const m = profile.length, hw = span / 2;
+      const push = (x, y, z, nx, ny, nz) => {
+        verts.push(x, y, z, nx, ny, nz, 0, 0);
+        return verts.length / 8 - 1;
+      };
+      for (let i = 0; i < m; i++) {
+        const [x1, z1] = profile[i], [x2, z2] = profile[(i + 1) % m];
+        const dx = x2 - x1, dz = z2 - z1;
+        const len = Math.hypot(dx, dz) || 1;
+        const nx = dz / len, nz = -dx / len;
+        const a1 = push(x1, -hw, z1, nx, 0, nz);
+        const a2 = push(x2, -hw, z2, nx, 0, nz);
+        const b1 = push(x1, hw, z1, nx, 0, nz);
+        const b2 = push(x2, hw, z2, nx, 0, nz);
+        idx.push(a2, a1, b1, a2, b1, b2);
+      }
+      let cx = 0, cz = 0;
+      for (const [x, z] of profile) { cx += x; cz += z; }
+      cx /= m; cz /= m;
+      const cNeg = push(cx, -hw, cz, 0, -1, 0);
+      const neg = profile.map(([x, z]) => push(x, -hw, z, 0, -1, 0));
+      for (let i = 0; i < m; i++) idx.push(cNeg, neg[i], neg[(i + 1) % m]);
+      const cPos = push(cx, hw, cz, 0, 1, 0);
+      const pos = profile.map(([x, z]) => push(x, hw, z, 0, 1, 0));
+      for (let i = 0; i < m; i++) idx.push(cPos, pos[(i + 1) % m], pos[i]);
+      return { vertices: new Float32Array(verts), indices: new Uint32Array(idx) };
+    }
+
+    /** 圆/半圆柱剖面（12~16 边棱柱近似；x-z 平面 CCW） */
+    function circleProfile(r, n, cz = 0, half = false) {
+      const prof = [];
+      const span = half ? Math.PI : 2 * Math.PI;
+      const steps = half ? n : n;
+      for (let i = 0; i <= steps; i++) {
+        const th = span * i / steps;
+        prof.push([r * Math.cos(th), cz + r * Math.sin(th)]);
+      }
+      if (half) return prof;                      // 半圆：底边由闭合自动补齐
+      prof.pop();                                 // 整圆：去掉与起点重合的末点
+      return prof;
+    }
+
+    // ── 微障碍网格规格（与 §2.5D 解析面严格同源）──
+    const OBSTACLE_COLORS = {
+      step: [1.00, 0.55, 0.12],
+      mat: [0.45, 0.08, 0.08],
+      ramp: [0.72, 0.58, 0.30],
+      bump: [0.95, 0.68, 0.18],
+      cable: [0.30, 0.30, 0.33],
+    };
+    function obstacleMeshSpec(o) {
+      if (!o || !Array.isArray(o.center_en)) return null;
+      const L = Math.max(1e-5, Number(o.length_m) || 0);
+      const W = Math.max(1e-5, Number(o.width_m) || 0);
+      const H = Math.max(1e-5, Number(o.height_m) || 0);
+      const color = OBSTACLE_COLORS[o.kind] || [0.8, 0.8, 0.8];
+      if (o.kind === 'step' || o.kind === 'mat') {
+        // 盒：length_m × width_m × height_m（低摩擦垫同形薄板）
+        return { geom: unitBox, scale: [L, W, H], center: [0, 0, H / 2], color };
+      }
+      if (o.kind === 'ramp') {
+        // 楔形：低端 u=−L/2 处 z=0，高端 u=+L/2 升至 L·tan(slope)（或 height_m 封顶）
+        const slopeSet = Number.isFinite(o.slope_deg);
+        const tan = Math.tan((slopeSet ? o.slope_deg : 10) * Math.PI / 180);
+        const zTop = slopeSet ? L * tan : Math.max(H, L * tan);
+        const prof = [[-L / 2, 0], [L / 2, 0], [L / 2, zTop]];
+        return { geom: prismFromProfile(prof, W), scale: [1, 1, 1], center: [0, 0, 0], color };
+      }
+      if (o.kind === 'bump') {
+        // 半圆柱拱包：r = height_m，底面拱宽 2r
+        return { geom: prismFromProfile(circleProfile(H, 12, 0, true), W), scale: [1, 1, 1], center: [0, 0, 0], color };
+      }
+      if (o.kind === 'cable') {
+        // 圆柱线缆：r = height_m/2，轴心 z = r（贴地）
+        const r = H / 2;
+        return { geom: prismFromProfile(circleProfile(r, 12, r, false), W), scale: [1, 1, 1], center: [0, 0, 0], color };
+      }
+      return null;
+    }
+
+    /** 障碍足迹四角（ENU，含 +yaw 旋转）——地面细线轮廓，小尺度障碍可见性辅助 */
+    function obstacleCorners(o) {
+      const yaw = Number.isFinite(o.yaw_rad) ? o.yaw_rad : 0;
+      const c = Math.cos(yaw), s = Math.sin(yaw);
+      const L = Number(o.length_m) || 0, W = Number(o.width_m) || 0;
+      const pts = [[-L / 2, -W / 2], [L / 2, -W / 2], [L / 2, W / 2], [-L / 2, W / 2], [-L / 2, -W / 2]];
+      return pts.map(([u, v]) => [
+        o.center_en[0] + u * c - v * s,
+        o.center_en[1] + u * s + v * c,
+      ]);
+    }
+
+    /** 赛道走廊 AABB（ENU 米）：spec.waypoints + ground_obstacles 包络；mock 为默认值 */
+    function corridorAabb() {
+      let eMin = Infinity, eMax = -Infinity, nMin = Infinity, nMax = -Infinity;
+      const put = (e, n) => {
+        if (!Number.isFinite(e) || !Number.isFinite(n)) return;
+        eMin = Math.min(eMin, e); eMax = Math.max(eMax, e);
+        nMin = Math.min(nMin, n); nMax = Math.max(nMax, n);
+      };
+      if (POSE_SSE) {
+        const wp = Array.isArray(SCENARIO_SPEC?.waypoints) ? SCENARIO_SPEC.waypoints : [];
+        for (const w of wp) {
+          if (Number.isFinite(w?.lon) && Number.isFinite(w?.lat)) {
+            const [e, n] = lonLatToEnu(w.lon, w.lat, w.alt_m ?? ORIGIN.alt);
+            put(e, n);
+          }
+        }
+        for (const o of groundObstacles()) {
+          if (!o || !Array.isArray(o.center_en)) continue;
+          const yaw = Number.isFinite(o.yaw_rad) ? o.yaw_rad : 0;
+          const he = Math.abs(Math.cos(yaw)) * o.length_m / 2 + Math.abs(Math.sin(yaw)) * o.width_m / 2;
+          const hn = Math.abs(Math.sin(yaw)) * o.length_m / 2 + Math.abs(Math.cos(yaw)) * o.width_m / 2;
+          put(o.center_en[0] - he, o.center_en[1] - hn);
+          put(o.center_en[0] + he, o.center_en[1] + hn);
+        }
+      }
+      if (!Number.isFinite(eMin)) return { eMin: -5, eMax: 35, nMin: -5, nMax: 5 };   // 默认赛道包络
+      return { eMin, eMax, nMin, nMax };
+    }
+    const CORRIDOR_CLEAR_M = 4;   // 走廊净空（契约 §6：≥4m 清楼）
+
+    // ═══════════════ 场景资产构建（demo 内，渲染循环前 = 安全入场窗口）═══
+    const cityBuildings = [];        // {e,n,he,hn,h} ENU（可见性/诊断用）
+    let carChassis = null, carWheels = [], carMast = null, carMark = null, carCamMount = null;
+    let carPrimList = [];
+    let obstaclePrimCount = 0, cityPrimCount = 0, removedBuildings = 0;
+    let groundPrimCount = 0;         // 程序化地面/路面贴地图元数（诊断用）
+
+    async function demo(viewer_, engineApi) {
+      viewer = viewer_;
+      demoT0 = performance.now();
+      const { CityBlockBuilder } = engineApi;
+      const M4 = engineApi.Matrix4, C3 = engineApi.Cartesian3;
+
+      // ── 1) 程序化小城市（50×40 白模）+ 赛道走廊清楼 ──
+      // 与 102 同款 LCG 种子城市；走廊 = spec.waypoints ∪ ground_obstacles 的
+      // ENU 包络（mock 缺省 e∈[-5,35]×n∈[-5,5]），外扩 ≥4m 内的建筑不建
+      // ——形成真实城市街道峡谷 + 干净微障碍试验走廊。
+      const builder = new CityBlockBuilder();
+      let seedState = 42;
+      const rand = () => {
+        seedState = (seedState * 1664525 + 1013904223) >>> 0;
+        return seedState / 0xffffffff;
+      };
+      CITY_OFF = [-(COLS - 1) * GAP / 2, -(ROWS - 1) * GAP / 2];   // 网格中心 = origin
+      const corr = corridorAabb();
+      for (let i = 0; i < COLS; i++) {
+        for (let j = 0; j < ROWS; j++) {
+          const e = i * GAP + CITY_OFF[0], n = j * GAP + CITY_OFF[1];
+          // 先取随机量再判剔除：rand 序列与楼是否被剔除无关（城市逐位稳定）
+          const he = 1.6 + rand() * 1.3, hn = 1.6 + rand() * 1.3, h = 8 + rand() * 24;
+          if (e + he > corr.eMin - CORRIDOR_CLEAR_M && e - he < corr.eMax + CORRIDOR_CLEAR_M
+            && n + hn > corr.nMin - CORRIDOR_CLEAR_M && n - hn < corr.nMax + CORRIDOR_CLEAR_M) {
+            removedBuildings += 1;
+            continue;
+          }
+          cityBuildings.push({ e, n, he, hn, h });
+          const { lon, lat } = enuToLonLat(e, n);
+          const halfLon = he / M_PER_DEG_LON, halfLat = hn / M_PER_DEG_LAT;
+          builder.addBuilding([
+            { lon: lon - halfLon, lat: lat - halfLat },
+            { lon: lon + halfLon, lat: lat - halfLat },
+            { lon: lon + halfLon, lat: lat + halfLat },
+            { lon: lon - halfLon, lat: lat + halfLat },
+          ], h);
+        }
+      }
+      const cityPrims = builder.build(viewer.context);
+      for (const p of cityPrims) viewer.scene.addPrimitive(p);
+      cityPrimCount = cityPrims.length;
+      const buildingPickIds = new Set(cityPrims.map((p) => p.pickId));
+
+      // ── 1.5) 程序化地面 / 路面 + 隐藏非 RTC 地球瓦片 ──
+      // 根因（2026-12-14 实测确诊）：影像瓦片 tileRTCEnabled()=false，顶点以绝对 f32
+      // 写入导致脚下地表量化抬升 +0.174 m，直接埋掉 15 mm 微障碍并令 0.18 m 相机近裁穿
+      // 露出邻块 31.9 km 垂直裙边条纹。本页隐藏地球瓦片（viewer.globe.show = false），
+      // 以高精度 transSplit 路面作为唯一地表，且**不开 groundDepthBias**（其 1.5m 偏置会
+      // 盖住贴地微障碍与车轮）。地面图元赋专用实例段 0x200000 以绕开 PickPass 非实例不
+      // 显影缺陷，在 onFrame 归一化为纯语义类 3 (GROUND)。
+      if (viewer.globe) viewer.globe.show = false;
+      // 关闭 CPU 视锥剔除：贴地近平面 near=0.10m/R_EARTH≈1.57e-8 时，f32 viewProj
+      // 提取的视锥平面常项误差达 ~0.6m，会随机把路面/微障碍甚至整块城市误剔成黑帧；
+      // 本页仅 ~60 个轻量图元，关闭剔除开销可忽略且 100% 消除假黑帧。
+      viewer.scene.debugFrustumCulling = false;
+      const GROUND_INST_ID = 0x200000;
+      const flatQuadPrim = (e0, e1, n0, n1, u, rgb) => {
+        const ce = (e0 + e1) / 2, cn = (n0 + n1) / 2;
+        const he = Math.abs(e1 - e0) / 2, hn = Math.abs(n1 - n0) / 2;
+        const verts = new Float32Array([
+          -he, -hn, 0, 0, 0, 1, 0, 0,
+          he, -hn, 0, 0, 0, 1, 0, 0,
+          he, hn, 0, 0, 0, 1, 0, 0,
+          -he, hn, 0, 0, 0, 1, 0, 0,
+        ]);
+        const ids = new Uint32Array(4).fill(GROUND_INST_ID);
+        const prim = new engineApi.Primitive(viewer.context, {
+          vertices: verts,
+          indices: new Uint32Array([0, 1, 2, 0, 2, 3]),
+          color: new engineApi.Color(rgb[0], rgb[1], rgb[2], 1.0),
+          unlit: true,
+          transSplit: true,
+          instanceIds: ids,
+        });
+        prim.modelMatrix = M4.multiply(
+          enuFrame(ce, cn, u), M4.fromScale(new C3(RU, RU, RU)), new M4());
+        viewer.scene.addPrimitive(prim);
+        groundPrimCount += 1;
+        return prim;
+      };
+      const ccE = (corr.eMin + corr.eMax) / 2, ccN = (corr.nMin + corr.nMax) / 2;
+      const roadLen = (corr.eMax - corr.eMin) + 30;
+      const roadE0 = ccE - roadLen / 2, roadE1 = ccE + roadLen / 2;
+      // 1) 灰褐地面垫层 300×300m（u=-3mm，位于路面之下）
+      flatQuadPrim(ccE - 150, ccE + 150, ccN - 150, ccN + 150, -0.003, [0.30, 0.29, 0.27]);
+      // 2) 沥青路面：宽 5m、沿 +E、长度 = 走廊长度 + 30m（u=-1.5mm，微障碍 0..36mm 全数立于路面之上）
+      flatQuadPrim(roadE0, roadE1, ccN - 2.5, ccN + 2.5, -0.0015, [0.15, 0.16, 0.17]);
+      // 3) 两侧路肩各 0.4m（内缘 ±2.5 → 外缘 ±2.9）
+      flatQuadPrim(roadE0, roadE1, ccN + 2.5, ccN + 2.9, -0.001, [0.42, 0.43, 0.44]);
+      flatQuadPrim(roadE0, roadE1, ccN - 2.9, ccN - 2.5, -0.001, [0.42, 0.43, 0.44]);
+      // 4) 白色边线各 0.10m（中心 ±2.40）
+      flatQuadPrim(roadE0, roadE1, ccN + 2.35, ccN + 2.45, -0.0005, [0.86, 0.87, 0.88]);
+      flatQuadPrim(roadE0, roadE1, ccN - 2.45, ccN - 2.35, -0.0005, [0.86, 0.87, 0.88]);
+      // 5) 中心虚线：宽 0.12m × 长 2m、间隔 2m（4m 周期），沿全程
+      for (let s = roadE0; s < roadE1 - 1e-6; s += 4) {
+        flatQuadPrim(s, Math.min(s + 2, roadE1), ccN - 0.06, ccN + 0.06, -0.0005, [0.85, 0.78, 0.25]);
+      }
+
+      // ── 2) 不可穿行障碍 AABB（spec.obstacles 或 mock 无）：半透明墙 + 底边描边 ──
+      // 双格式兼容（kernel {min_e,…} / CLI {min:[…],max:[…]}），102 页同款。
+      const normObstacle = (o) => {
+        if (!o || typeof o !== 'object') return null;
+        if (Array.isArray(o.min) && Array.isArray(o.max)) return o;
+        if (Number.isFinite(o.min_e) && Number.isFinite(o.max_e)) {
+          return {
+            min: [o.min_e, o.min_n ?? 0, o.min_z ?? 0],
+            max: [o.max_e, o.max_n ?? 0, o.max_z ?? 0],
+          };
+        }
+        return null;
+      };
+      const obstacleBoxes = (POSE_SSE
+        ? (Array.isArray(SCENARIO_SPEC?.obstacles) ? SCENARIO_SPEC.obstacles : [])
+        : [])
+        .map(normObstacle).filter(Boolean);
+      for (const bb of obstacleBoxes) {
+        const cx = (bb.min[0] + bb.max[0]) / 2, cy = (bb.min[1] + bb.max[1]) / 2,
+          cz = (bb.min[2] + bb.max[2]) / 2;
+        const sx = Math.max(0.1, bb.max[0] - bb.min[0]), sy = Math.max(0.1, bb.max[1] - bb.min[1]),
+          sz = Math.max(0.1, bb.max[2] - bb.min[2]);
+        const prim = new engineApi.Primitive(viewer.context, {
+          vertices: unitBox.vertices, indices: unitBox.indices,
+          color: new engineApi.Color(1.0, 0.62, 0.15, 0.32),
+          unlit: true,
+          // 【引擎契约】半透明必须显式 translucent:true（102 页 QA 实证：
+          // 漏标志 = 不透明/透明两个通道同时跳过 = 完全不渲染）。
+          translucent: true,
+        });
+        const m = enuFrame(cx, cy, cz);
+        const s = M4.fromScale(new C3(sx * RU, sy * RU, sz * RU));
+        prim.modelMatrix = M4.multiply(m, s, new M4());
+        viewer.scene.addTransparentPrimitive(prim);
+        const corners = [
+          [bb.min[0], bb.min[1]], [bb.max[0], bb.min[1]],
+          [bb.max[0], bb.max[1]], [bb.min[0], bb.max[1]], [bb.min[0], bb.min[1]],
+        ].map(([ex, en]) => {
+          const p = enuToLonLatAlt(ex, en, bb.min[2]);
+          return flatFromLonLat(p.lon, p.lat, p.alt);
+        });
+        viewer.scene.entities.add({
+          name: 'obstacleOutline',
+          polyline: { positions: corners, width: 1.5, color: new engineApi.Color(1.0, 0.7, 0.2, 0.9) },
+        });
+      }
+
+      // ── 3) 2.5D 微障碍网格（ground_obstacles）：每种 kind 与解析面同源 ──
+      // instanceIds = 0x600000 | idx → pick/seg 语义 6（ground obstacle 扩展类），
+      // 与车体 0x400000 段、建筑实例段隔离（PickPass/semantic-seg 可区分）。
+      const olist = groundObstacles();
+      for (let idx = 0; idx < olist.length; idx++) {
+        const o = olist[idx];
+        const spec = obstacleMeshSpec(o);
+        if (!spec) continue;
+        const nv = spec.geom.vertices.length / 8;
+        const ids = new Uint32Array(nv);
+        ids.fill((0x600000 | idx) >>> 0);
+        const prim = new engineApi.Primitive(viewer.context, {
+          vertices: spec.geom.vertices,
+          indices: spec.geom.indices,
+          color: new engineApi.Color(spec.color[0], spec.color[1], spec.color[2], 1.0),
+          unlit: true,
+          transSplit: true,   // 厘米级障碍 @ ECEF 归一化世界
+          instanceIds: ids,
+        });
+        const yaw = Number.isFinite(o.yaw_rad) ? o.yaw_rad : 0;
+        const mBase = enuFrame(o.center_en[0], o.center_en[1], 0);
+        const mRot = M4.fromRotationZ(yaw);
+        const mT = M4.fromTranslation(new C3(
+          spec.center[0] * RU, spec.center[1] * RU, spec.center[2] * RU));
+        const mS = M4.fromScale(new C3(spec.scale[0] * RU, spec.scale[1] * RU, spec.scale[2] * RU));
+        // 链：ENU 基 · Rz(yaw) · T(中心) · S(尺寸)（几何本身以米建）
+        const local = M4.multiply(mT, mS, new M4());
+        prim.modelMatrix = M4.multiply(mBase, M4.multiply(mRot, local, new M4()), new M4());
+        viewer.scene.addPrimitive(prim);
+        obstaclePrimCount += 1;
+        // 足迹轮廓与终点文字：仅 chase 观察模式加调试标注；onboard 采数保持纯净 RGB
+        if (camMode !== 'onboard') {
+          const corners = obstacleCorners(o).map(([ex, en]) => {
+            const p = enuToLonLatAlt(ex, en, 0.003);
+            return flatFromLonLat(p.lon, p.lat, p.alt);
+          });
+          viewer.scene.entities.add({
+            name: 'obstacleFootprint',
+            polyline: { positions: corners, width: 2.0, color: new engineApi.Color(1.0, 0.7, 0.2, 0.9) },
+          });
+        }
+      }
+
+      // ── 4) 终点标记（spec.groundcar.goal.xEnuM / mock goalE；onboard 采数不画调试文字）──
+      const goalE = POSE_SSE ? Number(SCENARIO_SPEC?.groundcar?.goal?.xEnuM) : MOCK.goalE;
+      if (Number.isFinite(goalE) && camMode !== 'onboard') {
+        const gp = enuToLonLatAlt(goalE, 0, 0.05);
+        viewer.scene.entities.add({
+          name: 'groundcarGoal',
+          position: flatFromLonLat(gp.lon, gp.lat, gp.alt),
+          point: { color: new engineApi.Color(0.2, 0.95, 0.45, 1.0), pixelSize: 10 },
+          label: {
+            text: `终点 x=${goalE.toFixed(2)}m`, font: '12px sans-serif',
+            fillColor: new engineApi.Color(0.75, 1, 0.82, 1),
+          },
+        });
+      }
+
+      // ── 5) 车体预建（循环前入场；运行期只写 modelMatrix/show）──
+      // 【实现偏差说明】契约"6 车体 Primitive（底盘+4轮+桅杆）"另列"前向标线"。
+      // Primitive 单图元单色，标线无法并入底盘 → 拆为第 7 件独立图元；
+      // 采集相机（车头前上方）需要可见吊舱 → 第 8 件（同为单色盒）。仍然全部
+      // 预建、零运行期 addPrimitive，语义与契约意图一致。
+      const mkCarPrim = (geom, r, g, b, id) => {
+        const nv = geom.vertices.length / 8;
+        const ids = new Uint32Array(nv);
+        ids.fill((0x400000 | id) >>> 0);   // 车体实例段 → pick 语义 5（vehicle）
+        const prim = new engineApi.Primitive(viewer.context, {
+          vertices: geom.vertices,
+          indices: geom.indices,
+          color: new engineApi.Color(r, g, b, 1.0),
+          unlit: true,
+          transSplit: true,   // 0.2m 级机体：不 RTC 会被 f32 网格打碎（0.76m 量化）
+          instanceIds: ids,
+        });
+        viewer.scene.addPrimitive(prim);
+        return prim;
+      };
+      carChassis = mkCarPrim(unitBox, 0.18, 0.42, 0.58, 0);
+      const wheelProf = [];
+      for (let k = 0; k < 12; k++) {
+        const th = 2 * Math.PI * k / 12;
+        wheelProf.push([CAR.wheelR * Math.cos(th), CAR.wheelR * Math.sin(th)]);
+      }
+      const wheelGeom = prismFromProfile(wheelProf, CAR.wheelW);   // r=0.040 / w=0.030，12 边
+      carWheels = WHEEL_POS.map((_, i) => mkCarPrim(wheelGeom, 0.10, 0.10, 0.12, 1 + i));
+      carMast = mkCarPrim(unitBox, 0.95, 0.32, 0.18, 5);   // 雷达传感器帽 / 桅杆（z=0.164）
+      carMark = mkCarPrim(unitBox, 0.15, 0.95, 1.00, 6);   // 车头前向标线（青色）
+      // 采集相机吊舱：车头前上方（CAM_OFF = [0.12, 0, 0.18]）。吊舱本体的前脸
+      // 落在 x=0.1175，相机在它前外 2.5mm —— 相机不能埋在车体盒里，否则采集
+      // RGB 是一整片车壳（MuJoCo synth 同坑：相机前移至车体外）。
+      carCamMount = mkCarPrim(unitBox, 0.12, 0.13, 0.15, 7);
+      carPrimList = [carChassis, ...carWheels, carMast, carMark, carCamMount];
+
+      // ── 6) 采集相机（车载机位）与录制器 ──
+      // 采集视角 = 车头前上方相机（body [0.12, 0, 0.18]，前向俯角 8°；吊舱前脸
+      // x=0.1175 在相机后方 2.5mm，相机不埋在车体盒里），与显示的追尾/车载
+      // 机位解耦：无论 UI 看哪个机位，录制都出机器人视角。
+      // 【引擎约束】SensorCam 的 nearM/farM 仅双目模式锁定；单目路径由
+      // Camera._updateProjMatrix 动态决定（地面高度近平面地板 3e-7 ≈ 1.9134m），
+      // 于是 nearM: 0.05 只会写进 meta.requestedNearM。为了能看见 1m 内的
+      // 15mm 微障碍，额外传 forceNearM（= ?forceNear，缺省 0.05），并配对传
+      // forceFarM（= ?forceFar，缺省 300）收紧 far：near/far 比 6000，24bit
+      // 深度近场精度够用（不收紧 far 时 far≈127km，实测 1m 地面被线性化成
+      // 55~100m）。两键同为引擎 opt-in，未落地时被忽略（零回归）。
+      const { SensorCam, SensorRecorder } = engineApi;
+      const SENSOR_FOVY_DEG = 58;                 // 契约 §6
+      const INSTANCE_FLAG = 0x800000;
+      const sensorCam = new SensorCam(viewer.scene, {
+        fovYDeg: SENSOR_FOVY_DEG,
+        width: viewer.context.drawingBufferWidth,
+        height: viewer.context.drawingBufferHeight,
+        nearM: 0.05,
+        farM: 500,
+        ...(FORCE_NEAR_M > 0 ? { forceNearM: FORCE_NEAR_M } : {}),
+        ...(FORCE_FAR_M > 0 ? { forceFarM: FORCE_FAR_M } : {}),
+        ...(Number.isFinite(STEREO_M) && STEREO_M > 0
+          ? { stereo: { baselineM: STEREO_M } }
+          : {}),
+        ...(NORMAL_ON ? { exportNormal: true } : {}),
+        // 实例段 → 语义：0x800000|0x600000|idx = 微障碍（6）/ 0x800000|0x400000|idx
+        // = 车体（5）/ 0x800000|0x200000 = 程序化地面/路面（3）/ 其余实例位 = 建筑（1）
+        pickIdToSemantic: (id) => {
+          if (id & INSTANCE_FLAG) {
+            if ((id & 0x600000) === 0x600000) return 6;
+            if ((id & 0x600000) === 0x400000) return 5;
+            if ((id & 0x600000) === 0x200000) return 3;
+            return 1;
+          }
+          return buildingPickIds.has(id) ? 1 : 3;
+        },
+      });
+
+      /**
+       * 帧 → 采集相机位姿（SensorPose + PoseMock）。
+       * 位置 = body 原点 + q·CAM_OFF（米制 ECEF 直传，避免 lon/lat 往返误差）；
+       * 光轴 = q·(cos8°, 0, −sin8°)；heading 取光轴水平方位；pitch = asin(dir_z)；
+       * roll = camUp0→upDes(机体 up) 的有符号角（90 页 W9.2 同款公式）。
+       */
+      function sensorPoseAt(f) {
+        const q = (Array.isArray(f.quat) && f.quat.length === 4) ? normQuat(f.quat) : [1, 0, 0, 0];
+        const [e, n, u] = f.pos_enu;
+        const off = quatRotateVec(q, CAM_OFF);
+        const camE = e + off[0], camN = n + off[1], camU = u + off[2];
+        const fwdCam = quatRotateVec(q, [Math.cos(CAM_TILT), 0, -Math.sin(CAM_TILT)]);
+        const dn = (v) => {
+          const l = Math.hypot(v[0], v[1], v[2]) || 1;
+          return [v[0] / l, v[1] / l, v[2] / l];
+        };
+        const dot3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        const cross3 = (a, b) => [
+          a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0],
+        ];
+        const dirN = dn(fwdCam);
+        const proj = (v, nn) => [
+          v[0] - nn[0] * dot3(v, nn), v[1] - nn[1] * dot3(v, nn), v[2] - nn[2] * dot3(v, nn),
+        ];
+        const upDes = dn(proj(quatRotateVec(q, [0, 0, 1]), dirN));   // 画面上 = 机体 up
+        const camUp0 = proj([0, 0, 1], dirN);                        // roll=0 时引擎 camUp
+        let rollRad = 0;
+        if (Math.hypot(camUp0[0], camUp0[1], camUp0[2]) > 1e-6) {
+          const c0 = dn(camUp0);
+          rollRad = Math.atan2(dot3(dirN, cross3(c0, upDes)),
+            Math.max(-1, Math.min(1, dot3(c0, upDes))));
+        }
+        const { lon, lat } = enuToLonLat(camE, camN);
+        const camEcef = ecefOfEnu(camE, camN, camU);
+        const g = f.groundcar || {};
+        const cmd = Array.isArray(g.cmd_applied) ? g.cmd_applied : [0, 0, 0];
+        return {
+          pose: {
+            lonDeg: lon, latDeg: lat, heightM: ORIGIN.alt + camU,
+            headingRad: Math.atan2(dirN[0], dirN[1]),
+            pitchRad: Math.asin(Math.max(-1, Math.min(1, dirN[2]))),
+            rollRad,
+            posEcefM: [camEcef.x, camEcef.y, camEcef.z],
+          },
+          targetEnu: [Number.isFinite(goalE) ? goalE : 0, 0, 0],
+          setpoint: { vx: cmd[0] ?? 0, vy: cmd[1] ?? 0, vz: 0, yawRate: cmd[2] ?? 0 },
+          velEnu: Array.isArray(f.vel_e) ? [...f.vel_e] : [0, 0, 0],
+          posEnu: [e, n, u],
+        };
+      }
+
+      // 流水线并发安全：poseAt 入队 {tSim, f}，onFrame 按 tCaptureSim 精确配对
+      // （90 页同款；失败帧残留位姿跳过，避免 SSE/mock 真值错位一帧）
+      const pendingFrameQueue = [];
+      const scenarioId = POSE_SSE
+        ? (SCENARIO_SPEC?.scenario_id || (SCENARIO_PATH.split(/[\\/]/).pop() || 'groundcar-sse'))
+        : 'groundcar-street-mock';
+
+      /**
+       * 采样帧真值回填（严格 FrameRecord 字段；groundcar 专有量按 schema 落位）：
+       * action.* ← kernel 帧真值；motor_rpm ← wheel_rad_s 换算（rad/s→rpm）；
+       * command.setpoint/actuator ← cmd_applied / 归一化轮速；events ← 锁存窗口。
+       */
+      function patchRecordWithFrame(rec, f) {
+        const g = f.groundcar || {};
+        if (Number.isFinite(f.sim_t_s)) rec.sim_time_s = f.sim_t_s;
+        if (Array.isArray(f.pos_ecef)) rec.action.pos_ecef = [...f.pos_ecef];
+        if (Array.isArray(f.pos_enu)) rec.action.pos_enu = [...f.pos_enu];
+        if (Array.isArray(f.quat)) rec.action.quat = normQuat(f.quat);
+        if (Array.isArray(f.vel_e)) rec.action.vel_e = [...f.vel_e];
+        if (Array.isArray(f.ang_rate_e)) rec.action.ang_rate_e = [...f.ang_rate_e];
+        const wr = (Array.isArray(g.wheel_rad_s) ? g.wheel_rad_s : [0, 0, 0, 0]).map((w) => Number(w) || 0);
+        rec.action.motor_rpm = wr.map((w) => w * 60 / (2 * Math.PI));
+        rec.action.battery = {
+          v: 22.2, a: 8.5,
+          soc: Math.min(1, Math.max(0, Number.isFinite(f.battery) ? f.battery : 1)),
+        };
+        const w = (POSE_SSE && SCENARIO_SPEC && SCENARIO_SPEC.wind)
+          || { mean_vec: [0, 0, 0], gust_model: 'none', gust_params: {} };
+        rec.environment.wind = {
+          vec: [...(Array.isArray(w.mean_vec) ? w.mean_vec : [0, 0, 0])],
+          gust_model: (w.gust_model === 'dryden' || w.gust_model === 'const') ? w.gust_model : 'none',
+          params: { ...(w.gust_params || {}) },
+        };
+        rec.environment.gnss = { sv_visible: 18, hdop: 0.9, nlos_masked: [], noise_std_m: 1.5 };
+        const cmd = Array.isArray(g.cmd_applied) ? g.cmd_applied : [0, 0, 0];
+        rec.command.mode = 'velocity';
+        rec.command.target_enu = [Number.isFinite(goalE) ? goalE : 0, 0, 0];
+        rec.command.setpoint = { vx: cmd[0] ?? 0, vy: cmd[1] ?? 0, vz: 0, yaw_rate: cmd[2] ?? 0 };
+        rec.command.actuator = wr.map((x) => x / 25);   // 归一化轮速（ω_max=25 rad/s）
+        rec.events = pendingEvents.splice(0);           // 取走锁存事件（下帧窗口重新累计）
+      }
+
+      const recorder = new SensorRecorder(sensorCam, {
+        hz: URL_HZ,
+        scenarioId,
+        episodeId: URL_SEED ? `ep-${URL_SEED}` : `ep-${Date.now()}`,
+        seed: URL_SEED ? BigInt(URL_SEED) : 42n,
+        poseAt: (t) => {
+          // 采集位姿与车体必须同一帧：mock 走演示时钟（不是从开录时刻归零——
+          // 否则相机停在赛道起点、车体已跑出数米，采到的是「前方的车屁股」）；
+          // SSE 走最新帧。取到 f 后**同步**写一次车体矩阵：GPU 阶段是异步的，
+          // 只靠 80ms 渲染节拍会在采集渲染前把车体推进到更新帧（90 页无自车
+          // 模型，这个坑从未暴露）。
+          const f = POSE_SSE ? (latest || mockFrame(mockClockS())) : mockFrame(mockClockS());
+          pendingFrameQueue.push({ tSim: t, f });
+          try { updateCarMatrices(f); } catch (e) { /* 首帧前图元未就绪 */ }
+          return sensorPoseAt(f);
+        },
+        onFrame: (record, frame) => {
+          // 按 tCaptureSim 精确配对（poseAt 与 onFrame 同序）
+          let cur = null;
+          while (pendingFrameQueue.length > 0) {
+            const head = pendingFrameQueue.shift();
+            if (head.tSim === frame.meta.tCaptureSim) { cur = head.f; break; }
+          }
+          const f = cur || latest;
+          if (f) patchRecordWithFrame(record, f);
+          else {
+            // 极端兜底：无帧也要满足 validator 约束（电池满 / GNSS 常量）
+            record.action.battery = { v: 22.2, a: 8.5, soc: 1 };
+            record.environment.gnss = { sv_visible: 18, hdop: 0.9, nlos_masked: [], noise_std_m: 1.5 };
+          }
+          // 32×32 深度降采样 + 全分辨率 seg RLE（90 页同款导出约定）
+          const G = 32, dw = frame.width, dh = frame.height;
+          const dData = new Array(G * G);
+          const sData = new Array(G * G);
+          for (let gy = 0; gy < G; gy++) {
+            for (let gx = 0; gx < G; gx++) {
+              const sx = Math.min(dw - 1, Math.floor(((gx + 0.5) / G) * dw));
+              const sy = Math.min(dh - 1, Math.floor(((gy + 0.5) / G) * dh));
+              dData[gy * G + gx] = frame.depth[sy * dw + sx];
+              sData[gy * G + gx] = frame.segIds[sy * dw + sx];
+            }
+          }
+          record.vision.depth.data = dData;
+          const ids = frame.instanceSegIds ?? frame.segIds;
+          // RLE 值 = 「实例段并语义类」混合平面：实例像素导原始实例 id
+          // （0x800000|…：建筑 / 微障碍 0x600000 段 / 车体 0x400000 段），非实例
+          // 像素导语义类（1 建筑 / 2 植被 / 3 地面 / 4 天空 / 5 车 / 6 微障碍）。
+          // 此前直接导 instanceSegIds，非实例像素全被抹成 0——路面垫层本页加进
+          // 来后地面/路面区域仍读作背景，语义图缺失 G 类。与 schema 的
+          // 「0 背景 / 1..4 调色板 cls / 0x800000|n 实例」逐字对齐。
+          const semIds = frame.segIds ?? ids;
+          const GROUND_PICK_TAG = (INSTANCE_FLAG | GROUND_INST_ID) >>> 0;
+          const normSeg = (i) => {
+            const raw = ids[i];
+            if (raw === GROUND_PICK_TAG) return 3; // 程序化地面/路面归纯语义类 3 (GROUND)
+            return raw !== 0 ? raw : semIds[i];
+          };
+          const rle = [];
+          if (ids.length > 0) {
+            let prev = normSeg(0);
+            let run = 1;
+            for (let i = 1; i < ids.length; i++) {
+              const v = normSeg(i);
+              if (v === prev) run++;
+              else { rle.push(prev, run); prev = v; run = 1; }
+            }
+            rle.push(prev, run);
+          }
+          record.vision.seg.width = dw;
+          record.vision.seg.height = dh;
+          record.vision.seg.encoding = 'rle-palette';
+          record.vision.seg.data = rle;
+          record.vision.seg.grid32 = sData;
+          // vision.bbox2d：全分辨率实例 seg 直接统计（与 vision.seg 同源，
+          // 零投影误差）。实例段：微障碍 0x600000|idx（track=idx+1，cls 带
+          // kind）、车体 0x400000|id（所有车体件合并为 track 0）。建筑实例段
+          // 与纯语义 id 不进 bbox（本页只需要障碍/自车）。count<4 视为噪点。
+          const acc = new Map();   // key(微障碍 idx / 车体 -1) → 像素包围盒
+          for (let i = 0; i < ids.length; i++) {
+            const base = ids[i] & 0x7fffff;    // 剥实例位 0x800000
+            let key, cls, track;
+            if ((base & 0x600000) === 0x600000) {
+              const idx = base & 0x1fffff;
+              key = idx;
+              cls = 'ground_obstacle_' + (groundObstacles()[idx]?.kind ?? 'unknown');
+              track = idx + 1;
+            } else if ((base & 0x400000) === 0x400000) {
+              key = -1; cls = 'groundcar'; track = 0;
+            } else {
+              continue;
+            }
+            const y = (i / dw) | 0, x = i - y * dw;
+            const st = acc.get(key);
+            if (!st) {
+              acc.set(key, { cls, track, minX: x, minY: y, maxX: x, maxY: y, count: 1 });
+            } else {
+              st.count += 1;
+              if (x < st.minX) st.minX = x;
+              if (x > st.maxX) st.maxX = x;
+              if (y < st.minY) st.minY = y;
+              if (y > st.maxY) st.maxY = y;
+            }
+          }
+          const boxes = [];
+          for (const st of acc.values()) {
+            if (st.count < 4) continue;
+            // 绝对像素（0-based）；x2/y2 取包含端点的一格
+            boxes.push({
+              cls: st.cls, track_id: st.track,
+              x1: st.minX, y1: st.minY, x2: st.maxX + 1, y2: st.maxY + 1,
+            });
+          }
+          boxes.sort((a, b) => a.track_id - b.track_id);
+          record.vision.bbox2d = boxes;
+        },
+      });
+
+      // ──────────── 采集契约：window.__SENSOR_RECORD ────────────
+      // 行为严格对齐 90_sensorCam.html（farm/batch 批量采数的硬依赖）：
+      //   start({hz, durationS, seed, maxInFlight, clockMode})  开录
+      //   stop() → {frames: [], stats}      收窗（帧走 nFrames()/take() 分块拉取）
+      //   status() → recorder.status() + running/done/tiles
+      //   nFrames() / take(from, count)     分块取帧（CDP 单消息 64MB 上限）
+      // pose=sse：__POSE_DONE 或 durationS 上限自动收窗；mock：仅显式 durationS 自动收窗。
+      const recStatEl = document.getElementById('recStat');
+      const btnStartEl = document.getElementById('btnStart');
+      const btnStopEl = document.getElementById('btnStop');
+      let recording = false;         // 录制窗口（start..收窗）
+      let episode = null;            // 收窗后的 JSON 安全 episode（内存对象）
+      let durationCapS = 0;          // >0 = 到点自动收窗
+      let watchT0 = 0, watchHandle = null;
+      let statusBaseText = recStatEl.textContent;
+      let captureFailNote = '';      // 采集失败提示（'' = 无失败；跨帧保留）
+      function setStatusBase(text) {
+        statusBaseText = text;
+        recStatEl.textContent = text + captureFailNote;
+      }
+      function syncCaptureFailNote() {
+        const st = recorder.status();
+        const note = st.failedFrames > 0
+          ? `\n采集失败 ${st.failedFrames} 帧（最近）：${st.lastCaptureError?.message ?? '(无错误信息)'}`
+          : '';
+        if (note !== captureFailNote) {
+          captureFailNote = note;
+          recStatEl.textContent = statusBaseText + note;
+        }
+      }
+
+      // BigInt（FrameRecord.seed）→ 十进制字符串（dataset-tools 约定）；
+      // 纯递归转换（90 页 W9：整集 JSON.stringify 会超 V8 字符串上限）
+      const toJsonSafe = (v) => {
+        if (typeof v === 'bigint') return v.toString();
+        if (Array.isArray(v)) return v.map(toJsonSafe);
+        if (v !== null && typeof v === 'object') {
+          const o = {};
+          for (const k of Object.keys(v)) o[k] = toJsonSafe(v[k]);
+          return o;
+        }
+        return v;
+      };
+
+      let finalizing = null;   // 收窗共享 promise（看门狗与 stop() 并发去重）
+      function beginFinalize() {
+        if (!finalizing) {
+          recording = false;
+          finalizing = (async () => {
+            const res = await recorder.stop();
+            syncCaptureFailNote();
+            episode = toJsonSafe(res);
+            btnStartEl.disabled = false;
+            btnStopEl.disabled = true;
+            setStatusBase(statusBaseText + `\n收窗完成：${res.stats.nFrames} 帧`);
+            return episode;
+          })();
+        }
+        return finalizing;
+      }
+
+      // 瓦片加载完成度信号（只读，经 status().tiles 透出；90 页 P2-18 同款）
+      function tileLoadState() {
+        try {
+          const globe = viewer.globe;
+          const layer = globe.layers.renderLayer;
+          const terrain = globe.terrainLayer;
+          const ts = terrain ? terrain.stats : null;
+          const imagery = layer ? layer.completeness : null;
+          return {
+            imagery,
+            terrain: ts
+              ? {
+                selectedTiles: ts.selectedTiles,
+                renderTiles: ts.renderTiles,
+                inFlightRequests: ts.inFlightRequests,
+                failedTiles: ts.failedTiles,
+                cachedMeshes: ts.cachedMeshes,
+              }
+              : null,
+            settled: imagery !== null && imagery.settled && imagery.failed === 0
+              && (ts ? ts.inFlightRequests : 0) === 0,
+          };
+        } catch (e) {
+          return { error: String((e && e.message) || e), settled: false };
+        }
+      }
+
+      window.__SENSOR_RECORD = {
+        start(opts = {}) {
+          if (recording) return;
+          recording = true;
+          episode = null;
+          finalizing = null;
+          pendingFrameQueue.length = 0;
+          captureFailNote = '';
+          durationCapS = Number(opts.durationS ?? 0) || 0;
+          if (opts.seed != null && String(opts.seed) !== '') {
+            recorder._opts.seed = BigInt(opts.seed);
+            recorder._opts.episodeId = `ep-${opts.seed}`;
+          }
+          if (opts.maxInFlight != null) {
+            recorder._opts.maxInFlight = Number(opts.maxInFlight);
+            recorder.maxInFlight = Number(opts.maxInFlight);
+          }
+          if (opts.clockMode != null) recorder._opts.clockMode = opts.clockMode;
+          recorder._opts.hz = opts.hz ?? URL_HZ;
+          btnStartEl.disabled = true;
+          btnStopEl.disabled = false;
+          setStatusBase(`录制中（${recorder._opts.hz}Hz${POSE_SSE ? `，SSE ${SIM_URL}` : ''}）…`);
+          recorder.start();
+          watchT0 = performance.now();
+          watchHandle = every(100, () => {
+            const elapsedS = (performance.now() - watchT0) / 1000;
+            syncCaptureFailNote();
+            const hitDone = POSE_SSE && window.__POSE_DONE === true;
+            const hitCap = durationCapS > 0 && elapsedS >= durationCapS;
+            if (hitDone || hitCap) {
+              clearEvery(watchHandle);
+              watchHandle = null;
+              void beginFinalize();
+            }
+          });
+        },
+        async stop() {
+          if (watchHandle !== null) {
+            clearEvery(watchHandle);
+            watchHandle = null;
+          }
+          if (recording || !finalizing) await beginFinalize();
+          else await finalizing;
+          return {
+            frames: [],
+            stats: episode
+              ? { ...episode.stats, drParams: DR ?? undefined }
+              : { nFrames: 0, droppedMs: 0, drParams: DR ?? undefined },
+          };
+        },
+        status() {
+          const st = recorder.status();
+          return {
+            ...st,
+            running: recording && st.recording,
+            done: window.__POSE_DONE === true,
+            tiles: tileLoadState(),
+          };
+        },
+        nFrames() { return (episode && episode.frames.length) || 0; },
+        take(from, count) {
+          const fr = (episode && episode.frames) || [];
+          return fr.slice(from, from + count);
+        },
+      };
+
+      btnStartEl.onclick = () => window.__SENSOR_RECORD.start();
+      btnStopEl.onclick = async () => {
+        await window.__SENSOR_RECORD.stop();
+        pushAlert({ type: 'sys' }, '录制已收窗（帧走 nFrames()/take() 分块导出）', '', 'ev');
+      };
+
+      // ── 7) 车体矩阵更新（7 图元循环前预建；运行期只写 modelMatrix/show）──
+      // 矩阵链：enuM · R(quat) · T(body 局部) · [Ry(轮转角)] · S(米→归一化 ×carScale)
+      // carScale 只缩放可视车体（位置与尺寸同比），物理/障碍交互仍按契约实尺。
+      function updateCarMatrices(f) {
+        if (!carChassis || !f) return;
+        const onboard = camMode === 'onboard';
+        for (const p of carPrimList) p.show = !onboard;   // 车载机位不画车体（挡镜头）
+        if (onboard) return;
+        const q = (Array.isArray(f.quat) && f.quat.length === 4) ? normQuat(f.quat) : [1, 0, 0, 0];
+        const enu = enuFrame(f.pos_enu[0], f.pos_enu[1], f.pos_enu[2]);
+        const rq = M4.fromQuaternion(new engineApi.Quaternion(q[1], q[2], q[3], q[0]));
+        const Bm = M4.multiply(enu, rq, new M4());
+        const k = CAR_SCALE;
+        const K = k * RU;
+        // 底盘：0.20×0.18×0.165m，离地 0.005m（中心 z = clearance + H/2）
+        const tCh = M4.fromTranslation(new C3(0, 0, (CAR.clearance + CAR.H / 2) * K));
+        const sCh = M4.fromScale(new C3(CAR.L * K, CAR.W * K, CAR.H * K));
+        carChassis.modelMatrix = M4.multiply(Bm, M4.multiply(tCh, sCh, new M4()), new M4());
+        // 四轮：r=0.040 / w=0.030（几何已含实尺）；绕本体系 +y 轴按累计转角自转
+        // （kernel wheelAngleRad += ω·dt；+θ = 前进滚动）
+        const angs = (f.groundcar && Array.isArray(f.groundcar.wheel_angle_rad))
+          ? f.groundcar.wheel_angle_rad : [0, 0, 0, 0];
+        for (let i = 0; i < 4; i++) {
+          const [wx, wy] = WHEEL_POS[i];
+          const a = Number(angs[i]) || 0;
+          const mT = M4.fromTranslation(new C3(wx * K, wy * K, CAR.wheelR * K));
+          const mR = M4.fromRotationY(a);
+          const mS = M4.fromUniformScale(K);
+          carWheels[i].modelMatrix = M4.multiply(
+            Bm, M4.multiply(mT, M4.multiply(mR, mS, new M4()), new M4()), new M4());
+        }
+        // 雷达传感器帽（z = 0.164m，略高出底盘顶面 0.170m 的 3mm 可见帽）
+        carMast.modelMatrix = M4.multiply(Bm, M4.multiply(
+          M4.fromTranslation(new C3(0, 0, CAR.lidarZ * K)),
+          M4.fromScale(new C3(0.028 * K, 0.028 * K, 0.018 * K)), new M4()), new M4());
+        // 车头前向标线（底盘顶面 z = 0.170m + 1.5mm，向 +x 伸出）
+        carMark.modelMatrix = M4.multiply(Bm, M4.multiply(
+          M4.fromTranslation(new C3(0.072 * K, 0, (CAR_TOPZ + 0.0015) * K)),
+          M4.fromScale(new C3(0.045 * K, 0.012 * K, 0.003 * K)), new M4()), new M4());
+        // 采集相机吊舱（前脸 x=0.1175，相机在 x=0.12 外侧）
+        carCamMount.modelMatrix = M4.multiply(Bm, M4.multiply(
+          M4.fromTranslation(new C3(0.095 * K, 0, 0.175 * K)),
+          M4.fromScale(new C3(0.045 * K, 0.022 * K, 0.020 * K)), new M4()), new M4());
+      }
+
+      // ── 8) 渲染节拍（80ms ≈ 12.5Hz；mock 帧生成也挂此节拍，102 页同款）──
+      every(80, () => {
+        if (!viewer) return;
+        if (!POSE_SSE) {
+          const tS = (performance.now() - demoT0) / 1000;
+          if (tS <= MOCK.durationS + 1) {
+            consumeFrame(mockFrame(Math.min(tS, MOCK.durationS)));
+            if (tS > MOCK.durationS && sseState !== 'done') {
+              sseState = 'done';
+              pushAlert({ type: 'done' }, '内置演示完成（mock 30s，点「开始」可录制演示片段）', '', 'ev-green');
+            }
+          }
+        }
+        if (latest) updateCarMatrices(latest);
+      });
+
+      // ── 9) 相机节拍（200ms）：追尾（缺省）/ 车载（= 采集相机视角）──
+      // 引擎约束：Camera._updateProjMatrix 动态 near，地面附近地板 ≈1.9134m。
+      // 采集侧已透传 forceNearM（引擎 opt-in 补丁落地后生效）；显示用车载机位
+      // 仍走引擎动态 near，所以画面近处 1.9m 起才算内容——这是引擎已知行为，
+      // 不是本页的缺陷（V1 探针实测 depth min ≈2.9~5.4m 即此）。
+      const CHASE_BACK = 2.4, CHASE_UP = 1.2, CHASE_AHEAD = 2.0;
+      function poseToView(pose) {
+        const orientation = {
+          heading: pose.headingRad,
+          pitch: pose.pitchRad,
+          roll: pose.rollRad || 0,
+        };
+        if (Array.isArray(pose.posEcefM)) {
+          // 米制 ECEF 直传（resolveDestination 会 ÷ EARTH_SCALE 归一化）
+          viewer.camera.setView({
+            destination: new C3(pose.posEcefM[0] * RU, pose.posEcefM[1] * RU, pose.posEcefM[2] * RU),
+            orientation,
+          });
+        } else {
+          viewer.camera.setView({
+            destination: { lon: pose.lonDeg, lat: pose.latDeg, height: pose.heightM },
+            orientation,
+          });
+        }
+      }
+      function chaseDest(f) {
+        const q = (Array.isArray(f.quat) && f.quat.length === 4) ? normQuat(f.quat) : [1, 0, 0, 0];
+        const fwd = quatRotateVec(q, [1, 0, 0]);
+        const mag = Math.hypot(fwd[0], fwd[1]) || 1;
+        const hdE = fwd[0] / mag, hdN = fwd[1] / mag;    // 车头水平单位向量（ENU）
+        const [e, n, u] = f.pos_enu;
+        const cam = enuToLonLatAlt(e - hdE * CHASE_BACK, n - hdN * CHASE_BACK, u + CHASE_UP);
+        return {
+          destination: { lon: cam.lon, lat: cam.lat, height: cam.alt },
+          orientation: {
+            heading: Math.atan2(hdE, hdN),
+            pitch: -Math.atan2(CHASE_UP, CHASE_BACK + CHASE_AHEAD),
+            roll: 0,
+          },
+        };
+      }
+      every(200, () => {
+        if (!latest || !viewer) return;
+        if (recorder.inFlight) return;   // 采集窗口互斥（90 页同款：不让显示相机动采集）
+        if (camMode === 'onboard') poseToView(sensorPoseAt(latest).pose);
+        else viewer.camera.setView(chaseDest(latest));
+      });
+
+      // 机位切换（HUD 按钮 / 快捷键 C / window.__setGroundCam 探针出口）
+      const btnChaseEl = document.getElementById('btnChase');
+      const btnOnboardEl = document.getElementById('btnOnboard');
+      function setCamUi() {
+        const on = camMode === 'onboard';
+        btnChaseEl.classList.toggle('on', !on);
+        btnOnboardEl.classList.toggle('on', on);
+        if (latest) {
+          updateCarMatrices(latest);
+          if (on) poseToView(sensorPoseAt(latest).pose);
+          else viewer.camera.setView(chaseDest(latest));
+        }
+      }
+      window.__setGroundCam = (m) => {
+        camMode = m === 'onboard' ? 'onboard' : 'chase';
+        setCamUi();
+      };
+      btnChaseEl.onclick = () => window.__setGroundCam('chase');
+      btnOnboardEl.onclick = () => window.__setGroundCam('onboard');
+      window.addEventListener('keydown', (ev) => {
+        if (ev.key === 'c' || ev.key === 'C') {
+          window.__setGroundCam(camMode === 'onboard' ? 'chase' : 'onboard');
+        }
+      });
+
+      // 开场机位：赛道起点后上方（避免从 1500m 高空「直坠」到车边）
+      const openCam = enuToLonLatAlt(-CHASE_BACK, 0, CHASE_UP);
+      viewer.camera.setView({
+        destination: { lon: openCam.lon, lat: openCam.lat, height: openCam.alt },
+        orientation: {
+          heading: Math.PI / 2,   // 朝 +E（赛道方向）
+          pitch: -Math.atan2(CHASE_UP, CHASE_BACK + CHASE_AHEAD),
+          roll: 0,
+        },
+      });
+      setCamUi();
+
+      // ── 10) HUD 节拍（250ms，102 页同款结构与文案风格）──
+      const sseDotEl = document.getElementById('sseDot');
+      const sseTextEl = document.getElementById('sseText');
+      const statSeedEl = document.getElementById('statSeed');
+      const statSimTEl = document.getElementById('statSimT');
+      const statFpsEl = document.getElementById('statFps');
+      let fpsN = 0, fpsT0 = performance.now();
+      (function fpsLoop() {
+        fpsN += 1;
+        fpsRaf = requestAnimationFrame(fpsLoop);
+      })();
+      every(250, () => {
+        const now = performance.now();
+        const fps = fpsN / Math.max(1e-3, (now - fpsT0) / 1000);
+        fpsN = 0; fpsT0 = now;
+        sseDotEl.className = 'dot'
+          + (sseState === 'online' ? ' on' : sseState === 'done' ? ' done' : '');
+        sseTextEl.textContent = POSE_SSE
+          ? (sseState === 'online' ? `SSE 在线（帧 ${sseMsgCount}）`
+            : sseState === 'connecting' ? 'SSE 连接中…'
+              : sseState === 'done' ? '仿真完成' : 'SSE 断线重连中…')
+          : (sseState === 'done' ? '内置演示完成（mock 30s）' : '内置演示帧（mock）');
+        statSeedEl.textContent = POSE_SSE ? `seed ${URL_SEED || '缺省'}` : 'mock';
+        statSimTEl.textContent = latest ? `t=${Number(latest.sim_t_s ?? 0).toFixed(1)}s` : '';
+        statFpsEl.textContent = `${fps.toFixed(0)} fps`;
+        refreshHud();
+      });
+    }
+
+    // ═══════════════ 启动辅助（spec 读取 / ENU 锚点 / 诊断出口）═══════════════
+    /**
+     * 场景 spec 读取：优先级 = 内联 JSON（参数段已解析）> spec=http(s) URL
+     * > spec/scenario 路径（裸文件名 → SPEC_DIR，绝对路径原样，经 vite /@fs）。
+     * 102 页同款链路；失败只告警不阻塞（mock 演示照常可跑）。
+     */
+    async function fetchSpec() {
+      if (SCENARIO_SPEC) return;
+      const ref = SPEC_REF || (POSE_SSE ? SCENARIO_PATH : '');
+      if (!ref) return;
+      try {
+        let r;
+        if (/^https?:\/\//i.test(ref)) {
+          r = await fetch(ref);
+        } else {
+          const abs = ref.includes('/') || ref.includes('\\');
+          const target = abs ? ref : (SPEC_DIR + ref);
+          r = await fetch('/@fs/' + target.replaceAll('\\', '/'));
+        }
+        SCENARIO_SPEC = r.ok ? JSON.parse(await r.text()) : null;
+        if (!SCENARIO_SPEC) console.warn('[137] 场景 spec 读取失败:', ref);
+      } catch (e) {
+        console.warn('[137] 场景 spec 读取异常:', e.message);
+        SCENARIO_SPEC = null;
+      }
+    }
+
+    /** scenario.origin → 页面 ENU 锚点（只跟随 lat/lon；alt 恒 0，见下） */
+    function setOriginFromSpec(spec) {
+      const o = spec && spec.origin;
+      if (!o || !Number.isFinite(o.lon) || !Number.isFinite(o.lat)) return;
+      // 【本页世界约定】137 是「椭球面本地测试场」：城市（CityBlockBuilder）、
+      // 地球影像/地形壳、车体/障碍全按椭球面（0 m）构建。scenario.origin.alt_m
+      // 是无人机平台的地形基准（与 spec.waypoints.alt_m 同源），不是本页地表
+      // ——照搬会把 ENU 锚点整体抬到 35 m，车与障碍悬在城市上空（2026-12-14
+      // 实测漂浮 35 m 的根因）。故 alt 恒取 0（mock 同口径），只跟随经纬度。
+      ORIGIN = { lon: o.lon, lat: o.lat, alt: 0 };
+      sinLat0 = Math.sin(ORIGIN.lat * Math.PI / 180);
+      M_PER_DEG_LAT = 6378137 * (1 - E2_W) / (1 - E2_W * sinLat0 * sinLat0) ** 1.5 * (Math.PI / 180);
+      M_PER_DEG_LON = 6378137 / Math.sqrt(1 - E2_W * sinLat0 * sinLat0)
+        * Math.cos(ORIGIN.lat * Math.PI / 180) * (Math.PI / 180);
+    }
+
+    /** 诊断出口（只读 getter；探针/联调不依赖内部变量名） */
+    window.__GROUNDCAR_DEBUG = {
+      get demoOk() { return window.__DEMO_OK === true; },
+      get mode() { return POSE_SSE ? 'sse' : 'mock'; },
+      get poseSse() { return POSE_SSE; },
+      get simUrl() { return SIM_URL; },
+      get sseState() { return sseState; },
+      get frames() { return sseMsgCount; },
+      get badFrames() { return badFrames; },
+      get simT() { return latest ? Number(latest.sim_t_s) : null; },
+      get cam() { return camMode; },
+      get carScale() { return CAR_SCALE; },
+      get obstacleCount() { return groundObstacles().length; },
+      get obstaclePrims() { return obstaclePrimCount; },
+      get groundPrims() { return groundPrimCount; },
+      get buildings() { return cityBuildings.length; },
+      get removedBuildings() { return removedBuildings; },
+      get cityPrims() { return cityPrimCount; },
+      get lastFrame() {
+        if (!latest) return null;
+        return {
+          sim_t_s: latest.sim_t_s,
+          pos_enu: latest.pos_enu,
+          quat: latest.quat,
+          groundcar: latest.groundcar || null,
+        };
+      },
+    };
+
+    // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return；90/102 同款）──
+    (async () => {
+      await fetchSpec();
+      if (SCENARIO_SPEC) setOriginFromSpec(SCENARIO_SPEC);
+      let v;
+      try {
+        ({ viewer: v } = await DemoUtils.startup({
+          engine,
+          // DemoUtils 的 view 走 fromDegrees（真椭球归一化，与本页世界同约定）
+          view: [ORIGIN.lon, ORIGIN.lat + 0.0015, 1500 - flatDropM()],
+          imagery: 'tianditu',
+          title: '137 · 麦轮小车 GroundCar',
+        }));
+      } catch (err) {
+        window.__DEMO_OK = false;
+        return;   // 错误面板已由 DemoUtils 显示（无 WebGPU 环境属正常降级）
+      }
+      window.__VIEWER = v;   // 诊断出口：瓦片选择/图元数/相机联调探针
+      try {
+        await demo(v, engine);
+        // 「首帧渲染完成 + 录制器就绪」后再置位：farm 等 __DEMO_OK 才开录
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        window.__DEMO_OK = true;
+        if (POSE_SSE) connectSse();
+      } catch (err) {
+        window.__DEMO_OK = false;
+        DemoUtils.showError('麦轮小车页逻辑执行失败', err);
+      }
+    })();
+  </script>
+</body>
+</html>
