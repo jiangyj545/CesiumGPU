@@ -66,7 +66,7 @@ export class EffectManager {
    * 在 Transparent composite 之后执行所有可见特效。
    *
    * @param targetFormat 当前渲染目标的颜色格式（T5 真 HDR，可选）。下发时
-   *   逐个调用实现了 {@link TargetFormatAware} 协议的特效（变更即重建管线、
+   *   逐个调用实现了 `TargetFormatAware` 协议的特效（变更即重建管线、
    *   同格式幂等早退由特效自守）；不传（向后兼容）不下发。
    */
   execute(
@@ -111,7 +111,7 @@ export class EffectManager {
   }
 
   /**
-   * 下发本帧 TAA 抖动给所有实现 {@link CameraJitterAware} 的特效（Scene 每帧在渲染前
+   * 下发本帧 TAA 抖动给所有实现 `CameraJitterAware` 的特效（Scene 每帧在渲染前
    * 调用；`null` = 未抖动）。不支持该协议的特效无影响。
    */
   setCameraJitter(jitter: { x: number; y: number } | null): void {

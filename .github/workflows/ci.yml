@@ -30,3 +30,6 @@ jobs:
 
       - name: Build
         run: npm run build
+
+      - name: API Docs (typedoc)
+        run: node node_modules/typedoc/bin/typedoc

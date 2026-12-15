@@ -157,7 +157,7 @@ function radialScaleOf(prim: Primitive): number {
  * the G-Buffer worldPos texture to the frame encoder (via the injected frame
  * hooks), and decodes them after submit with `mapAsync`.
  *
- * Dependencies are injected via the {@link PickPassDeps} parameter object —
+ * Dependencies are injected via the `PickPassDeps` parameter object —
  * this module has no import of the Scene class (the Scene wires its narrow
  * accessors in `Scene._buildPickDeps`).
  *

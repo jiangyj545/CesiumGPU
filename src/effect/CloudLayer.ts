@@ -78,7 +78,7 @@ export interface CloudLayerOptions {
   followCamera?: boolean;
   /** 地平线渐隐强度 0-1（0 = 关闭）。Default: `1` */
   horizonFade?: number;
-  /** 卷云层参数（{@link CirrusOptions}）。Default: 见 {@link CirrusOptions} */
+  /** 卷云层参数（`CirrusOptions`）。Default: 见 `CirrusOptions` */
   cirrus?: CirrusOptions;
   /** 是否绘制。Default: `true` */
   show?: boolean;

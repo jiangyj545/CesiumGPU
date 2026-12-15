@@ -57,7 +57,7 @@ export interface ImageryProvider {
    * any failure (network error, non-2xx status, decode error). Never rejects —
    * callers treat `null` as "skip this tile and render the parent instead".
    *
-   * 影像源也可能返回 {@link PLACEHOLDER_TILE}：这块瓦片是「此级别下无影像」
+   * 影像源也可能返回 `PLACEHOLDER_TILE`：这块瓦片是「此级别下无影像」
    * 占位图，调用方在该处停止细化（不细分到它这一级）。
    *
    * Canvas sources matter for composition paths: Chrome's

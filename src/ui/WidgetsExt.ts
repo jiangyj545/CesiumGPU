@@ -1436,7 +1436,7 @@ export class HawkEyeWidget {
     if (mode !== 'thumbnail') this._stopTrack();
   }
 
-  /** 陆地轮廓（经纬度环；页面可用 {@link extractGeoJsonRings} 从 GeoJSON 提取）。 */
+  /** 陆地轮廓（经纬度环；页面可用 `extractGeoJsonRings` 从 GeoJSON 提取）。 */
   setLandOutlines(rings: LonLat[][]): void {
     this._rings = rings;
     this._lastDrawMs = -Infinity;

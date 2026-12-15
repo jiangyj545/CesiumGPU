@@ -1079,7 +1079,7 @@ export class Camera {
 
   /**
    * P₀ / pivot 的解析拾取——CesiumJS SSC pickPosition（1145-1183）里 globe 射线求交那一半，剔除背面
-   * 开关 = !cameraUnderground：地上 = {@link pickTerrainOnRay}（射线 ∩ 地形）；地下 = {@link _pickUndergroundExit}
+   * 开关 = !cameraUnderground：地上 = {@link pickTerrainOnRay}（射线 ∩ 地形）；地下 = `_pickUndergroundExit`
    * （射线从地下穿出地表的点：远侧出射 / 头顶地表）。深度拾取（GBuffer）由 Viewer 在地上优先使用；
    * 地下不用（引擎 GBuffer 没有 Cesium 的背面渲染语义，实测回读落在离射线的 h=0 点 / 零向量）。
    */
@@ -1150,8 +1150,8 @@ export class Camera {
    * 左键拖拽一步（CesiumJS spin3D，LEFT_DRAG 的 3D 动作；Viewer 每个 move 事件调一次，惯性帧以合成
    * 像素位置调）。start = 上一事件光标（movement.startPosition），end = 当前光标；W/H = canvas CSS 尺寸。
    *
-   * 首个 move（{@link PanState.undecided}）按 Cesium 分派表定模式并粘住：
-   * - 离地 < 150 km：P₀ = 按下位置拾取（{@link PanState.p0}；地下相机 = {@link pickPositionOnTerrain} 的
+   * 首个 move（`PanState.undecided`）按 Cesium 分派表定模式并粘住：
+   * - 离地 < 150 km：P₀ = 按下位置拾取（`PanState.p0`；地下相机 = {@link pickPositionOnTerrain} 的
    *   射线穿出地表点）——没拾到 → **look**（原地环视）；
    *   地下相机 → **strafe**（起点 = 按下射线上 |cam − P₀| 处，P₀ 是远侧出射点时改用离地距离 |地形高 − 相机高|，
    *   SSC 1244-1263：纯平移、不旋转）；掠射（|dot(ray, n(P₀))| < 0.05）/ |cam| < |P₀| → **strafe**（沿 P₀ 切面平移）；
@@ -1310,7 +1310,7 @@ export class Camera {
 
   /**
    * 手势开始时由 Viewer 调用：记录相机此刻是否在地面之上（大地高 ≥ 脚下地形高，无地形层取 0，即
-   * {@link _cameraUnderground} 取反）。已在水面 / 地形之下开始的手势（96 页潜水视角等）整段不抬——水层是
+   * `_cameraUnderground` 取反）。已在水面 / 地形之下开始的手势（96 页潜水视角等）整段不抬——水层是
    * 合法机位空间，旧 +127.6 m 余量曾把水下相机一把抬出水面（orbitAroundPivot 的 wasAbove 同款守卫）。
    * Cesium 没有这层自动保护，潜水页面需自行 enableCollisionDetection = false（已记录的偏离）。
    */

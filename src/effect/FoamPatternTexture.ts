@@ -6,7 +6,7 @@ import { createFoamPatternShaderCode } from '../shaders/FoamPatternShader';
  * FoamPatternTexture - 可平铺程序泡沫纹理生成器（一次性 GPU 资源，非 IPass）。
  *
  * 构造后调用一次 {@link generate}：compute kernel 写 rgba16float 纹理的
- * level 0，再由 {@link MipmapGenerator} 补齐 mip 链。产出的纹理供水面
+ * level 0，再由 `MipmapGenerator` 补齐 mip 链。产出的纹理供水面
  * shader 以 `foam coverage` 阈值化 R 通道采样（repeat + linear，支持 aniso）。
  * 通道语义（见 FoamPatternShader）：
  *   R 泡沫密度场 / G 细泡细节 / B 大尺度斑驳 / A 条纹。

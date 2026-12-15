@@ -10,14 +10,15 @@
  *   8 P 核 + 12 E 核）忙时会被调度到 E 核而假超时（实测 100–2600 ms）；把 vitest 钉在 P 核就稳定
  *   （同一棵树 23 s 全绿）。
  *
- * 用法：node scripts/gate.mjs [--no-pin] [--affinity <hex>] [--skip-lint] [--skip-test] [--skip-tsc] [--skip-imports] [--skip-docs] [--skip-api-surface]
+ * 用法：node scripts/gate.mjs [--no-pin] [--affinity <hex>] [--skip-lint] [--skip-test] [--skip-tsc] [--skip-imports] [--skip-docs] [--skip-api-surface] [--skip-api-docs]
  *   --no-pin        不钉核（非 Windows 自动不钉）
  *   --affinity <hex> 自定义亲和掩码（缺省：Windows 且逻辑处理器 ≥ 24 时用 0xFFFF = 前 16 个逻辑核）
  *   --skip-imports      跳过依赖边界检查（阻断步骤）
  *   --skip-docs         跳过文档一致性检查（非阻断步骤）
  *   --skip-api-surface  跳过导出面变更报告（非阻断步骤，见下）
- * 六步：真 tsc、eslint、import-boundaries（阻断）、docs-check（非阻断）、api-surface 报告（非阻断）、vitest 全量。
- * 退出码：四个阻断步全过 0，否则 1。日志落在 .omc/tmp/gate/（仓库内被 git 忽略的临时目录）。
+ *   --skip-api-docs     跳过 API 文档校验（阻断步骤：坏 {@link} 等 validation 警告 → typedoc 退出码 4）
+ * 七步：真 tsc、eslint、import-boundaries（阻断）、docs-check（非阻断）、api-surface 报告（非阻断）、api-docs/typedoc 校验（阻断）、vitest 全量。
+ * 退出码：五个阻断步全过 0，否则 1。日志落在 .omc/tmp/gate/（仓库内被 git 忽略的临时目录）。
  */
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -35,6 +36,7 @@ const opt = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1
 
 const TSC = path.join(ROOT, 'node_modules', 'typescript', 'bin', 'tsc');
 const ESLINT = path.join(ROOT, 'node_modules', 'eslint', 'bin', 'eslint.js');
+const TYPEDOC = path.join(ROOT, 'node_modules', 'typedoc', 'bin', 'typedoc');
 const isWin = process.platform === 'win32';
 const lp = os.cpus().length;
 const pin = isWin && !has('--no-pin');
@@ -141,6 +143,21 @@ if (!has('--skip-api-surface')) {
       return 0; // 非阻断：导出面变化只提示，不判失败
     });
   }
+}
+
+// ── 2.6 api-docs（typedoc 校验；阻断：坏 {@link} 等 validation 警告使 typedoc 退出码 4）──
+// 普通警告（缺注释 / 未知 block tag / rewrittenLink 等）不升 error：typedoc.json 里
+// treatValidationWarningsAsErrors=true、treatWarningsAsErrors=false。会写 docs/api/（gitignored）。
+if (!has('--skip-api-docs')) {
+  step('api-docs（typedoc 校验，阻断：validation 警告以退出码 4 失败）', () => {
+    if (!fs.existsSync(TYPEDOC)) throw new Error(`找不到 ${TYPEDOC}（先 npm install）`);
+    const log = path.join(LOG_DIR, `api-docs-${stamp}.log`);
+    const r = spawnSync(process.execPath, [TYPEDOC], { cwd: ROOT, encoding: 'utf8' });
+    fs.writeFileSync(log, (r.stdout ?? '') + (r.stderr ?? ''));
+    tail(log, 8);
+    if (r.error) throw r.error;
+    return r.status ?? 1;
+  });
 }
 
 // ── 3. vitest 全量 ────────────────────────────────────────────────────────────

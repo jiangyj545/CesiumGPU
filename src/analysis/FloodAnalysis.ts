@@ -49,7 +49,7 @@ export interface FloodAnalysisOptions {
  *    球面小格面积累加（逐行 cos(lat) 修正）。
  *
  * 只负责数据（多边形环 + 面积），渲染由调用方组合
- * {@link import('../effect/FloodWater').FloodWater} / Entity 完成。
+ * `FloodWater` / Entity 完成。
  *
  * @example
  * ```typescript

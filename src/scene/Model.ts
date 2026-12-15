@@ -213,7 +213,7 @@ export class Model {
    * Recompute all sub-primitive world matrices from the current `modelMatrix`.
    * Call this after modifying `modelMatrix` directly.
    *
-   * 同时按「模型原点是否在地表附近」（{@link _originNearGround}，每次调用只算一次）
+   * 同时按「模型原点是否在地表附近」（`_originNearGround`，每次调用只算一次）
    * 刷新全部子图元的地表深度偏置开关：先设矩阵、再设开关；开关没变的子图元不重传
    * UBO，逐帧改位姿的模型不会多出下发。
    */

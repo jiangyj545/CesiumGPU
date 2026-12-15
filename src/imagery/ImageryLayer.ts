@@ -24,10 +24,10 @@ import { validateSseScale } from '../core/AutoQuality';
  * 3. Request queue for selected-but-unloaded tiles: deduped, sorted by
  *    distance, bounded in-flight fetches; at most `uploadsPerFrame` texture
  *    uploads per frame (see docs/decisions/0001-tile-texture-pool.md).
- * 4. Ready textures land in the {@link TileTextureCache}; while a tile's own
+ * 4. Ready textures land in the `TileTextureCache`; while a tile's own
  *    texture is missing the caller renders with an ancestor tile's texture
  *    (upsampled via the UV sub-rect).
- * 5. 影像源可能返回 {@link PLACEHOLDER_TILE}（「此级别下无影像」占位图）：这块
+ * 5. 影像源可能返回 `PLACEHOLDER_TILE`（「此级别下无影像」占位图）：这块
  *    瓦片不上传、不进缓存、不重试，它的父块停止细分（见 `_recordPlaceholder`），
  *    画面停在最后一层真实影像上。
  */

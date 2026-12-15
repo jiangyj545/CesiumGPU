@@ -632,7 +632,7 @@ export class Globe {
    * `byScheme`；geographic 拆段的 `#n` / `#s` 各算一个条目）、按「绑定层级 − 地形层级」
    * 的条目直方图（想要多细）、槽位总数与其中绑到真实影像 / 子瓦片自己纹理 / 兜底的槽数，
    * 以及按「槽位实际绑定纹理层级 − 地形层级」的槽直方图（实际到位多少）。两种口径的
-   * 含义见 {@link TerrainDrapeStats}。
+   * 含义见 `TerrainDrapeStats`。
    */
   terrainDrapeStats(): TerrainDrapeStats {
     const byLevelDelta: Record<number, number> = {};
@@ -765,10 +765,10 @@ export class Globe {
    * BLACK HOLES, strictly worse than the flicker it aimed to fix. The flicker
    * root cause (depth alternation between the two shells at far distances)
    * needs a tile-exact coverage test + cached skip-set, not a bounding rect.
-   * That v2 now lives here: {@link _imagerySkipKeys} (tile-exact, gap-safe,
+   * That v2 now lives here: `_imagerySkipKeys` (tile-exact, gap-safe,
    * signature-cached) suppresses the flat shell only where terrain FULLY
    * covers it. 抑制集合随地形图元清空而失效（见
-   * {@link _resetImagerySuppression}）：卸载地形后没有东西再盖住这些瓦片，
+   * `_resetImagerySuppression`）：卸载地形后没有东西再盖住这些瓦片，
    * 继续跳过就是一条黑带。
    *
    * 多纹理披覆的地形条目（有条目级 drape 记录）走地形管线：`surfacePipeline`
@@ -827,7 +827,7 @@ export class Globe {
    * re-draws the same set the G-Buffer pass draws). Allocated per call —
    * only invoked when a pick is pending, never per rendered frame.
    *
-   * 与 {@link Globe.drawTiles} 真正同源：地形图元 + 未被 {@link _imagerySkipKeys}
+   * 与 {@link Globe.drawTiles} 真正同源：地形图元 + 未被 `_imagerySkipKeys`
    * 抑制的影像瓦片 + 极地填充，顺序也一致。主通道不画的瓦片拾取通道同样不画——
    * 此前 getter 把被抑制的影像瓦片也交给了拾取通道：拾取 id 有效，但世界坐标
    * 是从主通道的世界坐标纹理回读的，主通道没画这块 → 读回零向量。现在这类像素

@@ -154,7 +154,7 @@ export function syntheticPlateauDem(lonDeg: number, latDeg: number): number {
 /**
  * 由高程函数生成一块 Web Mercator 瓦片的地形网格（纯函数、确定性）。
  *
- * 地表部分直接交给 {@link triangulateHeightGrid}（顶点 / 三角形排布、`heightGrid`
+ * 地表部分直接交给 `triangulateHeightGrid`（顶点 / 三角形排布、`heightGrid`
  * 与 LERC / Terrarium 一致）；`withSkirts` 为真时追加裙边：贴边的地表顶点各配一个
  * 沿地心径向下压 `max(400, 最高 − 最低)` 米的副本（与 quantized-mesh 解码器同布局、
  * 同裙深规则、同三角形绕序——裙墙面朝瓦片内侧，从瓦片一侧看得到）。

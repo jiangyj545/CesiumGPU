@@ -91,7 +91,7 @@ export class Scene {
 
   /**
    * Entities in the scene.  Polygon/polyline visuals are rendered as
-   * primitives (via {@link EntityVisualizer}); point/label billboards are
+   * primitives (via `EntityVisualizer`); point/label billboards are
    * drawn in screen space by the overlay pass.
    */
   readonly entities: EntityCollection = new EntityCollection();

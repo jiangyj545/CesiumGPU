@@ -29,7 +29,7 @@ export class Measure {
   /**
    * 将任意点精确落到**其大地经纬度的 WGS84 椭球面点**（h = 0）。零向量原样返回。
    *
-   * 经纬度取精确逆解（{@link _geodeticLonLat} → `Cartographic.fromCartesian`：
+   * 经纬度取精确逆解（`_geodeticLonLat` → `Cartographic.fromCartesian`：
    * Bowring 初值 + 牛顿迭代，与 `DrawHandler._toCartographic` / {@link height}
    * 同款），再按归一化椭球正变换重建：N = 1 / √(1 − e²·sin²lat)，
    * x = N·cos(lat)·cos(lon)，y = N·cos(lat)·sin(lon)，z = N·(1−e²)·sin(lat)。
@@ -224,7 +224,7 @@ export class Measure {
    * 两点间 Andoyer-Lambert 椭球测地线距离（米）。
    *
    * 输入为**椭球面上的点**（{@link clampToEllipsoid} 的输出，模长不必为 1）。
-   * 公式要的是大地纬度，经纬度取精确逆解（{@link _geodeticLonLat}）。旧实现直接
+   * 公式要的是大地纬度，经纬度取精确逆解（`_geodeticLonLat`）。旧实现直接
    * 取 asin(z)——那是地心纬度，东西向线段因此系统性偏长（30°N 约 +0.17%、
    * 45°N 约 +0.33%、60°N 约 +0.50%）。
    * 近似精度约 1e-5 量级（Vincenty 对照见 tests/analysis/measureAccuracy.spec.ts）。

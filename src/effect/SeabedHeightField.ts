@@ -17,10 +17,10 @@ import { ecefFromLonLatHeight } from '../terrain/TerrainProvider';
  *
  * 数据：gridN² Float32 高度数组 → 一次性上传 r32float 纹理（R 通道 = 海拔米，
  * usage TEXTURE_BINDING | COPY_DST），供海面/海床 shader 采样；CPU 侧
- * {@link sampleHeight} 双线性采样供 CausticsFloor 烘焙网格顶点。
+ * `sampleHeight` 双线性采样供 CausticsFloor 烘焙网格顶点。
  *
  * 生命周期：构造即生成并上传；`dispose()` 释放 GPU 纹理（此后
- * {@link seabedTexture} 返回 null），CPU 高度数组保留可供离线烘焙。
+ * `seabedTexture` 返回 null），CPU 高度数组保留可供离线烘焙。
  */
 export interface SeabedHeightOptions {
   /** 沙洲中心经纬度（度）。 */

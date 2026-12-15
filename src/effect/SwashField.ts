@@ -48,7 +48,7 @@ export interface SwashFieldOptions {
   friction?: number;
   /** 干湿阈值水深（米，clamp 0.001..0.5）。Default: `0.02` */
   dryDepth?: number;
-  /** 海床高度场源（湿沙/岸线地形来源；也可后接 {@link bindSeabed}）。 */
+  /** 海床高度场源（湿沙/岸线地形来源；也可后接 `bindSeabed`）。 */
   seabed?: SeabedHeightField | null;
   /** 未绑海床时的窗口中心经纬度（度）。Default: `[0, 0]` */
   center?: { lon: number; lat: number };

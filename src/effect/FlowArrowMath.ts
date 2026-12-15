@@ -11,7 +11,7 @@ import { PolylineGeometry } from '../geometry/PolylineGeometry';
  * 箭头朝向恒指 s 增大方向（相位只依赖标量弧长，与段方向无关，天然不翻转）。
  *
  * 中心线沿地表加密（2026-11-26）：{@link buildFlowArrowGeometry} 先把输入点按
- * {@link FLOW_ARROW_MAX_EDGE_LENGTH_METRES} 沿球面弧加密，再累计弧长、三角化。
+ * `FLOW_ARROW_MAX_EDGE_LENGTH_METRES` 沿球面弧加密，再累计弧长、三角化。
  *
  * - 为什么：中心线若只是输入点之间的直弦，贴着地面的长线段的中点会沉到地表以下
  *   ——弦高 = L² / (8R)（L = 段长，R = 地球半径）：12.8 公里低 3.2 米、50 公里低
@@ -141,7 +141,7 @@ export function effectiveFlowArrowGap(
  * 直段线宽与本引擎一致）。返回 null 当 positions 退化（<2 点）。
  *
  * 中心线先沿地表加密（见文件头）：两端同壳、地面弧长超过
- * {@link FLOW_ARROW_MAX_EDGE_LENGTH_METRES} 的段切成球面弧子段，这里的「段」
+ * `FLOW_ARROW_MAX_EDGE_LENGTH_METRES` 的段切成球面弧子段，这里的「段」
  * 指加密后的子段；跨壳的直线段（地面 → 空中）原样保留。不触发加密时
  * （每段地面弧长 ≤ 上限，或全是跨壳段）输出与加密前逐位相同。
  */

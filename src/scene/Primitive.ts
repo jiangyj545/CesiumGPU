@@ -126,7 +126,7 @@ export class Primitive {
    */
   alwaysPassDepth = false;
   /**
-   * 压顶混合开关（语义与契约见 {@link PrimitiveOptions.blendOnTop}）：true = 本半透明图元不进
+   * 压顶混合开关（语义与契约见 `PrimitiveOptions.blendOnTop`）：true = 本半透明图元不进
    * WBOIT 加权平均，TransparentPass 在合成之后按普通 alpha 混合把它画在全部半透明层之上。
    * 逐帧由 TransparentPass.execute 读取（分组）；可写（实体可视化器建图元后按 polyline 声明置位）。
    */

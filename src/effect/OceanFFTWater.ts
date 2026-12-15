@@ -726,7 +726,7 @@ export class OceanFFTWater implements IPass {
    * 注入海面云影源（Track C T6：`() => clouds.cloudShadow`）。getter 每帧
    * 惰性求值——null（未绑定 / CloudLayer prepare 前 / destroy 后）时绑定
    * 1×1 黑 rgba8unorm 占位 + 全零 96B UBO（intensity 0 短路恒 1，零回归）。
-   * 海面侧强度固定 {@link CLOUD_SHADOW_SEA_INTENSITY}（CloudShadowInfo 契约
+   * 海面侧强度固定 `CLOUD_SHADOW_SEA_INTENSITY`（CloudShadowInfo 契约
    * 不含强度；太阳直射项 = 天光反射 + 高光 glitter 同乘云影因子，水下恒 1）。
    */
   bindCloudShadow(source: (() => CloudShadowInfo | null) | null): void {

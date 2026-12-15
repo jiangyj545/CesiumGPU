@@ -99,7 +99,7 @@ function getSampleSurface(): CanvasSurface | null {
 
 /**
  * 画布包装：把位图缩小画到取样画布上读回像素，交给
- * {@link isUniformLightGreyTileRgba} 判定。
+ * `isUniformLightGreyTileRgba` 判定。
  *
  * - 取样画布用完不弃、模块级复用（每次只画 32×32，不为每张瓦片新建画布）；
  *   每次绘制前先 clearRect——drawImage 会把透明像素与画布原有内容合成，

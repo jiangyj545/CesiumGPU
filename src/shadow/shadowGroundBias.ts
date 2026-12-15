@@ -222,8 +222,8 @@ export function shadowUndoGroundBiasExact(viewDepthBiased: number, w: number, ne
 
 /**
  * CPU 参考 — 引擎顶点级偏置量（深度单位）= max(K·ULP, (δ_min / R)·b / 视深²)，逐步 f32、与 WGSL
- * {@link GROUND_DEPTH_BIAS_WGSL} 的 `groundDepthBiasStdWgsl` 同序（不假设乘加融合）。near / far /
- * viewDepth 同单位（引擎里是归一化单位）。退化入参返回 0。与引擎 {@link groundDepthBiasStd}
+ * `GROUND_DEPTH_BIAS_WGSL` 的 `groundDepthBiasStdWgsl` 同序（不假设乘加融合）。near / far /
+ * viewDepth 同单位（引擎里是归一化单位）。退化入参返回 0。与引擎 `groundDepthBiasStd`
  * （f64）逐点相对误差 ≤ 1e-6（tests/shadow/shadowGroundBias.spec）。
  */
 export function shadowGroundBiasStd(near: number, far: number, viewDepth: number): number {

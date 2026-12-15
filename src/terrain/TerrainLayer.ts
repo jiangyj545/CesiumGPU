@@ -14,7 +14,7 @@ import {
  * TerrainLayer - Streams terrain meshes for one {@link TerrainProvider} and
  * exposes them to the renderer / height sampling (Wave2-A).
  *
- * Parallel to {@link import('../imagery/ImageryLayer').ImageryLayer}:
+ * Parallel to `ImageryLayer`:
  * per update (called once per frame by `Globe.update`)
  * 1. Quadtree selection from the scheme's root grid: geographic tiling has
  *    `2^(z+1)` columns / `2^z` rows (z0 = 2×1, TMS south-up — see
@@ -228,13 +228,13 @@ export class TerrainLayer {
   /**
    * 高度修改器刷新时**同步**通知 Globe 的瓦片数上限（缺省 16）：不超过它时行为与
    * 分帧机制引入前完全相同（全部当场通知）；超过时只有前这么多块当场通知，其余进
-   * {@link _pendingNotify} 分帧。Globe 在下一帧为每块重建地形图元约 1–1.5 ms（65×65
+   * `_pendingNotify` 分帧。Globe 在下一帧为每块重建地形图元约 1–1.5 ms（65×65
    * 网格：交错顶点 + 法线 + UV + 4 个 GPU 缓冲），16 块 ≈ 20 ms。
    */
   static readonly MODIFIER_NOTIFY_SYNC_LIMIT = 16;
 
   /**
-   * 之后每次 {@link update} 从 {@link _pendingNotify} 取出并通知的瓦片数上限（缺省 24）。
+   * 之后每次 {@link update} 从 `_pendingNotify` 取出并通知的瓦片数上限（缺省 24）。
    * 真机（1600×900、约 770 块渲染瓦片）实测：48 块/帧时 Globe 每帧重建 50–70 ms、
    * 整帧 75–156 ms，连续十几帧首尾相接，页面对外表现为 340 ms 的连续忙；24 块/帧时
    * 每帧重建约 30 ms，帧间留出空隙。770 块的全量刷新约 32 帧（1 s 量级，期间帧率
@@ -393,7 +393,7 @@ export class TerrainLayer {
    *   所有渲染图元范围之外）→ 退回 {@link sampleHeight}（缓存里最细的）；
    * - 不 `_touch`：采样不改变 LRU 顺序（与缝合 pass 一样只用 `Map.get`）。
    *
-   * 遍历的是 {@link _renderEntries}（上一帧渲染集的条目，`_buildRenderSet` 解析一次），
+   * 遍历的是 `_renderEntries`（上一帧渲染集的条目，`_buildRenderSet` 解析一次），
    * 不在每次查询里逐块拼键查 Map——逐块的判定与命中顺序和直接 `Map.get` 完全一致。
    */
   sampleRenderedHeight(lon: number, lat: number): number {
@@ -596,8 +596,8 @@ export class TerrainLayer {
   /**
    * 确保 `boundsDeg`（度）覆盖的全部 `level` 级瓦片网格都已进入 LRU 缓存。
    *
-   * 绕过视锥选择（{@link _selectTiles}）直接按 bounds 反算瓦片范围，缺的
-   * 瓦片走 {@link _maxConcurrentRequests} 并发上限逐个
+   * 绕过视锥选择（`_selectTiles`）直接按 bounds 反算瓦片范围，缺的
+   * 瓦片走 `_maxConcurrentRequests` 并发上限逐个
    * `provider.requestTileGeometry` → `_putMesh` 入缓存。全部 settle 后返回：
    * - 请求 reject（网络/解码失败）→ 收集后抛带完整清单的错（不静默）；
    * - provider 返回 `null`（该瓦片无数据，如边界外）→ 记入失败缓存并
@@ -2446,7 +2446,7 @@ export interface TerrainLayerOptions {
   /** Invoked once when a tile mesh arrives (globe rebuilds its primitive). */
   onTileReady?: (z: number, x: number, y: number, mesh: TerrainMeshData) => void;
   /**
-   * 渲染集变化日志容量（条），缺省 256（{@link RENDER_CHANGE_LOG_CAPACITY}）。
+   * 渲染集变化日志容量（条），缺省 256（`RENDER_CHANGE_LOG_CAPACITY`）。
    * 只为测试淘汰逻辑而设；生产不要调小——日志被淘汰后贴地方只能按「可能受
    * 影响」重建。
    */

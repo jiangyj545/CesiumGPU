@@ -207,7 +207,7 @@ export interface RiverFlowFieldOptions {
   baseHeightM?: number;
 }
 
-/** {@link generateRiverFlowField.sampleRiverVelocity} 的返回。 */
+/** `generateRiverFlowField.sampleRiverVelocity` 的返回。 */
 export interface RiverVelocitySample {
   /** 东向流速（m/s）。 */
   vx: number;

@@ -22,7 +22,7 @@
  *  - 级联过渡混合（cascade blending）：级联远边界附近的一段带里同时采本级联与下一级联、按视距
  *    渐变，免得同一条影子边在级联边界两侧粗细 / 位置不同（{@link cascadeBlendWeight}）。
  *  - 纹素阶梯（texel ladder）：网格步长只取一串固定值（每级 +5.9%），相机的微小运动不再改变
- *    步长，阴影纹素在世界空间里不爬动（{@link snapCascadeBox}）。
+ *    步长，阴影纹素在世界空间里不爬动（`snapCascadeBox`）。
  *
  * 着色器侧的对应文本：src/shaders/ShadowShader.ts；上传布局：src/shadow/ShadowMap.ts。
  */
@@ -271,7 +271,7 @@ export interface ShadowCasterView {
  *
  * 精度的来由：originHi − centerHi 是两个同量级 f32 相减（Sterbenz 引理：相差不到 2 倍的
  * 两个 f32 相减结果精确），低位是小量、相加也精确；rel 只有米到公里量级，f32 相对精度
- * 6e-8 → 亚毫米。旧公式（{@link shadowCasterClipLegacy}）拿 O(1) 的绝对坐标乘上带 O(1)
+ * 6e-8 → 亚毫米。旧公式（`shadowCasterClipLegacy`）拿 O(1) 的绝对坐标乘上带 O(1)
  * 平移的矩阵，深度里带着约 0.4 m 的量化网格。
  */
 export function shadowCasterClipRel(

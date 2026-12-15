@@ -18,7 +18,7 @@ export interface LercTerrainProviderOptions extends TerrainThroughputOptions {
    * mapController.js 的 ArcGISTiledElevationTerrainProvider 用法）。
    *
    * 默认请求吞吐按公网源档（并发 12 / 突发 48 / 补充 12/秒，见
-   * {@link TERRAIN_PUBLIC_REQUEST_LIMITS}）；显式选项永远优先。
+   * `TERRAIN_PUBLIC_REQUEST_LIMITS`）；显式选项永远优先。
    */
   url?: string;
   /** Highest available level. Default: 15 */

@@ -120,7 +120,7 @@ fn fs_main() -> FsOut {
  * **零回归**：颜色纯黑（RGB 全 0，含缺省 `{0,0,0,1}`）→ {@link execute} 开头早退，
  * 不编码任何命令；管线 / UBO / 绑定组全部懒创建——缺省路径既不改画面也不分配 GPU 资源。
  *
- * 实现 {@link TargetFormatAware}：Scene.render 每帧下发当前目标格式（同格式幂等早退），
+ * 实现 `TargetFormatAware`：Scene.render 每帧下发当前目标格式（同格式幂等早退），
  * 变更即重建管线（目标格式是管线片段输出的属性）。深度视图每帧经
  * `GBufferPass.getDepthView()` 现取——resize 后 GBuffer 重建纹理，不能缓存。
  */

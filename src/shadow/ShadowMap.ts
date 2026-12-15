@@ -35,7 +35,7 @@ import { snapCascadeBox, splitDoubleSingle } from './shadowMath';
 /**
  * Receiver 组 2 UBO 大小（v2 = 512 B）。前 240 B 是第③波之前的旧字段（@0..@239：海面特效
  * OceanFFTShader 里那份接收端拷贝与向后兼容都在读，取值算法不变），其后是精确路径 + PCSS
- * 的新字段。全部成员是 vec4 / mat4x4；布局单一来源 {@link SHADOW_RECEIVER_OFFSETS}，
+ * 的新字段。全部成员是 vec4 / mat4x4；布局单一来源 `SHADOW_RECEIVER_OFFSETS`，
  * 与 ShadowShader.SHADOW_RECEIVER_MODULE 的 ShadowUniforms 逐成员对应。
  */
 export const SHADOW_RECEIVER_UBO_SIZE = 512;
@@ -174,7 +174,7 @@ function multiplyMatrices64(a: readonly number[], b: readonly number[]): number[
 /**
  * 纯几何 — 把视锥角点拟合到光源正交盒（设计稿 S1）。
  *
- * 角点均值 / 每侧 5% 外扩 / 世界稳定的纹素对齐见 {@link snapCascadeBox}（纯数学，可单独
+ * 角点均值 / 每侧 5% 外扩 / 世界稳定的纹素对齐见 `snapCascadeBox`（纯数学，可单独
  * 测）：下沿向下取整到整格、上沿 = 下沿 + mapSize 格，跨度不随相机平移变，所以**纹素恒等于
  * 网格步长**（`texelWorld === snapCascadeBox().gridX`）；网格步长本身只取固定阶梯上的值
  * （每级 +5.9%，第 2 轮修复 C），相机的微小运动不再改变步长——阴影纹素在世界空间不爬动。
@@ -390,7 +390,7 @@ export class ShadowMap {
 
   /**
    * caster 级联视锥裁剪开关（缺省 true）：每个级联用本帧的光源正交 view-proj 提一次
-   * 视锥，包围球完全在盒外的 caster 不进该级联的深度 pass（判定见 {@link cullShadowCaster}）。
+   * 视锥，包围球完全在盒外的 caster 不进该级联的深度 pass（判定见 `cullShadowCaster`）。
    * false = 旧行为（逐 caster 全画），供 A/B 验证。
    */
   casterCulling = true;
