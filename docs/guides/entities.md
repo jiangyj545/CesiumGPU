@@ -28,7 +28,7 @@ GeoJSON 文件 ──load──▶ GeoJsonDataSource ──▶ EntityCollection�
 5. [GeoJSON 加载](#5-geojson-加载)
 6. [EntityVisualizer 渲染路径](#6-entityvisualizer-渲染路径)
 7. [性能与最佳实践](#7-性能与最佳实践)
-8. [动态 Property（CallbackProperty）与 model / path（P0）](#8-动态-propertycallbackproperty与-model--path-p0)
+8. [动态 Property（CallbackProperty）与 model / path（P0）](#8-动态-propertycallbackproperty与-model--pathp0)
 
 ---
 

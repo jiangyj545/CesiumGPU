@@ -20,7 +20,7 @@ CesiumGPU 的交互体系由三个模块组成，各司其职：
 4. [三件套组合实战](#4-三件套组合实战)
 5. [与相机输入的共存](#5-与相机输入的共存)
 6. [常见问题](#6-常见问题)
-7. [SceneTransforms：世界坐标 → 屏幕像素（P0）](#7-scenetransforms世界坐标--屏幕像素-p0)
+7. [SceneTransforms：世界坐标 → 屏幕像素（P0）](#7-scenetransforms世界坐标--屏幕像素p0)
 
 ---
 

@@ -12,7 +12,7 @@
 6. [CameraFlightPath：飞行轨迹与防穿地](#6-cameraflightpath飞行轨迹与防穿地)
 7. [Spline 路径漫游](#7-spline-路径漫游)
 8. [常见问题](#8-常见问题)
-9. [lookAt / trackedEntity / zoomTo（P0 跟机闭环）](#9-lookat--trackedentity--zoomto-p0-跟机闭环)
+9. [lookAt / trackedEntity / zoomTo（P0 跟机闭环）](#9-lookat--trackedentity--zoomtop0-跟机闭环)
 
 ## 相关文档
 
@@ -180,7 +180,7 @@ class Camera {
 
 ## 6. CameraFlightPath：飞行轨迹与防穿地
 
-`camera.flyTo` 内部就是构造一个 `CameraFlightPath`（`src/core/CameraFlightPath.ts`）。它也可以单独实例化：
+`camera.flyTo` 内部就是构造一个 `CameraFlightPath`（`src/scene/CameraFlightPath.ts`）。它也可以单独实例化：
 
 ```typescript
 const flight = new CameraFlightPath(viewer.camera, {

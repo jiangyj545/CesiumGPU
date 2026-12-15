@@ -15,7 +15,7 @@
 | 7 | [特效系统（Effects）](./effects.md) | `IPass`/`EffectManager`、动态墙/扫描/粒子/天气、自定义特效 pass 与 unlit 管线 |
 | 8 | [引擎架构（Architecture）](./architecture.md) | 4-pass 延迟渲染管线、目录结构、归一化 ECEF 坐标系约定、ADR 索引 |
 | 9 | [地形与贴地（Terrain）](./terrain.md) | `TerrainProvider` 双格式（quantized-mesh/Terrarium）、`sampleHeight` 采样、拾取/量测/几何贴地 |
-| 10 | [3DTiles 与 pnts 点云（3DTiles）](./3dtiles.md) | `Tileset3D` 树调度、b3dm/glb/pnts magic 嗅探分派、Draco 点压缩 wasm、RTC_CENTER 包围体合成 |
+| 10 | [3DTiles 瓦片（3DTiles）](./3dtiles.md) | `Tileset3D` 树调度、b3dm/glb 内容分派（扩展名 / data: URI 判定）、b3dm RTC_CENTER 顶点平移；pnts 点云本版不支持 |
 | 11 | [时域抗锯齿（TAA）](./taa.md) | `scene.taa`：抖动 + 历史加权 + 邻域裁剪，参数表 / 调试视图 / 栈序与已知限制 |
 | 12 | [级联阴影（Shadows）](./shadows.md) | `scene.shadow`：3 级联 CSSM、世界单位偏置、3×3 PCF / PCSS 软阴影，参数表 / 精度说明 / 已知限制 |
 | 13 | [3D 高斯泼溅（Splat）](./splat.md) | `SplatModel` / `scene.splats`：SPZ / PLY 加载、站点摆放、GPU 投影排序绘制、参数与已知限制 |
@@ -36,7 +36,7 @@
 | [welcome.html](http://localhost:3001/examples/welcome.html) | 引擎能力总览 |
 | [01_imagery.html](http://localhost:3001/examples/01_imagery.html) | 影像瓦片体系 |
 | [02_camera.html](http://localhost:3001/examples/02_camera.html) | 相机与飞行 |
-| [101_pnts.html](http://localhost:3001/examples/101_pnts.html) | 3DTiles pnts 点云 |
+| [94_tileset3d.html](http://localhost:3001/examples/94_tileset3d.html) | 3DTiles 瓦片（树调度 / b3dm LOD） |
 | [03_geojson.html](http://localhost:3001/examples/03_geojson.html) | Entity / GeoJSON |
 | [04_geometry.html](http://localhost:3001/examples/04_geometry.html) | 几何与图元 |
 | [05_draw.html](http://localhost:3001/examples/05_draw.html) | 绘制与量测 |

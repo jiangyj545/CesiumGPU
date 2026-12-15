@@ -78,17 +78,6 @@ export const ALLOWLIST = [
   { file: 'docs/decisions/0003-compute-particles.md', kind: 'repo-path', match: 'particle-spike.html' },
   { file: 'docs/decisions/0003-compute-particles.md', kind: 'repo-path', match: 'src/effect/ParticleSim.ts' },
   { file: 'docs/decisions/0003-compute-particles.md', kind: 'repo-path', match: 'src/spikes/particle-spike.ts' },
-  // 3dtiles.md 引用的类 / 脚本 / 加载器已改名或删除（真实漂移，见交接报告；修文后可删此条）
-  { file: 'docs/guides/3dtiles.md', kind: 'repo-path', match: 'src/scene/PointCloudPrimitive.ts' },
-  { file: 'docs/guides/3dtiles.md', kind: 'repo-path', match: 'scripts/buildPntsDemo.mjs' },
-  { file: 'docs/guides/3dtiles.md', kind: 'repo-path', match: 'src/loader/DracoDecoder.ts' },
-  // camera.md 引用旧位置 src/core/CameraFlightPath.ts（实际在 src/scene/）。修文后可删。
-  { file: 'docs/guides/camera.md', kind: 'repo-path', match: 'src/core/CameraFlightPath.ts' },
-  // 三处目录锚点与正文标题的 GitHub slug 不一致（全角括号「（P0）」去掉后不补连字符）。
-  // 正文标题正确、目录链接写错，真实漂移；修文后可删。
-  { file: 'docs/guides/camera.md', kind: 'broken-anchor', match: '#9-lookat--trackedentity--zoomto-p0' },
-  { file: 'docs/guides/entities.md', kind: 'broken-anchor', match: '#8-动态-propertycallbackproperty与-model--path-p0' },
-  { file: 'docs/guides/interaction.md', kind: 'broken-anchor', match: '#7-scenetransforms世界坐标--屏幕像素-p0' },
 ];
 
 /** decodeURIComponent 的安全版：非法 % 序列原样返回（显式回退，不抛不静默改语义）。 */
