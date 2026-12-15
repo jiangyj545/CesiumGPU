@@ -1379,3 +1379,5 @@ export {
   getSensorWorkerUrlOverride,
 } from './sensors/workerUrl';
 export type { WorkerUrlEnvironment } from './sensors/workerUrl';
+// 空间分析 Worker 宿主化（任务 C M1+M2）：13 种作业的异步便捷层 + 共享池 + Worker URL 覆盖
+export * from './analysis/worker/asyncAnalysis';

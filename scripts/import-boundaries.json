@@ -31,5 +31,11 @@
     "tileset": { "only": ["analysis", "core", "loader", "math", "picking", "renderer", "scene", "terrain"], "note": "实测 18 条自依赖，跨层仅此 8 个" },
     "spikes": { "only": ["analysis", "core", "dataSource", "effect", "handler", "imagery", "math", "picking", "renderer", "scene"], "note": "演示页层，可依赖大部分引擎层，但不碰 audio/celestial/physics/ui/shaders/shadow/splats 等" }
   },
-  "allow": []
+  "allow": [
+    {
+      "from": "src/analysis/worker/analysisWorkerPool.ts",
+      "to": "src/sensors/workerUrl.ts",
+      "reason": "复用库产物 Worker URL 解析入口（A2）；文件级例外，不开 analysis→sensors 整层"
+    }
+  ]
 }
