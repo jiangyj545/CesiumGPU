@@ -1,0 +1,40 @@
+name: e2e
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 3 * * 1' # 每周一 03:00 UTC 定时跑（可选；手动 workflow_dispatch 为主）
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    # 真 WebGPU 需要 GPU：GitHub 托管 runner 没有 GPU，只能跑 self-hosted GPU runner。
+    # 因此本 workflow 不挂 PR / push 必过门禁，仅手动触发 + 每周定时。
+    runs-on: [self-hosted, gpu]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build lib (lib-consumer 场景需要 dist-lib)
+        run: npm run build:lib
+
+      - name: Run e2e scenarios
+        run: node scripts/e2e/run.mjs
+
+      - name: Upload e2e artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-results-${{ github.run_id }}
+          path: .omc/tmp/e2e/
+          if-no-files-found: warn

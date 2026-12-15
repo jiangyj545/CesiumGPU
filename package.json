@@ -30,7 +30,9 @@
     "imports:check": "node scripts/check-imports.mjs",
     "parity": "node scripts/cesium-parity/run.mjs",
     "parity:all": "node scripts/cesium-parity/run.mjs --groups camera,flick,ctrl,terrain",
-    "parity:shots": "node scripts/cesium-parity/run.mjs --groups shots"
+    "parity:shots": "node scripts/cesium-parity/run.mjs --groups shots",
+    "e2e": "node scripts/e2e/run.mjs",
+    "e2e:list": "node scripts/e2e/run.mjs --list"
   },
   "devDependencies": {
     "@typescript-eslint/eslint-plugin": "^7.0.0",
