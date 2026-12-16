@@ -1509,7 +1509,7 @@
         if (Array.isArray(pose.posEcefM)) {
           // 米制 ECEF 直传（resolveDestination 会 ÷ EARTH_SCALE 归一化）
           viewer.camera.setView({
-            destination: new C3(pose.posEcefM[0] * RU, pose.posEcefM[1] * RU, pose.posEcefM[2] * RU),
+            destination: new C3(pose.posEcefM[0], pose.posEcefM[1], pose.posEcefM[2]),
             orientation,
           });
         } else {
