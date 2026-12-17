@@ -122,6 +122,7 @@ window.EXAMPLES_CONFIG = {
         { name: '堰塞湖 / 泥石流演示（楔形库容 + 宽顶堰溃口 + GPU 泥石流）', fileName: '128_barrierLakeDebris.html' },
         { name: '火箭发射弹道（推力—重力—阻力）', fileName: '130_rocketLaunch.html' },
         { name: '施工机械 RigidBodyWorld 组合（塔吊 / 挖掘机 / 盾构 / 车队过桥）', fileName: '133_machineryRigidBody.html' },
+        { name: '麦轮小车城市场景与合成数据采集（追尾 / 车载机位）', fileName: '137_groundcar.html' },
       ],
     },
     {
