@@ -27,7 +27,7 @@
 | FlowArrow 流动箭头线 | ✅ | polyline.material type:'flow'（弧长相位滚动 + 动态 positions 重建），见 [Entities 指南](docs/guides/entities.md) |
 | 雾 / 闪电 | ✅ | FogEffect（距离+高度雾+染色）/ LightningEffect（strike/包络/随机序列），见 [Effects 指南](docs/guides/effects.md) |
 | LERC 地形 | ✅ | ArcGIS Terrain3D LERC1 解码 + provider（headers/maximumLevel），见 [Terrain 指南](docs/guides/terrain.md) |
-| 3DTiles 瓦片 | ✅ | `Tileset3D` 树调度 + b3dm/glb 内容分派（扩展名 / data: URI 判定）+ b3dm RTC_CENTER；pnts 点云本版不支持，见 [3DTiles 指南](docs/guides/3dtiles.md) |
+| 3DTiles 瓦片 | ✅ | `Tileset3D` 树调度 + b3dm/glb/pnts/i3dm/cmpt 内容分派 + 隐式瓦片 implicit tiling + 多内容 `contents[]` + 压缩 glTF（Draco/meshopt/sparse）+ b3dm RTC_CENTER，见 [3DTiles 指南](docs/guides/3dtiles.md) |
 | 动态墙 | ✅ | `DynamicWall` 光带上涌墙体，见 [Effects 指南](docs/guides/effects.md) |
 | 扫描 | ✅ | `CircleScan` 贴地圆形扩散波前，见 [Effects 指南](docs/guides/effects.md) |
 | 粒子 | ✅ | `ParticleSystem` compute shader（火焰/喷泉/烟花/烟雾），见 [Effects 指南](docs/guides/effects.md) |
@@ -75,13 +75,13 @@ viewer.scene.entities.add(new Entity({
 
 ## 示例
 
-`npm run dev` 后访问 **<http://localhost:3001/examples/>**：影像、相机飞行、GeoJSON、几何、绘制量测等可运行页面。
+`npm run dev` 后访问 **<http://localhost:3000/examples/>**：影像、相机飞行、GeoJSON、几何、绘制量测等可运行页面。
 
 ## 文档
 
 | 文档 | 说明 |
 |---|---|
-| [指南（guides）](docs/guides/README.md) | 8 篇主题指南：快速开始 / 影像 / 实体 / 交互 / 量测 / 相机 / 特效 / 架构 |
+| [指南（guides）](docs/guides/README.md) | 15 篇主题指南：快速开始 / 影像 / 实体 / 交互 / 量测 / 相机 / 特效 / 架构 / 地形 / 3DTiles / TAA / 阴影 / 3D 高斯泼溅 / 场景就绪信号 / PBR 材质 |
 | [API 参考（api）](docs/api/index.html) | TypeDoc 生成，`npm run docs:api` |
 | [设计决策（decisions）](docs/decisions/) | ADR：瓦片纹理池、GPU 拾取回读、compute 粒子 |
 
@@ -153,11 +153,17 @@ src/
 
 ## 浏览器支持
 
-需要支持 **WebGPU** 的浏览器：
+CesiumGPU 是**纯 WebGPU 引擎**，不提供 WebGL2 回退。需要支持 **WebGPU** 的浏览器：
 
-- Chrome 113+
-- Edge 113+
-- Firefox Nightly（需开启 `dom.webgpu.enabled` flag）
+| 浏览器 | 版本 | 验证状态 |
+|---|---|---|
+| Chrome / Edge | 113+ | ✅ 本仓库 e2e（无头 Chromium）与真机 Chrome 实测 |
+| Firefox | 141+（Windows 起；其他平台以 Mozilla 发布为准） | 📄 文档口径，未在本仓库/CI 实测 |
+| Safari | 26+（macOS 26 / iOS 26） | 📄 文档口径，未在本仓库/CI 实测 |
+
+- 需在 HTTPS 或 `localhost` 安全上下文运行；WebGPU 不可用时 `Viewer.isWebGPUSupported()` 返回 `false`，
+  `viewer.initialize()` 以 `WebGPUInitError`（带 `code`）reject，并在容器内显示友好提示（`[data-gpu-error]`）。
+- 运行时设备丢失（`device.lost`）会停止渲染并在容器内提示；详见 `Viewer.onDeviceLost` 文档。
 
 ## 技术栈
 
@@ -183,3 +189,7 @@ npm run parity:shots                # 并排截图 P1–P5（目视）
 ```
 
 改动相机输入、`setView/flyTo` 朝向、fov/投影、拾取射线或地形/影像 LOD 后运行；口径、Cesium 自身怪癖与扩展方法见 [scripts/cesium-parity/README.md](scripts/cesium-parity/README.md)。
+
+## 许可证
+
+本项目以 [Apache-2.0](LICENSE) 许可发布。第三方代码与素材的归属见 [NOTICE](NOTICE) 与 [CREDITS.md](CREDITS.md)（含分发边界与待确认清单）。

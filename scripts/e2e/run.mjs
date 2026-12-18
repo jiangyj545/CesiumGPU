@@ -18,8 +18,10 @@ import diagRoundtrip from './scenarios/diag-roundtrip.mjs';
 import sceneReady from './scenarios/scene-ready.mjs';
 import diagnosticsZero from './scenarios/diagnostics-zero-after-destroy.mjs';
 import libConsumer from './scenarios/lib-consumer.mjs';
+import noWebgpuFallback from './scenarios/no-webgpu-fallback.mjs';
+import pbrSmoke from './scenarios/pbr-smoke.mjs';
 
-const SCENARIOS = [diagRoundtrip, sceneReady, diagnosticsZero, libConsumer];
+const SCENARIOS = [diagRoundtrip, sceneReady, diagnosticsZero, libConsumer, noWebgpuFallback, pbrSmoke];
 
 const USAGE = [
   '用法：node scripts/e2e/run.mjs [--list] [--only a,b] [--json]',

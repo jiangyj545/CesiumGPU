@@ -63,12 +63,13 @@ describe('136_gaussianSplatting 示例页', () => {
     expect(statSync(join(ROOT, 'public/data/splats/scarf_v3.spz')).size).toBe(ASSET_BYTES);
   });
 
-  it(`config.js 里登记在「${CATEGORY}」分类的 items 末尾，且全目录只登记一次`, () => {
+  it(`config.js 里登记在「${CATEGORY}」分类中，且全目录只登记一次`, () => {
     const categories = loadCatalog();
     const category = categories.find((c) => c.name === CATEGORY);
     expect(category, `config.js 里没有「${CATEGORY}」分类`).toBeDefined();
     if (!category) return;
-    expect(category.items[category.items.length - 1]).toEqual({ name: ITEM_NAME, fileName: PAGE });
+    // 2026-12-18 起分类末尾追加了 138_pbrMaterials.html，136 不再是最后一项：只要求在本分类内登记一次
+    expect(category.items).toContainEqual({ name: ITEM_NAME, fileName: PAGE });
     const registrations = categories.flatMap((c) => c.items).filter((item) => item.fileName === PAGE);
     expect(registrations).toHaveLength(1);
   });

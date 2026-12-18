@@ -311,7 +311,7 @@ G-Buffer → [SSAO] → Lighting → [Background] → [Splat] → [Overlay] → 
 
 ## 8. 示例页
 
-[136_gaussianSplatting.html](http://localhost:3001/examples/136_gaussianSplatting.html)：
+[136_gaussianSplatting.html](http://localhost:3000/examples/136_gaussianSplatting.html)：
 北京奥林匹克森林公园附近的平地上加载 `scarf_v3.spz`，摆成包围球直径约 30 m；面板有
 「泼溅：开 / 关」按钮，并显示高斯数、球谐阶、坐标系、包围球直径、TAA / HDR 状态。
 

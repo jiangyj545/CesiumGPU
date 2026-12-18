@@ -67,6 +67,20 @@ viewer.globe.terrainLayer = new TerrainLayer({ providers: [provider] });
 两者对上层完全同构：`requestTileGeometry(z, x, y) → TerrainMeshData`，
 自定义数据源只需再实现该接口。
 
+### quantized-mesh 扩展（法线与水面掩膜）
+
+`LocalQuantizedMeshProvider` 的解码器按规范读取边缘索引区之后的扩展块
+（5 字节头：`u8 extensionId` + `u32 extensionLength`）：
+
+- `octvertexnormals`（id = 1）：每顶点 2 字节 oct 编码，解码为 `TerrainMeshData.normals`
+  （单位 ECEF；有法线时地形渲染跳过按面累积重算，裁剪新顶点取三角形三顶点法线均值）；
+- `watermask`（id = 2）：1 字节（全陆 / 全水）或 256×256 位图（行序北→南、首字节 = 西北角），
+  解码为 `TerrainMeshData.waterMask`，可经 `sampleWaterMask(mesh, z, x, y, lon, lat)` 采样
+  （`true` = 水，`false` = 陆，`null` = 无掩膜；水面渲染留待后续波次）。
+
+无扩展的瓦片两字段为 `undefined`，解码输出与旧行为逐位一致；损坏的扩展只 warn 一次并丢弃，
+不影响网格加载。
+
 ## 3. 贴地用法
 
 所有贴地消费端都只依赖一个采样回调：

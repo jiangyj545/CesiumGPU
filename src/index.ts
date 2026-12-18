@@ -13,6 +13,9 @@ export {
 export type { QualityTierName, QualityPreset } from './core/QualityTier';
 // 自动画质（第三梯队第 ① 波）：GPU 帧计时（timestamp-query 环形回读）
 export { GpuFrameTimer } from './renderer/GpuFrameTimer';
+// WebGPU 能力检测与类型化初始化错误（平台鲁棒性 W1）
+export { WebGPUInitError, detectWebGPUSupport } from './renderer/webgpuSupport';
+export type { WebGPUSupportReason, WebGPUSupportInfo, WebGPUInitErrorCode } from './renderer/webgpuSupport';
 // 自动画质：纯逻辑（常量表 / 控制器 / 纯函数）与运行时的结构化类型（页面经 scene.autoQuality.* 使用）
 export {
   AUTO_QUALITY_CONSTANTS,
@@ -179,7 +182,22 @@ export type {
 // Model loading
 export { Model } from './scene/Model';
 export { GltfLoader } from './loader/GltfLoader';
-export type { ModelFromGltfOptions } from './scene/Model';
+// glTF 压缩/扩展资产解码（真实资产兼容 W1）：Draco / meshopt / sparse / 库资产 URL 解析
+export { DracoDecoder, configureDracoDecoder } from './loader/DracoDecoder';
+export type { DracoDecoderOptions, DecodedDracoPrimitive } from './loader/DracoDecoder';
+export { readBufferView } from './loader/BufferViewReader';
+export type {
+  BufferViewData,
+  GltfBufferTableJson,
+  GltfMeshoptCompressionExtension,
+  GltfBufferViewLike,
+  GltfBufferLike,
+} from './loader/BufferViewReader';
+export { resolveLibAssetUrl } from './loader/libAssetUrl';
+export type { LibAssetUrlEnvironment } from './loader/libAssetUrl';
+export type { ModelFromGltfOptions, ModelShadingModel } from './scene/Model';
+export type { PbrConfig } from './scene/Scene';
+export type { PbrMaterialInput } from './scene/Primitive';
 export type { ParsedGltfModel, ParsedMeshPrimitive, ParsedMaterial } from './loader/GltfLoader';
 
 // 3D 高斯泼溅（波 2）：模型 / 集合与解码数据布局
@@ -414,8 +432,9 @@ export type {
   TerrainProvider,
   TerrainMeshData,
   TerrainTilingScheme,
+  WaterMask,
 } from './terrain/TerrainProvider';
-export { HttpTerrainProviderBase } from './terrain/TerrainProvider';
+export { HttpTerrainProviderBase, sampleWaterMask } from './terrain/TerrainProvider';
 export { LocalQuantizedMeshProvider } from './terrain/LocalQuantizedMeshProvider';
 
 // P1-H 地形采样（Cesium sampleTerrainMostDetailed 语义）
@@ -509,6 +528,52 @@ export {
   parseRtcCenter,
 } from './tileset/B3dmDecoder';
 export type { RtcCenter } from './tileset/B3dmDecoder';
+
+// 3D Tiles 真实资产兼容（W1）：pnts / i3dm / cmpt / contents[] / 隐式瓦片 / 点云集合 / b3dm 布局探测
+export { PointCloudCollection, PointCloudBatch } from './scene/PointCloudCollection';
+export type { PointCloudCenter, PointCloudRecords, PointCloudBatchOptions } from './scene/PointCloudCollection';
+export { detectB3dmLayout, readB3dmHeader } from './tileset/B3dmDecoder';
+export type { B3dmHeader, B3dmHeaderLayout } from './tileset/B3dmDecoder';
+export {
+  checkTilesetExtensions,
+  expandImplicitSubtree,
+  expandSubtreeUrl,
+  kindFromTileUri,
+  loadSubtree,
+} from './tileset/TilesetContentLoader';
+export type { ImplicitTileInfo, LoadSubtreeDecodeOptions } from './tileset/TilesetContentLoader';
+export { bakeI3dmModel, buildPointCloudRecords, I3DM_MAX_BAKED_VERTICES } from './tileset/TilesetPrimitive';
+export type { TileBatchInfo, I3dmBakeResult, TilesetBuildOptions } from './tileset/TilesetPrimitive';
+export { parsePnts } from './tileset/PntsDecoder';
+export type { PntsTile, PntsColorSource } from './tileset/PntsDecoder';
+export type { ExpandedBatchTable, FeatureTableJson, InputBuffer } from './tileset/FeatureTable';
+export { parseI3dm } from './tileset/I3dmDecoder';
+export type { I3dmTile } from './tileset/I3dmDecoder';
+export { parseCmpt, readTileMagic } from './tileset/CmptDecoder';
+export type { CompositeInnerTile } from './tileset/CmptDecoder';
+export { decodeSubtree } from './tileset/SubtreeDecoder';
+export type {
+  Subtree,
+  Availability,
+  AvailabilityJson,
+  SubtreeJson,
+  SubtreeBuffer,
+  SubtreeBufferView,
+  SubtreeDecodeOptions,
+} from './tileset/SubtreeDecoder';
+export {
+  expandTileTemplate,
+  mortonIndex,
+  availabilityIndex,
+  childCoordinates,
+  childGeometricError,
+  deriveBoundingVolume,
+  subdivideBoundingVolume,
+  subtreeNodeCount,
+  childSubtreeCount,
+  branchingFactor,
+} from './tileset/ImplicitTiling';
+export type { SubdivisionScheme, TileCoordinates, BoundingVolume } from './tileset/ImplicitTiling';
 
 // A1 CSSM 级联阴影（太阳方向平行光 3 级联正交阴影）
 export { ShadowMap } from './shadow/ShadowMap';
@@ -1381,3 +1446,72 @@ export {
 export type { WorkerUrlEnvironment } from './sensors/workerUrl';
 // 空间分析 Worker 宿主化（任务 C M1+M2）：13 种作业的异步便捷层 + 共享池 + Worker URL 覆盖
 export * from './analysis/worker/asyncAnalysis';
+
+// 材质与色彩 PBR 改造（W1）：数学基础 / G-Buffer 材质通道 / GGX + IBL + 线性尾段
+export {
+  PBR_SHADING_MODEL_ID,
+  PBR_DIELECTRIC_F0,
+  PBR_MIN_PERCEPTUAL_ROUGHNESS,
+  PBR_MIN_ALPHA,
+  LEGACY_MATERIAL,
+  pbrAlpha,
+  ggxD,
+  smithG1,
+  smithG,
+  fresnelSchlick,
+  fresnelSchlickRgb,
+  fresnelSchlickRoughness,
+  envBrdfApprox,
+  pbrF0,
+  directLight,
+  iblSixDirections,
+  iblIrradiance6Tap,
+  indirectLightSky,
+  indirectLightHemisphere,
+  toUnorm8,
+  packMaterialRgba8,
+  unpackMaterialRgba8,
+  encodeMaterialTexel,
+  decodeMaterialTexel,
+} from './math/Brdf';
+export type {
+  Vec3,
+  Rgb,
+  PbrDirectParams,
+  PbrIndirectParams,
+  PbrIblSkyEnv,
+  PbrIblAmbientEnv,
+  PbrMaterialValues,
+} from './math/Brdf';
+export { generateTangents } from './math/TangentSpace';
+export {
+  SRGB_EOTF_THRESHOLD,
+  SRGB_OETF_THRESHOLD,
+  DISPLAY_GAMMA,
+  srgbToLinear,
+  linearToSrgb,
+  gamma22ToLinear,
+  linearToGamma22,
+  srgbToLinearRgb,
+  linearToSrgbRgb,
+} from './math/ColorSpace';
+export type { RgbTuple } from './math/ColorSpace';
+export {
+  PBR_MATERIAL_UBO_SIZE,
+  PBR_MATERIAL_OFFSETS,
+  PBR_MATERIAL_GROUP2_BINDINGS,
+  PBR_FLAG_MR_TEXTURE,
+  PBR_FLAG_NORMAL_TEXTURE,
+  PBR_FLAG_OCCLUSION_TEXTURE,
+  PBR_FLAG_EMISSIVE_TEXTURE,
+  PBR_FLAG_ALPHA_MASK,
+  GBUFFER_PBR_SHADING_MODEL_ID,
+  GBUFFER_PBR_VERTEX_ENTRY_POINT,
+  GBUFFER_PBR_ENTRY_POINT,
+  GBUFFER_PBR_SHADER,
+} from './shaders/GBufferShader';
+export { buildPbrPipelines, selectPbrPipeline } from './scene/Primitive';
+export type { PbrCullPair, PbrPipelines } from './scene/Primitive';
+export { PBR_PARAMS_UBO_BYTES, injectLinearOutputCore, injectPbrCore } from './shaders/LightingShader';
+export type { InjectPbrOptions, LightingOutputOptions } from './shaders/LightingShader';
+export { GBUFFER_ATTACHMENT_COUNT } from './scene/passes/GBufferPass';

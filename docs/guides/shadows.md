@@ -246,11 +246,11 @@ receiver 侧 `relEye` 的误差主要来自深度纹素的量化：≈ 距离² 
 
 ## 示例页
 
-- [135_shadow.html](http://localhost:3001/examples/135_shadow.html) —— 验收与演示页：一块平地上的
+- [135_shadow.html](http://localhost:3000/examples/135_shadow.html) —— 验收与演示页：一块平地上的
   三个同尺寸盒（绝对坐标 / origin RTC / 矩阵 RTC）、矮墙、细高柱、长墙；太阳高度角 / 方位角、
   滤波档、偏置、阴影图尺寸、TAA、8 个机位。快捷键 `S` 开关阴影、`F` 切滤波；`window.__shadow`
   暴露 `setSunElevation` / `setSunAzimuth` / `setCamera` / `setCameraAt` / `setFilter` / `state`。
-- [107_lightingAndSensorFx.html](http://localhost:3001/examples/107_lightingAndSensorFx.html) ——
+- [107_lightingAndSensorFx.html](http://localhost:3000/examples/107_lightingAndSensorFx.html) ——
   楼宇注册为 caster，面板「楼宇阴影」开关（缺省开）。
 
 ## 相关文档

@@ -107,6 +107,7 @@ window.EXAMPLES_CONFIG = {
         { name: '演示漫游工作台与 GIS 控件套件', fileName: '113_presentationStudioAndWidgets.html' },
         { name: 'Widgets 扩展：罗盘/比例尺/卷帘/鹰眼/导览录制', fileName: '118_widgetsExt.html' },
         { name: '地球自转：地固视角 / 惯性保持', fileName: '131_earthRotation.html' },
+        { name: 'WebGPU 能力检测', fileName: 'webgpu-support.html' },
       ],
     },
     {
@@ -211,6 +212,7 @@ window.EXAMPLES_CONFIG = {
         { name: '3D Tiles 压平/单体高亮与 XYZ Gizmo', fileName: '106_tilesetEditGizmo.html' },
         { name: 'OSGB 倾斜摄影直读（合成样本）', fileName: '114_osgbLoader.html' },
         { name: '3D 高斯泼溅（Radix 管线移植）', fileName: '136_gaussianSplatting.html' },
+        { name: 'PBR 材质与色彩管线（GGX + IBL + 线性 HDR）', fileName: '138_pbrMaterials.html' },
       ],
     },
   ],

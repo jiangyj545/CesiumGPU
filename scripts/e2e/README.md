@@ -6,7 +6,7 @@
 ## 跑法
 
 ```bash
-npm run e2e                                                        # 全部 4 个场景串行
+npm run e2e                                                        # 全部 6 个场景串行
 npm run e2e -- --only scene-ready,diagnostics-zero-after-destroy   # 只跑指定场景
 npm run e2e:list                                                   # 列出场景与 requires() 判定（不执行）
 node scripts/e2e/run.mjs --json                                    # stdout 只输出最终 JSON（过程日志走 stderr）
@@ -41,6 +41,8 @@ node scripts/e2e/run.mjs --json                                    # stdout 只�
 | `scene-ready` | 起 vite + 无头 Chrome 打开离线示例页 `public/examples/17_localImage.html`（`imagery:'none'`，影像层由页面自建本地单图 `/images/world.jpg`，仍覆盖影像层 settle 路径），等页面协议（`__DEMO_OK` / `__ready` / `__errors` / `window.viewer`），验本地图 HTTP 200，调 `window.viewer.scene.whenReady({ timeoutMs: 15000 })`，断言 `ready === true`、`waitedMs < 10000`、页面错误列表 `__errors` 为空（且清理干净） | Chrome、GPU |
 | `diagnostics-zero-after-destroy` | 同页 `window.viewer.destroy()` 后 `viewer.getDiagnostics()`（本地单图影像，初始 1 个影像层）：`viewer.destroyed === true`、`scene.destroyed === true`、`initialized === false`、场景侧 9 个计数全 0、`primitives` 全 0、`taa/shadow` false、`leaks` 与 `errors` 为空 | Chrome |
 | `lib-consumer` | spawn `scripts/smoke-lib-consumer.mjs`（dist-lib 消费者视角 8 项冒烟）；解析 `.omc/tmp/consumer-smoke/result.json` 判 `pass === true` 与退出码 0 | `dist-lib/` 存在（否则 `skipped: true`，不算失败） |
+| `no-webgpu-fallback` | 起 vite + 无头 Chrome 打开离线页 `public/examples/webgpu-support.html`，首次导航后（真起一次 Viewer）用 `Page.addScriptToEvaluateOnNewDocument` 删除 `navigator.gpu` 并二次导航：断言 `__SUPPORT.hasGpu === false`（反例自证，注入失效必红）、`supported === false`、`reason === 'no-navigator-gpu'`、`errorName === 'WebGPUInitError'`、`errorCode === 'no-navigator-gpu'`、`overlayText` 含「WebGPU」、`cdpErrors` 为空、`__CLEANUP.overlayGone === true`（destroy 清理提示层），且清理干净 | Chrome（无需真 WebGPU，注入后走降级分支） |
+| `pbr-smoke` | 打开离线页 `public/examples/138_pbrMaterials.html`（程序化球阵 + 物理大气），等 `__pbr.ready === true`，断言 `__DEMO_OK`、`__errors` 为空，`__pbr.probe` 回读样件中心像素进 `details.probes` | Chrome、GPU |
 
 ## 前置条件
 
@@ -54,6 +56,9 @@ node scripts/e2e/run.mjs --json                                    # stdout 只�
   （本地单图影像），只依赖 `public/images/world.jpg` 与 `public/data/images/gugong.jpg` 两个本地静态资源——
   e2e 必须离线可跑，不依赖任何外网影像源；缺资源时 `requires()` 判 skip 并写明缺失路径。
 - **dist-lib**：`lib-consumer` 需要先 `npm run build:lib`；`dist-lib/` 不存在时该场景 `skipped: true` 并写明原因。
+- **WebGPU 降级分支**：`no-webgpu-fallback` 通过 `Page.addScriptToEvaluateOnNewDocument` 注入删除
+  `navigator.gpu` 的脚本，验证无 WebGPU 时的能力检测、`WebGPUInitError` 与 `[data-gpu-error]` 提示层；
+  不依赖真实 GPU 适配器（`no-adapter` 与 `device.lost` 只能由 fake-device 单测覆盖）。
 
 ## 产物与清理
 
