@@ -229,14 +229,25 @@ function buildGlb(mesh) {
   return { json, bin };
 }
 
-// ── b3dm 容器（28B 头 + 表 + GLB）────────────────────────────────────────────
+// ── b3dm 容器（规范 28B 头：byteLength@8 + 四段表长 @12/16/20/24，无 gltfFormat）──────────
+//
+// 规范布局（3D Tiles 1.0 b3dm）：
+//   | 0 magic | 4 version | 8 byteLength | 12 ftJsonLen | 16 ftBinLen | 20 btJsonLen | 24 btBinLen |
+// 表 JSON 用空格 0x20 补齐、二进表用 0 补齐，使 GLB 起点落在 8 字节边界；瓦片总长（含
+// GLB 之后的 0 填充）也 8 字节对齐。注：public/data/tilesets/sample-city/ 下已提交的
+// 旧数据仍是旧布局（ftJson@8 … gltfFormat@24），由 B3dmDecoder 的旧布局兼容路径解码。
 
-function pad4Json(payload) {
+function pad8(n) {
+  return (8 - (n % 8)) % 8;
+}
+
+/** 把 JSON 字节用空格 0x20 补齐，使 `startOffset + 长度` 落在 8 字节边界。 */
+function padJson8(payload, startOffset) {
   const raw = new TextEncoder().encode(JSON.stringify(payload));
-  const pad = (4 - (raw.length % 4)) % 4;
+  const pad = pad8(startOffset + raw.length);
   const out = new Uint8Array(raw.length + pad);
   out.set(raw, 0);
-  out.fill(0x20, raw.length);   // b3dm 表 JSON 用空格填充对齐 4
+  out.fill(0x20, raw.length);
   return out;
 }
 
@@ -262,22 +273,26 @@ function packB3dm(glbJson, bin, batchCount, batchTable) {
   gdv.setUint32(off + 4, 0x004E4942, true); // 'BIN\0'
   gbytes.set(bin, off + 8);
 
-  const ftJson = pad4Json({ BATCH_LENGTH: batchCount });
-  const btJson = pad4Json(batchTable);
-  const total = 28 + ftJson.length + btJson.length + glbLen;
+  const HEADER = 28;
+  // 表段无二进制（ftBinLen = btBinLen = 0）：28B 头已 8 对齐（28 % 8 = 4，故 ftJson 补到 28+len ≡ 0 mod 8）
+  const ftJson = padJson8({ BATCH_LENGTH: batchCount }, HEADER);
+  const btJson = padJson8(batchTable, HEADER + ftJson.length);
+  const glbStart = HEADER + ftJson.length + btJson.length; // 8 字节对齐
+  const tilePad = pad8(glbStart + glbLen);                // 瓦片总长 8 字节对齐
+  const total = glbStart + glbLen + tilePad;
   const out = new ArrayBuffer(total);
   const dv = new DataView(out);
   const bytes = new Uint8Array(out);
   dv.setUint32(0, 0x6d643362, true);  // 'b3dm'
   dv.setUint32(4, 1, true);           // version
-  dv.setUint32(8, ftJson.length, true);
-  dv.setUint32(12, 0, true);
-  dv.setUint32(16, btJson.length, true);
-  dv.setUint32(20, 0, true);
-  dv.setUint32(24, 0, true);          // gltfFormat = 0（内嵌 GLB）
-  bytes.set(ftJson, 28);
-  bytes.set(btJson, 28 + ftJson.length);
-  bytes.set(gbytes, 28 + ftJson.length + btJson.length);
+  dv.setUint32(8, total, true);       // byteLength（规范：整瓦片字节数，8 对齐）
+  dv.setUint32(12, ftJson.length, true); // featureTableJSONByteLength
+  dv.setUint32(16, 0, true);             // featureTableBinaryByteLength
+  dv.setUint32(20, btJson.length, true); // batchTableJSONByteLength
+  dv.setUint32(24, 0, true);             // batchTableBinaryByteLength
+  bytes.set(ftJson, HEADER);
+  bytes.set(btJson, HEADER + ftJson.length);
+  bytes.set(gbytes, glbStart);
   return Buffer.from(out);
 }
 

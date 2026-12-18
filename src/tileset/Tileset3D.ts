@@ -26,11 +26,22 @@
  * flushDestroyed 后才 scene.primitives.remove（WebGPU 不允许销毁仍被
  * 未提交 command buffer 引用的资源）。
  *
+ * ── 多内容 / 点云 / 隐式瓦片（2026-12-18，P0 真实资产兼容）──────────────────
+ * - 一个瓦片可有多个内容（`node.contents`，3D Tiles 1.1 `contents[]`）：每个内容独立
+ *   请求、独立缓存条目（key = resolvedUrl），**全部内容驻留才算该瓦片 loaded**
+ *   （`_isNodeLoaded`）；渲染集按条目同步显隐，`drawn` 按瓦片计。
+ * - pnts 点云：经 `loadTileContent` 组装成 `PointCloudBatch` 加进 `scene.pointClouds`
+ *   （Point Cloud Pass 深度测试后 alpha 混合），随渲染集 show/隐藏，驱逐时移除并销毁。
+ *   `pointSizePx` / `pointAttenuation` 选项覆盖批次缺省尺寸。
+ * - 隐式瓦片（implicit tiling）：`_selectTiles` 遇到子树未加载的子树根节点时
+ *   `_ensureSubtree`（异步取子树 → `expandImplicitSubtree` 合成 children / contents）；
+ *   未就绪期间该节点按叶子渲染（有内容则画、无内容回退祖先）；子树请求失败计入
+ *   failed 并进入与内容相同的 30 s 重试窗口（`_failed`）。
+ *
  * ── TODO ──────────────────────────────────────────────────────────────
  * - 地平线剔除未实现（地形/影像层的锥测依赖瓦片贴地假设；3DTiles 内容
  *   可离地，直接套用会误剔高空瓦片）。当前只有视锥 + MAX_SELECTED 兜底。
- * - 3DTiles 1.1 多内容（contents[]）只取第一个。
- * - pnts 点云未支持：console.warn 后计入 failed（不发起网络请求）。
+ * - 3D Tiles 1.1 metadata（schema / propertyTables）、pnts 逐点拾取列 W2。
  */
 
 import { Cartesian3 } from '../math/Cartesian3';
@@ -38,18 +49,23 @@ import { Context } from '../renderer/Context';
 import type { Scene } from '../scene/Scene';
 import type { SseScaledSource } from '../scene/SseScaledSource';
 import type { Camera } from '../scene/Camera';
+import type { PointCloudBatch } from '../scene/PointCloudCollection';
 import { validateSseScale } from '../core/AutoQuality';
 import {
+  expandImplicitSubtree,
+  expandSubtreeUrl,
   fetchTilesetJson,
+  loadSubtree,
   parseTileset,
   TILESET_EARTH_SCALE,
 } from './TilesetContentLoader';
-import type { TileNode, TileUrlDecorator } from './TilesetContentLoader';
+import type { TileContent, TileNode, TileUrlDecorator } from './TilesetContentLoader';
 import { TilesetTileCache } from './TilesetTileCache';
 import type { TileCacheEntry, TileCacheEntryExtras } from './TilesetTileCache';
 import { loadTileContent, applyVertexProcessorToInterleaved } from './TilesetPrimitive';
 import type {
   BuiltTileContent,
+  TileBatchInfo,
   TileContentLoader,
   TilesetVertexProcessor,
 } from './TilesetPrimitive';
@@ -92,6 +108,10 @@ export interface Tileset3DOptions {
    * 返回 null = 不处理。可选，不传时与历史行为一致。
    */
   vertexProcessor?: TilesetVertexProcessor | null;
+  /** pnts 点云固定像素尺寸（设备像素，quad 半径；衰减关闭时生效）。默认 2。 */
+  pointSizePx?: number;
+  /** pnts 点云是否按距离衰减尺寸（true = 尺寸取该瓦片几何误差的屏幕像素数并夹在 [1, 64]）。默认 false。 */
+  pointAttenuation?: boolean;
   /**
    * 测试缝：替换 content 加载（集成测试注入假 Primitive，不触网）。
    * 生产代码勿传。
@@ -106,7 +126,7 @@ export interface Tileset3DStats {
   requested: number;
   /** LRU 驻留 content 数。 */
   cached: number;
-  /** 累计失败 content 数（pnts 不支持也计入）。 */
+  /** 累计失败 content 数（含隐式子树加载失败）。 */
   failed: number;
   /** 最近一次 update 实际可见瓦片数（渲染集）。 */
   drawn: number;
@@ -171,7 +191,9 @@ export class Tileset3D {
   private readonly _cache: TilesetTileCache;
   /** 在途 content 请求（key = resolvedUrl）。 */
   private readonly _inflight = new Map<string, Promise<void>>();
-  /** 失败表：key → 失败时刻（performance.now()），窗口内不重试。 */
+  /** 在途隐式子树请求（key = 展开后的子树 URL）。 */
+  private readonly _subtreeInflight = new Set<string>();
+  /** 失败表：key → 失败时刻（performance.now()），窗口内不重试（content 与子树共用）。 */
   private readonly _failed = new Map<string, number>();
   private _failedTotal = 0;
 
@@ -198,6 +220,9 @@ export class Tileset3D {
   private _appliedVertexCount = 0;
   /** 瓦片加载完成回调（TilesetClassificationManager.attach 订阅）。 */
   private readonly _tileLoadedListeners = new Set<(entry: TileCacheEntry) => void>();
+  /** 点云渲染参数（覆盖 PointCloudBatch 的缺省尺寸；见 Tileset3DOptions）。 */
+  private readonly _pointSizePx: number;
+  private readonly _pointAttenuation: boolean;
 
   constructor(options: Tileset3DOptions) {
     this._url                = options.url;
@@ -210,6 +235,10 @@ export class Tileset3D {
     this._loadContent        = options._contentLoader ?? loadTileContent;
     this._cache              = new TilesetTileCache({ capacity: options.cacheCapacity ?? 64 });
     this._vertexProcessor    = options.vertexProcessor ?? null;
+    this._pointSizePx        = Number.isFinite(options.pointSizePx) && (options.pointSizePx as number) > 0
+      ? (options.pointSizePx as number)
+      : 2;
+    this._pointAttenuation   = options.pointAttenuation === true;
     // 登记为 Scene 的 LOD 源（自动画质经注册表下发 SSE 系数）。可选调用：集成测试的
     // 假 scene 没有这个方法，不能因此让构造失败（同 _requestRenderIfNeeded 的先例）。
     (this._scene as Scene & { registerLodSource?: (s: SseScaledSource) => void }).registerLodSource?.(this);
@@ -378,6 +407,7 @@ export class Tileset3D {
     for (const entry of all) this._removeEntry(entry);
 
     this._inflight.clear();
+    this._subtreeInflight.clear();
     this._failed.clear();
     this._selected = [];
     this._drawn = 0;
@@ -430,18 +460,36 @@ export class Tileset3D {
       const distance = Math.max(Cartesian3.distance(camPos, sphere.center), 1e-9);
       const sse = computeTileSse(node.geometricError, distance, viewportHeight, fovY);
 
-      if (
-        shouldRefine(
-          sse,
-          // 比较阈值乘全局系数（自动画质；缺省 1 → `x × 1` 精确不变）
-          this._maximumSseError * this._sseScale,
-          node.depth,
-          this._maximumLevel,
-          node.children.length > 0
-        ) &&
-        selected.length < MAX_SELECTED_TILES
-      ) {
+      // 隐式瓦片：按本帧的选择决策决定是否请求子树（不再「每个可见子树根无条件请求」）——
+      //  · 细分分支（SSE 超阈值 && 未到 maximumLevel && 有更深层）→ 需要子节点 → 请求子树；
+      //  · 选中为叶子且该隐式树带内容模板 → 需要根节点内容位 → 请求子树；
+      //  · 都不需要（如无内容模板的纯索引树叶子）→ 不发请求。
+      // 注意：叶子层（level = availableLevels−1）的子树根仍需请求——它的内容位就在该子树里，
+      // 跳过会让该瓦片没有内容可画（needsContent 分支覆盖）。
+      // 未就绪期间按叶子渲染（children 为空 → 本帧不细分；有内容则显示，无内容回退祖先）。
+      const implicit = node.implicit;
+      const implicitPending = implicit !== undefined && implicit.isSubtreeRoot && !implicit.subtreeLoaded;
+      const implicitHasDeeper = implicit !== undefined
+        && implicit.coordinates.level + 1 < implicit.availableLevels;
+      const canRefine = node.children.length > 0 || (implicitPending && implicitHasDeeper);
+      const refine = shouldRefine(
+        sse,
+        // 比较阈值乘全局系数（自动画质；缺省 1 → `x × 1` 精确不变）
+        this._maximumSseError * this._sseScale,
+        node.depth,
+        this._maximumLevel,
+        canRefine
+      ) && selected.length < MAX_SELECTED_TILES;
+      if (implicitPending) {
+        const needsChildren = refine && implicitHasDeeper;
+        const needsContent = !refine && implicit.contentTemplates.length > 0;
+        if (needsChildren || needsContent) this._ensureSubtree(node);
+      }
+
+      if (refine) {
         for (const child of node.children) stack.push(child);
+        // 子树尚未就绪（children 还没合成）：本帧按叶子渲染，就绪后下一次选择自动细分
+        if (node.children.length === 0) selected.push({ node, distance });
       } else {
         selected.push({ node, distance });
       }
@@ -453,30 +501,19 @@ export class Tileset3D {
   // ── 2. 请求 ───────────────────────────────────────────────────────────────
 
   private _launchRequests(): void {
-    // 入队：选中的叶子 + 沿途祖先（有 content 才需要加载）
-    interface QueueItem { node: TileNode; distance: number; }
+    // 入队：选中的叶子 + 沿途祖先（有内容才需要加载；多内容逐条入队）
+    interface QueueItem { node: TileNode; content: TileContent; distance: number; }
     const queue: QueueItem[] = [];
     const seen = new Set<string>();
 
     const enqueue = (node: TileNode, distance: number): void => {
-      const content = node.content;
-      if (!content) return;
-      const key = content.resolvedUrl;
-      if (seen.has(key)) return;
-
-      // pnts 点云本版不支持：warn 一次、计入 failed、不发请求
-      if (content.kind === 'pnts') {
-        if (!this._failed.has(key)) {
-          this._failed.set(key, performance.now());
-          this._failedTotal++;
-          console.warn(`Tileset3D: point cloud not supported yet（${content.uri} 已跳过）`);
-        }
-        return;
+      for (const content of node.contents) {
+        const key = content.resolvedUrl;
+        if (seen.has(key)) continue;
+        if (this._cache.has(key) || this._inflight.has(key) || this._isFailed(key)) continue;
+        seen.add(key);
+        queue.push({ node, content, distance });
       }
-
-      if (this._cache.has(key) || this._inflight.has(key) || this._isFailed(key)) return;
-      seen.add(key);
-      queue.push({ node, distance });
     };
 
     for (const item of this._selected) {
@@ -493,12 +530,11 @@ export class Tileset3D {
 
     for (const item of queue) {
       if (this._inflight.size >= this._requestConcurrency) break;
-      this._startRequest(item.node);
+      this._startRequest(item.node, item.content);
     }
   }
 
-  private _startRequest(node: TileNode): void {
-    const content = node.content as NonNullable<TileNode['content']>;
+  private _startRequest(node: TileNode, content: TileContent): void {
     const key = content.resolvedUrl;
     const context = (this._scene as unknown as { _context: Context })._context;
 
@@ -513,29 +549,48 @@ export class Tileset3D {
         this._disposeBuilt(built); // 在途期间被销毁：直接释放，不上屏
         return;
       }
+      const pointBatches = built.pointBatches ?? [];
+      // 点云参数：瓦片集选项覆盖批次缺省
+      for (const batch of pointBatches) {
+        batch.pointSizePx = this._pointSizePx;
+        batch.attenuation = this._pointAttenuation;
+      }
+      // 先入缓存再进场景：`insert` 返回 false = 同 key 已驻留 / 从墓碑复活（沿用旧条目）——
+      // 此刻新产物还没注册进场景，直接销毁即可，避免「新图元泄漏 + 重复拾取注册」（审查 #6）。
+      // 顶点快照 / 当前顶点 / 材质原色 / 点云批次随条目入缓存（测试缝假 loader 不返回 → 用当前顶点兜底）
+      const entryExtras = this._buildEntryExtras(built);
+      if (!this._cache.insert(key, node, built.primitives, this._frame, entryExtras)) {
+        this._disposeBuilt(built);
+        return;
+      }
       // 逐 Primitive 注册（show=false 入场，显隐由渲染集状态机统一决定）
       for (const primitive of built.primitives) {
         primitive.show = false;
         if (primitive.translucent) this._scene.addTransparentPrimitive(primitive);
         else this._scene.addPrimitive(primitive);
       }
-      // 顶点快照 / 当前顶点 / 材质原色随条目入缓存（测试缝假 loader 不返回 → 用当前顶点兜底）
-      const entryExtras = this._buildEntryExtras(built);
-      this._cache.insert(key, node, built.primitives, this._frame, entryExtras);
-      // P1-E：向拾取注册表登记 primitive → feature（批次级或 tile 级降级）
-      if (built.batch && built.batch.count > 0) {
-        const feature = new Cesium3DTileFeature(this, undefined, built.batch.table);
-        for (const primitive of built.primitives) {
-          tilesetPickRegistry.registerInstanceRange(
-            primitive,
-            built.batch.base,
-            built.batch.count,
-            feature
-          );
-        }
-      } else {
-        const tileFeature = new Cesium3DTileFeature(this, undefined, null);
-        for (const primitive of built.primitives) {
+      // 点云批次：show=false 入场，加进 scene.pointClouds（假 scene 没有该集合时跳过——测试缝）
+      const pointClouds = this._scenePointClouds();
+      for (const batch of pointBatches) {
+        batch.show = false;
+        pointClouds?.add(batch);
+      }
+      // P1-E：向拾取注册表逐 Primitive 登记（按 primitiveBatches 对齐；缺省回退 built.batch）
+      const primitiveBatches = built.primitiveBatches ?? built.primitives.map(() => built.batch);
+      const batchFeatures = new Map<TileBatchInfo, Cesium3DTileFeature>();
+      let tileFeature: Cesium3DTileFeature | null = null;
+      for (let i = 0; i < built.primitives.length; i++) {
+        const primitive = built.primitives[i];
+        const pb = primitiveBatches[i] ?? null;
+        if (pb && pb.count > 0) {
+          let feature = batchFeatures.get(pb);
+          if (!feature) {
+            feature = new Cesium3DTileFeature(this, undefined, pb.table);
+            batchFeatures.set(pb, feature);
+          }
+          tilesetPickRegistry.registerInstanceRange(primitive, pb.base, pb.count, feature);
+        } else {
+          if (!tileFeature) tileFeature = new Cesium3DTileFeature(this, undefined, null);
           tilesetPickRegistry.registerTilePrimitive(primitive, tileFeature);
         }
       }
@@ -562,6 +617,46 @@ export class Tileset3D {
       .finally(() => {
         this._inflight.delete(key);
       });
+  }
+
+  /**
+   * 隐式瓦片：请求并展开一个子树根节点的子树（key = 展开后的子树 URL 去重）。
+   * 失败计入 failed（`_failed` 30 s 重试窗口内不重发）；`destroy` 后在途结果丢弃。
+   */
+  private _ensureSubtree(node: TileNode): void {
+    const implicit = node.implicit;
+    if (!implicit || !implicit.isSubtreeRoot || implicit.subtreeLoaded) return;
+    const url = expandSubtreeUrl(implicit, implicit.coordinates);
+    if (this._subtreeInflight.has(url) || this._isFailed(url)) return;
+    this._subtreeInflight.add(url);
+    const task = (async () => {
+      const subtree = await loadSubtree(
+        url,
+        { subdivisionScheme: implicit.subdivisionScheme, subtreeLevels: implicit.subtreeLevels },
+        this._headers ? { init: { headers: this._headers } } : undefined
+      );
+      if (this._destroyed) return;
+      expandImplicitSubtree(node, subtree);
+    })();
+    void task
+      .catch((error: unknown) => {
+        this._failed.set(url, performance.now());
+        this._failedTotal++;
+        console.error(`Tileset3D: 隐式子树加载失败 ${url}`, error);
+      })
+      .finally(() => {
+        this._subtreeInflight.delete(url);
+      });
+  }
+
+  /** 宿主 scene 的点云集合（假 scene 没有 → null；可选调用理由同 registerLodSource）。 */
+  private _scenePointClouds(): {
+    add(batch: PointCloudBatch): unknown;
+    remove(batch: PointCloudBatch): boolean;
+  } | null {
+    return (this._scene as unknown as {
+      pointClouds?: { add(batch: PointCloudBatch): unknown; remove(batch: PointCloudBatch): boolean };
+    }).pointClouds ?? null;
   }
 
   /** 失败窗口内的 key 不重试（限流 429 ≠ 瓦片不存在）。 */
@@ -600,6 +695,7 @@ export class Tileset3D {
     }
 
     let drawn = 0;
+    const drawnNodes = new Set<TileNode>();
     this._cache.forEach((entry) => {
       const node = entry.tile;
       const visible =
@@ -608,14 +704,22 @@ export class Tileset3D {
         fallbackVisible.has(node);
 
       for (const primitive of entry.primitives) primitive.show = visible;
-      if (visible) drawn++;
+      // 点云批次：显隐与同瓦片 Primitive 同步（同一渲染集判定）
+      for (const batch of entry.pointBatches ?? []) batch.show = visible;
+      if (visible) drawnNodes.add(node);
     });
 
+    // 按瓦片计数（多内容瓦片的多条缓存条目只算 1 个可见瓦片；单内容与旧统计一致）
+    drawn = drawnNodes.size;
     this._drawn = drawn;
   }
 
   private _isNodeLoaded(node: TileNode): boolean {
-    return node.content !== null && this._cache.has(node.content.resolvedUrl);
+    if (node.contents.length === 0) return false;
+    for (const content of node.contents) {
+      if (!this._cache.has(content.resolvedUrl)) return false;
+    }
+    return true;
   }
 
   // ── 顶点处理 / 压平重算 ───────────────────────────────────────────────────
@@ -625,8 +729,9 @@ export class Tileset3D {
    * 测试缝假 loader 不返回时整体省略（条目不带快照 → 永不进入重算队列，零回归）。
    */
   private _buildEntryExtras(built: BuiltTileContent): TileCacheEntryExtras {
+    const pointBatches = built.pointBatches && built.pointBatches.length > 0 ? built.pointBatches : undefined;
     if (!built.sourceVertices || built.sourceVertices.length === 0) {
-      return { baseColors: built.baseColors };
+      return pointBatches ? { baseColors: built.baseColors, pointBatches } : { baseColors: built.baseColors };
     }
     const sourceVertices: Float32Array[] = [];
     const currentVertices: Float32Array[] = [];
@@ -640,6 +745,7 @@ export class Tileset3D {
       sourceVertices,
       currentVertices,
       baseColors: built.baseColors,
+      ...(pointBatches ? { pointBatches } : {}),
     };
   }
 
@@ -754,12 +860,13 @@ export class Tileset3D {
     }
   }
 
-  /** 从场景卸载并销毁一个 content 的全部 GPU 资源。 */
+  /** 从场景卸载并销毁一个 content 的全部 GPU 资源（Primitive + 点云批次）。 */
   private _removeEntry(entry: TileCacheEntry): void {
     for (const primitive of entry.primitives) {
       tilesetPickRegistry.unregister(primitive);
       this._scene.primitives.remove(primitive); // 内部调用 primitive.destroy()
     }
+    this._destroyPointBatches(entry.pointBatches);
   }
 
   private _disposeBuilt(built: BuiltTileContent): void {
@@ -768,6 +875,17 @@ export class Tileset3D {
       primitive.destroy();
     }
     for (const texture of built.textures) texture.destroy();
+    this._destroyPointBatches(built.pointBatches);
+  }
+
+  /** 点云批次：从 scene.pointClouds 摘除并销毁（幂等；假 scene 无集合时只销毁）。 */
+  private _destroyPointBatches(batches: readonly PointCloudBatch[] | undefined): void {
+    if (!batches || batches.length === 0) return;
+    const pointClouds = this._scenePointClouds();
+    for (const batch of batches) {
+      pointClouds?.remove(batch);
+      batch.destroy();
+    }
   }
 
   // ── 视锥平面（Gribb/Hartmann，WebGPU 列主序）─────────────────────────────

@@ -19,6 +19,7 @@
  */
 
 import type { Primitive } from '../scene/Primitive';
+import type { PointCloudBatch } from '../scene/PointCloudCollection';
 import type { TileNode } from './TilesetContentLoader';
 
 /** 一条 tile 内容缓存记录的附加元数据（顶点快照与材质原色）。 */
@@ -29,6 +30,8 @@ export interface TileCacheEntryExtras {
   currentVertices?: Float32Array[];
   /** 各 Primitive 构造时的材质基础色 [r,g,b,a]（与 primitives 同序）；用于单体高亮还原。 */
   baseColors?: Array<[number, number, number, number]>;
+  /** 该 content 组装出的点云批次（pnts）；无则省略。 */
+  pointBatches?: PointCloudBatch[];
 }
 
 /** 一条 tile 内容缓存记录。 */
@@ -46,6 +49,8 @@ export interface TileCacheEntry {
   currentVertices?: Float32Array[];
   /** 各 Primitive 构造时的材质基础色 [r,g,b,a]（与 primitives 同序）。 */
   baseColors?: Array<[number, number, number, number]>;
+  /** 该 content 组装出的点云批次（pnts；调度层负责加进 `scene.pointClouds` / show / 移除销毁）。 */
+  pointBatches?: PointCloudBatch[];
 }
 
 export interface TilesetTileCacheOptions {
@@ -117,6 +122,10 @@ export class TilesetTileCache {
   /**
    * 插入/刷新记录。容量超出时驱逐最旧条目（墓碑挂起，下一帧销毁）。
    * 若 key 在墓碑中尚未销毁则复活（见文件头「两段式」说明）。
+   *
+   * @returns `true` = 新建条目并驻留；`false` = key 已驻留或从墓碑复活（沿用**旧条目**，
+   *   入参 `primitives` / `extras` 不被采用——调用方必须丢弃刚组装的新产物，否则新图元
+   *   不在任何缓存条目里 —— 永不销毁；若已被注册进场景还会重复拾取注册）
    */
   insert(
     key: string,
@@ -124,7 +133,7 @@ export class TilesetTileCache {
     primitives: Primitive[],
     frame: number,
     extras?: TileCacheEntryExtras
-  ): void {
+  ): boolean {
     // 抖动复活：墓碑里还没销毁的条目直接搬回驻留区
     const buried = this._graveyard.get(key);
     if (buried) {
@@ -132,7 +141,7 @@ export class TilesetTileCache {
       buried.entry.lastFrame = frame;
       this._entries.delete(key); // 防御：正常不会同时存在于两区
       this._entries.set(key, buried.entry);
-      return;
+      return false;
     }
 
     // 已驻留：刷新 recency 与内容
@@ -141,15 +150,17 @@ export class TilesetTileCache {
       existing.lastFrame = frame;
       this._entries.delete(key);
       this._entries.set(key, existing);
-      return;
+      return false;
     }
 
     const entry: TileCacheEntry = { key, tile, primitives, lastFrame: frame };
     if (extras?.sourceVertices) entry.sourceVertices = extras.sourceVertices;
     if (extras?.currentVertices) entry.currentVertices = extras.currentVertices;
     if (extras?.baseColors) entry.baseColors = extras.baseColors;
+    if (extras?.pointBatches && extras.pointBatches.length > 0) entry.pointBatches = extras.pointBatches;
     this._entries.set(key, entry);
     this._evictOverflow(frame);
+    return true;
   }
 
   /** 遍历驻留条目（不刷新 recency）。 */

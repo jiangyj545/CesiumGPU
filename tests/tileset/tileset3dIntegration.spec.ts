@@ -9,13 +9,18 @@
  * - 相机用真 `Camera`（纯数学，无 GPU）俯视原点瓦片球。
  *
  * 覆盖：L0 先上屏 → L1 就绪后 REPLACE 父隐藏；LRU 驱逐 → 下一帧 remove；
- * 并发上限 8；destroy 清场（含在途请求不自注册）。
+ * 并发上限 8；destroy 清场（含在途请求不自注册）；
+ * pnts 点云内容（2026-12-18）：不再被 `_launchRequests` 拦截计 failed，经 loader 组装成
+ * PointCloudBatch 挂到 `scene.pointClouds`（假 scene 带真实 PointCloudCollection 记录器）。
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Tileset3D } from '../../src/tileset/Tileset3D';
 import { PrimitiveCollection } from '../../src/scene/Primitive';
 import type { Primitive } from '../../src/scene/Primitive';
 import type { Scene } from '../../src/scene/Scene';
+import { PointCloudBatch, PointCloudCollection } from '../../src/scene/PointCloudCollection';
+import { TilesetTileCache } from '../../src/tileset/TilesetTileCache';
+import type { TileNode } from '../../src/tileset/TilesetContentLoader';
 import { Camera } from '../../src/scene/Camera';
 import { Matrix4 } from '../../src/math/Matrix4';
 import type { Context } from '../../src/renderer/Context';
@@ -30,15 +35,22 @@ class FakePrimitive {
   destroy(): void { this.destroyed = true; }
 }
 
-function makeFakeScene(): { scene: Scene; collection: PrimitiveCollection } {
+function makeFakeScene(): {
+  scene: Scene;
+  collection: PrimitiveCollection;
+  pointClouds: PointCloudCollection;
+} {
   const collection = new PrimitiveCollection();
+  // 真实 PointCloudCollection 作记录器：Tileset3D 把点云批次 add/remove 到这里
+  const pointClouds = new PointCloudCollection();
   const scene = {
     primitives: collection,
+    pointClouds,
     addPrimitive: (p: Primitive) => { collection.add(p); },
     addTransparentPrimitive: (p: Primitive) => { collection.add(p); },
     _context: {} as Context,
   } as unknown as Scene;
-  return { scene, collection };
+  return { scene, collection, pointClouds };
 }
 
 interface ManualLoader {
@@ -402,5 +414,142 @@ describe('Tileset3D – 全局 SSE 缩放系数 sseScale（自动画质通路）
     // makeTileset 用的 makeFakeScene() 没有 registerLodSource / unregisterLodSource
     const { tileset } = await makeTileset(twoLevelTree(), manual.loader);
     expect(() => tileset.destroy()).not.toThrow();
+  });
+});
+
+// ── pnts 点云内容（2026-12-18，P0 真实资产兼容）────────────────────────────────
+//
+// 大白话：以前调度器一看到 .pnts 就直接记失败、不发请求；现在它和别的瓦片一样交给
+// loader，loader 把点云装成 PointCloudBatch 挂到 scene.pointClouds，随瓦片显示 / 隐藏 / 驱逐。
+// 专业版：`_launchRequests` 不再按 `content.kind === 'pnts'` 短路；`_startRequest` 把
+// `built.pointBatches` 以 show=false 加进 `scene.pointClouds` 并随缓存条目记录；渲染集按条目
+// 同步 `batch.show`；`_removeEntry` / `_disposeBuilt` 从集合移除并 `destroy()`。
+
+describe('Tileset3D – pnts 点云内容不再被拦截', () => {
+  it('pnts 内容入队 → loader 组装 PointCloudBatch → 挂 scene.pointClouds → 随渲染集 show；failed=0', async () => {
+    const batch = new PointCloudBatch({} as Context, {
+      positions: new Float32Array([0, 0, 0, 1, 0, 0]),
+      colors: new Uint32Array([0xff0000ff, 0xff0000ff]),
+      center: { x: 1, y: 0, z: 0 },
+      radiusMeters: 10,
+    });
+    const loader = vi.fn(() =>
+      Promise.resolve({
+        primitives: [], textures: [], batch: null, primitiveBatches: [], pointBatches: [batch],
+      })
+    );
+    const { scene, pointClouds } = makeFakeScene();
+    stubTilesetFetch(treeWith({
+      geometricError: 100, // 不细分：root 自身选中
+      content: { uri: 'cloud.pnts' },
+    }));
+    const tileset = new Tileset3D({
+      url: 'http://test/tileset.json', scene, maximumSseError: 16, _contentLoader: loader as never,
+    });
+    await tileset.ready();
+    const camera = makeNadirCamera();
+
+    tileset.update(camera);
+    expect(loader).toHaveBeenCalledTimes(1);
+    expect(loader.mock.calls[0][1]).toMatchObject({ kind: 'pnts', resolvedUrl: 'http://test/cloud.pnts' });
+    expect(tileset.stats.failed).toBe(0);
+
+    await settle();
+    expect(pointClouds.size).toBe(1);
+    expect(pointClouds.list[0]).toBe(batch);
+    expect(batch.show).toBe(false); // 入场隐藏，等渲染集
+    tileset.update(camera);
+    expect(batch.show).toBe(true);
+    expect(tileset.stats.drawn).toBe(1);
+
+    tileset.destroy();
+    expect(pointClouds.size).toBe(0);
+    expect(batch.destroyed).toBe(true);
+  });
+
+  it('假 scene 没有 pointClouds：点云内容照常加载（可选调用），不抛', async () => {
+    const batch = new PointCloudBatch({} as Context, {
+      positions: new Float32Array([0, 0, 0]),
+      colors: new Uint32Array([0xff0000ff]),
+      center: { x: 1, y: 0, z: 0 },
+      radiusMeters: 10,
+    });
+    const loader = vi.fn(() =>
+      Promise.resolve({
+        primitives: [], textures: [], batch: null, primitiveBatches: [], pointBatches: [batch],
+      })
+    );
+    const collection = new PrimitiveCollection();
+    const bareScene = {
+      primitives: collection,
+      addPrimitive: (p: Primitive) => { collection.add(p); },
+      addTransparentPrimitive: (p: Primitive) => { collection.add(p); },
+      _context: {} as Context,
+    } as unknown as Scene;
+    stubTilesetFetch(treeWith({ geometricError: 100, content: { uri: 'cloud.pnts' } }));
+    const tileset = new Tileset3D({
+      url: 'http://test/tileset.json', scene: bareScene, maximumSseError: 16, _contentLoader: loader as never,
+    });
+    await tileset.ready();
+    tileset.update(makeNadirCamera());
+    await settle();
+    expect(tileset.stats.failed).toBe(0);
+    expect(tileset.stats.cached).toBe(1);
+    expect(() => tileset.destroy()).not.toThrow();
+    expect(batch.destroyed).toBe(true);
+  });
+});
+
+// ── TilesetTileCache.insert 返回值（墓碑复活 / 已驻留语义，审查 #6）────────────────
+//
+// 大白话：同一个瓦片内容被重复「存进缓存」时，缓存会沿用旧条目；旧实现不告诉调用方，
+// 调用方刚组装的新图元已经挂进场景、却不在任何缓存条目里——永不销毁，还重复做了拾取注册。
+// 专业版：`insert` 返回 true = 新建并驻留；false = key 已驻留 / 从墓碑复活（沿用旧条目，
+// 入参 primitives 不被采用）。Tileset3D._startRequest 据此先 insert 再注册场景，false 时
+// 直接 `_disposeBuilt(built)`（新产物尚未进场景，安全释放）。
+
+describe('TilesetTileCache – insert 返回值与复活语义', () => {
+  const tile = { depth: 0 } as unknown as TileNode;
+  class P { destroyed = false; destroy(): void { this.destroyed = true; } }
+
+  it('首次 insert → true；同 key 再 insert → false 且沿用旧 primitives（只刷新 recency）', () => {
+    const cache = new TilesetTileCache({ capacity: 4 });
+    const a1 = [new P()] as unknown as Primitive[];
+    const a2 = [new P()] as unknown as Primitive[];
+    expect(cache.insert('a', tile, a1, 1)).toBe(true);
+    expect(cache.insert('a', tile, a2, 2)).toBe(false);
+    const entry = cache.peek('a')!;
+    expect(entry.primitives).toBe(a1);   // 旧条目
+    expect(entry.lastFrame).toBe(2);     // recency 刷新
+    expect(cache.size).toBe(1);
+  });
+
+  it('容量 1：A 被驱逐进墓碑后同 key 再 insert → false 并复活 A 的旧条目（新 primitives 不被采用）', () => {
+    const cache = new TilesetTileCache({ capacity: 1 });
+    const oldA = [new P()] as unknown as Primitive[];
+    const b = [new P()] as unknown as Primitive[];
+    const newA = [new P()] as unknown as Primitive[];
+    expect(cache.insert('a', tile, oldA, 1)).toBe(true);
+    expect(cache.insert('b', tile, b, 2)).toBe(true);      // A 驱逐进墓碑（下一帧销毁）
+    expect(cache.has('a')).toBe(false);
+    expect(cache.stats.pendingDestroy).toBe(1);
+    // 在 flush 之前同 key 到达：复活旧条目，返回 false —— 调用方据此销毁 newA
+    expect(cache.insert('a', tile, newA, 3)).toBe(false);
+    expect(cache.has('a')).toBe(true);
+    expect(cache.peek('a')!.primitives).toBe(oldA);
+    expect(cache.stats.pendingDestroy).toBe(0);            // 从墓碑搬回，不再待销毁
+    expect(cache.flushDestroyed(10)).toEqual([]);           // A 不会被销毁
+    expect(oldA[0].destroyed).toBe(false);
+  });
+
+  it('反例守卫：调用方若忽略返回值直接采用新 primitives，新图元就会脱离缓存（本用例钉住契约）', () => {
+    const cache = new TilesetTileCache({ capacity: 4 });
+    const oldP = [new P()] as unknown as Primitive[];
+    const fresh = [new P()] as unknown as Primitive[];
+    cache.insert('k', tile, oldP, 1);
+    const freshAccepted = cache.insert('k', tile, fresh, 2);
+    // 契约：false ⇒ fresh 没有被缓存；若调用方把 fresh 注册进场景又没销毁，就是泄漏
+    expect(freshAccepted).toBe(false);
+    cache.forEach((entry) => expect(entry.primitives).not.toBe(fresh));
   });
 });
