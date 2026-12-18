@@ -15,6 +15,27 @@
 export type TerrainTilingScheme = 'geographic' | 'webmercator';
 
 /**
+ * Water mask of a quantized-mesh tile (spec extension `watermask`, id = 2).
+ *
+ * Spec (CesiumGS/quantized-mesh 1.0, "Water Mask"):
+ *  - 1 byte for an all-land (0) or all-water (255) tile;
+ *  - 256 × 256 = 65536 bytes for a mixed tile. Each byte is 0 = land,
+ *    255 = water; intermediate values are allowed for coastline
+ *    anti-aliasing. Values run **north-to-south, west-to-east**: the first
+ *    byte is the north-west corner (row 0 = north edge).
+ */
+export interface WaterMask {
+  /** `all-land` / `all-water` from a 1-byte mask; `bitmap` from the 256×256 grid. */
+  kind: 'all-land' | 'all-water' | 'bitmap';
+  /**
+   * Only for `kind === 'bitmap'`: 256×256 row-major bytes, row 0 = north edge,
+   * column 0 = west edge; 0 = land, 255 = water (≥ 128 treated as water by
+   * {@link sampleWaterMask}).
+   */
+  pixels?: Uint8Array;
+}
+
+/**
  * Triangulated terrain mesh for one tile.
  *
  * Positions are normalised ECEF (unit ellipsoid scaled radially by height);
@@ -32,6 +53,17 @@ export interface TerrainMeshData {
   maxHeight: number;
   /** Tile centre, ECEF meters (for error/bounding-sphere computation). */
   center: [number, number, number];
+  /**
+   * 逐顶点单位法线（ECEF，x/y/z 每顶点 3 个 float，与 `positions` 等长）。
+   * 来自 quantized-mesh `octvertexnormals` 扩展（id = 1）；裙边副本顶点保持 0
+   * （几何端走「零长度 → 径向」回退）。无扩展的瓦片不设此字段。
+   */
+  normals?: Float32Array;
+  /**
+   * 水面掩膜（quantized-mesh `watermask` 扩展，id = 2）；无扩展的瓦片不设此字段。
+   * 采样用 {@link sampleWaterMask}。
+   */
+  waterMask?: WaterMask;
   /**
    * Index of the first skirt (edge-wall) vertex; `undefined` = mesh without
    * skirts. Vertices at or above this index are tile-rim duplicates pushed
@@ -294,6 +326,64 @@ export function webmercatorTileBounds(
   const south = (Math.atan(Math.sinh(Math.PI * (1.0 - (2.0 * (y + 1)) / cols))) *
     180.0) / Math.PI;
   return { west, south, east, north };
+}
+
+/** 水面位图边长（规范：256 × 256 字节）。 */
+const WATER_MASK_BITMAP_SIZE = 256;
+/** 位图 / 单字节掩膜判水阈值：≥ 128 视为水（0 = 陆、255 = 水，中间值抗锯齿）。 */
+const WATER_MASK_WATER_THRESHOLD = 128;
+
+/**
+ * 采样一块地形的水面掩膜（quantized-mesh `watermask` 扩展）。
+ *
+ * 经纬度 → 瓦片内归一化坐标：经度按 west→east 线性映射到列（col 0 = 西），
+ * 纬度按 north→south 映射到行（**row 0 = 北**，规范：掩膜值从北到南、从西到东，
+ * 首字节 = 西北角）。256×256 位图按像素中心/纹素语义取 `floor(f * 256)` 并钳到
+ * 255；越出瓦片范围的经纬度钳到最近边缘（不返回 null）。
+ *
+ * @param mesh 解码后的地形网格（`mesh.waterMask` 缺省 → 返回 `null`）
+ * @param z 瓦片 z（geographic / EPSG:4326 TMS south-up 瓦片坐标；本函数按
+ *   `geographicTileBounds` 换算经纬度范围；webmercator 瓦片不适用）
+ * @param x 瓦片 x
+ * @param y 瓦片 y
+ * @param lon 经度（度）
+ * @param lat 纬度（度）
+ * @returns `true` = 水，`false` = 陆，`null` = 该瓦片没有水面掩膜（或位图缺失/不完整）
+ */
+export function sampleWaterMask(
+  mesh: TerrainMeshData,
+  z: number,
+  x: number,
+  y: number,
+  lon: number,
+  lat: number
+): boolean | null {
+  const mask = mesh.waterMask;
+  if (mask === undefined) return null;
+  if (mask.kind === 'all-land') return false;
+  if (mask.kind === 'all-water') return true;
+  const pixels = mask.pixels;
+  if (
+    pixels === undefined ||
+    pixels.length < WATER_MASK_BITMAP_SIZE * WATER_MASK_BITMAP_SIZE
+  ) {
+    return null;
+  }
+  const b = geographicTileBounds(z, x, y);
+  const spanLon = b.east - b.west;
+  const spanLat = b.north - b.south;
+  let fx = spanLon > 0 ? (lon - b.west) / spanLon : 0;
+  // 规范行序 north-to-south：lat = north → 行 0；lat = south → 最后一行。
+  let fy = spanLat > 0 ? (b.north - lat) / spanLat : 0;
+  if (fx < 0) fx = 0;
+  else if (fx > 1) fx = 1;
+  if (fy < 0) fy = 0;
+  else if (fy > 1) fy = 1;
+  const col = Math.min(WATER_MASK_BITMAP_SIZE - 1, Math.floor(fx * WATER_MASK_BITMAP_SIZE));
+  const row = Math.min(WATER_MASK_BITMAP_SIZE - 1, Math.floor(fy * WATER_MASK_BITMAP_SIZE));
+  return (
+    pixels[row * WATER_MASK_BITMAP_SIZE + col] >= WATER_MASK_WATER_THRESHOLD
+  );
 }
 
 /**

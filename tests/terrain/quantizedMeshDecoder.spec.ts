@@ -10,7 +10,9 @@ import { LocalQuantizedMeshProvider } from '../../src/terrain/LocalQuantizedMesh
 import {
   geographicTileBounds,
   ecefFromLonLatHeight,
+  sampleWaterMask,
 } from '../../src/terrain/TerrainProvider';
+import type { TerrainMeshData } from '../../src/terrain/TerrainProvider';
 
 /** 与解码器互逆的 zigzag 编码（delta 编码前的单值变换）。 */
 function zigzagEncode(value: number): number {
@@ -34,6 +36,16 @@ interface SyntheticTile {
   bsRadius?: number;
   /** +64/+72/+80 水平遮挡点 3×f64（缺省 0.5）。 */
   occluder?: [number, number, number];
+  /**
+   * 可选规范边缘索引区（west/south/east/north，每段 u32 count + count × u16 索引）。
+   * 缺省 = 旧占位边缘区（4×u32 计数 4、无索引载荷），既有断言零回归。
+   */
+  edges?: { west: number[]; south: number[]; east: number[]; north: number[] };
+  /**
+   * 可选扩展块（写在边缘区之后；规范 5 字节头：u8 id + u32 extensionLength(LE)）。
+   * `declaredLength` 覆写头里的长度，用于「声明长度越界」反例。
+   */
+  extensions?: Array<{ id: number; declaredLength?: number; bytes: Uint8Array }>;
 }
 
 /**
@@ -59,10 +71,16 @@ function packTile(tile: SyntheticTile): Uint8Array {
   const vCount = tile.vertices.length;
   const enc = hwmEncode(tile.indices);
   const declared = tile.declaredIndexCount ?? tile.indices.length;
-  // 88 头 + 顶点 + u32 declared + 索引 + 边缘区(4×u32 计数 1..200 占位)
-  const size = 92 + vCount * 6 + 4 + enc.length * 2 + 16;
+  const edges = tile.edges;
+  const edgeBytes = edges === undefined
+    ? 16
+    : 16 + 2 * (edges.west.length + edges.south.length + edges.east.length + edges.north.length);
+  const extBytes = (tile.extensions ?? []).reduce((sum, e) => sum + 5 + e.bytes.length, 0);
+  // 88 头 + 顶点 + u32 declared + 索引 + 边缘区（旧占位 16B / 规范段）+ 扩展块
+  const size = 92 + vCount * 6 + 4 + edgeBytes + enc.length * 2 + extBytes;
   const buffer = new ArrayBuffer(size);
   const view = new DataView(buffer);
+  const u8 = new Uint8Array(buffer);
 
   // +0  center 3 x f64
   view.setFloat64(0, tile.center[0], true);
@@ -102,12 +120,60 @@ function packTile(tile: SyntheticTile): Uint8Array {
     view.setUint16(off, code, true);
     off += 2;
   }
-  // 边缘区特征：4 个 u32 计数（1..200），供边界探测识别
-  for (let e = 0; e < 4; e++) {
-    view.setUint32(off, 4, true);
-    off += 4;
+  if (edges === undefined) {
+    // 旧占位边缘区：4 个 u32 计数（1..200）、无索引载荷，供边界探测识别
+    for (let e = 0; e < 4; e++) {
+      view.setUint32(off, 4, true);
+      off += 4;
+    }
+  } else {
+    // 规范边缘索引段：u32 count + count × u16 索引，顺序 west/south/east/north
+    for (const seg of [edges.west, edges.south, edges.east, edges.north]) {
+      view.setUint32(off, seg.length, true);
+      off += 4;
+      for (const idx of seg) {
+        view.setUint16(off, idx, true);
+        off += 2;
+      }
+    }
   }
-  return new Uint8Array(buffer);
+  // 扩展块循环：u8 id + u32 extensionLength(LE) + 载荷（5 字节紧排无填充）
+  for (const ext of tile.extensions ?? []) {
+    view.setUint8(off, ext.id);
+    view.setUint32(off + 1, ext.declaredLength ?? ext.bytes.length, true);
+    off += 5;
+    u8.set(ext.bytes, off);
+    off += ext.bytes.length;
+  }
+  return u8;
+}
+
+/** oct 8 位编码（CesiumJS octEncodeInRange：先 L1 归一化，z<0 折叠，toSNorm 量化）。 */
+function octEncodeUnit(v: [number, number, number]): [number, number] {
+  const l1 = Math.abs(v[0]) + Math.abs(v[1]) + Math.abs(v[2]);
+  let s = v[0] / l1;
+  let t = v[1] / l1;
+  const z = v[2] / l1;
+  if (z < 0) {
+    const oldS = s;
+    const oldT = t;
+    s = (1 - Math.abs(oldT)) * (oldS >= 0 ? 1 : -1);
+    t = (1 - Math.abs(oldS)) * (oldT >= 0 ? 1 : -1);
+  }
+  const toU8 = (n: number): number =>
+    Math.round((Math.min(1, Math.max(-1, n)) * 0.5 + 0.5) * 255);
+  return [toU8(s), toU8(t)];
+}
+
+/** 把一组法线编码为 octvertexnormals 载荷（vertexCount × 2 字节）。 */
+function octNormalsBytes(vectors: Array<[number, number, number]>): Uint8Array {
+  const out = new Uint8Array(vectors.length * 2);
+  for (let i = 0; i < vectors.length; i++) {
+    const xy = octEncodeUnit(vectors[i]);
+    out[i * 2] = xy[0];
+    out[i * 2 + 1] = xy[1];
+  }
+  return out;
 }
 
 describe('quantizedMeshDecoder', () => {
@@ -567,6 +633,317 @@ describe('quantizedMeshDecoder', () => {
 
     afterEach(() => {
       vi.unstubAllGlobals();
+    });
+  });
+
+  // octvertexnormals (id=1) / watermask (id=2) —— quantized-mesh spec v1
+  // 规范核实（CesiumGS/quantized-mesh README + CesiumJS CesiumTerrainProvider）：
+  //  - 扩展头 5 字节紧排：u8 extensionId + u32 extensionLength(LE)；
+  //  - octvertexnormals：vertexCount × 2 字节（u8 x, u8 y，rangeMax=255）；
+  //  - watermask：1 字节（0 陆 / 255 水）或 256×256 字节，行序北→南、列西→东
+  //    （首字节 = 西北角）。
+  describe('octvertexnormals / watermask 扩展', () => {
+    const baseTile: SyntheticTile = {
+      center: [0, 0, 0],
+      vertices: [
+        { u: 0, v: 0, h: 0 },
+        { u: 32767, v: 0, h: 16383 },
+        { u: 0, v: 32767, h: 32767 },
+        { u: 32767, v: 32767, h: 16383 },
+      ],
+      indices: [0, 1, 2, 1, 3, 2],
+      minH: 0,
+      maxH: 1000,
+      edges: { west: [0, 2], south: [0, 1], east: [1, 3], north: [2, 3] },
+    };
+
+    it('oct 编码往返：格点向量精确还原；(0,0,1) 8 位量化误差 > 1e-3（物理下限）', () => {
+      // 编码器对齐 CesiumJS：L1 归一化 + z<0 折叠 + toSNorm 8 位。
+      expect(octEncodeUnit([0, 0, -1])).toEqual([255, 255]);
+      expect(octEncodeUnit([1, 1, 1])).toEqual([170, 170]);
+      expect(octEncodeUnit([0, 0, 1])).toEqual([128, 128]);
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const vecs: Array<[number, number, number]> = [
+        [0, 0, -1], // z<0 折叠区：u8(255,255) → 精确还原
+        [1, 1, 1],  // s=t=z=1/3 → u8(170,170)
+        [0, 0, 1],  // u8(128,128)：量化误差 ~5.5e-3（8 位固有下限，设计 <1e-3 不可达）
+        [0, 1, 0],
+      ];
+      const mesh = decodeQuantizedMesh(
+        packTile({ ...baseTile, extensions: [{ id: 1, bytes: octNormalsBytes(vecs) }] }),
+        10, 100, 200
+      );
+      expect(warnSpy).not.toHaveBeenCalled();
+      expect(mesh.positions.length).toBe(8 * 3); // 4 主顶点 + 4 裙边副本
+      expect(mesh.normals).toBeDefined();
+      const n = mesh.normals!;
+      expect(n.length).toBe(mesh.positions.length);
+      expect(n[0]).toBeCloseTo(0, 6);
+      expect(n[1]).toBeCloseTo(0, 6);
+      expect(n[2]).toBeCloseTo(-1, 6);
+      const d = 1 / Math.sqrt(3);
+      expect(n[3]).toBeCloseTo(d, 6);
+      expect(n[4]).toBeCloseTo(d, 6);
+      expect(n[5]).toBeCloseTo(d, 6);
+      // (0,0,1) 误差可证伪：编码→解码不再是精确轴向量（误差 ~5.5e-3 > 1e-3）
+      const axisErr = Math.hypot(n[6], n[7], n[8] - 1);
+      expect(axisErr).toBeGreaterThan(1e-3);
+      expect(axisErr).toBeLessThan(0.01);
+      warnSpy.mockRestore();
+    });
+
+    it('octvertexnormals：任意单位向量往返误差 < 0.02，裙边副本法线为 0', () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const vecs: Array<[number, number, number]> = [
+        [0.3, -0.5, 0.8],
+        [-0.6, 0.2, -0.77],
+        [-1, -1, -1],
+        [0.9, 0.1, -0.4],
+      ];
+      const mesh = decodeQuantizedMesh(
+        packTile({ ...baseTile, extensions: [{ id: 1, bytes: octNormalsBytes(vecs) }] }),
+        10, 100, 200
+      );
+      expect(warnSpy).not.toHaveBeenCalled();
+      const n = mesh.normals!;
+      expect(n.length).toBe(8 * 3);
+      for (let i = 0; i < vecs.length; i++) {
+        const len = Math.hypot(vecs[i][0], vecs[i][1], vecs[i][2]);
+        const ex = vecs[i][0] / len;
+        const ey = vecs[i][1] / len;
+        const ez = vecs[i][2] / len;
+        const dx = n[i * 3] - ex;
+        const dy = n[i * 3 + 1] - ey;
+        const dz = n[i * 3 + 2] - ez;
+        // 8 位 oct 每分量量化 ≤ 1/255 ≈ 3.9e-3，向量往返实测 ≤ ~1.7e-2
+        expect(Math.abs(dx), `vec ${i} x`).toBeLessThan(0.02);
+        expect(Math.abs(dy), `vec ${i} y`).toBeLessThan(0.02);
+        expect(Math.abs(dz), `vec ${i} z`).toBeLessThan(0.02);
+        expect(Math.hypot(dx, dy, dz), `vec ${i} norm`).toBeLessThan(0.02);
+        expect(Math.hypot(n[i * 3], n[i * 3 + 1], n[i * 3 + 2])).toBeCloseTo(1, 5);
+      }
+      for (let i = 4; i < 8; i++) {
+        expect([n[i * 3], n[i * 3 + 1], n[i * 3 + 2]]).toEqual([0, 0, 0]);
+      }
+      warnSpy.mockRestore();
+    });
+
+    it('watermask 1 字节：0=all-land / 255=all-water，阈值 ≥128，sampleWaterMask 采样', () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const land = decodeQuantizedMesh(
+        packTile({ ...baseTile, extensions: [{ id: 2, bytes: Uint8Array.of(0) }] }),
+        10, 100, 200
+      );
+      expect(land.waterMask).toEqual({ kind: 'all-land' });
+      expect(land.waterMask!.pixels).toBeUndefined();
+      expect(sampleWaterMask(land, 10, 100, 200, 108, 30)).toBe(false);
+
+      const water = decodeQuantizedMesh(
+        packTile({ ...baseTile, extensions: [{ id: 2, bytes: Uint8Array.of(255) }] }),
+        10, 100, 200
+      );
+      expect(water.waterMask).toEqual({ kind: 'all-water' });
+      expect(sampleWaterMask(water, 10, 100, 200, 108, 30)).toBe(true);
+
+      // 抗锯齿中间值按 ≥128 判水
+      const edge = decodeQuantizedMesh(
+        packTile({ ...baseTile, extensions: [{ id: 2, bytes: Uint8Array.of(128) }] }),
+        10, 100, 200
+      );
+      expect(edge.waterMask).toEqual({ kind: 'all-water' });
+      expect(warnSpy).not.toHaveBeenCalled();
+      warnSpy.mockRestore();
+    });
+
+    it('watermask 256×256 位图：行序北→南（首字节=西北角）、阈值 128、越界钳边', () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const pixels = new Uint8Array(256 * 256);
+      // 西北象限（行 0..127 = 北半、列 0..127 = 西半）置水
+      for (let r = 0; r < 128; r++) {
+        for (let c = 0; c < 128; c++) pixels[r * 256 + c] = 255;
+      }
+      // 阈值反例：像素 (col=100,row=200)=128 → 水；(col=100,row=201)=127 → 陆
+      pixels[200 * 256 + 100] = 128;
+      pixels[201 * 256 + 100] = 127;
+      const mesh = decodeQuantizedMesh(
+        packTile({ ...baseTile, extensions: [{ id: 2, bytes: pixels }] }),
+        0, 0, 0
+      );
+      expect(mesh.waterMask?.kind).toBe('bitmap');
+      expect(mesh.waterMask?.pixels?.length).toBe(65536);
+      expect(Array.from(mesh.waterMask!.pixels!.slice(0, 4))).toEqual([255, 255, 255, 255]);
+      // 西北角（lon -170, lat 80 → 行 ~14、列 ~14）→ 水
+      expect(sampleWaterMask(mesh, 0, 0, 0, -170, 80)).toBe(true);
+      // 同经度、南半球（行 ~241）→ 陆：若行序写反（南→北）这里会是水
+      expect(sampleWaterMask(mesh, 0, 0, 0, -170, -80)).toBe(false);
+      // 东北角（列 ~241）→ 陆：验证列序西→东
+      expect(sampleWaterMask(mesh, 0, 0, 0, -10, 80)).toBe(false);
+      // 阈值：像素 (100,200)=128 → 水；(100,201)=127 → 陆
+      const lon = -180 + ((100 + 0.5) / 256) * 180;
+      const lat200 = 90 - ((200 + 0.5) / 256) * 180;
+      const lat201 = 90 - ((201 + 0.5) / 256) * 180;
+      expect(sampleWaterMask(mesh, 0, 0, 0, lon, lat200)).toBe(true);
+      expect(sampleWaterMask(mesh, 0, 0, 0, lon, lat201)).toBe(false);
+      // 越界经纬度钳到边缘（不返回 null、不抛错）：lon=-200/lat=200 → 西北角 = 水
+      expect(sampleWaterMask(mesh, 0, 0, 0, -200, 200)).toBe(true);
+      expect(warnSpy).not.toHaveBeenCalled();
+      warnSpy.mockRestore();
+    });
+
+    it('无扩展：normals/waterMask 不设字段（键集合不变）、sampleWaterMask 返回 null、不告警', () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const oldLayout = decodeQuantizedMesh(packTile({ ...baseTile, edges: undefined }), 10, 100, 200);
+      const specEdges = decodeQuantizedMesh(packTile(baseTile), 10, 100, 200);
+      for (const mesh of [oldLayout, specEdges]) {
+        expect(mesh.normals).toBeUndefined();
+        expect(mesh.waterMask).toBeUndefined();
+        expect(Object.keys(mesh).sort()).toEqual(
+          ['center', 'indices', 'maxHeight', 'minHeight', 'positions', 'skirtVertexStart']
+        );
+        expect(sampleWaterMask(mesh, 10, 100, 200, 108, 30)).toBeNull();
+      }
+      // 规范边缘区只用于定位扩展起点，不改变网格几何
+      expect(Array.from(specEdges.positions)).toEqual(Array.from(oldLayout.positions));
+      expect(Array.from(specEdges.indices)).toEqual(Array.from(oldLayout.indices));
+      expect(warnSpy).not.toHaveBeenCalled();
+      warnSpy.mockRestore();
+    });
+
+    it('同一瓦片多个扩展（oct 后接 watermask）都解析；未知 id 按长度跳过', () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const mesh = decodeQuantizedMesh(
+        packTile({
+          ...baseTile,
+          extensions: [
+            { id: 4, bytes: Uint8Array.of(1, 2, 3, 4, 5, 6, 7) }, // metadata：未知 → 跳过
+            { id: 1, bytes: octNormalsBytes([[0, 0, 1], [0, 1, 0], [1, 0, 0], [0, 0, -1]]) },
+            { id: 2, bytes: Uint8Array.of(0) },
+          ],
+        }),
+        10, 100, 200
+      );
+      expect(mesh.normals?.length).toBe(8 * 3);
+      expect(mesh.waterMask).toEqual({ kind: 'all-land' });
+      expect(warnSpy).not.toHaveBeenCalled();
+      warnSpy.mockRestore();
+    });
+
+    it('反例：extensionLength 越界 → 告警一次、丢弃该扩展，网格仍正常解码', () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const bytes = octNormalsBytes([[0, 0, 1], [0, 1, 0], [1, 0, 0], [0, 0, -1]]);
+      const mesh = decodeQuantizedMesh(
+        packTile({ ...baseTile, extensions: [{ id: 1, declaredLength: 999999, bytes }] }),
+        10, 100, 200
+      );
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(String(warnSpy.mock.calls[0][0])).toContain('declares length');
+      expect(mesh.normals).toBeUndefined();
+      expect(mesh.positions.length).toBe(8 * 3);
+      expect(mesh.indices.length).toBe(6 + 24);
+      expect(mesh.minHeight).toBe(0);
+      expect(mesh.maxHeight).toBe(1000);
+      warnSpy.mockRestore();
+    });
+
+    it('反例：octvertexnormals 载荷短于 vertexCount×2 → 告警一次并丢弃', () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const mesh = decodeQuantizedMesh(
+        packTile({ ...baseTile, extensions: [{ id: 1, bytes: new Uint8Array(7) }] }),
+        10, 100, 200
+      );
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(String(warnSpy.mock.calls[0][0])).toContain('octvertexnormals');
+      expect(mesh.normals).toBeUndefined();
+      expect(mesh.positions.length).toBe(8 * 3);
+      warnSpy.mockRestore();
+    });
+
+    it('反例：watermask 长度非法（3 字节）→ 告警一次并丢弃', () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const mesh = decodeQuantizedMesh(
+        packTile({ ...baseTile, extensions: [{ id: 2, bytes: Uint8Array.of(0, 0, 0) }] }),
+        10, 100, 200
+      );
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(String(warnSpy.mock.calls[0][0])).toContain('watermask');
+      expect(mesh.waterMask).toBeUndefined();
+      expect(mesh.positions.length).toBe(8 * 3);
+      warnSpy.mockRestore();
+    });
+
+    it('同瓦片多个损坏扩展 → 每瓦片仅告警一次（不刷屏）', () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const mesh = decodeQuantizedMesh(
+        packTile({
+          ...baseTile,
+          extensions: [
+            { id: 1, bytes: new Uint8Array(2) },
+            { id: 2, bytes: Uint8Array.of(1, 2, 3) },
+          ],
+        }),
+        10, 100, 200
+      );
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(mesh.normals).toBeUndefined();
+      expect(mesh.waterMask).toBeUndefined();
+      warnSpy.mockRestore();
+    });
+
+    it('反例：边缘区后截断的扩展头（剩 2 字节）→ 告警一次，网格成功', () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const base = packTile(baseTile);
+      const withTail = new Uint8Array(base.length + 2);
+      withTail.set(base, 0);
+      withTail[base.length] = 2;     // 只有 id + 1 字节，缺 u32 length
+      withTail[base.length + 1] = 0;
+      const mesh = decodeQuantizedMesh(withTail, 10, 100, 200);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(String(warnSpy.mock.calls[0][0])).toContain('truncated extension header');
+      expect(mesh.normals).toBeUndefined();
+      expect(mesh.waterMask).toBeUndefined();
+      expect(mesh.positions.length).toBe(8 * 3);
+      warnSpy.mockRestore();
+    });
+
+    it('扩展区尾部 0 填充（对齐补零）→ 静默结束，不告警，已解析扩展保留', () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const vecs: Array<[number, number, number]> = [[0, 0, -1], [0, 1, 0], [1, 0, 0], [0, 0, 1]];
+      const base = packTile({ ...baseTile, extensions: [{ id: 1, bytes: octNormalsBytes(vecs) }] });
+      // 3 字节（旧实现 <5 判截断头）、8/16 字节（旧实现读成 id=0/len=0 后余数判截断）都要静默
+      for (const pad of [3, 8, 16]) {
+        const withPad = new Uint8Array(base.length + pad); // 尾部字节默认全 0
+        withPad.set(base, 0);
+        const mesh = decodeQuantizedMesh(withPad, 10, 100, 200);
+        expect(mesh.positions.length).toBe(8 * 3);
+        expect(mesh.normals).toBeDefined();
+        expect(mesh.normals![0]).toBeCloseTo(0, 6);
+        expect(mesh.normals![2]).toBeCloseTo(-1, 6);
+        expect(mesh.waterMask).toBeUndefined();
+      }
+      // 无扩展瓦片 + 尾部 0 填充同样静默
+      const plain = packTile(baseTile);
+      const plainPad = new Uint8Array(plain.length + 8);
+      plainPad.set(plain, 0);
+      const meshPlain = decodeQuantizedMesh(plainPad, 10, 100, 200);
+      expect(meshPlain.positions.length).toBe(8 * 3);
+      expect(meshPlain.normals).toBeUndefined();
+      expect(warnSpy).not.toHaveBeenCalled();
+      warnSpy.mockRestore();
+    });
+
+    it('sampleWaterMask：无 waterMask / 位图缺失 / 位图不足 65536 字节 → null', () => {
+      const empty: TerrainMeshData = {
+        positions: new Float32Array(0),
+        indices: new Uint16Array(0),
+        minHeight: 0,
+        maxHeight: 0,
+        center: [0, 0, 0],
+      };
+      expect(sampleWaterMask(empty, 0, 0, 0, 0, 0)).toBeNull();
+      expect(sampleWaterMask({ ...empty, waterMask: { kind: 'bitmap' } }, 0, 0, 0, 0, 0)).toBeNull();
+      expect(
+        sampleWaterMask({ ...empty, waterMask: { kind: 'bitmap', pixels: new Uint8Array(10) } }, 0, 0, 0, 0, 0)
+      ).toBeNull();
     });
   });
 });

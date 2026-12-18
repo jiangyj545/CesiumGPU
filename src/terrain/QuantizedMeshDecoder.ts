@@ -18,8 +18,10 @@
  *      high-water-mark index stream (idx = highest - code; code == 0
  *      pushes highest). The declared count only covers the first segment;
  *      the real stream ends where the edge-index region (four u32 counts
- *      west/south/east/north, each in [1, 200]) begins. Trailing edge
- *      indices / extensions e.g. octvertexnormals are skipped.
+ *      west/south/east/north, each in [1, 200]) begins. After the index
+ *      stream: 4 edge-index segments (spec: u32 count + count × index; index
+ *      size 2 or 4 bytes by vertexCount) then the extension loop
+ *      `u8 extensionId + u32 extensionLength(LE) + bytes` (see below).
  * ```
  *
  * v direction (IMPORTANT): this service uses SOUTH-UP TMS tiles
@@ -52,6 +54,7 @@
 
 import {
   TerrainMeshData,
+  WaterMask,
   geographicTileBounds,
   ecefFromLonLatHeight,
   MIN_SKIRT_DEPTH,
@@ -72,6 +75,39 @@ const QUANT_MAX = 32767;
 const INDEX_WATERMARK = 65536;
 /** WGS84 semi-major axis (meters). */
 const WGS84_SEMI_MAJOR = 6378137.0;
+
+/**
+ * Extension ids (verified 2026-12-18 against the official spec
+ * `CesiumGS/quantized-mesh` README "Extensions" and the reference
+ * implementation `CesiumTerrainProvider.js` `QuantizedMeshExtensionIds`):
+ *
+ * | id | extension          | payload                                              |
+ * |----|--------------------|------------------------------------------------------|
+ * | 1  | octvertexnormals   | vertexCount × 2 bytes: oct-encoded (x, y), u8 each   |
+ * | 2  | watermask          | 1 byte (all land/water) or 256 × 256 bytes bitmap    |
+ * | 4  | metadata           | u32 jsonLength + JSON (skipped by this decoder)     |
+ *
+ * NOTE: the design draft had octvertexnormals = 4 / watermask = 1, a
+ * "u32 id + u32 len" header and i16 oct components — all three contradict
+ * the spec/reference implementation and are NOT used here:
+ *  - extension header is `unsigned char extensionId` (1 byte) followed by
+ *    `unsigned int extensionLength` (u32 LE, 4 bytes), packed (5 bytes, no
+ *    padding) — see spec `struct ExtensionHeader` and CesiumJS
+ *    `view.getUint8(pos)` + `view.getUint32(pos, littleEndian)`;
+ *  - oct normals are 2 bytes per vertex (`unsigned char xy[vertexCount*2]`,
+ *    8 bits per component, decoded with rangeMax = 255) — the spec text says
+ *    "x,y 16-bit representation" i.e. 16 bits TOTAL.
+ *
+ * Edge-index segments (before the extensions) are skipped: they are
+ * 4 × (u32 count + count × index), index size 2 bytes (u16) or 4 bytes
+ * (u32, when vertexCount > 65536), order west/south/east/north.
+ */
+const EXTENSION_ID = {
+  OCT_VERTEX_NORMALS: 1,
+  WATER_MASK: 2,
+} as const;
+/** watermask extension bitmap size (spec: 256 × 256 bytes). */
+const WATER_MASK_BITMAP_BYTES = 256 * 256;
 
 /**
  * Decode one zigzag-encoded value: `(enc >>> 1) ^ -(enc & 1)`.
@@ -237,7 +273,12 @@ export function decodeQuantizedMesh(
       ? candidateA
       : (candidateB ?? new Uint32Array(0));
   off += 2 * baseIndices.length;
-  // 之后的边缘索引 / 扩展块（octvertexnormals 等）全部跳过。
+
+  // --- edge indices + extensions -------------------------------------------
+  // 4 段边缘索引（只定位、不消费——裙边按 u/v 边界重算）之后再读扩展块。
+  // 旧合成瓦片的「4×u32 计数 4、无索引载荷」占位边缘区在这里不完整/越界，
+  // skipEdgeIndices 返回 -1 → 静默视为「无扩展」（既有零告警断言保持）。
+  const ext = parseExtensions(u8, view, skipEdgeIndices(u8, view, off, vertexCount), vertexCount);
 
   // --- positions (geographic TMS, south-up) --------------------------------
   const bounds = geographicTileBounds(z, x, y);
@@ -257,6 +298,12 @@ export function decodeQuantizedMesh(
 
   // Main vertices + one skirt copy per edge vertex.
   const totalVertices = vertexCount + edgeCount;
+  // octvertexnormals：主顶点法线照解码值填满，裙边副本顶点保持 0（几何端走径向回退）。
+  let normals: Float32Array | undefined;
+  if (ext.normals !== undefined) {
+    normals = new Float32Array(totalVertices * 3);
+    normals.set(ext.normals, 0);
+  }
   const positions = new Float32Array(totalVertices * 3);
   const skirtIndex = new Int32Array(vertexCount).fill(-1);
   const isEdge = (i: number): boolean =>
@@ -325,7 +372,7 @@ export function decodeQuantizedMesh(
       ? new Uint16Array(triangles)
       : new Uint32Array(triangles);
 
-  return {
+  const result: TerrainMeshData = {
     positions,
     indices,
     minHeight: heights.min,
@@ -339,6 +386,165 @@ export function decodeQuantizedMesh(
       view.getFloat64(OFFSET.CENTER + 16, true),
     ],
   };
+  // 无扩展的瓦片不挂这两个字段（旧输出键集合逐位不变）。
+  if (normals !== undefined) result.normals = normals;
+  if (ext.waterMask !== undefined) result.waterMask = ext.waterMask;
+  return result;
+}
+
+/** 扩展区解析结果（缺省字段 = 该扩展不存在或已被丢弃）。 */
+interface ParsedExtensions {
+  /** octvertexnormals 解码后的主顶点法线（vertexCount × 3，单位 ECEF）。 */
+  normals?: Float32Array;
+  waterMask?: WaterMask;
+}
+
+/**
+ * 跳过 4 段边缘索引（west/south/east/north），返回扩展区起始偏移。
+ *
+ * 每段 = u32 count + count × index；IndexData16 瓦片（vertexCount ≤ 65536）索引为
+ * u16，IndexData32 瓦片（vertexCount > 65536）为 u32。本解码器不消费这些索引。
+ * 任一段缓冲不足 / count 非法（> vertexCount）→ 返回 -1：视为无扩展区，静默
+ * （旧合成瓦片的占位边缘区——4×u32 计数 4 无索引载荷——正是此形态；边缘索引
+ * 本身不影响网格，因此不告警，保持既有零告警断言）。
+ */
+function skipEdgeIndices(
+  u8: Uint8Array,
+  view: DataView,
+  off: number,
+  vertexCount: number
+): number {
+  const bytesPerIndex = vertexCount > INDEX_WATERMARK ? 4 : 2;
+  let p = off;
+  for (let edge = 0; edge < 4; edge++) {
+    if (p + 4 > u8.length) return -1;
+    const count = view.getUint32(p, true);
+    p += 4;
+    if (count > vertexCount) return -1;
+    const bytes = count * bytesPerIndex;
+    if (bytes > u8.length - p) return -1;
+    p += bytes;
+  }
+  return p;
+}
+
+/**
+ * 解析扩展块循环（从 `start` 到缓冲末尾）：
+ *   每块 = u8 extensionId + u32 extensionLength(LE) + extensionLength 字节数据。
+ *  - id 1 (octvertexnormals)：vertexCount × 2 字节（u8 x, u8 y）→ 解码单位法线；
+ *    长度 < vertexCount×2 → 丢弃该扩展 + 告警；
+ *  - id 2 (watermask)：1 字节（全陆/全水）或 256×256 位图；其它长度 → 丢弃 + 告警；
+ *  - 未知 id（含 metadata=4）：按长度跳过；
+ *  - 尾部全 0 填充（部分服务端对齐补零；id=0 非有效扩展）：静默结束、不告警；
+ *  - 头部被截断（< 5 字节）或 extensionLength 越界 → 告警一次并停止解析
+ *    （长度不可信 → 后续扩展起点无法定位）；网格本身照常返回。
+ * 每个瓦片最多告警一次（损坏瓦片不刷屏）。
+ */
+function parseExtensions(
+  u8: Uint8Array,
+  view: DataView,
+  start: number,
+  vertexCount: number
+): ParsedExtensions {
+  const out: ParsedExtensions = {};
+  if (start < 0) return out;
+  let p = start;
+  let warned = false;
+  const warnOnce = (message: string): void => {
+    if (warned) return;
+    warned = true;
+    console.warn(message);
+  };
+  while (p < u8.length) {
+    // 尾部 0 填充（服务端按对齐补零）：剩余字节全 0 → 静默结束，不当作 id=0 扩展头读。
+    let k = p;
+    while (k < u8.length && u8[k] === 0) k++;
+    if (k === u8.length) break;
+    // 头部 = 1 + 4 = 5 字节（规范 struct ExtensionHeader：u8 id + u32 length）。
+    if (u8.length - p < 5) {
+      warnOnce(
+        `QuantizedMeshDecoder: truncated extension header at byte ${p} (${u8.length - p} bytes left), ignoring remaining extensions`
+      );
+      break;
+    }
+    const id = u8[p];
+    const length = view.getUint32(p + 1, true);
+    const dataStart = p + 5;
+    if (length > u8.length - dataStart) {
+      warnOnce(
+        `QuantizedMeshDecoder: extension ${id} declares length ${length} but only ${u8.length - dataStart} bytes remain, discarding`
+      );
+      break;
+    }
+    if (id === EXTENSION_ID.OCT_VERTEX_NORMALS) {
+      const needed = vertexCount * 2;
+      if (length < needed) {
+        warnOnce(
+          `QuantizedMeshDecoder: octvertexnormals extension length ${length} < ${needed} (vertexCount × 2), discarding`
+        );
+      } else {
+        out.normals = decodeOctNormals(u8, dataStart, vertexCount);
+      }
+    } else if (id === EXTENSION_ID.WATER_MASK) {
+      if (length === 1) {
+        // 规范：单字节掩膜 0 = 全陆、255 = 全水（抗锯齿中间值按 ≥128 判水）。
+        out.waterMask = u8[dataStart] >= 128 ? { kind: 'all-water' } : { kind: 'all-land' };
+      } else if (length === WATER_MASK_BITMAP_BYTES) {
+        out.waterMask = {
+          kind: 'bitmap',
+          pixels: u8.slice(dataStart, dataStart + length),
+        };
+      } else {
+        warnOnce(
+          `QuantizedMeshDecoder: watermask extension has unsupported length ${length} (expected 1 or ${WATER_MASK_BITMAP_BYTES}), discarding`
+        );
+      }
+    }
+    // 未知 id：跳过 extensionLength 字节。
+    p = dataStart + length;
+  }
+  return out;
+}
+
+/** CesiumMath.signNotZero：0 视为 +1（oct 折叠对轴上向量靠它定象限）。 */
+function signNotZero(value: number): number {
+  return value >= 0 ? 1 : -1;
+}
+
+/**
+ * 解 octvertexnormals 扩展为逐顶点单位向量（ECEF）。
+ *
+ * 规范 / 参考实现（CesiumJS `AttributeCompression.octDecode`，rangeMax = 255）：
+ * 每顶点 2 字节：x, y ∈ [0, 255] →
+ *   s = (x / 255) · 2 − 1, t = (y / 255) · 2 − 1
+ *   z = 1 − |s| − |t|
+ *   z < 0（下半球折叠区）时用**折叠前**的 s, t：
+ *     s' = (1 − |t|) · signNotZero(s)
+ *     t' = (1 − |s|) · signNotZero(t)
+ *     （z 保持原负值，随后统一归一化）
+ * 8 位分量固有量化误差：每分量 ≤ 1/255 ≈ 3.9e-3，单位向量往返误差 ≤ ~1e-2。
+ */
+function decodeOctNormals(
+  u8: Uint8Array,
+  dataStart: number,
+  vertexCount: number
+): Float32Array {
+  const out = new Float32Array(vertexCount * 3);
+  for (let i = 0; i < vertexCount; i++) {
+    let s = (u8[dataStart + 2 * i] / 255) * 2 - 1;
+    let t = (u8[dataStart + 2 * i + 1] / 255) * 2 - 1;
+    const z = 1 - Math.abs(s) - Math.abs(t);
+    if (z < 0) {
+      const oldS = s;
+      s = (1 - Math.abs(t)) * signNotZero(oldS);
+      t = (1 - Math.abs(oldS)) * signNotZero(t);
+    }
+    const invLen = 1 / Math.hypot(s, t, z);
+    out[i * 3] = s * invLen;
+    out[i * 3 + 1] = t * invLen;
+    out[i * 3 + 2] = z * invLen;
+  }
+  return out;
 }
 
 /**

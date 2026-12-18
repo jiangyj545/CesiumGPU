@@ -2012,21 +2012,25 @@ export class Globe {
     // clipTerrainMeshForCoverage 原数组直通，几何与此前逐字节一致。
     const guarded = guardTerrainPositions(tile, mesh);
     const clipped = clipTerrainMeshForCoverage(
-      guarded.positions, mesh.indices, mesh.skirtVertexStart, guarded.invalid, coverage?.rects, rect.west);
+      guarded.positions, mesh.indices, mesh.skirtVertexStart, guarded.invalid, coverage?.rects, rect.west, mesh.normals);
     const positions = clipped.positions;
     const indices   = clipped.indices;
     const skirtVertexStart = clipped.skirtVertexStart;
     const invalid   = clipped.invalid;
     const vertexCount = positions.length / 3;
     const vertices    = new Float32Array(vertexCount * 8); // [pos(3), normal(3), uv(2)]
-    const normals     = new Float32Array(vertexCount * 3);
+    const normals     = clipped.normals ?? new Float32Array(vertexCount * 3);
     const rad         = 180.0 / Math.PI;
 
     // Pass 1: 面法线累积——跳过裙边三角形：裙边是防露缝的竖直墙，面积是地表三角形
     // 的十几倍且朝向水平，参与累积会把边缘一排顶点的法线拉成水平 → 地表光照下每条
     // 瓦片边界一条暗带（14 页 7777 实证，见 accumulateSurfaceNormals 注释）。裙边副本
     // 顶点累积为 0 → 下方逐顶点循环走「零长度 → 径向」回退。
-    accumulateSurfaceNormals(positions, indices, skirtVertexStart, normals);
+    // octvertexnormals：解码器法线是全网格逐顶点平滑结果（边界顶点同样保平滑），直接
+    // 透传；无扩展瓦片 normals 为 undefined → 照旧累积，与此前逐字节一致。
+    if (clipped.normals === undefined) {
+      accumulateSurfaceNormals(positions, indices, skirtVertexStart, normals);
+    }
 
     const u0 = uvRect ? uvRect.u0 : 0;
     const v0 = uvRect ? uvRect.v0 : 0;
@@ -2145,7 +2149,7 @@ export class Globe {
     // 祖先回退重叠裁剪：先对整块网格裁（见整块路径注释），再按段拆分。
     const guarded = guardTerrainPositions(tile, mesh);
     const clipped = clipTerrainMeshForCoverage(
-      guarded.positions, mesh.indices, mesh.skirtVertexStart, guarded.invalid, coverage?.rects, rect.west);
+      guarded.positions, mesh.indices, mesh.skirtVertexStart, guarded.invalid, coverage?.rects, rect.west, mesh.normals);
     const positions = clipped.positions;
     const indices   = clipped.indices;
     const skirtVertexStart = clipped.skirtVertexStart;
@@ -2159,8 +2163,12 @@ export class Globe {
     // across the segment seam, identical to the whole-block path).
     // 裙边三角形不参与法线（同整块路径，见 accumulateSurfaceNormals 注释）；
     // 裙边副本顶点累积为 0 → 径向回退（见下方逐顶点循环）。
-    const normals = new Float32Array(vertexCount * 3);
-    accumulateSurfaceNormals(positions, indices, skirtVertexStart, normals);
+    // octvertexnormals 有扩展时直接透传解码器法线；无扩展瓦片照旧面法线累积。
+
+    const normals = clipped.normals ?? new Float32Array(vertexCount * 3);
+    if (clipped.normals === undefined) {
+      accumulateSurfaceNormals(positions, indices, skirtVertexStart, normals);
+    }
 
     // Pass 2: per-vertex lon/lat (same true-ellipsoid inverse as above).
     const lons = new Float32Array(vertexCount);

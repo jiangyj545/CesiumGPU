@@ -101,11 +101,20 @@ export interface ClippedTerrainMesh {
   skirtVertexStart: number;
   /** 逐顶点无效标记（新顶点恒有效；原裙边段随下标平移）。`null` = 全部有效。 */
   invalid: Uint8Array | null;
+  /**
+   * 逐顶点法线（与 `positions` 等长，3 float/顶点）；仅当调用方传入长度匹配的
+   * `normals` 时存在：无裁剪 / 未命中时原数组直通；裁剪后原顶点直通、新顶点取
+   * 所在源三角形三顶点法线均值（未归一化，调用方归一化）、裙边段随
+   * `addedVertexCount` 平移。缺省 = 调用方自行做面法线累积（原行为）。
+   */
+  normals?: Float32Array;
 }
 
 /**
  * 几何构建入口：先丢无效三角形（与原 `dropInvalidTriangles` 同语义），再按覆盖表裁剪。
  * `cover` 为空 / 未定义时与原路径逐字节一致（`indices` 是原索引的 Uint32 拷贝）。
+ * 传入 `normals`（与 `positions` 等长，如 quantized-mesh octvertexnormals 解码结果）时
+ * 透传到裁剪结果；长度不符视为未提供（`clipped.normals` 缺省 → 调用方回退面法线累积）。
  */
 export function clipTerrainMeshForCoverage(
   positions: Float32Array,
@@ -114,18 +123,25 @@ export function clipTerrainMeshForCoverage(
   invalid: Uint8Array | null,
   cover: readonly TerrainTileBounds[] | undefined,
   west: number,
+  normals?: Float32Array,
 ): ClippedTerrainMesh {
   const surfaceCount = skirtVertexStart !== undefined && Number.isFinite(skirtVertexStart)
     ? skirtVertexStart
     : positions.length / 3;
   const u32 = Uint32Array.from(indices as ArrayLike<number>);
   const valid = invalid === null ? u32 : dropInvalidTriangles(u32, invalid);
+  const normalsIn = normals !== undefined && normals.length === positions.length ? normals : undefined;
+  const passthrough = (): ClippedTerrainMesh => {
+    const out: ClippedTerrainMesh = { positions, indices: valid, skirtVertexStart: surfaceCount, invalid };
+    if (normalsIn !== undefined) out.normals = normalsIn;
+    return out;
+  };
   if (cover === undefined || cover.length === 0) {
-    return { positions, indices: valid, skirtVertexStart: surfaceCount, invalid };
+    return passthrough();
   }
-  const clip = clipSurfaceOutsideRects(positions, valid, surfaceCount, cover, west);
+  const clip = clipSurfaceOutsideRects(positions, valid, surfaceCount, cover, west, normalsIn);
   if (clip === null) {
-    return { positions, indices: valid, skirtVertexStart: surfaceCount, invalid };
+    return passthrough();
   }
   // 新顶点恒有效；原裙边段的无效标记随下标平移到新位置。
   const vertexCount = positions.length / 3;
@@ -134,12 +150,14 @@ export function clipTerrainMeshForCoverage(
     extended.set(invalid!.subarray(0, surfaceCount), 0);
     extended.set(invalid!.subarray(surfaceCount, vertexCount), surfaceCount + clip.addedVertexCount);
   }
-  return {
+  const out: ClippedTerrainMesh = {
     positions: clip.positions,
     indices: clip.indices,
     skirtVertexStart: surfaceCount + clip.addedVertexCount,
     invalid: extended,
   };
+  if (clip.normals !== undefined) out.normals = clip.normals;
+  return out;
 }
 
 /** 覆盖矩形外扩量（度）：吸收 f32 位置回算经纬度的抖动，避免重合边上的薄片三角形。 */
@@ -161,6 +179,8 @@ export interface SurfaceClipResult {
   indices: Uint32Array;
   addedVertexCount: number;
   removedTriangleCount: number;
+  /** 逐顶点法线（仅当传入长度匹配的 `normals`）：原顶点直通、新顶点 = 源三角形三顶点法线均值、裙边段平移。 */
+  normals?: Float32Array;
 }
 
 /** 多边形顶点：经纬度（相对西界的经度 u、纬度 v）+ 三维位置；`original` = 原顶点下标或 -1。 */
@@ -179,6 +199,9 @@ interface PolyVertex {
  * 没有任何地表三角形与任何矩形相交 → `null`（调用方走原路径）。
  *
  * @param west 本瓦片西界（度），经度相对它归一到 [0, 360)
+ * @param normals 可选逐顶点法线（与 `positions` 等长）；裁剪新增顶点的法线取所在
+ *   源三角形三顶点法线均值（去重共享顶点保留首次写入值），原顶点与裙边段直通
+ *   （裙边段随 `addedVertexCount` 平移）
  */
 export function clipSurfaceOutsideRects(
   positions: Float32Array,
@@ -186,7 +209,10 @@ export function clipSurfaceOutsideRects(
   surfaceCount: number,
   cover: readonly TerrainTileBounds[],
   west: number,
+  normals?: Float32Array,
 ): SurfaceClipResult | null {
+  // 长度与 positions 不符（不应发生）→ 视为未提供，避免越界读。
+  const nrm = normals !== undefined && normals.length === positions.length ? normals : undefined;
   // 地表顶点经度：相对西界归一；只对真正越过西界的值回绕（浮点残差级的 −1e-13 保持为
   // 微小负数，否则会被推到 360 附近把三角形拉成横跨整球）。
   const normVertex = (lon: number): number => {
@@ -232,17 +258,19 @@ export function clipSurfaceOutsideRects(
   const surfaceOut: number[] = [];
   const skirtOut: number[] = [];
   const added: number[] = [];     // 新顶点三维位置
+  const addedNormals: number[] = []; // 新顶点法线（源三角形三顶点法线均值；无 normals 时不写）
   const addedIndex = new Map<string, number>();
   let removed = 0;
   let clippedAny = false;
 
   const vertexOf = (i: number): PolyVertex => ({ u: us[i], v: vs[i], x: positions[i * 3], y: positions[i * 3 + 1], z: positions[i * 3 + 2], original: i });
-  const addedIndexOf = (p: PolyVertex): number => {
+  const addedIndexOf = (p: PolyVertex, triN: readonly [number, number, number]): number => {
     const key = `${p.u.toFixed(9)},${p.v.toFixed(9)}`;
     const hit = addedIndex.get(key);
     if (hit !== undefined) return hit;
     const idx = surfaceCount + added.length / 3;
     added.push(p.x, p.y, p.z);
+    if (nrm !== undefined) addedNormals.push(triN[0], triN[1], triN[2]);
     addedIndex.set(key, idx);
     return idx;
   };
@@ -273,6 +301,15 @@ export function clipSurfaceOutsideRects(
     }
     clippedAny = true;
     removed++;
+    // 裁剪新增顶点法线 = 源三角形 (a,b,c) 三顶点法线均值（a,b,c 均为原始地表顶点）。
+    let triN: readonly [number, number, number] = [0, 0, 0];
+    if (nrm !== undefined) {
+      triN = [
+        (nrm[a * 3] + nrm[b * 3] + nrm[c * 3]) / 3,
+        (nrm[a * 3 + 1] + nrm[b * 3 + 1] + nrm[c * 3 + 1]) / 3,
+        (nrm[a * 3 + 2] + nrm[b * 3 + 2] + nrm[c * 3 + 2]) / 3,
+      ];
+    }
     let pieces: PolyVertex[][] = [tri];
     for (const r of hits) {
       const next: PolyVertex[][] = [];
@@ -282,7 +319,7 @@ export function clipSurfaceOutsideRects(
       pieces = next;
     }
     if (pieces.length === 0) continue;
-    for (const poly of pieces) emitFan(poly, surfaceOut, addedIndexOf);
+    for (const poly of pieces) emitFan(poly, surfaceOut, addedIndexOf, triN);
   }
 
   if (!clippedAny) return null;
@@ -293,6 +330,14 @@ export function clipSurfaceOutsideRects(
   outPositions.set(positions.subarray(0, surfaceCount * 3), 0);
   outPositions.set(added, surfaceCount * 3);
   outPositions.set(positions.subarray(surfaceCount * 3), (surfaceCount + addedVertexCount) * 3);
+  // 法线同构：原地表段直通 → 新增顶点均值 → 原裙边段整体后移 addedVertexCount。
+  let outNormals: Float32Array | undefined;
+  if (nrm !== undefined) {
+    outNormals = new Float32Array((vertexCount + addedVertexCount) * 3);
+    outNormals.set(nrm.subarray(0, surfaceCount * 3), 0);
+    outNormals.set(addedNormals, surfaceCount * 3);
+    outNormals.set(nrm.subarray(surfaceCount * 3), (surfaceCount + addedVertexCount) * 3);
+  }
   // 裙边 / 混合三角形：下标 ≥ surfaceCount 的整体后移 addedVertexCount
   for (let k = 0; k < skirtOut.length; k++) {
     const idx = skirtOut[k];
@@ -301,20 +346,27 @@ export function clipSurfaceOutsideRects(
   const out = new Uint32Array(surfaceOut.length + skirtOut.length);
   out.set(surfaceOut, 0);
   out.set(skirtOut, surfaceOut.length);
-  return { positions: outPositions, indices: out, addedVertexCount, removedTriangleCount: removed };
+  const result: SurfaceClipResult = { positions: outPositions, indices: out, addedVertexCount, removedTriangleCount: removed };
+  if (outNormals !== undefined) result.normals = outNormals;
+  return result;
 }
 
 /** 凸多边形扇形三角化（保持原绕向）；退化（零面积）三角形跳过。 */
-function emitFan(poly: PolyVertex[], out: number[], addedIndexOf: (p: PolyVertex) => number): void {
+function emitFan(
+  poly: PolyVertex[],
+  out: number[],
+  addedIndexOf: (p: PolyVertex, triN: readonly [number, number, number]) => number,
+  triN: readonly [number, number, number],
+): void {
   for (let i = 1; i + 1 < poly.length; i++) {
     const p0 = poly[0];
     const p1 = poly[i];
     const p2 = poly[i + 1];
     const area2 = (p1.u - p0.u) * (p2.v - p0.v) - (p2.u - p0.u) * (p1.v - p0.v);
     if (Math.abs(area2) < 1e-16) continue;
-    out.push(p0.original >= 0 ? p0.original : addedIndexOf(p0));
-    out.push(p1.original >= 0 ? p1.original : addedIndexOf(p1));
-    out.push(p2.original >= 0 ? p2.original : addedIndexOf(p2));
+    out.push(p0.original >= 0 ? p0.original : addedIndexOf(p0, triN));
+    out.push(p1.original >= 0 ? p1.original : addedIndexOf(p1, triN));
+    out.push(p2.original >= 0 ? p2.original : addedIndexOf(p2, triN));
   }
 }
 
