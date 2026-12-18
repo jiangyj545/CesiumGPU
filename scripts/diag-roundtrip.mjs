@@ -394,7 +394,11 @@ export default defineConfig({
   root: ${JSON.stringify(slash(TMP))},
   appType: 'mpa',
   logLevel: 'warn',
-  optimizeDeps: { noDiscovery: true },
+  // draco3dgltf 解码胶水是 CJS：temp root 下 noDiscovery 不会自动预打包它，必须显式
+  // include（裸包名经别名解析到仓库 node_modules）。否则冷缓存下 vite 以 /@fs 直接提供
+  // CJS 文件，Chrome 报 "does not provide an export named 'default'"（2026-12-18 暴露）。
+  resolve: { alias: { draco3dgltf: ${JSON.stringify(slash(path.join(REPO, 'node_modules', 'draco3dgltf')))} } },
+  optimizeDeps: { noDiscovery: true, include: ['draco3dgltf/draco_decoder_gltf_nodejs.js'] },
   server: { host: '127.0.0.1', strictPort: true, fs: { strict: false },
     watch: { ignored: ['**/profile-diag-*/**'] } },
   plugins: [{

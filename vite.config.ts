@@ -27,5 +27,12 @@ export default defineConfig({
   // Inline WGSL shader files as raw strings（插件实现在 vite.plugins.ts，
   // 与 vite.lib.config.ts 共享）
   assetsInclude: ['**/*.wgsl'],
+  // draco3dgltf 的解码胶水是 CJS 文件：必须在 dev 启动时显式预打包成 ESM，
+  // 否则冷缓存下首次页面加载会直接 /@fs 提供 CJS（Chrome 报 "does not provide
+  // an export named 'default'"）。本项目入口是 public/examples 静态页，Vite 的
+  // 启动扫描看不到它们，只能靠这里声明。
+  optimizeDeps: {
+    include: ['draco3dgltf/draco_decoder_gltf_nodejs.js'],
+  },
   plugins: [examplesDirectoryIndexPlugin(), wgslLoaderPlugin()],
 });

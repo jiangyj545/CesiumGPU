@@ -172,3 +172,56 @@ export function buildKtx2(opts: Ktx2BuildOptions): ArrayBuffer {
 
   return out;
 }
+
+// ── 多段二进制拼装（meshopt / Draco / sparse / strip 夹具共用）─────────────────
+
+/** 小端 Float32 值 → 字节。 */
+export function f32Bytes(values: number[]): Uint8Array {
+  return new Uint8Array(new Float32Array(values).buffer);
+}
+
+/** 小端 Uint32 值 → 字节。 */
+export function u32Bytes(values: number[]): Uint8Array {
+  return new Uint8Array(new Uint32Array(values).buffer);
+}
+
+/** 小端 Uint16 值 → 字节。 */
+export function u16Bytes(values: number[]): Uint8Array {
+  return new Uint8Array(new Uint16Array(values).buffer);
+}
+
+/** 小端 Uint8 值 → 字节。 */
+export function u8Bytes(values: number[]): Uint8Array {
+  return Uint8Array.from(values);
+}
+
+/** 小端 Int16 值 → 字节。 */
+export function i16Bytes(values: number[]): Uint8Array {
+  return new Uint8Array(new Int16Array(values).buffer);
+}
+
+/** packParts 返回的每段定位信息。 */
+export interface PackedPart {
+  byteOffset: number;
+  byteLength: number;
+}
+
+/**
+ * 顺序拼多段字节（每段起点 4 字节对齐，满足 glTF accessor 对齐要求），
+ * 返回整体 bin 与每段的 byteOffset / byteLength。
+ */
+export function packParts(parts: Uint8Array[]): { bin: Uint8Array; views: PackedPart[] } {
+  const views: PackedPart[] = [];
+  let total = 0;
+  for (const part of parts) {
+    const pad = (4 - (total % 4)) % 4;
+    total += pad;
+    views.push({ byteOffset: total, byteLength: part.length });
+    total += part.length;
+  }
+  const bin = new Uint8Array(total);
+  for (let i = 0; i < parts.length; i++) {
+    bin.set(parts[i], views[i].byteOffset);
+  }
+  return { bin, views };
+}

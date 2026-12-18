@@ -25,6 +25,13 @@
  * 双双存在且非根绝对，形态记录在 details.artifacts.esWorkerUrl / umdWorkerUrl
  * （workerUrl 保留为 ES 值）。
  *
+ * Draco wasm（P0-1 真实资产兼容）：lib 构建经 vite.lib.config.ts 的 wasmLibAssetPlugin 把
+ * `*.wasm?url` 发射成 dist-lib/assets/draco_decoder_gltf-*.wasm，bundle 内为相对字面量
+ * './assets/draco_decoder_gltf-*.wasm'（artifacts 断言存在且非根绝对）。浏览器页内（ESM /
+ * UMD 各一次）还要验证：未初始化调 DracoDecoder.decodePrimitive 抛带 initialize() 指引的
+ * 清晰错误 → DracoDecoder.initialize() 以库文件目录为基准取到 wasm 并成功 → 坏载荷抛
+ * DracoDecoder 错误（judgeBrowser 的 draco 检查）。
+ *
  * 用法：node scripts/smoke-lib-consumer.mjs [--no-build] [--keep] [--self-test-early-fail]
  *   --no-build              跳过 build:lib，直接用现有 dist-lib
  *   --keep                  成功时也保留临时消费者工程（失败时默认保留，便于排查）
@@ -47,7 +54,9 @@ const IS_WIN = process.platform === 'win32';
 // 工作文件放按进程 mkdtemp 的 run 目录，两实例并发互不覆盖（构建步骤仍不可并发，见文件头）。
 const RESULT_DIR = path.join(REPO, '.omc', 'tmp', 'consumer-smoke');
 const TMP = (() => {
-  fs.mkdirSync(path.join(REPO, '.omc', 'tmp'), { recursive: true });
+  // 干净检出 / 新环境下 .omc/tmp/consumer-smoke 尚无父目录，必须先递归建出来
+  // （否则 mkdtempSync 直接 ENOENT；干净树门禁首次暴露的既有健壮性缺口）。
+  fs.mkdirSync(RESULT_DIR, { recursive: true });
   return fs.mkdtempSync(path.join(RESULT_DIR, `run-${process.pid}-`));
 })();
 const DIST = path.join(REPO, 'dist-lib');
@@ -420,8 +429,8 @@ function writeBrokenUmd(file) {
 }
 
 const CONSUMER_TS = `// 消费者视角：只用 dist-lib/types/index.d.ts 暴露的公开符号。
-import { Viewer, Cartesian3, Color, HeadingPitchRoll, Transforms } from 'cesiumgpu';
-import type { TileRectangle } from 'cesiumgpu';
+import { Viewer, Cartesian3, Color, HeadingPitchRoll, Transforms, DracoDecoder, configureDracoDecoder } from 'cesiumgpu';
+import type { TileRectangle, DracoDecoderOptions } from 'cesiumgpu';
 
 const p: Cartesian3 = new Cartesian3(1, 2, 3);
 const c: Color = Color.RED;
@@ -430,8 +439,11 @@ const frame = Transforms.eastNorthUpToFixedFrame(p);
 declare const container: HTMLElement;
 const viewer: Viewer = new Viewer(container);
 const rect: TileRectangle | null = null;
+const dracoOpts: DracoDecoderOptions = { wasmUrl: null };
+configureDracoDecoder(dracoOpts);
+const dracoReady: boolean = DracoDecoder.initialized;
 viewer.destroy();
-void [c, hpr, frame, rect];
+void [c, hpr, frame, rect, dracoReady];
 `;
 
 /** 写消费者 .ts + tsconfig（paths 指到 dist-lib/types/index.d.ts）并跑 tsc --strict。 */
@@ -469,8 +481,9 @@ addEventListener('error', (e) => window.__errors.push(String((e && (e.message ||
 addEventListener('unhandledrejection', (e) => window.__errors.push(String((e.reason && (e.reason.stack || e.reason.message || e.reason)) || e)));
 </script>`;
 
-/** 页面侧探针：取 Viewer → 构造 + initialize → 等 ≥1 帧 → destroy，全程记录异常。 */
-function probeBody(viewerExpr, prelude, extraFields) {
+/** 页面侧探针：取 Viewer → 构造 + initialize → 等 ≥1 帧 → destroy，全程记录异常；
+ *  以及 Draco 解码器：未初始化错误 → initialize() 从库同目录取 wasm → 坏载荷错误。 */
+function probeBody(viewerExpr, prelude, extraFields, dracoExpr) {
   return `
 (async () => {
   try {
@@ -497,7 +510,22 @@ function probeBody(viewerExpr, prelude, extraFields) {
     }
     try { if (viewer) viewer.destroy(); destroyed = true; }
     catch (e) { destroyError = String((e && (e.stack || e.message)) || e); }
+    // Draco：未初始化调 decodePrimitive → 带 initialize() 指引的清晰错误；
+    // initialize() 以库文件所在目录为基准解析 './assets/draco_decoder_gltf-*.wasm' 并加载；
+    // 坏载荷 → DracoDecoder 错误（不静默）。
+    const DracoDecoder = ${dracoExpr};
+    let dracoHasApi = !!(DracoDecoder && typeof DracoDecoder.decodePrimitive === 'function' && typeof DracoDecoder.initialize === 'function');
+    let dracoUnconfiguredError = null, dracoInitialized = false, dracoInitError = null, dracoBadPayloadError = null;
+    if (dracoHasApi) {
+      try { DracoDecoder.decodePrimitive(new Uint8Array(4), {}); } catch (e) { dracoUnconfiguredError = String((e && e.message) || e); }
+      try { await DracoDecoder.initialize(); dracoInitialized = DracoDecoder.initialized === true; }
+      catch (e) { dracoInitError = String((e && (e.message || e)) || e); }
+      if (dracoInitialized) {
+        try { DracoDecoder.decodePrimitive(new Uint8Array(8), { POSITION: 0 }); } catch (e) { dracoBadPayloadError = String((e && e.message) || e); }
+      }
+    }
     window.__probe = { hasGpu, hasViewerExport, frames, device, destroyed, initError, destroyError,
+      dracoHasApi, dracoUnconfiguredError, dracoInitialized, dracoInitError, dracoBadPayloadError,
       errors: window.__errors.slice()${extraFields} };
   } catch (e) {
     window.__probe = { fatal: String((e && (e.stack || e.message)) || e), errors: window.__errors.slice() };
@@ -513,7 +541,8 @@ function esmHtml(esUrl) {
 <div id="app"></div>
 ${ERROR_HOOK}
 <script type="module">
-${probeBody(`(await import(${JSON.stringify(esUrl)})).Viewer`, '', '')}
+const __mod = await import(${JSON.stringify(esUrl)});
+${probeBody('__mod.Viewer', '', '', '__mod.DracoDecoder')}
 </script></body></html>`;
 }
 
@@ -524,7 +553,7 @@ function umdHtml(umdUrl) {
 <script src=${JSON.stringify(umdUrl)}></script>
 ${ERROR_HOOK}
 <script>
-${probeBody('window.CesiumGPU && window.CesiumGPU.Viewer', 'const hasGlobal = !!window.CesiumGPU;', ', hasGlobal')}
+${probeBody('window.CesiumGPU && window.CesiumGPU.Viewer', 'const hasGlobal = !!window.CesiumGPU;', ', hasGlobal', 'window.CesiumGPU && window.CesiumGPU.DracoDecoder')}
 </script></body></html>`;
 }
 
@@ -563,6 +592,13 @@ function judgeBrowser(probe, requireGlobal) {
     noInitError: !probe.initError,
     noDestroyError: !probe.destroyError,
     noPageErrors: Array.isArray(probe.errors) && probe.errors.length === 0,
+    // Draco：导出存在 / 未初始化错误带指引 / 从库同目录资产 initialize 成功 / 坏载荷显式报错
+    dracoApi: probe.dracoHasApi === true,
+    dracoUnconfiguredError: typeof probe.dracoUnconfiguredError === 'string'
+      && /DracoDecoder\.initialize\(\)/.test(probe.dracoUnconfiguredError),
+    dracoReady: probe.dracoInitialized === true && !probe.dracoInitError,
+    dracoBadPayload: typeof probe.dracoBadPayloadError === 'string'
+      && /corrupt or unsupported Draco payload/.test(probe.dracoBadPayloadError),
   };
   if (requireGlobal) checks.global = probe.hasGlobal === true;
   return { checks, pass: Object.values(checks).every(Boolean), probe };
@@ -653,10 +689,15 @@ async function main() {
     const worker = fs.existsSync(path.join(DIST, 'assets'))
       ? fs.readdirSync(path.join(DIST, 'assets')).filter((f) => /^sensorEncode\.worker-.*\.js$/.test(f))
       : [];
+    const dracoWasmFiles = fs.existsSync(path.join(DIST, 'assets'))
+      ? fs.readdirSync(path.join(DIST, 'assets')).filter((f) => /^draco_decoder_gltf-.*\.wasm$/.test(f))
+      : [];
     const esText = fs.existsSync(ES_FILE) ? fs.readFileSync(ES_FILE, 'utf8') : '';
     const umdText = fs.existsSync(UMD_FILE) ? fs.readFileSync(UMD_FILE, 'utf8') : '';
     const esWorkerUrl = (esText.match(/(["'`])([^"'`]*sensorEncode\.worker-[^"'`]*)\1/) || [])[2] || null;
     const umdWorkerUrl = (umdText.match(/(["'`])([^"'`]*sensorEncode\.worker-[^"'`]*)\1/) || [])[2] || null;
+    const esDracoWasmUrl = (esText.match(/(["'`])([^"'`]*draco_decoder_gltf-[^"'`]*\.wasm)\1/) || [])[2] || null;
+    const umdDracoWasmUrl = (umdText.match(/(["'`])([^"'`]*draco_decoder_gltf-[^"'`]*\.wasm)\1/) || [])[2] || null;
     const isRootAbsolute = (url) => (url ? url.startsWith('/') : null);
     result.details.artifacts = {
       es: fs.existsSync(ES_FILE), umd: fs.existsSync(UMD_FILE), types: fs.existsSync(TYPES_FILE), worker,
@@ -666,16 +707,31 @@ async function main() {
       workerUrlRootAbsolute: isRootAbsolute(esWorkerUrl),
       esWorkerUrlRootAbsolute: isRootAbsolute(esWorkerUrl),
       umdWorkerUrlRootAbsolute: isRootAbsolute(umdWorkerUrl),
+      dracoWasm: {
+        files: dracoWasmFiles,
+        esWasmUrl: esDracoWasmUrl,
+        umdWasmUrl: umdDracoWasmUrl,
+        esWasmUrlRootAbsolute: isRootAbsolute(esDracoWasmUrl),
+        umdWasmUrlRootAbsolute: isRootAbsolute(umdDracoWasmUrl),
+      },
     };
     const workerUrlsRelative = esWorkerUrl !== null && umdWorkerUrl !== null
       && !esWorkerUrl.startsWith('/') && !umdWorkerUrl.startsWith('/');
+    const dracoWasmUrlsRelative = esDracoWasmUrl !== null && umdDracoWasmUrl !== null
+      && !esDracoWasmUrl.startsWith('/') && !umdDracoWasmUrl.startsWith('/');
     result.checks.artifacts = result.details.artifacts.es && result.details.artifacts.umd
-      && result.details.artifacts.types && worker.length > 0 && workerUrlsRelative;
+      && result.details.artifacts.types && worker.length > 0 && workerUrlsRelative
+      && dracoWasmFiles.length > 0 && dracoWasmUrlsRelative;
     result.distLib = dirStats(DIST);
     if (!result.checks.artifacts) {
-      throw new Error(workerUrlsRelative
-        ? 'dist-lib 缺产物（先跑 build:lib，或去掉 --no-build）'
-        : `worker URL 非相对字面量（子路径部署会 404）：es=${esWorkerUrl} umd=${umdWorkerUrl}`);
+      const missing = !result.details.artifacts.es || !result.details.artifacts.umd || !result.details.artifacts.types || worker.length === 0;
+      throw new Error(!workerUrlsRelative
+        ? `worker URL 非相对字面量（子路径部署会 404）：es=${esWorkerUrl} umd=${umdWorkerUrl}`
+        : !(dracoWasmFiles.length > 0 && dracoWasmUrlsRelative)
+          ? `Draco wasm 资产缺失或非相对字面量（子路径部署会 404）：files=${JSON.stringify(dracoWasmFiles)} es=${esDracoWasmUrl} umd=${umdDracoWasmUrl}`
+          : missing
+            ? 'dist-lib 缺产物（先跑 build:lib，或去掉 --no-build）'
+            : `artifacts 检查未通过：${JSON.stringify(result.details.artifacts)}`);
     }
 
     const sandbox = umdSandbox(UMD_FILE);

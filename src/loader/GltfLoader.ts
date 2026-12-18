@@ -7,13 +7,26 @@
  *  - All GLTF 2.0 accessor component types (BYTE, UBYTE, SHORT, USHORT, UINT, FLOAT)
  *  - Interleaved and non-interleaved buffer views
  *  - Node hierarchy (TRS and matrix transforms)
- *  - PBR metallic-roughness materials
+ *  - PBR metallic-roughness materials (factors + base-colour / metallic-roughness /
+ *    normal / occlusion / emissive textures, alphaMode MASK + alphaCutoff, doubleSided)
  *  - Textures: embedded in GLB buffer views, external URLs, or data URIs
  *  - KTX2 textures via KHR_texture_basisu (bytes kept for GPU-side Ktx2Decoder)
+ *  - Primitive modes: TRIANGLES (4, default); TRIANGLE_STRIP (5) / TRIANGLE_FAN (6) are
+ *    converted to a triangle-list index buffer; other modes are skipped with a warning
+ *  - Sparse accessors (base bufferView optional → zero-filled, overridden by sparse values)
+ *  - EXT_meshopt_compression buffer views (decoded through BufferViewReader / meshoptimizer)
+ *  - KHR_draco_mesh_compression primitives (decoded through DracoDecoder; lazy wasm init)
+ *  - KHR_mesh_quantization (integer POSITION/TEXCOORD/NORMAL accessors are read as floats)
+ *  - TANGENT attribute passthrough; missing tangents generated from UVs when a
+ *    normal map is present (src/math/TangentSpace.ts)
  *  - extensionsRequired gate: unknown required extensions hard-fail with names
  */
 
 import { isKtx2 } from './Ktx2Decoder';
+import { readBufferView } from './BufferViewReader';
+import { DracoDecoder } from './DracoDecoder';
+import type { DecodedDracoPrimitive } from './DracoDecoder';
+import { generateTangents } from '../math/TangentSpace';
 
 // ── GLTF JSON type definitions ────────────────────────────────────────────────
 
@@ -54,23 +67,54 @@ interface GltfPrimitive {
   attributes: {
     POSITION?: number;
     NORMAL?: number;
+    TANGENT?: number;
     TEXCOORD_0?: number;
     [key: string]: number | undefined;
   };
   indices?: number;
   material?: number;
-  /** 4 = TRIANGLES (default) */
+  /** 4 = TRIANGLES (default), 5 = TRIANGLE_STRIP, 6 = TRIANGLE_FAN */
   mode?: number;
+  extensions?: {
+    KHR_draco_mesh_compression?: GltfDracoExtension;
+  };
+}
+
+/** KHR_draco_mesh_compression：压缩载荷所在 bufferView + 语义→Draco unique_id 映射。 */
+interface GltfDracoExtension {
+  bufferView: number;
+  attributes?: Record<string, number>;
+}
+
+interface GltfTextureInfo {
+  index: number;
+  /** 默认 0；≠0 的写 W1 不支持（warn 一次并忽略该贴图）。 */
+  texCoord?: number;
+}
+
+interface GltfNormalTextureInfo extends GltfTextureInfo {
+  /** 法线强度缩放（缺省 1）。 */
+  scale?: number;
+}
+
+interface GltfOcclusionTextureInfo extends GltfTextureInfo {
+  /** 遮蔽强度（缺省 1）。 */
+  strength?: number;
 }
 
 interface GltfMaterial {
   name?: string;
   pbrMetallicRoughness?: {
     baseColorFactor?: [number, number, number, number];
-    baseColorTexture?: { index: number; texCoord?: number };
+    baseColorTexture?: GltfTextureInfo;
     metallicFactor?: number;
     roughnessFactor?: number;
+    metallicRoughnessTexture?: GltfTextureInfo;
   };
+  normalTexture?: GltfNormalTextureInfo;
+  occlusionTexture?: GltfOcclusionTextureInfo;
+  emissiveTexture?: GltfTextureInfo;
+  emissiveFactor?: [number, number, number];
   alphaMode?: 'OPAQUE' | 'MASK' | 'BLEND';
   alphaCutoff?: number;
   doubleSided?: boolean;
@@ -79,6 +123,8 @@ interface GltfMaterial {
 interface GltfTexture {
   source?: number;
   sampler?: number;
+  /** KHR_texture_basisu：压缩贴图的 source 写在扩展里（可能省略顶层 source）。 */
+  extensions?: { KHR_texture_basisu?: { source?: number } };
 }
 
 interface GltfImage {
@@ -103,6 +149,32 @@ interface GltfAccessor {
   min?: number[];
   max?: number[];
   normalized?: boolean;
+  /** 稀疏覆盖：只存少数改动的元素（基底 bufferView 可缺省 = 零填充）。 */
+  sparse?: GltfSparseAccessor;
+}
+
+/** glTF sparse accessor：indices 指向被覆盖元素下标，values 指向这些元素的新值。 */
+interface GltfSparseAccessor {
+  count: number;
+  indices: {
+    bufferView: number;
+    byteOffset?: number;
+    componentType: number;
+  };
+  values: {
+    bufferView: number;
+    byteOffset?: number;
+  };
+}
+
+/** 解析并校验后的 sparse accessor 载荷（float / index 读取器共用）。 */
+interface SparsePayload {
+  /** 被覆盖元素的下标（长度 = sparse.count，已校验 < accessor.count）。 */
+  indices: Uint32Array;
+  /** values bufferView 的字节（未压缩时为源 buffer 的子视图）。 */
+  values: Uint8Array;
+  /** values 起始偏移（相对 values 字节起点）。 */
+  valuesOffset: number;
 }
 
 interface GltfBufferView {
@@ -131,9 +203,31 @@ export interface ParsedMaterial {
    * 由渲染侧（Model）经 Ktx2Decoder.decodeToGpuTexture 产出压缩 GPUTexture。
    */
   baseColorKtx2?: ArrayBuffer;
+  /** glTF 规范缺省：metallic = 1（不是 0）。 */
   metallicFactor: number;
+  /** glTF 规范缺省：roughness = 1（不是 0.5）。 */
   roughnessFactor: number;
+  /** metallicRoughness 贴图（glTF ORM 约定：B = metallic、G = roughness）。 */
+  metallicRoughnessTexture?: ImageBitmap;
+  metallicRoughnessKtx2?: ArrayBuffer;
+  /** 切线空间法线贴图。 */
+  normalTexture?: ImageBitmap;
+  normalKtx2?: ArrayBuffer;
+  /** normalTexture.scale，缺省 1。 */
+  normalScale: number;
+  /** 环境光遮蔽贴图（glTF 约定：R 通道）。 */
+  occlusionTexture?: ImageBitmap;
+  occlusionKtx2?: ArrayBuffer;
+  /** occlusionTexture.strength，缺省 1。 */
+  occlusionStrength: number;
+  /** 自发光贴图（sRGB 编码）。 */
+  emissiveTexture?: ImageBitmap;
+  emissiveKtx2?: ArrayBuffer;
+  /** 自发光线性系数 [r,g,b]，缺省 [0,0,0]（0..1，>1 截断：emissive RT 为 rgba8unorm、经 linearToSrgb 编码）。 */
+  emissiveFactor: [number, number, number];
   alphaMode: 'OPAQUE' | 'MASK' | 'BLEND';
+  /** alphaMode === 'MASK' 时的裁切阈值，glTF 缺省 0.5。 */
+  alphaCutoff: number;
   doubleSided: boolean;
 }
 
@@ -152,6 +246,13 @@ export interface ParsedMeshPrimitive {
    * mesh carries no batch attribute.
    */
   batchIds?: Uint32Array;
+  /**
+   * Per-vertex tangent [tx, ty, tz, w] (4 floats), aligned with `vertices`.
+   * Present when the mesh declares a TANGENT attribute, or was generated
+   * (`src/math/TangentSpace.ts`) because the material has a normal texture and
+   * the primitive has TEXCOORD_0. Absent otherwise (no normal map).
+   */
+  tangents?: Float32Array;
 }
 
 /** The full result of parsing a GLTF/GLB file. */
@@ -182,10 +283,19 @@ const ACCESSOR_TYPE_COUNT: Record<string, number> = {
 };
 
 /**
- * 已支持的 glTF 扩展白名单（extensionsRequired 门禁依据）。
+ * 已支持（可解码）的 glTF 扩展白名单（extensionsRequired 门禁依据）。
+ *  - KHR_texture_basisu：KTX2 贴图字节交给 GPU 侧 Ktx2Decoder；
+ *  - KHR_draco_mesh_compression：Draco 压缩图元（DracoDecoder）；
+ *  - EXT_meshopt_compression：meshopt 压缩 bufferView（BufferViewReader）；
+ *  - KHR_mesh_quantization：整数/量化属性按浮点读取。
  * required 里有白名单之外的扩展 → 抛错列名；仅 used → console.warn 降级。
  */
-const SUPPORTED_EXTENSIONS = ['KHR_texture_basisu'];
+const SUPPORTED_EXTENSIONS = [
+  'KHR_texture_basisu',
+  'KHR_draco_mesh_compression',
+  'EXT_meshopt_compression',
+  'KHR_mesh_quantization',
+];
 
 // ── GltfLoader ────────────────────────────────────────────────────────────────
 
@@ -211,12 +321,18 @@ export class GltfLoader {
   }
 
   /**
-   * 从 ArrayBuffer 解析 GLB（供 b3dm 剥壳等无 URL 场景复用）。
-   * 外部 buffer / image 引用相对 document.baseURI 解析。
+   * 从 ArrayBuffer 解析 GLB 或 glTF JSON（供 b3dm / i3dm 剥壳、3D Tiles 1.1 直 content 等
+   * 无「文件 URL」场景复用）。
+   *
+   * @param buffer GLB 二进制或 UTF-8 编码的 glTF JSON 字节
+   * @param baseUrl 解析外部 buffer / image 相对 uri 的绝对基准 URL（如瓦片 content URL 或
+   *                `.gltf` 的最终 URL；i3dm 外链 .gltf、3D Tiles 1.1 .gltf content 必须传入，
+   *                否则相对 uri 会按页面 URL 解析而 404）。缺省用 `document.baseURI`
+   *                （无 document 时为 `http://localhost/`）——与旧行为逐字节一致。
    */
-  static async parseGlbBuffer(buffer: ArrayBuffer): Promise<ParsedGltfModel> {
-    const baseUrl = (typeof document !== 'undefined' && document.baseURI) || 'http://localhost/';
-    return GltfLoader._parseGltfBuffer(buffer, baseUrl);
+  static async parseGlbBuffer(buffer: ArrayBuffer, baseUrl?: string): Promise<ParsedGltfModel> {
+    const resolvedBase = baseUrl ?? ((typeof document !== 'undefined' && document.baseURI) || 'http://localhost/');
+    return GltfLoader._parseGltfBuffer(buffer, resolvedBase);
   }
 
   /** GLB/.gltf 共用解析管线：JSON 解出 → 扩展门禁 → buffer → image → 场景图。 */
@@ -407,12 +523,12 @@ export class GltfLoader {
 
   // ── Scene graph traversal ────────────────────────────────────────────────────
 
-  private static _buildModel(
+  private static async _buildModel(
     json: GltfJson,
     buffers: ArrayBuffer[],
     images: (ImageBitmap | null)[],
     ktx2Sources: Map<number, ArrayBuffer>
-  ): ParsedGltfModel {
+  ): Promise<ParsedGltfModel> {
     const result: ParsedGltfModel = { primitives: [] };
 
     const sceneIndex = json.scene ?? 0;
@@ -427,7 +543,7 @@ export class GltfLoader {
     ]);
 
     for (const nodeIndex of (scene.nodes ?? [])) {
-      GltfLoader._visitNode(json, buffers, images, ktx2Sources, nodeIndex, identityMatrix, result);
+      await GltfLoader._visitNode(json, buffers, images, ktx2Sources, nodeIndex, identityMatrix, result);
     }
 
     GltfLoader._accumulateBounds(json, result);
@@ -496,7 +612,7 @@ export class GltfLoader {
     if (min && max) result.bounds = { min, max };
   }
 
-  private static _visitNode(
+  private static async _visitNode(
     json: GltfJson,
     buffers: ArrayBuffer[],
     images: (ImageBitmap | null)[],
@@ -504,7 +620,7 @@ export class GltfLoader {
     nodeIndex: number,
     parentWorldMatrix: Float32Array,
     result: ParsedGltfModel
-  ): void {
+  ): Promise<void> {
     const node = json.nodes?.[nodeIndex];
     if (!node) return;
 
@@ -524,7 +640,7 @@ export class GltfLoader {
       const mesh = json.meshes?.[node.mesh];
       if (mesh) {
         for (const prim of mesh.primitives) {
-          const parsed = GltfLoader._parsePrimitive(json, buffers, images, ktx2Sources, prim);
+          const parsed = await GltfLoader._parsePrimitive(json, buffers, images, ktx2Sources, prim);
           if (parsed) {
             result.primitives.push({ ...parsed, nodeMatrix: worldMatrix });
           }
@@ -534,22 +650,23 @@ export class GltfLoader {
 
     // Recurse into children
     for (const childIndex of (node.children ?? [])) {
-      GltfLoader._visitNode(json, buffers, images, ktx2Sources, childIndex, worldMatrix, result);
+      await GltfLoader._visitNode(json, buffers, images, ktx2Sources, childIndex, worldMatrix, result);
     }
   }
 
   // ── Mesh primitive parsing ───────────────────────────────────────────────────
 
-  private static _parsePrimitive(
+  private static async _parsePrimitive(
     json: GltfJson,
     buffers: ArrayBuffer[],
     images: (ImageBitmap | null)[],
     ktx2Sources: Map<number, ArrayBuffer>,
     prim: GltfPrimitive
-  ): Omit<ParsedMeshPrimitive, 'nodeMatrix'> | null {
-    // Only triangle-list primitives are supported (mode 4, or absent)
+  ): Promise<Omit<ParsedMeshPrimitive, 'nodeMatrix'> | null> {
+    // 支持的模式：4 = TRIANGLES（缺省），5 = TRIANGLE_STRIP / 6 = TRIANGLE_FAN
+    //（后两者先转成三角形列表索引，再走同一条流水线）；其余模式 warn + skip
     const mode = prim.mode ?? 4;
-    if (mode !== 4) {
+    if (mode !== 4 && mode !== 5 && mode !== 6) {
       console.warn(`GltfLoader: unsupported primitive mode ${mode}, skipping`);
       return null;
     }
@@ -557,34 +674,113 @@ export class GltfLoader {
     const posIdx = prim.attributes.POSITION;
     if (posIdx === undefined) return null;
 
+    // KHR_draco_mesh_compression：图元的属性与面索引在 Draco 压缩流里。
+    // 仅在真的遇到 Draco 图元时才惰性初始化解码器（普通模型零开销）；wasm 不可用 /
+    // 载荷损坏时抛错，由调用方（模型 / 瓦片）计入失败，不静默。
+    const dracoExt = prim.extensions?.KHR_draco_mesh_compression;
+    const dracoAttributeIds: Readonly<Record<string, number>> = dracoExt?.attributes ?? {};
+    let draco: DecodedDracoPrimitive | null = null;
+    if (dracoExt) {
+      const { bytes } = await readBufferView(json, buffers, dracoExt.bufferView);
+      await DracoDecoder.initialize();
+      draco = DracoDecoder.decodePrimitive(bytes, dracoAttributeIds);
+      if (dracoAttributeIds.POSITION === undefined) {
+        // 扩展没映射 POSITION 时必须回退到真实 accessor 数据；空 accessor 会静默成全 0 顶点
+        const posAccessor = json.accessors?.[posIdx];
+        if (!posAccessor || (posAccessor.bufferView === undefined && !posAccessor.sparse)) {
+          throw new Error(
+            'GltfLoader: KHR_draco_mesh_compression primitive has no POSITION entry in its Draco attributes ' +
+            'and no fallback accessor data'
+          );
+        }
+      }
+    }
+    const decodedPointCount = draco ? draco.numPoints : 0;
+
+    /**
+     * 读一个语义属性的扁平 Float32 数组：
+     *  - Draco 图元且该语义在扩展 attributes 映射里 → 取 Draco 解码结果；
+     *  - 否则走 glTF accessor（含 meshopt / sparse / 量化与归一化整数转换）。
+     */
+    const readAttribute = async (semantic: string, componentCount: number): Promise<Float32Array | undefined> => {
+      const accessorIdx = prim.attributes[semantic];
+      if (accessorIdx === undefined) return undefined;
+      if (draco && dracoAttributeIds[semantic] !== undefined) {
+        const decoded = draco.attributes[semantic];
+        if (!decoded) {
+          throw new Error(
+            `GltfLoader: Draco attribute "${semantic}" (unique_id ${dracoAttributeIds[semantic]}) was not decoded`
+          );
+        }
+        const expected = decodedPointCount * componentCount;
+        if (decoded.length !== expected) {
+          throw new Error(
+            `GltfLoader: Draco attribute "${semantic}" has ${decoded.length} floats, expected ${expected} ` +
+            `(${decodedPointCount} points × ${componentCount} components)`
+          );
+        }
+        return decoded;
+      }
+      return GltfLoader._readFloatAccessor(json, buffers, accessorIdx, componentCount);
+    };
+
     // Read position accessor
-    let positions = GltfLoader._readFloatAccessor(json, buffers, posIdx, 3);
+    const positionsRaw = await readAttribute('POSITION', 3);
+    if (!positionsRaw) {
+      throw new Error(`GltfLoader: primitive declares POSITION accessor ${posIdx} but it could not be read`);
+    }
+    let positions = positionsRaw;
     const vertexCount = positions.length / 3;
 
     // Read UV0 accessor (optional – default [0,0])
     const uvIdx = prim.attributes.TEXCOORD_0;
-    let uvs = uvIdx !== undefined
-      ? GltfLoader._readFloatAccessor(json, buffers, uvIdx, 2)
-      : new Float32Array(vertexCount * 2);
+    const uvsRaw = uvIdx !== undefined ? await readAttribute('TEXCOORD_0', 2) : undefined;
+    let uvs: Float32Array = uvsRaw ?? new Float32Array(vertexCount * 2);
 
-    // Read indices (resolved first – flat normal generation needs the triangle list)
+    // Read indices (resolved first – flat normal generation needs the triangle list).
+    // Draco 图元：indices accessor 通常没有 bufferView（数据在 Draco 流里）→ 用 Draco 面索引；
+    // accessor 自带数据（fallback / sparse）时照常按 accessor 读。
     let indices: Uint32Array;
+    // strip / fan 转换后就是索引表（无 NORMAL 时也要走 indexed 的 unweld 平面法线路径）
+    const indexed = prim.indices !== undefined || draco !== null || mode === 5 || mode === 6;
     if (prim.indices !== undefined) {
-      const raw = GltfLoader._readIndexAccessor(json, buffers, prim.indices);
-      indices = raw instanceof Uint32Array ? raw : new Uint32Array(raw);
+      const idxAccessor = json.accessors?.[prim.indices];
+      if (!idxAccessor) {
+        throw new Error(`GltfLoader: accessor ${prim.indices} does not exist in glTF (glTF declares ${json.accessors?.length ?? 0} accessors)`);
+      }
+      const hasAccessorData = idxAccessor.bufferView !== undefined || idxAccessor.sparse !== undefined;
+      indices = draco && !hasAccessorData
+        ? draco.indices
+        : await GltfLoader._readIndexAccessor(json, buffers, prim.indices);
+    } else if (draco) {
+      indices = draco.indices;
     } else {
       // Non-indexed: sequential
       indices = new Uint32Array(vertexCount);
       for (let i = 0; i < vertexCount; i++) indices[i] = i;
     }
 
+    // TRIANGLE_STRIP / TRIANGLE_FAN → 三角形列表（退化三角形跳过）。
+    // Draco 解码产物本身就是三角形面列表，不再做 strip/fan 转换。
+    if (draco && mode !== 4) {
+      console.warn(`GltfLoader: KHR_draco_mesh_compression primitive declares mode ${mode}; Draco output is a triangle list and is used as TRIANGLES`);
+    } else if (mode === 5) {
+      indices = GltfLoader._convertTriangleStrip(indices);
+    } else if (mode === 6) {
+      indices = GltfLoader._convertTriangleFan(indices);
+    }
+
+    // 原始索引（unweld 后 indices 会被替换成顺序索引；TANGENT 重排仍按源索引）
+    const sourceIndices = indices;
+
     // Read normal accessor (optional – generate flat normals if absent)
     const normIdx = prim.attributes.NORMAL;
+    const normalsRaw = normIdx !== undefined ? await readAttribute('NORMAL', 3) : undefined;
     let normals: Float32Array;
     let unwelded = false;
-    if (normIdx !== undefined) {
-      normals = GltfLoader._readFloatAccessor(json, buffers, normIdx, 3);
-    } else if (prim.indices !== undefined) {
+    if (normalsRaw) {
+      normals = normalsRaw;
+    } else if (indexed) {
       // Indexed triangles are defined by index triples: un-weld the vertices
       // and assign each triangle its own flat face normal.
       unwelded = true;
@@ -596,17 +792,21 @@ export class GltfLoader {
 
     // 3D Tiles _BATCHID (optional): per-vertex batch indices, remapped to the
     // final vertex layout (the flat-normal unweld reorders vertices by index).
-    const batchIdx = prim.attributes._BATCHID ?? prim.attributes._BATCH_ID;
+    const batchSemantic = prim.attributes._BATCHID !== undefined ? '_BATCHID' : '_BATCH_ID';
+    const batchIdx = prim.attributes[batchSemantic];
     let batchIds: Uint32Array | undefined;
     if (batchIdx !== undefined) {
-      const raw = GltfLoader._readFloatAccessor(json, buffers, batchIdx, 1);
-      const source = new Uint32Array(raw.length);
-      for (let i = 0; i < raw.length; i++) source[i] = Math.round(raw[i]);
-      if (unwelded) {
-        batchIds = new Uint32Array(indices.length);
-        for (let i = 0; i < indices.length; i++) batchIds[i] = source[indices[i]];
-      } else {
-        batchIds = source;
+      const raw = await readAttribute(batchSemantic, 1);
+      if (raw) {
+        const source = new Uint32Array(raw.length);
+        for (let i = 0; i < raw.length; i++) source[i] = Math.round(raw[i]);
+        if (unwelded) {
+          // unweld 后 indices 变成顺序索引；重排按 unweld 之前的源索引（sourceIndices）
+          batchIds = new Uint32Array(indices.length);
+          for (let i = 0; i < indices.length; i++) batchIds[i] = source[sourceIndices[i]];
+        } else {
+          batchIds = source;
+        }
       }
     }
 
@@ -628,21 +828,122 @@ export class GltfLoader {
     // Material
     const material = GltfLoader._parseMaterial(json, images, ktx2Sources, prim.material);
 
-    return { vertices, indices, material, batchIds };
+    // 切线（4 float / 顶点）：
+    //  - 有 TANGENT：原样读；unweld 过（无 NORMAL 的索引网格）时按源索引重排；
+    //  - 无 TANGENT 但材质带法线贴图：有 TEXCOORD_0 → generateTangents；
+    //    没有 UV 无法生成 → 忽略法线贴图 + warn 一次。
+    let tangents: Float32Array | undefined;
+    const tangentIdx = prim.attributes.TANGENT;
+    const hasNormalTexture = material.normalTexture !== undefined || material.normalKtx2 !== undefined;
+    const outCount = positions.length / 3;
+    if (tangentIdx !== undefined) {
+      const read = await readAttribute('TANGENT', 4);
+      if (read) {
+        if (unwelded) {
+          tangents = new Float32Array(outCount * 4);
+          const used = Math.min(outCount, sourceIndices.length);
+          for (let i = 0; i < used; i++) {
+            const src = sourceIndices[i];
+            tangents[i * 4 + 0] = read[src * 4 + 0];
+            tangents[i * 4 + 1] = read[src * 4 + 1];
+            tangents[i * 4 + 2] = read[src * 4 + 2];
+            tangents[i * 4 + 3] = read[src * 4 + 3];
+          }
+        } else {
+          // 必须是 VEC4 × 顶点数（畸形 accessor 不上传成错位切线）
+          tangents = read.length === outCount * 4 ? read : undefined;
+        }
+      }
+    } else if (hasNormalTexture) {
+      const generated = uvIdx !== undefined && GltfLoader._canGenerateTangents(positions, normals, uvs, indices)
+        ? generateTangents(positions, normals, uvs, indices)
+        : undefined;
+      tangents = generated;
+    }
+    // 有法线贴图却没有可用切线（无 UV / 畸形 TANGENT / 索引非法）：忽略法线贴图 + warn，不让加载失败
+    if (hasNormalTexture && tangents === undefined) {
+      console.warn(
+        'GltfLoader: material has a normalTexture but the primitive has no usable TANGENT / TEXCOORD_0; ignoring the normal map'
+      );
+      delete material.normalTexture;
+      delete material.normalKtx2;
+      material.normalScale = 1;
+    }
+
+    return { vertices, indices, material, batchIds, tangents };
+  }
+
+  /**
+   * TRIANGLE_STRIP（mode 5）→ 三角形列表索引。
+   * 第 i 个三角形为 (i, i+1, i+2)；i 为奇数时翻转绕序以保持正面朝向；重复下标（退化三角形）跳过。
+   */
+  private static _convertTriangleStrip(indices: Uint32Array): Uint32Array {
+    const out: number[] = [];
+    for (let i = 0; i + 2 < indices.length; i++) {
+      const a = indices[i];
+      const b = indices[i + 1];
+      const c = indices[i + 2];
+      if (a === b || b === c || a === c) continue;
+      if (i & 1) out.push(b, a, c);
+      else out.push(a, b, c);
+    }
+    return new Uint32Array(out);
+  }
+
+  /**
+   * TRIANGLE_FAN（mode 6）→ 三角形列表索引：第 i 个三角形为 (0, i+1, i+2)，退化三角形跳过。
+   */
+  private static _convertTriangleFan(indices: Uint32Array): Uint32Array {
+    const out: number[] = [];
+    if (indices.length < 3) return new Uint32Array(0);
+    const first = indices[0];
+    for (let i = 1; i + 1 < indices.length; i++) {
+      const b = indices[i];
+      const c = indices[i + 1];
+      if (first === b || b === c || first === c) continue;
+      out.push(first, b, c);
+    }
+    return new Uint32Array(out);
+  }
+
+  /**
+   * generateTangents 的前置校验（它对长度 / 索引越界直接抛错）：法线数 = 顶点数、UV = 2 float/顶点、
+   * 索引数为 3 的倍数且全部 < 顶点数。不满足时调用方忽略法线贴图，而不是让整个模型加载失败
+   *（旧实现遇到这类畸形数据只是画错，不抛）。
+   */
+  private static _canGenerateTangents(
+    positions: Float32Array,
+    normals: Float32Array,
+    uvs: Float32Array,
+    indices: Uint32Array
+  ): boolean {
+    const vertexCount = positions.length / 3;
+    if (normals.length !== positions.length || uvs.length !== vertexCount * 2) return false;
+    if (indices.length % 3 !== 0) return false;
+    for (let i = 0; i < indices.length; i++) {
+      if (indices[i] >= vertexCount) return false;
+    }
+    return true;
   }
 
   // ── Accessor reading ─────────────────────────────────────────────────────────
 
   /**
    * Read an accessor as a flat Float32Array, converting from any component type.
+   * bufferView 经 BufferViewReader 读取（自动解 EXT_meshopt_compression），随后应用
+   * sparse 覆盖：基底 bufferView 可缺省（= 全 0），再按 sparse.indices / values 逐元素覆盖。
+   * 输出按调用方声明的 `componentCount` 紧凑排列：accessor 元素分量更多时只取前
+   * `componentCount` 个（真实资产常见：meshopt OCTAHEDRAL 过滤的法线是 VEC4 × normalized
+   * BYTE，第 4 字节是填充；这里按 NORMAL 语义截成 3 个分量）。
+   *
    * @param componentCount - Expected number of components per element (e.g., 3 for VEC3).
    */
-  private static _readFloatAccessor(
+  private static async _readFloatAccessor(
     json: GltfJson,
     buffers: ArrayBuffer[],
     accessorIndex: number,
     componentCount: number
-  ): Float32Array {
+  ): Promise<Float32Array> {
     const accessor = json.accessors?.[accessorIndex];
     if (!accessor) {
       throw new Error(`GltfLoader: accessor ${accessorIndex} does not exist in glTF (glTF declares ${json.accessors?.length ?? 0} accessors)`);
@@ -650,48 +951,59 @@ export class GltfLoader {
     const typeCount  = ACCESSOR_TYPE_COUNT[accessor.type] ?? componentCount;
     const compSize   = COMPONENT_TYPE_SIZE[accessor.componentType] ?? 4;
     const count      = accessor.count;
-
-    if (accessor.bufferView === undefined) {
-      // Sparse or zero-filled accessor (sparse not yet supported)
-      return new Float32Array(count * typeCount);
-    }
-
-    const bv = json.bufferViews?.[accessor.bufferView];
-    if (!bv) {
-      throw new Error(`GltfLoader: accessor ${accessorIndex} references missing bufferView ${accessor.bufferView}`);
-    }
-    const buffer = buffers[bv.buffer];
-    if (!buffer) {
-      throw new Error(`GltfLoader: accessor ${accessorIndex} bufferView ${accessor.bufferView} references missing buffer ${bv.buffer}`);
-    }
-    const byteOffset = (bv.byteOffset ?? 0) + (accessor.byteOffset ?? 0);
-    const stride   = bv.byteStride ?? (typeCount * compSize);
-    const isPacked = stride === typeCount * compSize;
-
-    if (accessor.componentType === 5126 /* FLOAT */ && isPacked) {
-      // Fast path: already Float32, no stride gaps
-      const byteLength = count * typeCount * 4;
-      if (byteOffset < 0 || byteOffset + byteLength > buffer.byteLength) {
-        throw new Error(`GltfLoader: accessor ${accessorIndex} read out of bounds (byteOffset ${byteOffset} + ${byteLength} bytes exceeds buffer size ${buffer.byteLength})`);
-      }
-      return new Float32Array(buffer.slice(
-        byteOffset,
-        byteOffset + byteLength
-      ));
-    }
-
-    // Slow path: convert each element
-    const out   = new Float32Array(count * typeCount);
-    const dv    = new DataView(buffer);
     const normalized = accessor.normalized ?? false;
+    const out        = new Float32Array(count * componentCount);
+    const readCount  = Math.min(typeCount, componentCount);
 
-    for (let i = 0; i < count; i++) {
-      const base = byteOffset + i * stride;
-      for (let j = 0; j < typeCount; j++) {
-        const off = base + j * compSize;
-        out[i * typeCount + j] = GltfLoader._readComponent(
-          dv, off, accessor.componentType, normalized
+    if (accessor.bufferView !== undefined) {
+      const { bytes, byteStride } = await readBufferView(json, buffers, accessor.bufferView);
+      const byteOffset = accessor.byteOffset ?? 0;
+      const stride     = byteStride ?? (typeCount * compSize);
+      const isPacked   = stride === typeCount * compSize;
+      // 需要的最末字节（相对 bufferView 起点）：count 个元素、步长 stride
+      const neededBytes = byteOffset + (count > 0 ? (count - 1) * stride + typeCount * compSize : 0);
+      if (byteOffset < 0 || neededBytes > bytes.byteLength) {
+        throw new Error(
+          `GltfLoader: accessor ${accessorIndex} read out of bounds (byteOffset ${byteOffset} + ${neededBytes - byteOffset} bytes exceeds bufferView size ${bytes.byteLength})`
         );
+      }
+
+      if (
+        accessor.componentType === 5126 /* FLOAT */ && isPacked && typeCount === componentCount
+        && ((bytes.byteOffset + byteOffset) & 3) === 0
+      ) {
+        // Fast path: already Float32, no stride gaps, 4-byte aligned
+        out.set(new Float32Array(bytes.buffer, bytes.byteOffset + byteOffset, count * typeCount));
+      } else {
+        // Slow path: convert each element
+        const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        for (let i = 0; i < count; i++) {
+          const base = byteOffset + i * stride;
+          for (let j = 0; j < readCount; j++) {
+            out[i * componentCount + j] = GltfLoader._readComponent(
+              dv, base + j * compSize, accessor.componentType, normalized
+            );
+          }
+        }
+      }
+    }
+
+    if (accessor.sparse) {
+      const valSize = COMPONENT_TYPE_SIZE[accessor.componentType] ?? 4;
+      const valStride = typeCount * valSize;
+      const sparse = await GltfLoader._readSparse(json, buffers, accessorIndex, accessor, count, valStride);
+      // _readSparse 已校验 values 范围；sparse 只在 accessor.sparse 存在时返回 null 之外的值
+      if (sparse) {
+        const dv = new DataView(sparse.values.buffer, sparse.values.byteOffset, sparse.values.byteLength);
+        for (let i = 0; i < sparse.indices.length; i++) {
+          const target = sparse.indices[i] * componentCount;
+          const base = sparse.valuesOffset + i * valStride;
+          for (let j = 0; j < readCount; j++) {
+            out[target + j] = GltfLoader._readComponent(
+              dv, base + j * valSize, accessor.componentType, normalized
+            );
+          }
+        }
       }
     }
 
@@ -699,53 +1011,135 @@ export class GltfLoader {
   }
 
   /**
-   * Read an index accessor, returning Uint16Array or Uint32Array depending on component type.
+   * 解析 accessor.sparse：indices 定位被覆盖元素，values 给新值；校验字段 / 边界 / 下标范围。
+   * 返回 null 表示该 accessor 没有 sparse。
+   *
+   * @param elementCount accessor.count（下标范围校验依据）
+   * @param valueElementSize 每个 sparse 元素的字节数（float：typeCount × compSize；索引：compSize）
    */
-  private static _readIndexAccessor(
+  private static async _readSparse(
+    json: GltfJson,
+    buffers: ArrayBuffer[],
+    accessorIndex: number,
+    accessor: GltfAccessor,
+    elementCount: number,
+    valueElementSize: number
+  ): Promise<SparsePayload | null> {
+    const sparse = accessor.sparse;
+    if (!sparse) return null;
+    const sparseCount = sparse.count;
+    if (!Number.isInteger(sparseCount) || sparseCount < 0) {
+      throw new Error(`GltfLoader: accessor ${accessorIndex} sparse.count ${String(sparseCount)} is invalid`);
+    }
+    const indicesInfo = sparse.indices;
+    const valuesInfo = sparse.values;
+    if (!indicesInfo || !valuesInfo) {
+      throw new Error(`GltfLoader: accessor ${accessorIndex} sparse.indices / sparse.values is missing`);
+    }
+    const idxType = indicesInfo.componentType;
+    if (idxType !== 5121 && idxType !== 5123 && idxType !== 5125) {
+      throw new Error(
+        `GltfLoader: accessor ${accessorIndex} sparse.indices.componentType ${String(idxType)} is not UBYTE/USHORT/UINT`
+      );
+    }
+    const idxSize = COMPONENT_TYPE_SIZE[idxType];
+
+    const idxData = await readBufferView(json, buffers, indicesInfo.bufferView);
+    const idxOffset = indicesInfo.byteOffset ?? 0;
+    const idxBytes = sparseCount * idxSize;
+    if (idxOffset < 0 || idxOffset + idxBytes > idxData.bytes.byteLength) {
+      throw new Error(
+        `GltfLoader: accessor ${accessorIndex} sparse indices read out of bounds (byteOffset ${idxOffset} + ${idxBytes} bytes exceeds bufferView size ${idxData.bytes.byteLength})`
+      );
+    }
+    const idxDv = new DataView(idxData.bytes.buffer, idxData.bytes.byteOffset, idxData.bytes.byteLength);
+    const indices = new Uint32Array(sparseCount);
+    for (let i = 0; i < sparseCount; i++) {
+      const off = idxOffset + i * idxSize;
+      const target = idxType === 5121
+        ? idxDv.getUint8(off)
+        : idxType === 5123 ? idxDv.getUint16(off, true) : idxDv.getUint32(off, true);
+      if (target >= elementCount) {
+        throw new Error(
+          `GltfLoader: accessor ${accessorIndex} sparse index ${target} out of range (accessor count ${elementCount})`
+        );
+      }
+      indices[i] = target;
+    }
+
+    const valuesData = await readBufferView(json, buffers, valuesInfo.bufferView);
+    const valuesOffset = valuesInfo.byteOffset ?? 0;
+    const valuesBytes = sparseCount * valueElementSize;
+    if (valuesOffset < 0 || valuesOffset + valuesBytes > valuesData.bytes.byteLength) {
+      throw new Error(
+        `GltfLoader: accessor ${accessorIndex} sparse values read out of bounds (byteOffset ${valuesOffset} + ${valuesBytes} bytes exceeds bufferView size ${valuesData.bytes.byteLength})`
+      );
+    }
+    return { indices, values: valuesData.bytes, valuesOffset };
+  }
+
+  /**
+   * Read an index accessor as a Uint32Array（经 BufferViewReader，应用 sparse 覆盖）。
+   * 保留 UBYTE / USHORT / UINT 快路径，其余 / 未对齐走 DataView 兜底。
+   */
+  private static async _readIndexAccessor(
     json: GltfJson,
     buffers: ArrayBuffer[],
     accessorIndex: number
-  ): Uint16Array | Uint32Array {
+  ): Promise<Uint32Array> {
     const accessor = json.accessors?.[accessorIndex];
     if (!accessor) {
       throw new Error(`GltfLoader: accessor ${accessorIndex} does not exist in glTF (glTF declares ${json.accessors?.length ?? 0} accessors)`);
     }
     const count      = accessor.count;
     const compType   = accessor.componentType;
+    const out        = new Uint32Array(count);
 
-    if (accessor.bufferView === undefined) {
-      return new Uint32Array(count);
+    if (accessor.bufferView !== undefined) {
+      const { bytes } = await readBufferView(json, buffers, accessor.bufferView);
+      const byteOff  = accessor.byteOffset ?? 0;
+      const compSize = COMPONENT_TYPE_SIZE[compType] ?? 2;
+      if (byteOff < 0 || byteOff + count * compSize > bytes.byteLength) {
+        throw new Error(
+          `GltfLoader: accessor ${accessorIndex} read out of bounds (byteOffset ${byteOff} + ${count * compSize} bytes exceeds bufferView size ${bytes.byteLength})`
+        );
+      }
+      const absOffset = bytes.byteOffset + byteOff;
+
+      if (compType === 5125 /* UNSIGNED_INT */ && (absOffset & 3) === 0) {
+        out.set(new Uint32Array(bytes.buffer, absOffset, count));
+      } else if (compType === 5123 /* UNSIGNED_SHORT */ && (absOffset & 1) === 0) {
+        const src = new Uint16Array(bytes.buffer, absOffset, count);
+        for (let i = 0; i < count; i++) out[i] = src[i];
+      } else if (compType === 5121 /* UNSIGNED_BYTE */) {
+        const src = new Uint8Array(bytes.buffer, absOffset, count);
+        for (let i = 0; i < count; i++) out[i] = src[i];
+      } else {
+        // Fallback（未对齐或未知组件类型）
+        const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        for (let i = 0; i < count; i++) {
+          out[i] = GltfLoader._readComponent(dv, byteOff + i * compSize, compType, false);
+        }
+      }
     }
 
-    const bv = json.bufferViews?.[accessor.bufferView];
-    if (!bv) {
-      throw new Error(`GltfLoader: accessor ${accessorIndex} references missing bufferView ${accessor.bufferView}`);
-    }
-    const buffer = buffers[bv.buffer];
-    if (!buffer) {
-      throw new Error(`GltfLoader: accessor ${accessorIndex} bufferView ${accessor.bufferView} references missing buffer ${bv.buffer}`);
-    }
-    const byteOff  = (bv.byteOffset ?? 0) + (accessor.byteOffset ?? 0);
-
-    if (compType === 5123 /* UNSIGNED_SHORT */) {
-      return new Uint16Array(buffer.slice(byteOff, byteOff + count * 2));
-    }
-    if (compType === 5125 /* UNSIGNED_INT */) {
-      return new Uint32Array(buffer.slice(byteOff, byteOff + count * 4));
-    }
-    if (compType === 5121 /* UNSIGNED_BYTE */) {
-      const bytes = new Uint8Array(buffer, byteOff, count);
-      const out   = new Uint32Array(count);
-      for (let i = 0; i < count; i++) out[i] = bytes[i];
-      return out;
+    if (accessor.sparse) {
+      const valSize = COMPONENT_TYPE_SIZE[compType] ?? 2;
+      const sparse = await GltfLoader._readSparse(json, buffers, accessorIndex, accessor, count, valSize);
+      if (sparse) {
+        const dv = new DataView(sparse.values.buffer, sparse.values.byteOffset, sparse.values.byteLength);
+        for (let i = 0; i < sparse.indices.length; i++) {
+          const off = sparse.valuesOffset + i * valSize;
+          const value = compType === 5125
+            ? dv.getUint32(off, true)
+            : compType === 5123 ? dv.getUint16(off, true)
+              : compType === 5121 ? dv.getUint8(off)
+                : GltfLoader._readComponent(dv, off, compType, false);
+          out[sparse.indices[i]] = value;
+        }
+      }
     }
 
-    // Fallback
-    const out = new Uint32Array(count);
-    const dv  = new DataView(buffer);
-    for (let i = 0; i < count; i++) {
-      out[i] = GltfLoader._readComponent(dv, byteOff + i * 2, compType, false);
-    }
     return out;
   }
 
@@ -780,17 +1174,57 @@ export class GltfLoader {
 
   // ── Material parsing ─────────────────────────────────────────────────────────
 
+  /** texCoord ≠ 0 只 warn 一次（同一文件多张贴图共用同一个集合时避免刷屏）。 */
+  private static _warnedTexCoord = false;
+
+  /**
+   * 解析一个 glTF textureInfo：`texCoord ≠ 0` → warn 一次并忽略（W1 只支持
+   * TEXCOORD_0）；KTX2（KHR_texture_basisu）优先，其次是解码位图。纹理表缺失 /
+   * 索引非法 / 图片解码失败 → 空对象（调用方按「无贴图」处理）。
+   */
+  private static _resolveTexture(
+    json: GltfJson,
+    images: (ImageBitmap | null)[],
+    ktx2Sources: Map<number, ArrayBuffer>,
+    info: GltfTextureInfo | undefined
+  ): { image?: ImageBitmap; ktx2?: ArrayBuffer } {
+    if (!info || !json.textures) return {};
+    if (info.texCoord !== undefined && info.texCoord !== 0) {
+      if (!GltfLoader._warnedTexCoord) {
+        GltfLoader._warnedTexCoord = true;
+        console.warn(
+          `GltfLoader: texture texCoord ${info.texCoord} is not supported (only TEXCOORD_0); ignoring that texture`
+        );
+      }
+      return {};
+    }
+    const texEntry = json.textures[info.index];
+    if (!texEntry) return {};
+    const source = texEntry.source ?? texEntry.extensions?.KHR_texture_basisu?.source;
+    if (source === undefined) return {};
+    // KTX2 优先：同 source 不可能有 ImageBitmap
+    const ktx2 = ktx2Sources.get(source);
+    if (ktx2) return { ktx2 };
+    const bmp = images[source];
+    return bmp ? { image: bmp } : {};
+  }
+
   private static _parseMaterial(
     json: GltfJson,
     images: (ImageBitmap | null)[],
     ktx2Sources: Map<number, ArrayBuffer>,
     materialIndex?: number
   ): ParsedMaterial {
+    // 缺省 = glTF 2.0 规范缺省（metallic 1 / roughness 1 / alphaCutoff 0.5 / occlusion 1 / normalScale 1）
     const defaults: ParsedMaterial = {
       baseColorFactor: [1, 1, 1, 1],
-      metallicFactor:  0.0,
-      roughnessFactor: 0.5,
+      metallicFactor:  1.0,
+      roughnessFactor: 1.0,
+      normalScale:     1.0,
+      occlusionStrength: 1.0,
+      emissiveFactor:  [0, 0, 0],
       alphaMode:       'OPAQUE',
+      alphaCutoff:     0.5,
       doubleSided:     false,
     };
 
@@ -801,28 +1235,31 @@ export class GltfLoader {
 
     const pbr = mat.pbrMetallicRoughness ?? {};
     const baseColorFactor = (pbr.baseColorFactor ?? [1, 1, 1, 1]) as [number, number, number, number];
-    const metallicFactor  = pbr.metallicFactor  ?? 0.0;
-    const roughnessFactor = pbr.roughnessFactor ?? 0.5;
+    const metallicFactor  = pbr.metallicFactor  ?? 1.0;
+    const roughnessFactor = pbr.roughnessFactor ?? 1.0;
     const alphaMode       = mat.alphaMode  ?? 'OPAQUE';
     const doubleSided     = mat.doubleSided ?? false;
+    const emissiveFactor  = (mat.emissiveFactor ?? [0, 0, 0]) as [number, number, number];
+    const alphaCutoff     = mat.alphaCutoff ?? 0.5;
 
-    // Resolve base-colour texture（KTX2 优先：同 source 不可能有 ImageBitmap）
-    let baseColorTexture: ImageBitmap | undefined;
-    let baseColorKtx2: ArrayBuffer | undefined;
-    if (pbr.baseColorTexture !== undefined && json.textures) {
-      const texEntry = json.textures[pbr.baseColorTexture.index];
-      if (texEntry?.source !== undefined) {
-        const ktx2 = ktx2Sources.get(texEntry.source);
-        if (ktx2) {
-          baseColorKtx2 = ktx2;
-        } else {
-          const bmp = images[texEntry.source];
-          if (bmp) baseColorTexture = bmp;
-        }
-      }
-    }
+    // 五张贴图统一解析（KTX2 优先；texCoord≠0 忽略）
+    const base = GltfLoader._resolveTexture(json, images, ktx2Sources, pbr.baseColorTexture);
+    const mr   = GltfLoader._resolveTexture(json, images, ktx2Sources, pbr.metallicRoughnessTexture);
+    const nor  = GltfLoader._resolveTexture(json, images, ktx2Sources, mat.normalTexture);
+    const occ  = GltfLoader._resolveTexture(json, images, ktx2Sources, mat.occlusionTexture);
+    const emi  = GltfLoader._resolveTexture(json, images, ktx2Sources, mat.emissiveTexture);
+    // 强度只在贴图真正可用时才有意义（贴图被忽略 → 保持缺省 1）
+    const normalScale = (nor.image || nor.ktx2) ? (mat.normalTexture?.scale ?? 1.0) : 1.0;
+    const occlusionStrength = (occ.image || occ.ktx2) ? (mat.occlusionTexture?.strength ?? 1.0) : 1.0;
 
-    return { baseColorFactor, metallicFactor, roughnessFactor, alphaMode, doubleSided, baseColorTexture, baseColorKtx2 };
+    return {
+      baseColorFactor, metallicFactor, roughnessFactor, alphaMode, alphaCutoff, doubleSided,
+      baseColorTexture: base.image, baseColorKtx2: base.ktx2,
+      metallicRoughnessTexture: mr.image, metallicRoughnessKtx2: mr.ktx2,
+      normalTexture: nor.image, normalKtx2: nor.ktx2, normalScale,
+      occlusionTexture: occ.image, occlusionKtx2: occ.ktx2, occlusionStrength,
+      emissiveTexture: emi.image, emissiveKtx2: emi.ktx2, emissiveFactor,
+    };
   }
 
   // ── Normal generation ────────────────────────────────────────────────────────
