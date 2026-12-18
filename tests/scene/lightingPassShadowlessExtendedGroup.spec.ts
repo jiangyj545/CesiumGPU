@@ -146,6 +146,10 @@ function makeGBufferFake(): GBufferPass {
       albedoView: { label: 'gb.albedo' },
       normalView: { label: 'gb.normal' },
       worldPosView: { label: 'gb.worldPos' },
+      // W1：BGL1 binding 4/5/6 恒声明、BG1 恒绑（缺这些视图会绑 undefined）
+      depthView: { label: 'gb.depth' },
+      materialView: { label: 'gb.material' },
+      emissiveView: { label: 'gb.emissive' },
     },
     sampler: { label: 'gb.sampler' },
   } as unknown as GBufferPass;

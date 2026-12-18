@@ -6,10 +6,62 @@ import {
   DRAPE_TEXTURE_COUNT,
   GBUFFER_SHADER,
   GBUFFER_GLOBE_ENTRY_POINT,
+  GBUFFER_PBR_ENTRY_POINT,
+  GBUFFER_PBR_NO_TANGENT_VERTEX_ENTRY_POINT,
+  GBUFFER_PBR_SHADER,
+  GBUFFER_PBR_VERTEX_ENTRY_POINT,
   GBUFFER_TERRAIN_ENTRY_POINT,
   GBUFFER_TERRAIN_UNLIT_ENTRY_POINT,
   GBUFFER_UNLIT_ENTRY_POINT,
+  PBR_FLAG_ALPHA_MASK,
+  PBR_FLAG_EMISSIVE_TEXTURE,
+  PBR_FLAG_MR_TEXTURE,
+  PBR_FLAG_NORMAL_TEXTURE,
+  PBR_FLAG_OCCLUSION_TEXTURE,
+  PBR_MATERIAL_GROUP2_BINDINGS,
+  PBR_MATERIAL_OFFSETS,
+  PBR_MATERIAL_UBO_SIZE,
 } from '../shaders/GBufferShader';
+
+/**
+ * PBR 材质输入（材质与色彩 PBR 改造 W1 · T3）：`PrimitiveOptions.pbr`。
+ * 只给 `shadingModel: 'pbr'` 的不透明子图元（OPAQUE / MASK）用；BLEND 走透明旧路径。
+ *
+ * 口径 = glTF 2.0 metallic-roughness：
+ *  - 因子全为线性值；缺省 metallic 1 / roughness 1 / emissive [0,0,0] / occlusionStrength 1 /
+ *    normalScale 1（glTF 规范缺省，≠ legacy 的 0 / 0.5）；
+ *  - 基色因子缺省取 `PrimitiveOptions.color` / `alpha`（Model 已把 glTF baseColorFactor 写进
+ *    color / alpha；两者都给出时 `baseColorFactor` 优先，并写入 `_color` / `_alpha`，此后
+ *    `primitive.color` / `alpha` 的改写照常同步到 PBR 材质 UBO）；
+ *  - 四张辅助贴图（ORM 约定：metallicRoughness.b/.g、occlusion.r）缺省不采样（flags 位跳过），
+ *    绑定用 1×1 白占位纹理；采样器复用组 1 的 baseColor 采样器；**贴图归调用方所有
+ *    （Model 持有并在 destroy 时释放），`Primitive.destroy()` 不释放它们**；
+ *  - `alphaCutoff` 给出即启用 alphaMode = MASK（`alpha < cutoff` discard，仍在不透明通道写深度）；
+ *  - `doubleSided` → 双面管线（cullMode 'none'，背面片元翻转 N / T）；
+ *  - `tangents` 长度须 = 顶点数 × 4，不符则构造期 warn 并忽略（走无切线管线）。
+ */
+export interface PbrMaterialInput {
+  /** 线性基色因子 RGBA（glTF baseColorFactor）；缺省取 PrimitiveOptions.color / alpha。 */
+  baseColorFactor?: readonly [number, number, number, number];
+  /** 金属度因子（缺省 1）。 */
+  metallicFactor?: number;
+  /** 粗糙度因子（缺省 1）。 */
+  roughnessFactor?: number;
+  /** 自发光因子（线性 RGB，缺省 [0, 0, 0]）。 */
+  emissiveFactor?: readonly [number, number, number];
+  /** 遮蔽强度（缺省 1）：`ao = mix(1, tex.r, occlusionStrength)`。 */
+  occlusionStrength?: number;
+  /** 法线贴图 xy 缩放（缺省 1）。 */
+  normalScale?: number;
+  /** alpha 裁切阈值：给出即 alphaMode = MASK（缺省 undefined = OPAQUE）。 */
+  alphaCutoff?: number;
+  /** 双面渲染（缺省 false）。 */
+  doubleSided?: boolean;
+  metallicRoughnessTexture?: GPUTexture;
+  normalTexture?: GPUTexture;
+  occlusionTexture?: GPUTexture;
+  emissiveTexture?: GPUTexture;
+}
 
 export interface PrimitiveOptions {
   /** Interleaved vertex buffer: [position(3), normal(3), uv(2)] per vertex */
@@ -25,6 +77,17 @@ export interface PrimitiveOptions {
   translucent?: boolean;
   /** Alpha for transparent primitives */
   alpha?: number;
+  /**
+   * PBR 材质（材质与色彩 PBR 改造 W1 · T3；见 {@link PbrMaterialInput}）。给出即本图元
+   * 走 PBR G-Buffer 管线（`isPbr === true`），写 material / emissive 两个新 MRT 通道，光照端
+   * 走 GGX + IBL；缺省 undefined = legacy Blinn-Phong 路径（零变化）。
+   */
+  pbr?: PbrMaterialInput;
+  /**
+   * 逐顶点切线（4 float / 顶点：xyz 切线 + w 手性），供 PBR 法线贴图 TBN 用。仅 PBR 图元
+   * 且带法线贴图时需要（无切线时管线不声明切线顶点槽，片元端回退确定性别名轴）。
+   */
+  tangents?: Float32Array;
   /**
    * Unlit (emissive) rendering: draw with the unlit G-Buffer pipeline variant.
    * The G-Buffer fragment writes a zero-length normal marker which the
@@ -169,6 +232,19 @@ export class Primitive {
   private _opaquePipeline: GPURenderPipeline | null = null;
   private _opaqueModelBindGroup: GPUBindGroup | null = null;
 
+  // ── PBR 材质（PrimitiveOptions.pbr；null = legacy 图元）──────────────────────
+  /** PBR 材质输入（null = legacy）；因子缺省值 = glTF 规范缺省，在 `_updatePbrMaterialUBO` 里补全。 */
+  private readonly _pbr: PbrMaterialInput | null;
+  /** PBR 材质 UBO（64 B：baseColorFactor / params0 / emissiveFactor / params1）。 */
+  private readonly _pbrUniformBuffer: GPUBuffer | null;
+  /** PBR 组 2 绑定（PbrMaterial UBO + 4 张贴图），按 BGL 身份缓存。 */
+  private _pbrBindGroup: GPUBindGroup | null = null;
+  private _pbrBindGroupLayout: GPUBindGroupLayout | null = null;
+  /** 缺省贴图占位（1×1 白，rgba8unorm）：PBR 图元恒建（4 B），缺某张辅助贴图时绑它（flags 位跳过采样）。 */
+  private _pbrPlaceholderTexture: GPUTexture | null = null;
+  /** 切线顶点缓冲（slot 1，float32x4 交错 stride 16），无切线为 null。 */
+  private readonly _tangentBuffer: GPUBuffer | null;
+
   /** 模型 UBO 打包复用缓冲（48 × f32 = 192 B）——每次绘制都要打包，不再逐次分配。 */
   private readonly _modelUboData = new Float32Array(48);
   /** 同一块缓冲的 32 位视图：脏检查按比特模式比对（NaN / −0 也稳定，不会每帧误判成「变了」）。 */
@@ -199,8 +275,11 @@ export class Primitive {
     this._context    = context;
     this._translucent = options.translucent ?? false;
     this._unlit      = options.unlit ?? false;
-    this._color      = options.color ?? Color.WHITE;
-    this._alpha      = options.alpha ?? 1.0;
+    // PBR 材质输入（与 legacy 互斥语义：给 pbr 即走 PBR 管线）
+    this._pbr        = options.pbr ?? null;
+    const bcf = options.pbr?.baseColorFactor;
+    this._color      = bcf ? new Color(bcf[0], bcf[1], bcf[2], bcf[3]) : (options.color ?? Color.WHITE);
+    this._alpha      = bcf ? bcf[3] : (options.alpha ?? 1.0);
     this._screenHalfWidthCssPx = options.screenSpaceHalfWidthCssPx ?? 0;
     this._origin = options.origin ?? null;
     this._transSplit = options.transSplit ?? false;
@@ -261,6 +340,50 @@ export class Primitive {
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
+    // PBR 材质 UBO（64 B 全 vec4，布局 = PBR_MATERIAL_OFFSETS）与缺省贴图占位：只在 PBR 图元上创建。
+    if (this._pbr) {
+      this._pbrUniformBuffer = device.createBuffer({
+        label: 'Primitive.PbrMaterialUBO',
+        size:  PBR_MATERIAL_UBO_SIZE,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
+      this._pbrPlaceholderTexture = device.createTexture({
+        label:  'Primitive.PbrPlaceholder',
+        size:   { width: 1, height: 1 },
+        format: 'rgba8unorm',
+        usage:  GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      });
+      device.queue.writeTexture(
+        { texture: this._pbrPlaceholderTexture },
+        new Uint8Array([255, 255, 255, 255]),
+        { bytesPerRow: 4 },
+        { width: 1, height: 1 }
+      );
+    } else {
+      this._pbrUniformBuffer = null;
+    }
+
+    // 切线顶点缓冲（PBR 图元的顶点槽 1，float32x4）：只给 PBR 图元且给出切线时创建。
+    // 长度必须 = 顶点数 × 4（顶点数 = vertices.length / 8）：错长的顶点缓冲会在绘制期触发
+    // WebGPU「vertex buffer too small」整条 draw 作废 → 构造期 warn 并忽略（走无切线管线）。
+    const tangents = this._pbr ? options.tangents : undefined;
+    const expectedTangentFloats = (options.vertices.length / 8) * 4;
+    if (tangents && tangents.length > 0 && tangents.length !== expectedTangentFloats) {
+      console.warn(
+        `Primitive: tangents 长度 ${tangents.length} ≠ 顶点数 × 4（${expectedTangentFloats}），已忽略切线（PBR 图元走无切线管线）`
+      );
+      this._tangentBuffer = null;
+    } else if (tangents && tangents.length > 0) {
+      this._tangentBuffer = device.createBuffer({
+        label: 'Primitive.TangentVBO',
+        size:  tangents.byteLength,
+        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+      });
+      context.writeBuffer(this._tangentBuffer, 0, new Float32Array(tangents));
+    } else {
+      this._tangentBuffer = null;
+    }
+
     // Model matrix
     this.modelMatrix = Matrix4.identity();
     if (options.position) {
@@ -274,21 +397,27 @@ export class Primitive {
     }
 
     // 1×1 white texture (placeholder)
+    // PBR 图元写白：基色因子（线性值）走 PBR 材质 UBO 的 baseColorFactor，fs_pbr 做
+    // `srgbToLinear(baseTexel) × baseColorFactor`——默认纹理若也写 _color 会把因子乘两次
+    //（无 baseColor 贴图的 glTF 材质 / 程序化 PBR 球都会偏暗偏饱和）。legacy 图元仍写
+    // _color（旧契约：颜色烘进默认纹理，fs_main 直接采样）。
     this._texture = device.createTexture({
       label:  'Primitive.BaseColor',
       size:   { width: 1, height: 1 },
       format: 'rgba8unorm',
       usage:  GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
     });
-    const white = new Uint8Array([
-      Math.round(this._color.red   * 255),
-      Math.round(this._color.green * 255),
-      Math.round(this._color.blue  * 255),
-      255,
-    ]);
+    const defaultTexel = this._pbr
+      ? new Uint8Array([255, 255, 255, 255])
+      : new Uint8Array([
+          Math.round(this._color.red   * 255),
+          Math.round(this._color.green * 255),
+          Math.round(this._color.blue  * 255),
+          255,
+        ]);
     device.queue.writeTexture(
       { texture: this._texture },
-      white,
+      defaultTexel,
       { bytesPerRow: 4 },
       { width: 1, height: 1 }
     );
@@ -303,6 +432,7 @@ export class Primitive {
 
     this._updateModelUBO();
     this._updateMaterialUBO();
+    if (this._pbr) this._updatePbrMaterialUBO();
 
     this._localBoundingSphere = this._computeBoundingSphere(options.vertices);
   }
@@ -317,6 +447,15 @@ export class Primitive {
 
   /** True when this primitive draws through the unlit (emissive) pipeline. */
   get unlit(): boolean { return this._unlit; }
+
+  /** True when this primitive draws through the PBR G-Buffer pipeline（`PrimitiveOptions.pbr`）。 */
+  get isPbr(): boolean { return this._pbr !== null; }
+
+  /** PBR 图元是否带切线顶点缓冲（决定 PBR 管线变体是否声明顶点槽 1）。 */
+  get hasTangents(): boolean { return this._tangentBuffer !== null; }
+
+  /** PBR 图元的双面标志（非 PBR 图元恒 false）。 */
+  get doubleSided(): boolean { return this._pbr?.doubleSided === true; }
 
   /**
    * 地表图元深度偏置开关（语义见 PrimitiveOptions.groundDepthBias）。可写：模型改
@@ -367,10 +506,12 @@ export class Primitive {
   set color(c: Color) {
     this._color = c;
     this._updateMaterialUBO();
+    if (this._pbr) this._updatePbrMaterialUBO();
     // 不透明管线（GBufferShader.fs_main）从 baseColorTexture 采样颜色、不读材质 UBO 的
     // baseColor；无贴图图元（如 3DTiles 白模）仍用构造时的 1×1 默认纯色纹理，
     // 故同步刷新该 texel 才能真正改色。透明/unlit 管线读 UBO，不触碰（零额外 GPU 流量）。
-    if (!this._translucent && this._usesDefaultColorTexture) {
+    // PBR 图元不刷新：默认纹理恒白，基色因子在 PBR 材质 UBO（上面已重传），否则会被乘两次。
+    if (!this._translucent && !this._pbr && this._usesDefaultColorTexture) {
       const clampByte = (v: number) => Math.max(0, Math.min(255, Math.round(v * 255)));
       const texel: Uint8Array<ArrayBuffer> = new Uint8Array([
         clampByte(c.red),
@@ -390,6 +531,7 @@ export class Primitive {
   set alpha(a: number) {
     this._alpha = a;
     this._updateMaterialUBO();
+    if (this._pbr) this._updatePbrMaterialUBO();
   }
 
   /**
@@ -451,6 +593,46 @@ export class Primitive {
     pass.setBindGroup(0, cameraGroup);
     pass.setBindGroup(1, this._opaqueModelBindGroup);
     pass.setVertexBuffer(0, this._vertexBuffer);
+    pass.setIndexBuffer(this._indexBuffer, 'uint32');
+    pass.drawIndexed(this._indexCount);
+  }
+
+  /**
+   * Bind and draw this PBR primitive in the G-Buffer pass（材质与色彩 PBR 改造 W1 · T3）。
+   * 绑定：组 0 相机 / 组 1 模型 UBO + baseColor 纹理 + 采样器 / 组 2 PbrMaterial UBO +
+   * 四张辅助贴图（缺省绑 1×1 白占位，flags 位跳过采样）；顶点槽 1 = 切线（有切线变体）。
+   * 组 1 与 opaque 管线共用同一份 BGL 身份（`buildOpaqueBindGroup`），未建时按 PBR 管线兜底。
+   */
+  drawPbr(pass: GPURenderPassEncoder, cameraGroup: GPUBindGroup, pipeline: GPURenderPipeline): void {
+    if (!this.show || this._translucent || !this._pbr) return;
+    if (!this._opaqueModelBindGroup) this.buildOpaqueBindGroup(pipeline);
+
+    const layout = pipeline.getBindGroupLayout(2);
+    if (!this._pbrBindGroup || this._pbrBindGroupLayout !== layout) {
+      const binds = PBR_MATERIAL_GROUP2_BINDINGS;
+      const placeholder = this._pbrPlaceholderTexture!;
+      const view = (t: GPUTexture | undefined) => (t ?? placeholder).createView();
+      this._pbrBindGroup = this._context.device.createBindGroup({
+        label: 'Primitive.PbrMaterialBG',
+        layout,
+        entries: [
+          { binding: binds.materialUbo, resource: { buffer: this._pbrUniformBuffer! } },
+          { binding: binds.metallicRoughnessTexture, resource: view(this._pbr.metallicRoughnessTexture) },
+          { binding: binds.normalTexture, resource: view(this._pbr.normalTexture) },
+          { binding: binds.occlusionTexture, resource: view(this._pbr.occlusionTexture) },
+          { binding: binds.emissiveTexture, resource: view(this._pbr.emissiveTexture) },
+        ],
+      });
+      this._pbrBindGroupLayout = layout;
+    }
+
+    this._updateModelUBO();
+
+    pass.setBindGroup(0, cameraGroup);
+    pass.setBindGroup(1, this._opaqueModelBindGroup!);
+    pass.setBindGroup(2, this._pbrBindGroup);
+    pass.setVertexBuffer(0, this._vertexBuffer);
+    if (this._tangentBuffer) pass.setVertexBuffer(1, this._tangentBuffer);
     pass.setIndexBuffer(this._indexBuffer, 'uint32');
     pass.drawIndexed(this._indexCount);
   }
@@ -538,6 +720,9 @@ export class Primitive {
     this._modelUniformBuffer.destroy();
     this._materialUniformBuffer.destroy();
     this._texture.destroy();
+    this._pbrUniformBuffer?.destroy();
+    this._pbrPlaceholderTexture?.destroy();
+    this._tangentBuffer?.destroy();
   }
 
   // ── Private ────────────────────────────────────────────────────────────────
@@ -675,6 +860,47 @@ export class Primitive {
     data[6] = this._screenHalfWidthDevicePx; // screenHalfWidthPx (device px)
     this._context.writeBuffer(this._materialUniformBuffer, 0, data);
   }
+
+  /**
+   * 打包 PBR 材质 UBO（64 B，布局 = PBR_MATERIAL_OFFSETS / fs_pbr 的 struct PbrMaterial）：
+   * baseColorFactor 取 `_color` / `_alpha`（Model 把 glTF baseColorFactor 写进 color / alpha，
+   * `primitive.color` / `alpha` 改写照常重传）；因子缺省 = glTF 规范缺省；params1.y = 位标志。
+   */
+  private _updatePbrMaterialUBO(): void {
+    const pbr = this._pbr;
+    const buffer = this._pbrUniformBuffer;
+    if (!pbr || !buffer) return;
+    const o = PBR_MATERIAL_OFFSETS;
+    const data = new Float32Array(PBR_MATERIAL_UBO_SIZE / 4); // 16 floats
+    data[o.baseColorFactor / 4 + 0] = this._color.red;
+    data[o.baseColorFactor / 4 + 1] = this._color.green;
+    data[o.baseColorFactor / 4 + 2] = this._color.blue;
+    data[o.baseColorFactor / 4 + 3] = this._alpha;
+    data[o.params0 / 4 + 0] = pbr.metallicFactor ?? 1;      // glTF 规范缺省 1（≠ legacy 0）
+    data[o.params0 / 4 + 1] = pbr.roughnessFactor ?? 1;     // glTF 规范缺省 1（≠ legacy 0.5）
+    data[o.params0 / 4 + 2] = pbr.occlusionStrength ?? 1;
+    data[o.params0 / 4 + 3] = pbr.normalScale ?? 1;
+    const emissive = pbr.emissiveFactor ?? [0, 0, 0];
+    data[o.emissiveFactor / 4 + 0] = emissive[0];
+    data[o.emissiveFactor / 4 + 1] = emissive[1];
+    data[o.emissiveFactor / 4 + 2] = emissive[2];
+    data[o.params1 / 4 + 0] = pbr.alphaCutoff ?? 0.5;
+    data[o.params1 / 4 + 1] = this._pbrFlags();
+    this._context.writeBuffer(buffer, 0, data);
+  }
+
+  /** PbrMaterial.params1.y 的位标志：四张贴图的存在位 + alphaMode = MASK 位（见 GBufferShader）。 */
+  private _pbrFlags(): number {
+    const pbr = this._pbr;
+    if (!pbr) return 0;
+    let flags = 0;
+    if (pbr.metallicRoughnessTexture) flags |= PBR_FLAG_MR_TEXTURE;
+    if (pbr.normalTexture) flags |= PBR_FLAG_NORMAL_TEXTURE;
+    if (pbr.occlusionTexture) flags |= PBR_FLAG_OCCLUSION_TEXTURE;
+    if (pbr.emissiveTexture) flags |= PBR_FLAG_EMISSIVE_TEXTURE;
+    if (pbr.alphaCutoff !== undefined) flags |= PBR_FLAG_ALPHA_MASK;
+    return flags;
+  }
 }
 
 /**
@@ -722,7 +948,39 @@ export class PrimitiveCollection {
   get transparent(): Primitive[] {
     return this._primitives.filter(p => p.show && p.translucent);
   }
+
+  /**
+   * 集合里是否有会被绘制的 PBR **不透明**图元（`Primitive.isPbr && show && !translucent`）。
+   * `Scene.render` 每帧传 `primitives.hasPbr && scene.pbr.enabled` 给 `LightingPass.setPbrActive`
+   * （同值早退，零额外重建）；透明 PBR 图元（W2）不计。
+   */
+  get hasPbr(): boolean {
+    return this._primitives.some(p => p.isPbr && p.show && !p.translucent);
+  }
 }
+
+/**
+ * G-Buffer 颜色目标表（材质与色彩 PBR 改造 W1 · T3）。
+ * legacy 五条管线（opaque / unlit / globe / terrain×2）前 3 个目标同旧，target 3 / 4
+ * （material / emissive，rgba8unorm）`writeMask: 0`——只有 pass 开头清空写 0（⇒ shadingModel
+ * 0 = legacy），旧管线零额外带宽；PBR 管线（{@link buildPbrPipelines}）全开写。
+ */
+const LEGACY_GBUFFER_TARGETS: GPUColorTargetState[] = [
+  { format: 'rgba8unorm'  }, // albedo
+  { format: 'rgba16float' }, // normal
+  { format: 'rgba32float' }, // worldPos
+  { format: 'rgba8unorm', writeMask: 0 }, // material（legacy 不写）
+  { format: 'rgba8unorm', writeMask: 0 }, // emissive（legacy 不写）
+];
+
+/** PBR 管线颜色目标表：5 个目标全写（见 GBUFFER_PBR_SHADER 的 PbrGBufferOutput）。 */
+const PBR_GBUFFER_TARGETS: GPUColorTargetState[] = [
+  { format: 'rgba8unorm'  }, // albedo（sRGB 编码的线性基色）
+  { format: 'rgba16float' }, // normal（扰动后世界法线，w = 1）
+  { format: 'rgba32float' }, // worldPos（w = 偏置编码）
+  { format: 'rgba8unorm'  }, // material（m, r, ao, id ÷ 255）
+  { format: 'rgba8unorm'  }, // emissive（sRGB 编码自发光，A = 0）
+];
 
 /**
  * Build a render pipeline for the G-Buffer pass.
@@ -764,11 +1022,7 @@ export function buildOpaquePipeline(context: Context, depthFormat: GPUTextureFor
     fragment: {
       module:     shader,
       entryPoint: 'fs_main',
-      targets: [
-        { format: 'rgba8unorm'  }, // albedo
-        { format: 'rgba16float' }, // normal
-        { format: 'rgba32float' }, // worldPos
-      ],
+      targets: LEGACY_GBUFFER_TARGETS,
     },
     primitive:    { topology: 'triangle-list', cullMode: 'back' },
     depthStencil: { format: depthFormat, depthWriteEnabled: true, depthCompare: 'less' },
@@ -820,11 +1074,7 @@ export function buildUnlitPipeline(
     fragment: {
       module:     shader,
       entryPoint: GBUFFER_UNLIT_ENTRY_POINT,
-      targets: [
-        { format: 'rgba8unorm'  }, // albedo   — base colour written as-is
-        { format: 'rgba16float' }, // normal   — zero vector (unlit marker)
-        { format: 'rgba32float' }, // worldPos — kept for picking / depth
-      ],
+      targets: LEGACY_GBUFFER_TARGETS,
     },
     primitive:    { topology: 'triangle-list', cullMode: 'back' },
     depthStencil: { format: depthFormat, depthWriteEnabled: true, depthCompare: 'less' },
@@ -874,11 +1124,7 @@ export function buildGlobePipeline(
     fragment: {
       module:     shader,
       entryPoint: GBUFFER_GLOBE_ENTRY_POINT,
-      targets: [
-        { format: 'rgba8unorm'  }, // albedo — 影像纹理原样（显示色数据）
-        { format: 'rgba16float' }, // normal — 法线 + w=地表标记
-        { format: 'rgba32float' }, // worldPos
-      ],
+      targets: LEGACY_GBUFFER_TARGETS,
     },
     primitive:    { topology: 'triangle-list', cullMode: 'back' },
     depthStencil: { format: depthFormat, depthWriteEnabled: true, depthCompare: 'less' },
@@ -948,11 +1194,7 @@ export function buildTerrainPipelines(
       fragment: {
         module:     shader,
         entryPoint,
-        targets: [
-          { format: 'rgba8unorm'  }, // albedo   — 多纹理采样的影像（显示色数据）
-          { format: 'rgba16float' }, // normal   — 法线 + w = 地表标记 / 零法线
-          { format: 'rgba32float' }, // worldPos
-        ],
+        targets: LEGACY_GBUFFER_TARGETS,
       },
       primitive:    { topology: 'triangle-list', cullMode: 'back' },
       depthStencil: { format: depthFormat, depthWriteEnabled: true, depthCompare: 'less' },
@@ -973,6 +1215,123 @@ export interface TerrainPipelines {
   unlit: GPURenderPipeline;
   /** 组 2 布局（15 张纹理 + DrapeParams UBO），两条变体共用同一对象。 */
   drapeBindGroupLayout: GPUBindGroupLayout;
+}
+
+/** 同一剔除模式下按「是否声明切线顶点槽 1」分的两条 PBR 管线。 */
+export interface PbrCullPair {
+  /** 顶点槽 1 = 切线 float32x4（图元 `hasTangents`）。 */
+  tangents: GPURenderPipeline;
+  /** 不声明顶点槽 1（无切线：法线贴图不可用，TBN 回退别名轴）。 */
+  noTangents: GPURenderPipeline;
+}
+
+/** {@link buildPbrPipelines} 的产物：单面 / 双面 × 带切线 / 无切线 共四条 + 共用的组 2 布局。 */
+export interface PbrPipelines {
+  /** 单面（cullMode 'back'）。 */
+  singleSided: PbrCullPair;
+  /** 双面（cullMode 'none'，fs_pbr 按 front_facing 翻转 N / T）。 */
+  doubleSided: PbrCullPair;
+  /** 组 2 布局（PbrMaterial UBO + 四张贴图），四条管线共用同一身份（Primitive.drawPbr 按它建绑定组）。 */
+  materialBindGroupLayout: GPUBindGroupLayout;
+}
+
+/** 顶点槽 0（[position, normal, uv] 8 float）的布局描述，legacy / PBR 管线同款。 */
+const GBUFFER_VERTEX_SLOT0: GPUVertexBufferLayout = {
+  arrayStride: 32, // 8 floats × 4 bytes
+  attributes: [
+    { shaderLocation: 0, offset: 0,  format: 'float32x3' }, // position
+    { shaderLocation: 1, offset: 12, format: 'float32x3' }, // normal
+    { shaderLocation: 2, offset: 24, format: 'float32x2' }, // uv
+  ],
+};
+
+/** 顶点槽 1（切线 xyzw，PBR 管线 `tangents` 变体）。 */
+const PBR_TANGENT_SLOT1: GPUVertexBufferLayout = {
+  arrayStride: 16, // 4 floats × 4 bytes
+  attributes: [{ shaderLocation: 3, offset: 0, format: 'float32x4' }], // tangent (xyz) + handedness (w)
+};
+
+/**
+ * Build the PBR G-Buffer pipelines（材质与色彩 PBR 改造 W1 · T3；入口 vs_pbr / fs_pbr，
+ * 模块 {@link GBUFFER_PBR_SHADER}）。四条变体 = 单面（cullMode 'back'）/ 双面（'none'）×
+ * 带切线顶点槽 1 / 不带。与 `buildUnlitPipeline` 同款「身份复用」：组 0 / 组 1 取
+ * opaquePipeline 的同一 BGL（PBR 图元经 `Scene.addPrimitive` → `buildOpaqueBindGroup` 建的
+ * 组 1 绑定对 PBR 管线同样有效，阴影 / 拾取复用它不受影响）；组 2 = PbrMaterial UBO +
+ * 四张辅助贴图（{@link PBR_MATERIAL_GROUP2_BINDINGS}），采样器复用组 1。
+ * 片元采样纹理 5 张、绑定组 3 个（≤ adapter 上限 16 / 4）。
+ *
+ * @param context        - renderer context
+ * @param depthFormat    - depth format of the G-Buffer ('depth32float')
+ * @param opaquePipeline - the pipeline built by `buildOpaquePipeline`
+ */
+export function buildPbrPipelines(
+  context: Context,
+  depthFormat: GPUTextureFormat,
+  opaquePipeline: GPURenderPipeline
+): PbrPipelines {
+  const device = context.device;
+  const shader = device.createShaderModule({ code: GBUFFER_PBR_SHADER, label: 'GBufferPbrShader' });
+
+  // Identity-preserving layout reuse（见 buildUnlitPipeline）。
+  const cameraBGL = opaquePipeline.getBindGroupLayout(0);
+  const modelBGL  = opaquePipeline.getBindGroupLayout(1);
+  const G2 = PBR_MATERIAL_GROUP2_BINDINGS;
+  const materialBindGroupLayout = device.createBindGroupLayout({
+    label: 'GBuffer.PbrMaterialBGL2',
+    entries: [
+      { binding: G2.materialUbo, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+      { binding: G2.metallicRoughnessTexture, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+      { binding: G2.normalTexture, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+      { binding: G2.occlusionTexture, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+      { binding: G2.emissiveTexture, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+    ],
+  });
+  const layout = device.createPipelineLayout({ bindGroupLayouts: [cameraBGL, modelBGL, materialBindGroupLayout] });
+
+  const build = (label: string, cullMode: GPUCullMode, withTangents: boolean): GPURenderPipeline =>
+    device.createRenderPipeline({
+      label,
+      layout,
+      vertex: {
+        module: shader,
+        // 顶点入口必须与 VertexState 配套：无切线变体只给槽 0，用不含 @location(3) 的
+        // vs_pbr_notangent（WebGPU 校验：入口用到的每个 location 都要在 buffers 里提供，
+        // 否则 CreateRenderPipeline 报 "attribute slot 3 ... not present in the VertexState"）。
+        entryPoint: withTangents ? GBUFFER_PBR_VERTEX_ENTRY_POINT : GBUFFER_PBR_NO_TANGENT_VERTEX_ENTRY_POINT,
+        buffers: withTangents ? [GBUFFER_VERTEX_SLOT0, PBR_TANGENT_SLOT1] : [GBUFFER_VERTEX_SLOT0],
+      },
+      fragment: {
+        module:     shader,
+        entryPoint: GBUFFER_PBR_ENTRY_POINT,
+        targets:    PBR_GBUFFER_TARGETS,
+      },
+      primitive:    { topology: 'triangle-list', cullMode },
+      depthStencil: { format: depthFormat, depthWriteEnabled: true, depthCompare: 'less' },
+    });
+
+  return {
+    singleSided: {
+      tangents:    build('PbrPipeline', 'back', true),
+      noTangents:  build('PbrPipelineNoTangents', 'back', false),
+    },
+    doubleSided: {
+      tangents:    build('PbrDoubleSidedPipeline', 'none', true),
+      noTangents:  build('PbrDoubleSidedPipelineNoTangents', 'none', false),
+    },
+    materialBindGroupLayout,
+  };
+}
+
+/**
+ * 图元 → PBR 管线变体的选择（GBufferPass.execute 用）：按双面标志与是否带切线顶点缓冲。
+ */
+export function selectPbrPipeline(
+  pipelines: PbrPipelines,
+  doubleSided: boolean,
+  hasTangents: boolean
+): GPURenderPipeline {
+  const pair = doubleSided ? pipelines.doubleSided : pipelines.singleSided;
+  return hasTangents ? pair.tangents : pair.noTangents;
 }
 
 export default Primitive;

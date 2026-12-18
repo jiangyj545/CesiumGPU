@@ -136,11 +136,16 @@ TAA 开启时的编码顺序（其他详情见 [architecture.md](./architecture.
 2. **透明 WBOIT 在 TAA 之前**：贴地细线 / 面收益最大；悬浮在地面上方的半透明物按背后
    不透明深度重投影，存在视差拖影（邻域盒兜底）。
 3. **post 层特效不参与 TAA**（海洋、粒子、天气、洪水等）：交界处逐帧交替见第 4 节。
-4. **混合色域**：当前场景缓冲里「地表 / unlit / 透明 / 标注是显示值，lit 模型 / 背景 /
-   天空是线性值」。TAA 直接在 RT 原值上混合，**不做 gamma 换算**；HDR 模式下光照模型
-   的高亮边缘在运动中可能有轻微拖影（跨域邻域盒偏松），S6 色彩管线统一后根治。
+4. **混合色域**：TAA 直接在 RT 原值上混合，**不做任何 gamma 换算**。
+   - **HDR（`postProcess.enabled && toneMapping !== 'none'`）**：场景 RT（rgba16float）里全部写入方已是
+     **线性值**（地表 / lit / unlit / 透明 / 标注 / 天空 / 背景统一线性，见 [pbr.md](./pbr.md)「色彩域」），
+     所以 TAA 在 HDR 下就是**线性域混合**——这正是时域抗锯齿想要的，高亮边缘不再跨域失真。
+   - **LDR（`postProcess.enabled === false`）与 `toneMapping === 'none'`**：场景 RT 是显示域直通值
+     （与引入前逐字节相同），TAA 仍是显示域原值混合——对亮度加权混合的轻微偏差只在亮暗交界处可见，
+     属保持 LDR 零回归的有意取舍。
 5. **时域升采样（TAAU）不在本波**：`scene.taa.upscale` 只是预留字段，打开不生效。
-6. **色彩管线统一不在本波**：TAA 不修复也不改变既有的 HDR 重复 gamma 行为。
+6. **色彩管线口径**：地表二次 gamma 已在源头修复（HDR 下 Lighting 输出前转线性，`ToneMapping` 只编码一次），
+   TAA 的历史池 / resolve 目标仍是场景域（HDR = 线性 RGBA16F），不需要额外的 gamma 往返。
 7. **4K 及以上**：HDR 模式新增约 24 B/px（4K DPR 下可达约 199 MB 显存），建议关 TAA
    或改用 `neighborhood = 'cross'`。
 8. **细线在慢速运动中有轻微明暗交替**：运动像素的历史上限固定为 `movingMaxWeight`

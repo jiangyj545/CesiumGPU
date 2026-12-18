@@ -20,6 +20,7 @@ import {
   OVERLAY_CAMERA_OFFSETS,
   OVERLAY_CAMERA_UBO_SIZE,
   OVERLAY_SHADER,
+  OVERLAY_SHADER_LINEAR,
 } from '../../shaders/OverlayShader';
 
 /** Maximum number of billboards (points + labels) drawn per frame. */
@@ -109,6 +110,8 @@ export class OverlayPass implements IPass {
   private _pipelineLabel: GPURenderPipeline | null = null;
   private _cameraBGL: GPUBindGroupLayout | null = null;
   private _textureBGL: GPUBindGroupLayout | null = null;
+  /** 输出域：false = 显示域直写（缺省，LDR 旧路径）；true = 线性化输出（HDR，T6）。 */
+  private _outputLinear = false;
 
   private _cameraUBO: GPUBuffer | null = null;
   private _cameraBindGroup: GPUBindGroup | null = null;
@@ -481,6 +484,20 @@ export class OverlayPass implements IPass {
     this._buildPipelines();
   }
 
+  /**
+   * 统一线性 HDR（设计 §2 / T6）：`true` 时两条 billboard 管线改用线性输出版本
+   * （{@link OVERLAY_SHADER_LINEAR}：标注色输出前 `pow(2.2)`，写线性场景 RT）；`false` 回到
+   * 原文本（显示域直写）。`Scene.render` 每帧下发 `postProcess.enabled && toneMapping !== 'none'`。
+   * 与 {@link setTargetFormat} 同款：值变更（且 BGL 已建）才重建管线（同值幂等早退），
+   * 绑定组缓存与目标格式无关、沿用；prepare() 前只记录状态。
+   */
+  setOutputLinear(linear: boolean): void {
+    if (linear === this._outputLinear) return;
+    this._outputLinear = linear;
+    if (!this._cameraBGL || !this._textureBGL) return;
+    this._buildPipelines();
+  }
+
   destroy(): void {
     for (const entry of this._labelCache.values()) entry.texture.destroy();
     this._labelCache.clear();
@@ -497,14 +514,18 @@ export class OverlayPass implements IPass {
   // ── Private ─────────────────────────────────────────────────────────────────
 
   /**
-   * 建/重建两条 billboard 管线（prepare 与 setTargetFormat 共用；目标格式
-   * 取 {@link _format}）。要求 _cameraBGL/_textureBGL 已就绪（prepare 先建）。
+   * 建/重建两条 billboard 管线（prepare 与 setTargetFormat / setOutputLinear 共用；目标格式
+   * 取 {@link _format}，着色器文本按 {@link _outputLinear} 选线性版）。要求
+   * _cameraBGL/_textureBGL 已就绪（prepare 先建）。
    */
   private _buildPipelines(): void {
     const device = this._context.device;
     if (!this._cameraBGL || !this._textureBGL) return;
 
-    const module = device.createShaderModule({ code: OVERLAY_SHADER, label: 'OverlayShader' });
+    const module = device.createShaderModule({
+      code: this._outputLinear ? OVERLAY_SHADER_LINEAR : OVERLAY_SHADER,
+      label: this._outputLinear ? 'OverlayShaderLinear' : 'OverlayShader',
+    });
     const layout = device.createPipelineLayout({ bindGroupLayouts: [this._cameraBGL, this._textureBGL] });
 
     const vertexBuffers: GPUVertexBufferLayout[] = [{

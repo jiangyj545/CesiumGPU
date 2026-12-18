@@ -1,6 +1,7 @@
 import { Context } from '../renderer/Context';
 import { Scene } from './Scene';
 import { Primitive } from './Primitive';
+import type { PbrMaterialInput } from './Primitive';
 import { isNearGround } from './groundDepthBias';
 import { Matrix4 } from '../math/Matrix4';
 import { Cartesian3 } from '../math/Cartesian3';
@@ -10,9 +11,24 @@ import { Ktx2Decoder } from '../loader/Ktx2Decoder';
 
 // ── Options ───────────────────────────────────────────────────────────────────
 
+/**
+ * 模型着色模型：
+ *  - `'legacy'`（缺省）：旧 Blinn-Phong 路径。glTF 的金属度 / 粗糙度 / 法线 / 遮蔽 /
+ *    自发光贴图不参与着色——既有模型页与 tileset / b3dm 内容零变化。
+ *  - `'pbr'`：把 ParsedMaterial 的 factors + 四类辅助贴图 + 切线交给子图元
+ *    （`PrimitiveOptions.pbr` / `tangents`），G-Buffer 写材质通道、LightingPass 走 GGX + IBL。
+ */
+export type ModelShadingModel = 'legacy' | 'pbr';
+
 export interface ModelFromGltfOptions {
   /** URL of the GLTF or GLB file (absolute or relative). */
   url: string;
+  /**
+   * 着色模型（缺省 `'legacy'`，见 {@link ModelShadingModel}）。`'pbr'` 时 OPAQUE / MASK
+   * 子图元走 PBR 不透明管线（MASK 按 alphaCutoff discard、写深度）；`alphaMode='BLEND'`
+   * 的子图元仍走半透明旧路径（PBR 透明 W2）。
+   */
+  shadingModel?: ModelShadingModel;
   /**
    * The scene in which the model will be rendered.
    * Needed to access the WebGPU context and register primitives.
@@ -130,6 +146,8 @@ export class Model {
   private _context: Context;
   private _isReady = false;
   private _scale: number;
+  /** 着色模型（构造时定下；`'pbr'` 才把 PBR 输入交给子图元）。 */
+  private readonly _shadingModel: ModelShadingModel;
   /** Model-space bounds in glTF units (absent when the GLB declares no accessor min/max). */
   private _bounds: { center: number[]; radius: number } | null = null;
 
@@ -140,13 +158,15 @@ export class Model {
     context: Context,
     show: boolean,
     modelMatrix: Matrix4,
-    scale: number
+    scale: number,
+    shadingModel: ModelShadingModel
   ) {
     this._scene      = scene;
     this._context    = context;
     this._show      = show;
     this.modelMatrix = modelMatrix;
     this._scale      = scale;
+    this._shadingModel = shadingModel;
 
     // Placeholder – overwritten inside fromGltfAsync
     this.readyPromise = Promise.resolve(this);
@@ -167,12 +187,13 @@ export class Model {
       show        = true,
       scale       = 1.0,
       modelMatrix = Matrix4.identity(),
+      shadingModel = 'legacy',
     } = options;
 
     // Access the private _context field via the scene (consistent with existing code style)
     const context = (scene as unknown as { _context: Context })._context;
 
-    const model = new Model(scene, context, show, modelMatrix, scale);
+    const model = new Model(scene, context, show, modelMatrix, scale, shadingModel);
 
     // Actually assign the real ready promise after construction
     (model as { readyPromise: Promise<Model> }).readyPromise =
@@ -264,9 +285,47 @@ export class Model {
   private async _createPrimitive(meshPrim: ParsedMeshPrimitive, groundDepthBias: boolean): Promise<void> {
     const mat  = meshPrim.material;
     const rgba = mat.baseColorFactor;
+    const pbr  = this._shadingModel === 'pbr';
 
-    const isTranslucent = mat.alphaMode === 'BLEND' || rgba[3] < 1.0;
+    // legacy：BLEND 或 baseColorFactor.a < 1 都走半透明（旧行为逐位兼容）。
+    // pbr：只有 BLEND 走半透明旧路径（PBR 透明 W2）；OPAQUE / MASK 留在不透明通道——
+    // baseColorFactor.a 在 OPAQUE 下按 glTF 规范忽略，MASK 由 fs_pbr 按 alphaCutoff discard
+    // 并写深度。
+    const isTranslucent = pbr
+      ? mat.alphaMode === 'BLEND'
+      : (mat.alphaMode === 'BLEND' || rgba[3] < 1.0);
     const color  = new Color(rgba[0], rgba[1], rgba[2], rgba[3]);
+
+    // PBR 输入：只在 pbr 着色模型且子图元进不透明通道时构造（BLEND 走透明旧路径，不传 pbr）。
+    // 四张辅助贴图先于图元构造上传，PbrMaterialInput 随构造一次性交给图元（绑定组在
+    // Scene.addPrimitive 里按最终字段建）。
+    let pbrInput: PbrMaterialInput | undefined;
+    if (pbr && !isTranslucent) {
+      const normalTex = await this._uploadTexture(
+        mat.normalTexture, mat.normalKtx2, 'Model.NormalTex',
+      );
+      // 法线贴图必须有切线才能进 PBR 管线（无切线 = loader 已忽略法线贴图 / TANGENT 缺失）
+      const hasNormalMap = normalTex !== null && meshPrim.tangents !== undefined;
+      pbrInput = {
+        metallicFactor: mat.metallicFactor,
+        roughnessFactor: mat.roughnessFactor,
+        emissiveFactor: mat.emissiveFactor,
+        occlusionStrength: mat.occlusionStrength,
+        normalScale: hasNormalMap ? mat.normalScale : 1,
+        alphaCutoff: mat.alphaMode === 'MASK' ? mat.alphaCutoff : undefined,
+        doubleSided: mat.doubleSided,
+        metallicRoughnessTexture: (await this._uploadTexture(
+          mat.metallicRoughnessTexture, mat.metallicRoughnessKtx2, 'Model.MetallicRoughnessTex',
+        )) ?? undefined,
+        normalTexture: hasNormalMap ? normalTex! : undefined,
+        occlusionTexture: (await this._uploadTexture(
+          mat.occlusionTexture, mat.occlusionKtx2, 'Model.OcclusionTex',
+        )) ?? undefined,
+        emissiveTexture: (await this._uploadTexture(
+          mat.emissiveTexture, mat.emissiveKtx2, 'Model.EmissiveTex',
+        )) ?? undefined,
+      };
+    }
 
     const prim = new Primitive(this._context, {
       vertices:   meshPrim.vertices,
@@ -282,6 +341,8 @@ export class Model {
       // 模型原点在地表附近 → 底面与回到 0 的影像壳共面，开地表深度偏置
       //（半透明子图元同样开：透明管线读得到开关）。见 _originNearGround。
       groundDepthBias,
+      ...(pbrInput ? { pbr: pbrInput } : {}),
+      ...(pbrInput?.normalTexture && meshPrim.tangents ? { tangents: meshPrim.tangents } : {}),
     });
 
     // Apply the combined model × node matrix
@@ -290,11 +351,36 @@ export class Model {
     // Async load may finish after the app toggled `show` — inherit current state
     prim.show = this._show;
 
-    // Upload base-colour texture if available
-    if (mat.baseColorTexture) {
-      const bitmap  = mat.baseColorTexture;
+    // Upload base-colour texture if available（KTX2 优先：同 source 不可能两者都有）
+    const baseTex = await this._uploadTexture(
+      mat.baseColorTexture, mat.baseColorKtx2, 'Model.BaseColorTex',
+    );
+    if (baseTex) prim.setTexture(baseTex);
+
+    // Register with the scene
+    if (isTranslucent) {
+      this._scene.addTransparentPrimitive(prim);
+    } else {
+      this._scene.addPrimitive(prim);
+    }
+
+    this._primitives.push(prim);
+    this._nodeMatrices.push(meshPrim.nodeMatrix);
+  }
+
+  /**
+   * 上传一张可选贴图：解码位图（走 `copyExternalImageToTexture`，不翻转 Y）或 KTX2
+   * （KHR_texture_basisu，经 {@link Ktx2Decoder} 解码为压缩 GPUTexture）。两者都没有 →
+   * null。创建出的纹理都记入 `_textures`，随 `destroy()` 释放。
+   */
+  private async _uploadTexture(
+    bitmap: ImageBitmap | undefined,
+    ktx2: ArrayBuffer | undefined,
+    label: string
+  ): Promise<GPUTexture | null> {
+    if (bitmap) {
       const texture = this._context.device.createTexture({
-        label:  'Model.BaseColorTex',
+        label,
         size:   { width: bitmap.width, height: bitmap.height },
         format: 'rgba8unorm',
         usage:
@@ -307,29 +393,21 @@ export class Model {
         { texture },
         { width: bitmap.width, height: bitmap.height }
       );
-      prim.setTexture(texture);
       this._textures.push(texture);
-    } else if (mat.baseColorKtx2) {
+      return texture;
+    }
+    if (ktx2) {
       // KHR_texture_basisu：压缩纹理不可走 copyExternalImageToTexture /
       // RENDER_ATTACHMENT；mipLevelCount 由解码结果决定，绑定用法与 PNG 一致
       const decoder = Ktx2Decoder.instance;
       if (!decoder) {
         throw new Error('Model: KTX2 texture requires Ktx2Decoder.initialize() before loading the model');
       }
-      const decoded = await decoder.decodeToGpuTexture(this._context.device, mat.baseColorKtx2);
-      prim.setTexture(decoded.texture);
+      const decoded = await decoder.decodeToGpuTexture(this._context.device, ktx2);
       this._textures.push(decoded.texture);
+      return decoded.texture;
     }
-
-    // Register with the scene
-    if (isTranslucent) {
-      this._scene.addTransparentPrimitive(prim);
-    } else {
-      this._scene.addPrimitive(prim);
-    }
-
-    this._primitives.push(prim);
-    this._nodeMatrices.push(meshPrim.nodeMatrix);
+    return null;
   }
 
   /**

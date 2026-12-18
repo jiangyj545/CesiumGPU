@@ -137,4 +137,32 @@ export const OVERLAY_CAMERA_OFFSETS = { viewProj: 0, viewport: 64, params: 80 } 
 /** OverlayCamera 的 uniform struct 大小；= OverlayPass 相机 UBO 的 createBuffer 大小。 */
 export const OVERLAY_CAMERA_UBO_SIZE = 96;
 
+/**
+ * 线性输出版本（统一线性 HDR，设计 §2 / T6）：`OverlayPass.setOutputLinear(true)` 时使用。
+ * `fs_point` / `fs_label` 在写线性场景 RT 前把标注色 `pow(max(c, 0), 2.2)`（alpha 不变）。
+ * 由 {@link OVERLAY_SHADER} 经锚点精确替换派生——基础文本逐字节不变（LDR 零回归），锚点漂移抛错。
+ */
+function injectLinearOverlay(src: string): string {
+  const replaceOnce = (anchor: string, replacement: string): void => {
+    const first = src.indexOf(anchor);
+    if (first < 0) throw new Error(`OverlayShader: linear anchor not found: ${anchor}`);
+    if (src.indexOf(anchor, first + anchor.length) >= 0) {
+      throw new Error(`OverlayShader: linear anchor is not unique: ${anchor}`);
+    }
+    src = src.slice(0, first) + replacement + src.slice(first + anchor.length);
+  };
+  replaceOnce(
+    'return vec4<f32>(color.rgb, color.a * alpha);',
+    'return vec4<f32>(pow(max(color.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)), color.a * alpha);',
+  );
+  replaceOnce(
+    'return vec4<f32>(color.rgb * texel.rgb, alpha);',
+    'return vec4<f32>(pow(max(color.rgb * texel.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)), alpha);',
+  );
+  return src;
+}
+
+/** 线性输出标注着色器（HDR 路径专用；LDR 用 {@link OVERLAY_SHADER} 原文）。 */
+export const OVERLAY_SHADER_LINEAR = injectLinearOverlay(OVERLAY_SHADER);
+
 export default OVERLAY_SHADER;

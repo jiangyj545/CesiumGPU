@@ -2,6 +2,8 @@
  * Context - WebGPU device and adapter management.
  * Provides the core WebGPU resources required for rendering.
  */
+import { detectWebGPUSupport, WebGPUInitError } from './webgpuSupport';
+
 export interface ContextOptions {
   powerPreference?: GPUPowerPreference;
   requiredFeatures?: GPUFeatureName[];
@@ -21,9 +23,11 @@ export class Context {
 
   /**
    * Optional callback invoked once when the WebGPU device is lost.
-   * `reason` combines the GPUDeviceLostInfo reason with the browser message.
+   * `reason` is `GPUDeviceLostInfo.reason` (`'unknown'` | `'destroyed'`) and `message`
+   * is the browser-provided description. A deliberate `destroy()` resolves
+   * `device.lost` with `reason === 'destroyed'`, which is silent (no flag, no log, no callback).
    */
-  onDeviceLost: ((reason: string) => void) | null = null;
+  onDeviceLost: ((reason: string, message: string) => void) | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
     this._canvas = canvas;
@@ -43,19 +47,27 @@ export class Context {
 
   /**
    * Initialize WebGPU adapter, device, and canvas context.
-   * Throws if WebGPU is not supported.
+   * Throws a {@link WebGPUInitError} (with a stable `code`) when WebGPU is
+   * unavailable or initialization fails; the `message` strings match the
+   * historical plain-Error messages.
    */
   async initialize(options: ContextOptions = {}): Promise<void> {
-    if (!navigator.gpu) {
-      throw new Error('WebGPU is not supported in this browser.');
+    const support = detectWebGPUSupport(typeof navigator === 'undefined' ? undefined : navigator);
+    if (!support.supported) {
+      // 旧消息串保留（兼容按消息判断的调用方）；细分原因见 WebGPUInitError.code
+      throw new WebGPUInitError(support.reason, 'WebGPU is not supported in this browser.');
     }
 
-    this._adapter = await navigator.gpu.requestAdapter({
-      powerPreference: options.powerPreference ?? 'high-performance',
-    }) as GPUAdapter;
+    try {
+      this._adapter = await navigator.gpu.requestAdapter({
+        powerPreference: options.powerPreference ?? 'high-performance',
+      }) as GPUAdapter;
+    } catch (err) {
+      throw new WebGPUInitError('init-failed', 'Failed to obtain WebGPU adapter.', err);
+    }
 
     if (!this._adapter) {
-      throw new Error('Failed to obtain WebGPU adapter.');
+      throw new WebGPUInitError('no-adapter', 'Failed to obtain WebGPU adapter.');
     }
 
     const requiredFeatures: GPUFeatureName[] = options.requiredFeatures ?? [];
@@ -69,31 +81,68 @@ export class Context {
       }
     }
 
-    this._device = await this._adapter.requestDevice({
-      requiredFeatures,
+    // 提升每像素采样颜色附件总字节上限（WebGPU 默认上限 32）：PBR 改造后 G-Buffer 为 5 个
+    // 颜色附件（RGBA8 + RGBA16F + RGBA32F + RGBA8 + RGBA8；Dawn 计 48 B/px，2026-12-18 真机
+    // "Total color attachment bytes per sample (48) exceeds maximum (32)"）。Math.min 收敛到
+    // adapter 真实能力（桌面适配器普遍支持 128）；限值只有 32 的 adapter 上 5 附件管线仍会被
+    // 校验拒绝（规格最低保证只有 32）。旧 fake stub 无该字段时跳过，保持兼容。
+    const adapterCat = (this._adapter.limits as { maxColorAttachmentBytesPerSample?: number })
+      .maxColorAttachmentBytesPerSample;
+    const requiredLimits: Record<string, number> = {
       // 提升每着色阶段 storage texture 上限（默认 4）：FFT 海洋的 mip
       // 归约 kernel 一次写出 level1-5 共 5 个级联纹理。Math.min 收敛到
       // adapter 真实能力——requestDevice 超限会直接 reject（规范行为），
       // 不满足时各 pass 仍按默认限制走。
-      requiredLimits: {
-        maxStorageTexturesPerShaderStage: Math.min(
-          8,
-          this._adapter.limits.maxStorageTexturesPerShaderStage
-        ),
-        // 提升管线布局 bind group 数上限（默认 4）：LightingPass AP 变体 =
-        // 基础 + CSSM 阴影 + 云影 + 大气透视共 5 组正交堆叠（2026-09-29 真机
-        // "bindGroupLayoutCount (5) is larger than the maximum allowed (4)"）。
-        // 注：limit 键名是 maxBindGroups——Dawn 内部名
-        // maxBindGroupLayoutsPerPipelineLayout 不在 JS API（读它得 undefined，
-        // Math.min 出 NaN 直接 TypeError "not of type 'unsigned long long'"）。
-        maxBindGroups: Math.min(8, this._adapter.limits.maxBindGroups),
-      },
-    });
+      maxStorageTexturesPerShaderStage: Math.min(
+        8,
+        this._adapter.limits.maxStorageTexturesPerShaderStage
+      ),
+      // 提升管线布局 bind group 数上限（默认 4）：LightingPass AP 变体 =
+      // 基础 + CSSM 阴影 + 云影 + 大气透视共 5 组正交堆叠（2026-09-29 真机
+      // "bindGroupLayoutCount (5) is larger than the maximum allowed (4)"）。
+      // 注：limit 键名是 maxBindGroups——Dawn 内部名
+      // maxBindGroupLayoutsPerPipelineLayout 不在 JS API（读它得 undefined，
+      // Math.min 出 NaN 直接 TypeError "not of type 'unsigned long long'"）。
+      maxBindGroups: Math.min(8, this._adapter.limits.maxBindGroups),
+    };
+    if (typeof adapterCat === 'number' && Number.isFinite(adapterCat)) {
+      requiredLimits.maxColorAttachmentBytesPerSample = Math.min(48, adapterCat);
+    }
+
+    try {
+      this._device = await this._adapter.requestDevice({
+        requiredFeatures,
+        requiredLimits,
+      });
+    } catch (err) {
+      throw new WebGPUInitError(
+        'init-failed',
+        err instanceof Error ? err.message : 'Failed to request WebGPU device.',
+        err,
+      );
+    }
+
+    // 能力提示：限值 < 48 的设备无法通过 5 附件 G-Buffer 的管线校验（见上）。
+    const deviceCat = (this._device.limits as { maxColorAttachmentBytesPerSample?: number } | undefined)
+      ?.maxColorAttachmentBytesPerSample;
+    if (typeof deviceCat === 'number' && deviceCat < 48) {
+      console.warn(
+        `WebGPU adapter maxColorAttachmentBytesPerSample=${deviceCat} (< 48)：` +
+        '5 附件 G-Buffer（PBR）管线在此设备上无法通过校验。',
+      );
+    }
 
     this._device.lost.then((info) => {
+      // 主动 destroy() 也会 resolve device.lost（reason === 'destroyed'）：静默，不置位、不打日志、不回调
+      if (info.reason === 'destroyed') return;
       this._deviceLost = true;
       console.error(`WebGPU device lost: ${info.message}`);
-      this.onDeviceLost?.(info.message);
+      try {
+        this.onDeviceLost?.(info.reason, info.message);
+      } catch (err) {
+        // 回调同步抛错只记日志（避免 .then 内抛出变成未处理 rejection），不影响设备丢失状态
+        console.error('[Context] onDeviceLost callback threw:', err);
+      }
     });
 
     // Surface async GPU validation / OutOfMemory errors (diagnostic only).
@@ -104,7 +153,7 @@ export class Context {
 
     this._context = this._canvas.getContext('webgpu') as GPUCanvasContext;
     if (!this._context) {
-      throw new Error('Failed to obtain WebGPU canvas context.');
+      throw new WebGPUInitError('no-canvas-context', 'Failed to obtain WebGPU canvas context.');
     }
 
     this._format = navigator.gpu.getPreferredCanvasFormat();

@@ -84,20 +84,24 @@ export class PostProcessManager {
   /**
    * 曝光系数（F 清单包 E6）：曲线前的线性乘子，对全部像素生效，1 = 现状观感。
    * NaN / 越界在写进 UBO 前由 ToneMappingPass 夹取（[EXPOSURE_MIN, EXPOSURE_MAX]，非有限值回 1）。
-   * 它调的是亮度基准，修不了地表的 gamma 域重复编码——那要用 `toneMapping: 'none'`
-   * 或 {@link setGlobeMask}（见 PostProcessConfig.DEFAULT_EXPOSURE 的说明）。
+   * 它调的是亮度基准；地表的 gamma 域问题已由「统一线性 HDR」在源头修掉（见
+   * {@link bypassGlobeSurface} 的废弃说明），不再需要旁路或曝光去补。
    */
   exposure: number = DEFAULT_EXPOSURE;
 
   /**
-   * 地表旁路开关（F 清单包 E6，2026-12-06 主会话接线）：`true` 时 Scene 每帧把 GBuffer 法线
-   * 纹理视图经 {@link setGlobeMask} 下发，ToneMappingPass 按 GBuffer 法线 w 通道的地表标记让
-   * **地表像素跳过色调映射 + gamma、按显示色直通**（与不开后处理逐像素差 ≤ 1；模型 / 特效 /
-   * 天空仍走曲线）——修「开 postProcess 时地表偏亮」（根因 = 地表的 LDR 显示值被再 gamma 一次）。
+   * 地表旁路开关（F 清单包 E6，2026-12-06 主会话接线）——**已废弃（2026-12-18 统一线性 HDR）**。
    *
-   * 缺省 `false` = 旁路关闭、逐像素不变。为什么不缺省开：107 页一类在地形上有局部光 / SSAO
-   * 的场景，地表的高光本来要靠 HDR 曲线压缩，直通会钳到 1；属观感取舍，由页面显式打开
-   * （`scene.postProcess.bypassGlobeSurface = true`）。页面也可以不经本开关、自己 `setGlobeMask`。
+   * 历史：`true` 时 Scene 每帧把 GBuffer 法线纹理视图经 {@link setGlobeMask} 下发，
+   * ToneMappingPass 按 GBuffer 法线 w 通道的地表标记让地表像素跳过色调映射 + gamma、按
+   * **显示色**直通——修「开 postProcess 时地表偏亮」（当时地表在 HDR 场景 RT 里是 sRGB 显示值，
+   * 被 ToneMapping 再 gamma 一次）。
+   *
+   * 现状：LightingPass 在 HDR + `toneMapping !== 'none'` 时已把地表 / lit / unlit 输出转成
+   * **线性值**（`setHdrOutput(hdr, outputLinear)`），显示编码只在 ToneMappingPass 发生一次，
+   * 所以地表旁路不再需要；而且开着它会把已是线性的地表钳到 [0,1]（相对正确输出偏暗），
+   * 故废弃。字段与 {@link setGlobeMask} 保留仅为兼容（既有 API / 页面不报错）、缺省
+   * `false`（= 旁路关闭）；新代码不要再打开。
    */
   bypassGlobeSurface = false;
 
@@ -186,10 +190,13 @@ export class PostProcessManager {
   }
 
   /**
-   * 地表旁路掩膜（F 清单包 E6）：传 GBuffer 法线纹理视图（w 通道：0.5 = 地表标记，
-   * 判据与 LightingShader 的 isGlobe 一致：0.25 < w < 0.75）。接上后 ToneMappingPass 对
-   * 地表像素直通（场景 RT 里它们是 sRGB 显示色，不该再过「曲线 + gamma」），其余像素
-   * （模型 / 特效 / 天空）照常。传 null = 关闭（缺省）。
+   * 地表旁路掩膜（F 清单包 E6；配合已废弃的 {@link bypassGlobeSurface} 保留）：传 GBuffer
+   * 法线纹理视图（w 通道：0.5 = 地表标记，判据与 LightingShader 的 isGlobe 一致：
+   * 0.25 < w < 0.75）。接上后 ToneMappingPass 对地表像素直通（钳到 [0,1]、不过曲线 + gamma），
+   * 其余像素（模型 / 特效 / 天空）照常。传 null = 关闭（缺省）。
+   *
+   * 统一线性 HDR 后地表在场景 RT 里已是线性值，本直通会把它压暗——新代码不要接（见
+   * {@link bypassGlobeSurface}）。
    *
    * 视图身份变了（GBuffer 随画布 resize 重建）才重建 bindGroup，所以 Scene 每帧调用是
    * 廉价的（一次引用比较）。掩膜须与输出同为画布尺寸（着色器按像素坐标纹素直取）。

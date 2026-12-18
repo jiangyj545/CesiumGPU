@@ -42,17 +42,22 @@
                                                │  共享 1 个 GPUCommandEncoder
    ┌───────────────────────────────────────────┴──────────────────────────────┐
    │  1. G-Buffer Pass（不透明几何）                    GBufferPass             │
-   │     ├─ MRT 0: Albedo    rgba8unorm                                        │
-   │     ├─ MRT 1: Normal    rgba16float（世界空间法线）                          │
+   │     ├─ MRT 0: Albedo    rgba8unorm（legacy 显示域 / PBR sRGB 编码）           │
+   │     ├─ MRT 1: Normal    rgba16float（世界空间法线；w = 0 unlit / 0.5 地表 / 1 lit）│
    │     ├─ MRT 2: WorldPos  rgba32float（世界空间位置，带 COPY_SRC 供拾取回读）    │
+   │     ├─ MRT 3: Material  rgba8unorm（R metallic / G roughness / B AO / A model÷255）│
+   │     ├─ MRT 4: Emissive  rgba8unorm（sRGB 编码自发光，A = 0）                │
    │     └─ Depth:           depth32float（供后续所有 pass 只读测试）              │
    │     内容: Globe(球体+瓦片影像) → opaque 管线 / unlit 管线切换 → 其他图元       │
+   │     ※ 旧五条管线（opaque/unlit/globe/terrain×2）对 MRT 3/4 设 writeMask:0；     │
+   │       只有 PBR 管线（Model shadingModel:'pbr'）写材质通道，见 [pbr.md](./pbr.md) │
    └───────────────────────────────────────────┬──────────────────────────────┘
                                                │
    ┌───────────────────────────────────────────┴──────────────────────────────┐
    │  2. Lighting Pass（延迟光照，全屏三角形）           LightingPass            │
-   │     读 G-Buffer → Blinn-Phong 漫反射+高光 → 大气散射边缘 →                  │
-   │     Tone Mapping + Gamma → 输出到 swap-chain                              │
+   │     读 G-Buffer → Blinn-Phong（shadingModel 0）/ GGX + 解析 IBL（1）→       │
+   │     大气散射边缘 → Tone Mapping + Gamma → 输出到 swap-chain                │
+   │     ※ HDR（postProcess 开）时场景 RT 为**线性**域，显示编码只在后处理发生一次  │
    └───────────────────────────────────────────┬──────────────────────────────┘
                                                │
    ┌───────────────────────────────────────────┴──────────────────────────────┐
@@ -103,8 +108,8 @@ Lighting 里完成，没有独立的接收 pass。详见 [shadows.md](./shadows.
 
 | Pass | 文件 | 职责 | 关键资源 |
 |---|---|---|---|
-| G-Buffer | `src/scene/passes/GBufferPass.ts` | 收集不透明几何的 albedo / normal / worldPos + 深度 | 3 张 MRT 颜色纹理 + depth32float；`beginRenderPass(encoder)` 由 Scene 驱动；worldPos 的 w 通道承载地表深度偏置量，见本节末的取值表 |
-| Lighting | `src/scene/passes/LightingPass.ts` | 延迟光照（Blinn-Phong、大气边缘、tonemap/gamma），输出到 swap-chain | 读 G-Buffer 三张纹理；`updateLights(lights)` 每帧同步灯光 |
+| G-Buffer | `src/scene/passes/GBufferPass.ts` | 收集不透明几何的 albedo / normal / worldPos / material / emissive + 深度 | 5 张 MRT 颜色纹理 + depth32float；`beginRenderPass(encoder)` 由 Scene 驱动；worldPos 的 w 通道承载地表深度偏置量、normal 的 w 承载着色标记，见本节末的取值表；material / emissive 两通道只由 PBR 管线写入（其他管线 `writeMask: 0`） |
+| Lighting | `src/scene/passes/LightingPass.ts` | 延迟光照（legacy Blinn-Phong；PBR 像素按 shadingModel 分派 GGX + 解析 IBL；大气边缘、tonemap/gamma），输出到场景目标 | 读 G-Buffer 五张纹理；`updateLights(lights)` 每帧同步灯光；`setPbrActive` / `setPbrIblScale` / `setHdrOutput(hdr, outputLinear)` 由 Scene 每帧同步 |
 | Overlay | `src/scene/passes/OverlayPass.ts` | Entity 的点/标注 billboard（屏幕空间），深度测试 | 读 G-Buffer 深度 + 文字图集纹理；已实现 `IPass` |
 | Transparent | `src/scene/passes/TransparentPass.ts` | WBOIT 两段式：accumulation + composite；可选第三段「压顶混合」（`Primitive.blendOnTop`，合成之后按普通 alpha 混合画在全部 WBOIT 层之上）；lit 半透明图元的光向 = 场景首盏方向光（`setLightDirection(lights[0].direction)`，第 3 组 UBO；未提供时回退固定光向 (0.5, 1.0, 0.3)；只用 `lights[0]`、不计 `intensity` / `color`；unlit 图元与实体折线不读光） | rgba16float 加权色 + r8unorm 透明度乘积；`depthReadOnly` 只读深度 |
 | TAA（可选） | `src/scene/passes/TAAPass.ts` | 时域抗锯齿 resolve：抖动场景色 + 深度 / worldPos 重投影 + YCoCg 邻域裁剪 + 历史混合；仅在 `scene.taa.enabled` 的时域帧惰性创建 | 抖动场景色（输入）+ rgba16float 历史 ping-pong + resolve 输出附件 |
@@ -131,6 +136,22 @@ Lighting 里完成，没有独立的接收 pass。详见 [shadows.md](./shadows.
 
 常量、WGSL 与 CPU 镜像的单一事实来源是 `src/shadow/shadowGroundBias.ts`；编码 / 反解与 WGSL 文本由
 `tests/shadow/shadowGroundBias.spec.ts` 钉住。SSAO 不绑这张纹理（中心位置由深度重建）。
+
+**G-Buffer 材质通道（material / emissive，rgba8unorm）与 normal.w 着色标记**（材质与色彩 PBR 改造 W1；
+用法见 [pbr.md](./pbr.md)）：
+
+| 通道 | 取值 | 谁写 | 谁读 |
+|---|---|---|---|
+| `material` | R = metallic、G = roughness、B = AO（glTF occlusion × 强度）、A = shadingModel ÷ 255（`0` = legacy Blinn-Phong、`1` = PBR）；渲染通道每帧清成 `(0,0,0,0)` ⇒ legacy | 只有 PBR G-Buffer 管线（`Primitive.isPbr`）；opaque / unlit / globe / terrain×2 五条旧管线对该目标 `writeMask: 0`（零带宽回归） | `LightingShader` 的 PBR 变体按 A 通道分派着色模型，legacy 像素公式与数值逐式不变 |
+| `emissive` | sRGB 编码的自发光（`linearToSrgb(emissiveFactor × 纹理)`），A = 0 | 同上 | PBR 变体解码后加到颜色上 |
+| `normal.w` | `0` = unlit（原色直出）/ `0.5` = 地表（`isGlobe` 三处特例）/ `1` = lit | 所有 G-Buffer 片元入口；PBR 管线写 `1`（法线 = 扰动后的世界法线，SSAO / TAA / 描边 / 传感器法线通道自动看到扰动法线） | `LightingShader` / `ToneMappingShader`（地表掩膜，已废弃）/ 描边等 |
+
+**色彩域契约（统一线性 HDR）**：`postProcess.enabled && toneMapping !== 'none'` 时场景颜色 RT
+（rgba16float）为**线性、可 >1** 的值，显示编码（曲线 + gamma 1/2.2）只在 `ToneMappingPass` 发生一次——
+Lighting（地表 / lit / unlit）、Transparent（WBOIT 累积 / 压顶）、Overlay（标注）等写入方都由 `Scene.render`
+每帧同步 `outputLinear`，在输出前 `pow(c, 2.2)` 转线性；天空 / 云 / 海洋本来就是线性。`toneMapping:'none'`
+是调试直通（写入方输出显示域、不转换）；LDR（postProcess 关）= 显示域直通交换链，与引入前逐字节相同。
+Detail 见 [pbr.md](./pbr.md)「色彩域」与 [effects.md](./effects.md) 第 11 节。
 
 ## 3. 拾取路径（PickPass）
 

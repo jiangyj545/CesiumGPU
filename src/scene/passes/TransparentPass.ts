@@ -7,6 +7,7 @@ import type { IPass } from './IPass';
 import {
   TRANSPARENT_ACCUMULATION_ENTRY_POINT,
   TRANSPARENT_ACCUMULATION_SHADER,
+  TRANSPARENT_ACCUMULATION_SHADER_LINEAR,
   TRANSPARENT_BLEND_ENTRY_POINT,
   TRANSPARENT_BLEND_UNLIT_ENTRY_POINT,
   TRANSPARENT_COMPOSITE_SHADER,
@@ -93,6 +94,10 @@ export class TransparentPass implements IPass {
   /** 累积 / 压顶管线共用的显式 layout 与着色器模块（`setTargetFormat` 重建压顶管线时复用）。 */
   private _pipelineLayout: GPUPipelineLayout | null = null;
   private _shaderModule: GPUShaderModule | null = null;
+  /** 线性输出（HDR）版累积着色器模块（`setOutputLinear(true)` 时按需创建）。 */
+  private _shaderModuleLinear: GPUShaderModule | null = null;
+  /** 当前输出域：false = 显示域直写（缺省，LDR 旧路径）；true = 线性化输出（HDR）。 */
+  private _outputLinear = false;
 
   /**
    * 场景光（2026-12-07，第 3 组）：16B UBO（vec4：xyz = 场景首盏方向光的传播方向，w = 提供标志）
@@ -195,6 +200,21 @@ export class TransparentPass implements IPass {
     this._blendPipelineUnlitAlways = null;
     this._createBlendPipelines();
     this._createCompositePipeline();
+  }
+
+  /**
+   * 统一线性 HDR（设计 §2 / T6）：`true` 时累积 / 压顶管线（含 unlit）改用线性输出版本
+   * （{@link TRANSPARENT_ACCUMULATION_SHADER_LINEAR}，输出前 `pow(2.2)`）；`false` 回到原文本
+   * （显示域直写）。`Scene.render` 每帧下发 `postProcess.enabled && toneMapping !== 'none'`。
+   * 值变化才重建管线（同值幂等早退）；layout / BGL / 图元绑定组不变（只换片元着色器模块），
+   * 未 prepare 时只记状态（prepare 按 `_outputLinear` 选模块）。
+   */
+  setOutputLinear(linear: boolean): void {
+    if (linear === this._outputLinear) return;
+    this._outputLinear = linear;
+    if (!this._pipelineLayout) return;
+    this._buildAccumPipelines();
+    this._createBlendPipelines();
   }
 
   /**
@@ -504,43 +524,68 @@ export class TransparentPass implements IPass {
     this._revealView = null;
   }
 
+  /** 当前输出域对应的累积着色器模块：线性版按需创建（LDR 只建原版）。 */
+  private _getAccumShaderModule(): GPUShaderModule {
+    if (!this._shaderModule) {
+      this._shaderModule = this._context.device.createShaderModule({
+        code: TRANSPARENT_ACCUMULATION_SHADER, label: 'TransparentAccumShader',
+      });
+    }
+    if (!this._outputLinear) return this._shaderModule;
+    if (!this._shaderModuleLinear) {
+      this._shaderModuleLinear = this._context.device.createShaderModule({
+        code: TRANSPARENT_ACCUMULATION_SHADER_LINEAR, label: 'TransparentAccumShaderLinear',
+      });
+    }
+    return this._shaderModuleLinear;
+  }
+
   private _createAccumPipeline(): void {
     const device = this._context.device;
-    const shader = device.createShaderModule({ code: TRANSPARENT_ACCUMULATION_SHADER, label: 'TransparentAccumShader' });
-    this._shaderModule = shader;
+    if (!this._pipelineLayout) {
+      this._cameraBindGroupLayout = device.createBindGroupLayout({
+        label: 'Transparent.BGL0',
+        entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } }],
+      });
 
-    this._cameraBindGroupLayout = device.createBindGroupLayout({
-      label: 'Transparent.BGL0',
-      entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } }],
-    });
+      const modelBGL = device.createBindGroupLayout({
+        label: 'Transparent.BGL1',
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+        ],
+      });
 
-    const modelBGL = device.createBindGroupLayout({
-      label: 'Transparent.BGL1',
-      entries: [
-        { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-        { binding: 1, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-      ],
-    });
+      // 场景光（第 2 组，只有片段阶段读）：BGL / 绑定组在本 pass 里建一次，所有管线的 layout 都带它；
+      // 图元的绑定组只占 0 / 1 两组，不需要重建。
+      this._sceneLightBGL = device.createBindGroupLayout({
+        label: 'Transparent.BGL2',
+        entries: [{ binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } }],
+      });
+      this._sceneLightBindGroup = device.createBindGroup({
+        label:  'Transparent.SceneLightBG',
+        layout: this._sceneLightBGL,
+        entries: [{ binding: 0, resource: { buffer: this.sceneLightUniformBuffer } }],
+      });
 
-    // 场景光（第 2 组，只有片段阶段读）：BGL / 绑定组在本 pass 里建一次，所有管线的 layout 都带它；
-    // 图元的绑定组只占 0 / 1 两组，不需要重建。
-    this._sceneLightBGL = device.createBindGroupLayout({
-      label: 'Transparent.BGL2',
-      entries: [{ binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } }],
-    });
-    this._sceneLightBindGroup = device.createBindGroup({
-      label:  'Transparent.SceneLightBG',
-      layout: this._sceneLightBGL,
-      entries: [{ binding: 0, resource: { buffer: this.sceneLightUniformBuffer } }],
-    });
+      // 四条累积管线（lit / unlit × less / always）共用同一个显式 layout 对象：图元的绑定组按
+      // accumulationPipeline 的 BGL 建，对另外三条同样有效（管线切换不重建绑定组）。
+      // 压顶混合四条（_createBlendPipelines）也用它。
+      this._pipelineLayout = device.createPipelineLayout({
+        bindGroupLayouts: [this._cameraBindGroupLayout, modelBGL, this._sceneLightBGL],
+      });
+    }
+    this._buildAccumPipelines();
+  }
 
-    // 四条累积管线（lit / unlit × less / always）共用同一个显式 layout 对象：图元的绑定组按
-    // accumulationPipeline 的 BGL 建，对另外三条同样有效（管线切换不重建绑定组）。
-    // 压顶混合四条（_createBlendPipelines）也用它。
-    const layout = device.createPipelineLayout({
-      bindGroupLayouts: [this._cameraBindGroupLayout, modelBGL, this._sceneLightBGL],
-    });
-    this._pipelineLayout = layout;
+  /**
+   * 建/重建四条累积管线（lit / unlit × less / always）：复用已建好的 layout，只按当前输出域
+   * 选着色器模块（{@link _getAccumShaderModule}）——`setOutputLinear` 切换时调用。
+   */
+  private _buildAccumPipelines(): void {
+    const device = this._context.device;
+    const shader = this._getAccumShaderModule();
+    const layout = this._pipelineLayout!;
 
     const descriptor: GPURenderPipelineDescriptor = {
       label:  'TransparentAccumPipeline',
@@ -606,8 +651,8 @@ export class TransparentPass implements IPass {
    * 压顶混合四条管线（lit / unlit × less / always）：顶点阶段 / 图元状态 / 深度状态 / layout 与
    * 四条累积管线逐项相同，只有片段入口、目标格式（= 场景颜色输出）与混合状态不同——普通 alpha
    * 混合（颜色 src-alpha / one-minus-src-alpha，覆盖度 α 累加 one / one-minus-src-alpha），
-   * 单目标。依赖 `_createAccumPipeline` 建好的 layout 与着色器模块；目标格式变更时由
-   * {@link setTargetFormat} 重建。
+   * 单目标。依赖 `_createAccumPipeline` 建好的 layout 与当前输出域的着色器模块；目标格式变更时由
+   * {@link setTargetFormat}、输出域变更时由 {@link setOutputLinear} 重建。
    */
   private _createBlendPipelines(): void {
     if (!this._pipelineLayout || !this._shaderModule) return;
@@ -619,7 +664,8 @@ export class TransparentPass implements IPass {
         alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
       },
     };
-    const vertex: GPUVertexState = { module: this._shaderModule, entryPoint: 'vs_main', buffers: TRANSPARENT_VERTEX_BUFFERS };
+    const module = this._getAccumShaderModule();
+    const vertex: GPUVertexState = { module, entryPoint: 'vs_main', buffers: TRANSPARENT_VERTEX_BUFFERS };
     const primitive: GPUPrimitiveState = { topology: 'triangle-list', cullMode: 'none' };
     const less: GPUDepthStencilState = { format: this._depthFormat, depthWriteEnabled: false, depthCompare: 'less' };
     const always: GPUDepthStencilState = { format: this._depthFormat, depthWriteEnabled: false, depthCompare: 'always' };
@@ -627,7 +673,7 @@ export class TransparentPass implements IPass {
       label: 'TransparentBlendPipeline',
       layout: this._pipelineLayout,
       vertex,
-      fragment: { module: this._shaderModule, entryPoint: TRANSPARENT_BLEND_ENTRY_POINT, targets: [blendTarget] },
+      fragment: { module, entryPoint: TRANSPARENT_BLEND_ENTRY_POINT, targets: [blendTarget] },
       primitive,
       depthStencil: less,
     });
@@ -635,7 +681,7 @@ export class TransparentPass implements IPass {
       label: 'TransparentBlendPipelineAlways',
       layout: this._pipelineLayout,
       vertex,
-      fragment: { module: this._shaderModule, entryPoint: TRANSPARENT_BLEND_ENTRY_POINT, targets: [blendTarget] },
+      fragment: { module, entryPoint: TRANSPARENT_BLEND_ENTRY_POINT, targets: [blendTarget] },
       primitive,
       depthStencil: always,
     });
@@ -643,7 +689,7 @@ export class TransparentPass implements IPass {
       label: 'TransparentUnlitBlendPipeline',
       layout: this._pipelineLayout,
       vertex,
-      fragment: { module: this._shaderModule, entryPoint: TRANSPARENT_BLEND_UNLIT_ENTRY_POINT, targets: [blendTarget] },
+      fragment: { module, entryPoint: TRANSPARENT_BLEND_UNLIT_ENTRY_POINT, targets: [blendTarget] },
       primitive,
       depthStencil: less,
     });
@@ -651,7 +697,7 @@ export class TransparentPass implements IPass {
       label: 'TransparentUnlitBlendPipelineAlways',
       layout: this._pipelineLayout,
       vertex,
-      fragment: { module: this._shaderModule, entryPoint: TRANSPARENT_BLEND_UNLIT_ENTRY_POINT, targets: [blendTarget] },
+      fragment: { module, entryPoint: TRANSPARENT_BLEND_UNLIT_ENTRY_POINT, targets: [blendTarget] },
       primitive,
       depthStencil: always,
     });

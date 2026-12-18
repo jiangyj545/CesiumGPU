@@ -265,6 +265,8 @@ function makeGBufferFake(): GBufferPass {
       albedoView: { label: `gb${id}.albedo` },
       normalView: { label: `gb${id}.normal` },
       worldPosView: { label: `gb${id}.worldPos` },
+      materialView: { label: `gb${id}.material` },
+      emissiveView: { label: `gb${id}.emissive` },
       depthView: { label: `gb${id}.depth` },
     },
     sampler: { label: `gb${id}.sampler` },
@@ -537,13 +539,14 @@ describe('selectLightingShader：4 参数 16 变体逐字节零回归', () => {
 describe('selectLightingShader：第 5 参高级变体（局部光 / SSAO）', () => {
   const B = LIGHTING_GROUP3_BINDINGS;
 
-  it('binding 分配表：组 3 = 云影 0-2 / AP 4-7 / 局部光 8 / SSAO 9-10，互不重叠且都 < 16', () => {
+  it('binding 分配表：组 3 = 云影 0-2 / AP 4-7 / 局部光 8 / SSAO 9-10 / PBR 11，互不重叠且都 < 16', () => {
     const all = Object.values(B);
     expect(new Set(all).size).toBe(all.length);
     expect(B).toEqual({
       cloudUbo: 0, cloudTex: 1, cloudSampler: 2,
       aerialUbo: 4, aerialTex: 5, aerialSampler: 6, aerialAtmoUbo: 7,
       localLightsUbo: 8, ssaoTex: 9, ssaoSampler: 10,
+      pbrParamsUbo: 11,
     });
   });
 
@@ -817,7 +820,7 @@ const AO_VIEW = { label: 'SsaoPass.AOView' } as unknown as GPUTextureView;
 const AO_SAMPLER = { label: 'SsaoPass.LinearClamp' } as unknown as GPUSampler;
 
 describe('LightingPass 局部光 / SSAO 接线（mock device）', () => {
-  it('默认关闭：与改动前一致（原变体 + 2 组布局 + execute 只绑组 0/1，不建占位组）', () => {
+  it('默认关闭：与改动前一致（原变体 + 2 组布局 + execute 只绑组 0/1，不建占位组）；BGL1 恒含 [0..6]（4 深度 + 5/6 材质/自发光）', () => {
     const h = makeHarness();
     const pass = new LightingPass(h.ctx, makeGBufferFake(), 'bgra8unorm');
     pass.setLocalLights(null);   // 未接时早退
@@ -825,6 +828,7 @@ describe('LightingPass 局部光 / SSAO 接线（mock device）', () => {
     pass.prepare();
     expect(h.modules[h.modules.length - 1].code).toBe(LIGHTING_SHADER);
     expect(lastLayout(h).bindGroupLayouts).toHaveLength(2);
+    expect(lastLayout(h).bindGroupLayouts[1].entries.map((e) => e.binding)).toEqual([0, 1, 2, 3, 4, 5, 6]);
     expect(h.bgls.some((b) => b.label === 'Lighting.BGL2Placeholder')).toBe(false);
 
     const { encoder, renderPasses } = makeEncoder();

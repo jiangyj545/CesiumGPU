@@ -14,6 +14,7 @@
 8. [unlit 管线：自发光几何体](#8-unlit-管线自发光几何体)
 9. [自定义特效 Pass 指南](#9-自定义特效-pass-指南)
 10. [常见问题](#10-常见问题)
+11. [色彩域契约与已知残留](#11-色彩域契约与已知残留)
 
 ## 相关文档
 
@@ -489,3 +490,32 @@ lightning.strike(); // 手动触发一闪
 - 雾因子 `1 − exp(−density·dist·exp(−falloff·h))`（纯函数 `computeFogFactor`，WGSL 同式）；天空像素按 `skyTint` 淡染。
 - 闪电包络 `lightningEnvelope`：attack 20ms 线性急升 → decay 80ms 主衰减 → afterglow 500ms 余辉；`step(dt)` 推进（泊松自动序列 + 双闪）。
 - 两者为 EffectManager IPass（全屏 premultiplied 叠加），挂载即满足 P2-5 持续脏。
+
+## 11. 色彩域契约与已知残留
+
+**口径（统一线性 HDR，材质与色彩 PBR 改造 W1）**
+
+- **HDR 开启且 `toneMapping !== 'none'`**（`scene.postProcess.enabled`）：场景颜色 RT（rgba16float）是
+  **线性、可 >1** 的值；显示编码（曲线 + gamma 1/2.2）只在 `ToneMappingPass` 发生一次。
+  - 引擎侧写入方已全部转线性：Lighting（地表 / lit / unlit）、Transparent（WBOIT / 压顶）、Overlay（标注）、
+    Background / Splat（早已按目标格式转换）；AtmosphereSky / Cloud / OceanFFT 本来就是线性。
+  - 特效 `execute(encoder, target, time, targetFormat)` 的 `target` 因此也是**线性值**：叠加型特效（additive /
+    自发光叠加）在线性域相加是正确做法；不透明覆盖或自带「颜色」参数的特效若按显示色写，会在
+    线性域里显得偏亮（见下表「残留」）。
+- **`toneMapping === 'none'`**（调试直通）与 **LDR**（`postProcess.enabled === false`）：场景目标是交换链，
+  各写入方输出**显示域**、不做任何转换——与引入前逐字节相同（零回归）。
+- 判据单一来源：`Scene.render()` 里 `outputLinear = postProcess.enabled && toneMapping !== 'none'`，
+  经 `LightingPass.setHdrOutput(hdr, outputLinear)` / `TransparentPass.setOutputLinear` /
+  `OverlayPass.setOutputLinear` 逐帧同步；Background / Splat 用同源判据 `setToneMapped`。
+- 调用 `setTargetFormat('rgba16float')` 的自定义特效只跟随了目标格式，**不**代表它已把输出转线性——新特效
+  请按上面的判据自行选择是否线性化，或按显示色语义设计并接受 HDR 下偏亮。
+
+**已知残留（W1 不修，W2 统一评估）**
+
+| 项 | 现状 | 影响 |
+|---|---|---|
+| 多数内置特效（OceanFFT 之外的 Weather / DynamicWall / CircleScan / FogEffect / LightningEffect / UnderwaterFog / 传感器后期等） | 输出仍是显示域 / 经验系数，未按 `outputLinear` 转换 | HDR 页（当前实际启用 `postProcess` 的 4 个示例）打开这些特效时观感与原 LDR 页有差异；LDR 页不受影响 |
+| 96 页海洋折射采样源 `scene.sceneColorHistory` | `_sceneColorRT` 的整帧拷贝在 HDR 下变为**线性**值 | OceanFFT 折射混合按旧显示域口径写；属「必须接受的画面变化」之一，需真机复核（见 `pbr.md` 已知限制） |
+| 精确 sRGB EOTF vs gamma 1/2.2 | 引擎 PBR 解码 / 线性化 / `ToneMapping` 统一用 `pow(c, 2.2)` / `pow(c, 1/2.2)` | 与严格 sRGB 曲线在暗部差 ≤ 1–2/255，全链一致即可闭合 |
+| 局部光对 PBR 像素 | W1 沿用 Blinn-Phong（`LOCAL_LIGHT_WGSL_MODULE` 被多份测试钉文本） | 点 / 聚光 / 矩形光在 PBR 模型上不是 GGX 高光，W2 处理 |
+| 3D 高斯泼溅、粒子等与 HDR 曲线 | Splat 已按目标格式转线性；粒子叠加颜色仍为经验值 | HDR 页需逐页标定 |

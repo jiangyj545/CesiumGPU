@@ -120,7 +120,7 @@ function makeEncoder(): { encoder: GPUCommandEncoder; renderPass: Record<string,
 }
 
 let gbSeq = 0;
-/** 假 GBufferPass：四个视图 + 采样器，身份互不相同（resize 前后靠身份区分）。 */
+/** 假 GBufferPass：六个视图 + 采样器，身份互不相同（resize 前后靠身份区分）。 */
 function makeGBufferFake(): GBufferPass {
   gbSeq += 1;
   return {
@@ -128,6 +128,8 @@ function makeGBufferFake(): GBufferPass {
       albedoView: { label: `gb${gbSeq}.albedo` },
       normalView: { label: `gb${gbSeq}.normal` },
       worldPosView: { label: `gb${gbSeq}.worldPos` },
+      materialView: { label: `gb${gbSeq}.material` },
+      emissiveView: { label: `gb${gbSeq}.emissive` },
       depthView: { label: `gb${gbSeq}.depth` },
     },
     sampler: { label: `gb${gbSeq}.sampler` },
@@ -183,10 +185,10 @@ const bindingsOf = (rec: { entries: { binding: number }[] }): number[] => rec.en
 // ── 1. 组 1 布局 ─────────────────────────────────────────────────────────────
 
 describe('LightingPass 组 1 BGL：binding 4 = 阴影接收端重建位置用的 G-Buffer 深度', () => {
-  it.each(SHAPES)('%s：BGL1 恰 5 项 [0..4]，binding 4 = FRAGMENT 的 depth 纹理', (_name, hdr, shadow) => {
+  it.each(SHAPES)('%s：BGL1 恰 7 项 [0..6]（4 深度 + 5/6 W1 材质/自发光），binding 4 = FRAGMENT 的 depth 纹理', (_name, hdr, shadow) => {
     const { h } = build(hdr, shadow);
     const bgl1 = lastOf(h.bgls, 'Lighting.BGL1');
-    expect(bindingsOf(bgl1)).toEqual([0, 1, 2, 3, 4]);
+    expect(bindingsOf(bgl1)).toEqual([0, 1, 2, 3, 4, 5, 6]);
     // 既有 4 项不变
     expect(bgl1.entries[0].texture?.sampleType).toBe('float');
     expect(bgl1.entries[1].texture?.sampleType).toBe('unfilterable-float');
@@ -197,23 +199,28 @@ describe('LightingPass 组 1 BGL：binding 4 = 阴影接收端重建位置用的
     expect(depth.binding).toBe(DEPTH_BINDING);
     expect(depth.visibility).toBe(GPUShaderStage.FRAGMENT);
     expect(depth.texture).toEqual({ sampleType: 'depth' });
+    // W1（材质与色彩改造）：binding 5 / 6 = material / emissive（rgba8unorm，float 可采样），恒声明
+    expect(bgl1.entries[5]).toMatchObject({ binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } });
+    expect(bgl1.entries[6]).toMatchObject({ binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } });
   });
 });
 
 // ── 2. 组 1 bind group ───────────────────────────────────────────────────────
 
-describe('LightingPass 组 1 bind group：binding 4 挂 G-Buffer 的 depthView', () => {
+describe('LightingPass 组 1 bind group：binding 4 挂 G-Buffer 的 depthView（5 / 6 挂 material / emissive 视图）', () => {
   it.each(SHAPES)('%s：prepare 建的 Lighting.BG1 含 binding 4，资源 = textures.depthView', (_name, hdr, shadow) => {
     const { h, gb } = build(hdr, shadow);
     const bg1 = lastOf(h.bindGroups, 'Lighting.BG1');
-    expect(bindingsOf(bg1)).toEqual([0, 1, 2, 3, 4]);
+    expect(bindingsOf(bg1)).toEqual([0, 1, 2, 3, 4, 5, 6]);
     const res = bg1.entries.map((e) => e.resource);
     expect(res[0]).toBe(gb.textures.albedoView);
     expect(res[1]).toBe(gb.textures.normalView);
     expect(res[2]).toBe(gb.textures.worldPosView);
     expect(res[3]).toBe(gb.sampler);
     expect(res[4]).toBe(gb.textures.depthView);
-    // 布局就是上面那份 5 项的 BGL1（bind group 必须逐项满足布局）
+    expect(res[5]).toBe(gb.textures.materialView);
+    expect(res[6]).toBe(gb.textures.emissiveView);
+    // 布局就是上面那份 7 项的 BGL1（bind group 必须逐项满足布局）
     expect(bg1.layout).toBe(lastOf(h.bgls, 'Lighting.BGL1'));
   });
 
@@ -229,11 +236,13 @@ describe('LightingPass 组 1 bind group：binding 4 挂 G-Buffer 的 depthView',
     const added = h.bindGroups.slice(before);
     expect(added).toHaveLength(1);
     expect(added[0].label).toBe('Lighting.BG1');
-    expect(bindingsOf(added[0])).toEqual([0, 1, 2, 3, 4]);
+    expect(bindingsOf(added[0])).toEqual([0, 1, 2, 3, 4, 5, 6]);
     expect(added[0].entries[3].resource).toBe(gbNew.sampler);
     expect(added[0].entries[4].resource).toBe(gbNew.textures.depthView);
     expect(added[0].entries[4].resource).not.toBe(gbOld.textures.depthView);
-    // 布局取自当前管线的 getBindGroupLayout(1)——就是 prepare 那份 5 项 BGL1
+    expect(added[0].entries[5].resource).toBe(gbNew.textures.materialView);
+    expect(added[0].entries[6].resource).toBe(gbNew.textures.emissiveView);
+    // 布局取自当前管线的 getBindGroupLayout(1)——就是 prepare 那份 7 项 BGL1
     expect(added[0].layout).toBe(lastOf(h.bgls, 'Lighting.BGL1'));
 
     const { encoder, renderPass } = makeEncoder();

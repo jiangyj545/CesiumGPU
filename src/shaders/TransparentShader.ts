@@ -255,6 +255,59 @@ fn fs_accum_unlit(in: VSOut) -> FSOut {
 }
 `;
 
+/**
+ * 线性输出版本（统一线性 HDR，设计 §2 / T6）：`TransparentPass.setOutputLinear(true)` 时
+ * 累积 / 压顶管线改用这份 WGSL。四个片元入口在输出前做 `pow(max(c, 0), 2.2)`：
+ *   - `fs_accum` / `fs_accum_unlit`：加权累积色转线性（累积 RT 是 rgba16float，线性加权更正确；
+ *     合成 pass 的 avgColor 随之是线性值，再以 src-alpha 混到线性场景 RT 上）；
+ *   - `fs_blend` / `fs_blend_unlit`：压顶直写场景色的颜色同样转线性（alpha 不变）。
+ * 由 {@link TRANSPARENT_ACCUMULATION_SHADER} 经锚点精确替换派生——基础文本逐字节不变，
+ * LDR / `toneMapping:'none'` 路径用原文本（显示域直写，零回归）。锚点漂移直接抛错。
+ */
+function injectLinearTransparent(src: string): string {
+  const replaceOnce = (anchor: string, replacement: string): void => {
+    const first = src.indexOf(anchor);
+    if (first < 0) throw new Error(`TransparentShader: linear anchor not found: ${anchor}`);
+    if (src.indexOf(anchor, first + anchor.length) >= 0) {
+      throw new Error(`TransparentShader: linear anchor is not unique: ${anchor}`);
+    }
+    src = src.slice(0, first) + replacement + src.slice(first + anchor.length);
+  };
+
+  // fs_accum 与 fs_blend 共用的 litColor 语句：两处都追加线性化变量
+  const litAnchor = 'let litColor = select(color, color * NdotL, material.screenHalfWidthPx <= 0.0);';
+  const litCount = src.split(litAnchor).length - 1;
+  if (litCount !== 2) {
+    throw new Error(`TransparentShader: linear lit anchor expected twice, found ${litCount}`);
+  }
+  src = src.split(litAnchor).join(
+    `${litAnchor}\n  let linearColor = pow(max(litColor, vec3<f32>(0.0)), vec3<f32>(2.2));`
+  );
+
+  replaceOnce(
+    'out.accum  = vec4<f32>(litColor * alpha * weight, alpha * weight);',
+    'out.accum  = vec4<f32>(linearColor * alpha * weight, alpha * weight);',
+  );
+  replaceOnce(
+    'return vec4<f32>(litColor, alpha);',
+    'return vec4<f32>(linearColor, alpha);',
+  );
+  replaceOnce(
+    'out.accum  = vec4<f32>(color * alpha * weight, alpha * weight);',
+    'out.accum  = vec4<f32>(pow(max(color, vec3<f32>(0.0)), vec3<f32>(2.2)) * alpha * weight, alpha * weight);',
+  );
+  replaceOnce(
+    'return material.baseColor;',
+    'return vec4<f32>(pow(max(material.baseColor.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)), material.baseColor.a);',
+  );
+  return src;
+}
+
+/**
+ * 线性输出累积着色器（HDR 路径专用；LDR 用 {@link TRANSPARENT_ACCUMULATION_SHADER} 原文）。
+ */
+export const TRANSPARENT_ACCUMULATION_SHADER_LINEAR = injectLinearTransparent(TRANSPARENT_ACCUMULATION_SHADER);
+
 // ── Composite Pass ────────────────────────────────────────────────────────────
 export const TRANSPARENT_COMPOSITE_SHADER = /* wgsl */`
 @group(0) @binding(0) var accumTexture  : texture_2d<f32>;

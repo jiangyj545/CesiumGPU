@@ -8,6 +8,13 @@
  *  - LIGHTING_SHADER_HDR HDR：线性直通（Reinhard/gamma 交给后处理
  *    ToneMappingPass），供 postProcess.enabled 时使用。
  * 两变体共享 SHADER_CORE —— 主体只有一份，尾段分叉。
+ *
+ * 材质与色彩改造 W1 两个惰性开关（selectLightingShader 第 6 参；都不开时上述 16 + 48
+ * 变体逐字节不变）：
+ *  - `linear`（仅 hdr）：injectLinearOutputCore + TAIL_LINEAR（显示域 → 线性，修地表二次 gamma）；
+ *  - `pbr`：injectPbrCore（GGX 直射分派 + IBL；组 1 binding 5/6 材质/自发光、组 3 binding 11 PbrParams）。
+ *    尾段按输出域三选一：线性 HDR（TAIL_LINEAR_PBR，PBR 像素已是线性）/ HDR 直通即 toneMapping:'none'
+ *    （TAIL_PASSTHROUGH_PBR，PBR 像素 gamma 编码到显示域）/ LDR（TAIL_LDR，PBR 像素照常 Reinhard + gamma）。
  */
 import { SHADOW_RECEIVER_MODULE } from './ShadowShader';
 import { CLOUD_SHADOW_RECEIVER_MODULE } from './CloudShader';
@@ -238,6 +245,79 @@ const TAIL_HDR = /* wgsl */`
 export const LIGHTING_SHADER = SHADER_CORE + TAIL_LDR;
 
 export const LIGHTING_SHADER_HDR = SHADER_CORE + TAIL_HDR;
+
+// ── W1 线性 HDR 尾段（材质与色彩改造 · 统一线性 HDR 色彩管线）──────────────────
+//
+// HDR 模式（postProcess.enabled 且 toneMapping !== 'none'）下场景颜色 RT 为线性值：
+// legacy lit / 地表 / unlit 像素在核心里按**显示域**搬运，输出前做一次 gamma 2.2 解码
+// （与 LDR 尾段 `pow(c, 1/2.2)` 编码互逆），显示编码只在 ToneMappingPass 发生一次——修地表
+// 二次 gamma。仅经 selectLightingShader 的 `linear` 开关惰性选用：LDR 变体与
+// `toneMapping:'none'` 的 HDR 直通变体逐字节不变。
+
+/** 线性 HDR 尾段（无 PBR）：显示域 → 线性。 */
+const TAIL_LINEAR = /* wgsl */`
+  // W1 线性 HDR：显示域 → 线性（gamma 2.2 解码）；色调映射 + gamma 编码只在 ToneMappingPass 做一次
+  color = pow(max(color, vec3<f32>(0.0)), vec3<f32>(2.2));
+
+  return vec4<f32>(color, 1.0);
+}
+`;
+
+/** 线性 HDR 尾段（含 PBR 像素）：PBR 像素（shadingModel 1）已在线性域，跳过解码。 */
+const TAIL_LINEAR_PBR = /* wgsl */`
+  // W1 线性 HDR：显示域 → 线性（gamma 2.2 解码）；PBR 像素（shadingModel 1）已在线性域，原样输出。
+  // 色调映射 + gamma 编码只在 ToneMappingPass 做一次。
+  if (gShadingModel < 0.5) {
+    color = pow(max(color, vec3<f32>(0.0)), vec3<f32>(2.2));
+  }
+
+  return vec4<f32>(color, 1.0);
+}
+`;
+
+/**
+ * HDR 直通（`toneMapping:'none'` 调试直通）+ PBR 尾段：该模式下写入方应输出**显示域**值，
+ * legacy / 地表 / unlit 像素本来就是显示域（原样直通），而 PBR 像素在线性域 → 这里对
+ * PBR 像素做一次 gamma 2.2 编码到显示域（**不做**色调映射——'none' 的语义），避免偏暗。
+ */
+const TAIL_PASSTHROUGH_PBR = /* wgsl */`
+  // toneMapping:'none' 调试直通 + PBR：PBR 像素（shadingModel 1）在线性域 → 输出前 gamma 2.2
+  // 编码到显示域（不做色调映射）；legacy / 地表 / unlit 像素已是显示域，原样直通。
+  if (gShadingModel >= PBR_SHADING_MODEL_ID) {
+    color = pow(max(color, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+  }
+
+  return vec4<f32>(color, 1.0);
+}
+`;
+
+/** unlit 早退锚点（SHADER_CORE 唯一）：unlit 像素原样输出反照率。 */
+const UNLIT_RETURN_ANCHOR = `  if (dot(normal4.xyz, normal4.xyz) < 0.5) {
+    return vec4<f32>(albedo, 1.0);
+  }`;
+
+/** unlit 早退（线性输出）：显示域反照率 → 线性。 */
+const UNLIT_RETURN_LINEAR = `  if (dot(normal4.xyz, normal4.xyz) < 0.5) {
+    return vec4<f32>(pow(max(albedo, vec3<f32>(0.0)), vec3<f32>(2.2)), 1.0);
+  }`;
+
+/** `s` 里 `needle` 的出现次数（锚点「恰好命中一次」判定）。 */
+function countOccurrences(s: string, needle: string): number {
+  return s.split(needle).length - 1;
+}
+
+/**
+ * 把「显示域 → 线性」输出注入光照核心（材质与色彩改造 W1）：unlit 早退改为 `pow(…, 2.2)`
+ * （尾段由 selectLightingShader 换成 TAIL_LINEAR / TAIL_LINEAR_PBR）。锚点必须恰好命中一次且
+ * 未重复注入，否则抛错（禁止静默产出错误 shader）。只在 `hdr && linear` 时被选用——
+ * LDR 变体与 HDR 直通变体文本逐字节不变。
+ */
+export function injectLinearOutputCore(core: string): string {
+  if (countOccurrences(core, UNLIT_RETURN_ANCHOR) !== 1) {
+    throw new Error('LightingShader.injectLinearOutputCore: anchors drifted or already injected — update UNLIT_RETURN_ANCHOR');
+  }
+  return core.replace(UNLIT_RETURN_ANCHOR, () => UNLIT_RETURN_LINEAR);
+}
 
 // ── A1 CSSM 级联阴影变体 ─────────────────────────────────────────────────────
 //
@@ -562,7 +642,12 @@ export const LIGHTING_GROUP3_BINDINGS = Object.freeze({
   ssaoTex: 9,
   /** SSAO 线性 clamp 采样器。 */
   ssaoSampler: 10,
+  /** PBR 参数 UBO（PbrParams 16 B：iblScale；材质与色彩 W1，injectPbrCore 声明）。 */
+  pbrParamsUbo: 11,
 });
+
+/** PbrParams UBO 大小（1 × vec4 = 16 B；全 vec4，不受 vec2 对齐规则漂移影响）。 */
+export const PBR_PARAMS_UBO_BYTES = 16;
 
 /**
  * `selectLightingShader` 的可选第 5 参数：惰性高级变体的激活集合。
@@ -692,6 +777,287 @@ export function injectSsaoCore(core: string): string {
     .replace(VAR_COLOR_ANCHOR, () => SSAO_SAMPLE);
 }
 
+// ── W1 PBR 着色（材质与色彩改造）：GGX 直射分派 + IBL（组 1 binding 5/6、组 3 binding 11）─
+//
+// injectPbrCore 与 injectLocalLightCore / injectSsaoCore 同款锚点拼接（`selectLightingShader`
+// 第 6 参最后注入；`pbr = false` 时返回原字符串，既有 16 + 48 变体逐字节不变）：
+//   ① `let albedo = albedo4.rgb;` → `var`（PBR 像素在 ② 处改成线性基色）；
+//   ② `if (isGlobe) { gGlobeSpecScale = 0.0; }` 之后 textureLoad material / emissive → 模块级
+//      gShadingModel / gMetallic / gRoughness / gAo / gEmissiveColor（先例 gGlobeSpecScale）；
+//   ③ `computeDirectionalLight` 函数头改名 `legacyDirectionalLight`（函数体逐字保留）+ 插入
+//      新模块（GGX D/G/F、EnvBRDFApprox、pbrDirectLight、pbrIndirect）与同签名分派器
+//      `computeDirectionalLight`（四个 LOOP_* 循环锚点零改动）；
+//   ④ 地表下限块（FLOOR_ANCHOR）之前插 `color += pbrIndirect(...)`（IBL + 自发光）。
+// 局部光 / SSAO 注入与 PBR 正交：SSAO 激活时 IBL 再乘 gAmbientOcclusion（AO 只乘间接光）。
+
+/** ① 基色声明锚点（SHADER_CORE 唯一）。 */
+const ALBEDO_ANCHOR = '  let albedo   = albedo4.rgb;';
+/** ② 地表镜面开关块锚点（SHADER_CORE 唯一）。 */
+const GLOBE_SPEC_ANCHOR = `  if (isGlobe) {
+    gGlobeSpecScale = 0.0;
+  }`;
+/** ③ computeDirectionalLight 函数头锚点（SHADER_CORE 唯一，逐字）。 */
+const DIRECTIONAL_FN_HEAD = `fn computeDirectionalLight(
+  light    : DirectionalLight,
+  normal   : vec3<f32>,
+  viewDir  : vec3<f32>,
+  albedo   : vec3<f32>,
+) -> vec3<f32> {`;
+/** ③ 改名后的函数头（函数体逐字保留 = legacyDirectionalLight）。 */
+const DIRECTIONAL_LEGACY_HEAD = DIRECTIONAL_FN_HEAD.replace('fn computeDirectionalLight(', 'fn legacyDirectionalLight(');
+
+/** ④ FLOOR_ANCHOR 之前插入：PBR 像素的间接光 + 自发光。 */
+const PBR_INDIRECT_BLOCK = `  // ── PBR 间接光（IBL + 自发光；材质与色彩 W1，组 3 binding 11）：只对 PBR 像素 ──
+  if (gShadingModel >= PBR_SHADING_MODEL_ID) {
+    color += pbrIndirect(normal, viewDir, normalize(worldPos), albedo);
+  }
+
+`;
+
+/** ② GLOBE_SPEC_ANCHOR 之后插入：读 material / emissive 通道，PBR 像素改写 albedo 为线性基色。 */
+const PBR_MATERIAL_LOAD = `
+
+  // ── PBR 材质通道（材质与色彩 W1；组 1 binding 5/6）：textureLoad 显式坐标（可在非一致
+  // 控制流内用）。material.a = shadingModel ÷ 255（rgba8unorm）：0 = legacy、1 = PBR。
+  let gbufPx = vec2<i32>(in.pos.xy);
+  let material4 = textureLoad(gMaterial, gbufPx, 0);
+  gShadingModel = floor(material4.a * 255.0 + 0.5);
+  if (gShadingModel >= PBR_SHADING_MODEL_ID) {
+    gMetallic = material4.r;
+    gRoughness = material4.g;
+    gAo = material4.b;
+    gEmissiveColor = pbrSrgbToLinear(textureLoad(gEmissive, gbufPx, 0).rgb);
+    // PBR 像素的 albedo RT 存 sRGB 编码的线性基色（8 bit 暗部精度）→ 解码回线性域
+    albedo = pbrSrgbToLinear(albedo4.rgb);
+  }`;
+
+/**
+ * PBR 模块（组 1 binding 5/6、组 3 binding 11 声明 + GGX / IBL 函数 + 分派器）。
+ * `hasSky` = 该变体已含 AP（组 3 binding 4-7 可用，`atmAerialColor` 可调）：IBL 走 6 方向
+ * 天空辐照 + 反射方向天空；否则退回半球环境光（向上白体 = 旧 ambient 逐值同口径）。
+ * `occluded` = SSAO 已注入（`gAmbientOcclusion` 存在）：IBL 再乘它（AO 只乘间接光）。
+ * 与 `src/math/Brdf.ts` 逐式同式（单测 / 138 页探针对账）。
+ */
+function buildPbrCoreModule(hasSky: boolean, occluded: boolean): string {
+  const occlusion = occluded ? ' * gAmbientOcclusion' : '';
+  const indirectFn = hasSky
+    ? `fn pbrIndirect(normal: vec3<f32>, viewDir: vec3<f32>, up: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
+  let nDotV = max(dot(normal, viewDir), 0.0);
+  let roughness = clamp(gRoughness, 0.0, 1.0);
+  let metallic = clamp(gMetallic, 0.0, 1.0);
+  let f0 = mix(vec3<f32>(PBR_DIELECTRIC_F0), albedo, metallic);
+  let sunDir = normalize(aerialParams.sunDir);
+  // 6 方向余弦加权辐照：天顶 + 仰角 45° 四方位 + 天底（与 src/math/Brdf.ts iblIrradiance6Tap 同式）
+  let refAxis = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(up.x) > 0.9);
+  let tAxis = normalize(cross(up, refAxis));
+  let bAxis = cross(up, tAxis);
+  var dirs = array<vec3<f32>, 6>(
+    up,
+    normalize(up + tAxis),
+    normalize(up + bAxis),
+    normalize(up - tAxis),
+    normalize(up - bAxis),
+    -up,
+  );
+  var irradiance = vec3<f32>(0.0);
+  var sumW = 0.0;
+  for (var i: i32 = 0; i < 6; i++) {
+    let w = max(dot(normal, dirs[i]), 0.0);
+    if (w > 0.0) {
+      irradiance += w * atmAerialColor(dirs[i], up, sunDir);
+      sumW += w;
+    }
+  }
+  var avgSky = vec3<f32>(0.0);
+  if (sumW > 1e-4) {
+    avgSky = irradiance / sumW;
+  }
+  // 漫反射：kD = (1 − F_SchlickRoughness(N·V, 1, r)) · (1 − metallic)
+  let kd = (1.0 - pbrFschlickRoughness(nDotV, 1.0, roughness)) * (1.0 - metallic);
+  // 镜面：粗糙 → 辐照度，光滑 → 反射方向天空辐射（(1 − r)² 混合），乘 F_SchlickRoughness × EnvBRDFApprox
+  let reflDir = reflect(-viewDir, normal);
+  let reflRad = atmAerialColor(reflDir, up, sunDir);
+  let blend = (1.0 - roughness) * (1.0 - roughness);
+  let probe = mix(avgSky, reflRad, blend);
+  let ab = pbrEnvBrdfApprox(roughness, nDotV);
+  let ao = gAo${occlusion} * pbrParams.iblScale.x;
+  let diffuse = kd * albedo * avgSky;
+  let specular = vec3<f32>(
+    probe.r * clamp(pbrFschlickRoughness(nDotV, f0.r, roughness) * ab.x + ab.y, 0.0, 1.0),
+    probe.g * clamp(pbrFschlickRoughness(nDotV, f0.g, roughness) * ab.x + ab.y, 0.0, 1.0),
+    probe.b * clamp(pbrFschlickRoughness(nDotV, f0.b, roughness) * ab.x + ab.y, 0.0, 1.0),
+  );
+  return (diffuse + specular) * ao + gEmissiveColor;
+}`
+    : `fn pbrIndirect(normal: vec3<f32>, viewDir: vec3<f32>, up: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
+  let metallic = clamp(gMetallic, 0.0, 1.0);
+  let hemiT = clamp(dot(normal, up) * 0.5 + 0.5, 0.0, 1.0);
+  // 无 AP：半球环境光——天空 = lights[0].color × ambientIntensity，地面 = 0.5 × 天空。
+  // 向上白体（albedo 1、metallic 0、ao 1、iblScale 1、N = up）恒等于 sky = 旧 ambient（白光）。
+  let sky = lighting.lights[0].color.rgb * lighting.lights[0].ambientIntensity;
+  let hemi = mix(sky * 0.5, sky, hemiT);
+  let ao = gAo${occlusion} * pbrParams.iblScale.x;
+  // 无天空探针：只有漫反射半球环境光（金属无间接反射 → 只剩自发光）
+  return albedo * hemi * ((1.0 - metallic) * ao) + gEmissiveColor;
+}`;
+  return /* wgsl */`
+// ── PBR 模块（材质与色彩 W1）：GGX 直射分派 + IBL（组 1 binding 5/6、组 3 binding 11）────────
+struct PbrParams {
+  iblScale : vec4<f32>,   // @0 x = iblScale（0 = 关间接光；y/z/w 预留）
+}
+
+@group(1) @binding(5) var gMaterial : texture_2d<f32>;
+@group(1) @binding(6) var gEmissive : texture_2d<f32>;
+@group(3) @binding(${LIGHTING_GROUP3_BINDINGS.pbrParamsUbo}) var<uniform> pbrParams : PbrParams;
+
+const PBR_SHADING_MODEL_ID: f32 = 1.0;
+const PBR_DIELECTRIC_F0: f32 = 0.04;
+const PBR_MIN_ALPHA: f32 = 0.002025;      // = 0.045²（感知粗糙度下限，防方向光镜面发散）
+const PBR_PI: f32 = 3.141592653589793;
+
+// PBR 像素的材质参数（fs_main 在 ② 处从 G-Buffer material / emissive 通道读出后写模块级）
+var<private> gShadingModel : f32 = 0.0;   // 0 = legacy Blinn-Phong、1 = PBR（material.a · 255）
+var<private> gMetallic : f32 = 0.0;
+var<private> gRoughness : f32 = 0.5;
+var<private> gAo : f32 = 1.0;
+var<private> gEmissiveColor : vec3<f32> = vec3<f32>(0.0);
+
+// sRGB EOTF（与 src/math/ColorSpace.ts 同式；albedo RT 存 sRGB 编码的线性基色）
+fn pbrSrgbToLinear(c: vec3<f32>) -> vec3<f32> {
+  let lo = c / 12.92;
+  let hi = pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+  return select(hi, lo, c <= vec3<f32>(0.04045));
+}
+
+fn pbrAlphaFromRoughness(r: f32) -> f32 {
+  let x = clamp(r, 0.0, 1.0);
+  return max(x * x, PBR_MIN_ALPHA);
+}
+
+// GGX 法线分布 D（与 Brdf.ggxD 同式）
+fn pbrDggx(nDotH: f32, alpha: f32) -> f32 {
+  let a2 = alpha * alpha;
+  let d = nDotH * nDotH * (a2 - 1.0) + 1.0;
+  return a2 / (PBR_PI * d * d);
+}
+
+// Smith 高度相关可见度项 G/(4·N·L·N·V)（Filament 形式，与 Brdf.smithG 同式）
+fn pbrGsmith(nDotV: f32, nDotL: f32, alpha: f32) -> f32 {
+  let a2 = alpha * alpha;
+  let gv = nDotL * sqrt(nDotV * nDotV * (1.0 - a2) + a2);
+  let gl = nDotV * sqrt(nDotL * nDotL * (1.0 - a2) + a2);
+  return 0.5 / (gv + gl);
+}
+
+// Schlick 菲涅尔（逐通道 F0；cosθ = V·H）
+fn pbrFschlick(cosTheta: f32, f0: vec3<f32>) -> vec3<f32> {
+  let s = 1.0 - clamp(cosTheta, 0.0, 1.0);
+  let s5 = s * s * s * s * s;
+  return f0 + (vec3<f32>(1.0) - f0) * s5;
+}
+
+// 粗糙度衰减菲涅尔（UE4 Mobile F_SchlickRoughness；IBL 用，与 Brdf.fresnelSchlickRoughness 同式）
+fn pbrFschlickRoughness(nDotV: f32, f0: f32, roughness: f32) -> f32 {
+  let s = 1.0 - clamp(nDotV, 0.0, 1.0);
+  let s5 = s * s * s * s * s;
+  return f0 + (max(1.0 - roughness, f0) - f0) * s5;
+}
+
+// UE4 Mobile EnvBRDFApprox（Karis 2013）：镜面 = F0 · x + y（与 Brdf.envBrdfApprox 同式）
+fn pbrEnvBrdfApprox(roughness: f32, nDotV: f32) -> vec2<f32> {
+  let r = clamp(roughness, 0.0, 1.0);
+  let nov = clamp(nDotV, 0.0, 1.0);
+  let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
+  let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+  let rv = r * c0 + c1;
+  let a004 = min(rv.x * rv.x, exp2(-9.28 * nov)) * rv.x + rv.y;
+  return clamp(vec2<f32>(-1.04, 1.04) * a004 + rv.zw, vec2<f32>(0.0), vec2<f32>(1.0));
+}
+
+// 方向光 GGX 直射（曝光约定 E = lightColor · π；与 Brdf.directLight 同式）
+fn pbrDirectLight(
+  light   : DirectionalLight,
+  normal  : vec3<f32>,
+  viewDir : vec3<f32>,
+  albedo  : vec3<f32>,
+) -> vec3<f32> {
+  let lVec = normalize(-light.direction.xyz);
+  let nDotL = dot(normal, lVec);
+  if (nDotL <= 0.0) {
+    return vec3<f32>(0.0);
+  }
+  let nDotV = max(dot(normal, viewDir), 0.0);
+  let hRaw = lVec + viewDir;
+  let hLen = length(hRaw);
+  let hVec = select(normal, hRaw / max(hLen, 1e-6), hLen > 1e-6);
+  let nDotH = max(dot(normal, hVec), 0.0);
+  let vDotH = max(dot(viewDir, hVec), 0.0);
+  let alpha = pbrAlphaFromRoughness(gRoughness);
+  let f0 = mix(vec3<f32>(PBR_DIELECTRIC_F0), albedo, gMetallic);
+  let dTerm = pbrDggx(nDotH, alpha);
+  let gTerm = pbrGsmith(nDotV, nDotL, alpha);
+  let fTerm = pbrFschlick(vDotH, f0);
+  let kD = (vec3<f32>(1.0) - fTerm) * (1.0 - gMetallic);
+  let diffuse = kD * albedo / PBR_PI;
+  let specular = dTerm * gTerm * fTerm;
+  return (diffuse + specular) * light.color.rgb * PBR_PI * nDotL;
+}
+
+// 间接光（IBL + 自发光）：hasSky 走 6 方向天空辐照 + 反射探针，否则半球环境光
+${indirectFn}
+
+// 同签名分派器（四个 LOOP_* 循环锚点不变）：PBR 像素走 GGX，其余逐字走旧 Blinn-Phong
+fn computeDirectionalLight(
+  light    : DirectionalLight,
+  normal   : vec3<f32>,
+  viewDir  : vec3<f32>,
+  albedo   : vec3<f32>,
+) -> vec3<f32> {
+  if (gShadingModel >= PBR_SHADING_MODEL_ID) {
+    return pbrDirectLight(light, normal, viewDir, albedo);
+  }
+  return legacyDirectionalLight(light, normal, viewDir, albedo);
+}
+`;
+}
+
+/** `injectPbrCore` 的可选配置。 */
+export interface InjectPbrOptions {
+  /** 该变体已含 AP（组 3 binding 4-7 可用）：IBL 走 `atmAerialColor`；缺省 false = 半球环境光。 */
+  hasSky?: boolean;
+}
+
+/**
+ * 把 PBR 材质通道读取 + GGX 分派 + IBL 注入光照核心（材质与色彩改造 W1）。
+ * 五处锚点（ALBEDO_ANCHOR / GLOBE_SPEC_ANCHOR / DIRECTIONAL_FN_HEAD / FLOOR_ANCHOR 与模块
+ * 头 `computeDirectionalLight` 唯一性）必须恰好命中，已注入过则抛错（禁止静默产出错误 shader）。
+ * 与 injectShadowCore / injectCloudShadowCore / injectAPCore / injectLocalLightCore /
+ * injectSsaoCore 任意先后链式组合（各不改对方锚点区；SSAO 先注入时 IBL 自动乘
+ * gAmbientOcclusion）。
+ */
+export function injectPbrCore(core: string, options: InjectPbrOptions = {}): string {
+  const hasSky = options.hasSky === true;
+  if (
+    countOccurrences(core, FRAGMENT_ANCHOR) !== 1
+    || countOccurrences(core, ALBEDO_ANCHOR) !== 1
+    || countOccurrences(core, GLOBE_SPEC_ANCHOR) !== 1
+    || countOccurrences(core, DIRECTIONAL_FN_HEAD) !== 1
+    || countOccurrences(core, FLOOR_ANCHOR) !== 1
+    || core.includes('fn legacyDirectionalLight(')
+  ) {
+    throw new Error(
+      'LightingShader.injectPbrCore: anchors drifted or already injected — update ALBEDO_ANCHOR/GLOBE_SPEC_ANCHOR/DIRECTIONAL_FN_HEAD/FLOOR_ANCHOR'
+    );
+  }
+  const occluded = core.includes(OCCLUSION_DECL);
+  const module = buildPbrCoreModule(hasSky, occluded);
+  return core
+    .replace(ALBEDO_ANCHOR, () => '  var albedo   = albedo4.rgb;')
+    .replace(DIRECTIONAL_FN_HEAD, () => module + '\n' + DIRECTIONAL_LEGACY_HEAD)
+    .replace(GLOBE_SPEC_ANCHOR, () => GLOBE_SPEC_ANCHOR + PBR_MATERIAL_LOAD)
+    .replace(FLOOR_ANCHOR, () => PBR_INDIRECT_BLOCK + FLOOR_ANCHOR);
+}
+
 /** 4 参数原选择逻辑（16 变体，逐字节零回归；被带高级参数的入口复用）。 */
 function selectBaseLightingShader(
   hdr: boolean,
@@ -719,7 +1085,21 @@ function selectBaseLightingShader(
     : (hdr ? LIGHTING_SHADER_HDR       : LIGHTING_SHADER);
 }
 
-/** 高级变体缓存：key = hdr|shadow|cloud|aerial|local|ssao 六位，首次请求时构建。 */
+/**
+ * `selectLightingShader` 的可选第 6 参（材质与色彩改造 W1）：两个惰性开关。
+ * - `true` 等价 `{ pbr: true }`；
+ * - `linear`：HDR 场景缓冲按线性值输出（仅 hdr = true 时有意义；unlit 早退 + 尾段 pow 2.2）；
+ * - `pbr`：含 PBR 像素（shadingModel 1）的 GGX 分派 + IBL（组 1 binding 5/6、组 3 binding 11）。
+ * 两者都为 false 等价于不传：走原 16 + 48 变体（逐字节零回归）。
+ */
+export interface LightingOutputOptions {
+  /** 线性 HDR 输出（`postProcess.enabled && toneMapping !== 'none'`）。 */
+  linear?: boolean;
+  /** 含 PBR 像素（`primitives.hasPbr && scene.pbr.enabled`）。 */
+  pbr?: boolean;
+}
+
+/** 高级变体缓存：key = hdr|shadow|cloud|aerial|local|ssao|linear|pbr 八位，首次请求时构建。 */
 const advancedShaderCache = new Map<string, string>();
 
 /**
@@ -730,6 +1110,9 @@ const advancedShaderCache = new Map<string, string>();
  * 可选第 5 参 `advanced`（缺省 false）：激活局部光源 / SSAO 时，在对应原变体的核心上
  * 叠加 injectLocalLightCore / injectSsaoCore（惰性构建 + 缓存；未开启的页面永不付出
  * 成本，原 16 变体逐字节不变）。
+ *
+ * 可选第 6 参 `output`（缺省 undefined；材质与色彩改造 W1）：`linear`（线性 HDR 输出，
+ * 仅 hdr 时生效）与 `pbr`（GGX + IBL 分派）——惰性构建 + 缓存，最后注入；都不开时返回原串。
  */
 export function selectLightingShader(
   hdr: boolean,
@@ -737,29 +1120,41 @@ export function selectLightingShader(
   cloudReady: boolean,
   aerialReady: boolean,
   advanced?: boolean | LightingAdvancedOptions,
+  output?: boolean | LightingOutputOptions,
 ): string {
   const base = selectBaseLightingShader(hdr, shadowReady, cloudReady, aerialReady);
-  if (advanced === undefined || advanced === false) return base;
-
-  const localLights = advanced === true || (advanced.localLights ?? false);
-  const ssao = advanced !== true && (advanced.ssao ?? false);
-  if (!localLights && !ssao) return base;
+  const advancedOpts = advanced !== undefined && advanced !== false && advanced !== true ? advanced : undefined;
+  const localLights = advanced === true || (advancedOpts?.localLights ?? false);
+  const ssao = advancedOpts?.ssao ?? false;
+  // 第 6 参归一化：true → { pbr: true }；false / undefined → {}（两者都开 → 回原串）
+  const out: LightingOutputOptions = typeof output === 'object' && output !== null ? output : { pbr: output === true };
+  // 线性输出只在 HDR 下有意义（LDR 变体文本逐字节不变）
+  const linear = hdr && out.linear === true;
+  const pbr = out.pbr === true;
+  if (!localLights && !ssao && !linear && !pbr) return base;
 
   const key = `${hdr ? 1 : 0}${shadowReady ? 1 : 0}${cloudReady ? 1 : 0}${aerialReady ? 1 : 0}`
-    + `${localLights ? 1 : 0}${ssao ? 1 : 0}`;
+    + `${localLights ? 1 : 0}${ssao ? 1 : 0}${linear ? 1 : 0}${pbr ? 1 : 0}`;
   const cached = advancedShaderCache.get(key);
   if (cached !== undefined) return cached;
 
   // 原变体 = 核心 + 尾段（TAIL_LDR / TAIL_HDR）；剥掉尾段拿核心，注入后接回同一尾段
   //——高级变体的基础部分与原变体逐字节相同（零漂移）。
-  const tail = hdr ? TAIL_HDR : TAIL_LDR;
-  if (!base.endsWith(tail)) {
+  const legacyTail = hdr ? TAIL_HDR : TAIL_LDR;
+  if (!base.endsWith(legacyTail)) {
     throw new Error('LightingShader.selectLightingShader: base variant does not end with its tail — internal invariant broken');
   }
-  const core = base.slice(0, base.length - tail.length);
+  const core = base.slice(0, base.length - legacyTail.length);
   let injected = core;
   if (localLights) injected = injectLocalLightCore(injected);
   if (ssao) injected = injectSsaoCore(injected);
+  if (linear) injected = injectLinearOutputCore(injected);
+  if (pbr) injected = injectPbrCore(injected, { hasSky: aerialReady });
+  // 尾段：线性 HDR（PBR 像素已在线性域 → 跳过 gamma 解码）；HDR 直通 + PBR（toneMapping:'none'
+  // 调试直通）→ PBR 像素 gamma 编码到显示域；其余沿用原尾段（LDR 的 Reinhard + gamma 对 PBR 像素照常生效）
+  const tail = linear
+    ? (pbr ? TAIL_LINEAR_PBR : TAIL_LINEAR)
+    : (hdr && pbr ? TAIL_PASSTHROUGH_PBR : legacyTail);
   const code = injected + tail;
   advancedShaderCache.set(key, code);
   return code;

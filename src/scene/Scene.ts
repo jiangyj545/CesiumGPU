@@ -8,6 +8,8 @@ import { TransparentPass } from './passes/TransparentPass';
 import { BackgroundPass } from './passes/BackgroundPass';
 import { SplatPass } from './passes/SplatPass';
 import { SplatCollection } from '../splats/SplatCollection';
+import { PointCloudPass } from './passes/PointCloudPass';
+import { PointCloudCollection } from './PointCloudCollection';
 import { Color } from '../math/Color';
 import {
   Primitive,
@@ -47,6 +49,19 @@ import { TaaController } from './TaaController';
 import { TAAPass } from './passes/TAAPass';
 
 /**
+ * PBR 渲染配置（{@link Scene.pbr}，设计 §4）。
+ * - `enabled`：总开关（缺省 true）。false 时即使场景里有 `shadingModel:'pbr'` 的模型也不
+ *   激活 PBR 着色变体（退回 legacy 着色）。
+ * - `iblScale`：解析 IBL 环境光强度乘子（缺省 1；0 = 关闭间接光，便于 A/B 标定）。
+ * - `derivativeTbn`：屏幕空间导数 TBN 兜底（W1 预留常量 false——接缝 / 镜像 UV 有伪影）。
+ */
+export interface PbrConfig {
+  enabled: boolean;
+  iblScale: number;
+  derivativeTbn: boolean;
+}
+
+/**
  * Scene - Orchestrates all rendering passes.
  *
  * Rendering pipeline (render() walks the {@link IPass} array in order):
@@ -56,6 +71,8 @@ import { TAAPass } from './passes/TAAPass';
  *                      (depth == clear value); skipped entirely when the color is black
  *     SplatPass       → 3D Gaussian splats (between Background and Overlay; empty
  *                      collection = zero commands)
+ *     PointCloudPass  → 3D Tiles pnts point clouds (after Splat, before Overlay; depth
+ *                      read-only against G-Buffer; empty collection = zero commands)
  *  3. OverlayPass     → entity billboards (before transparent so WBOIT blends
  *     over the billboards)
  *  4. TransparentPass → WBOIT accumulation + composite over the opaque result
@@ -68,6 +85,11 @@ export class Scene {
   readonly primitives: PrimitiveCollection;
   /** 3D 高斯泼溅模型集合（SplatPass 每帧读 visible()；模型经 SplatModel 构造时自动加入）。 */
   readonly splats: SplatCollection = new SplatCollection();
+  /**
+   * 点云批次集合（3D Tiles pnts；PointCloudPass 每帧按 show + 视锥剔除绘制，插在
+   * SplatPass 之后、Overlay 之前）。空集合时 pass 零命令、零 GPU 资源分配。
+   */
+  readonly pointClouds: PointCloudCollection = new PointCloudCollection();
 
   /** 特效统一挂载点（T3.1）：Transparent composite 之后逐个 execute。 */
   readonly effects: EffectManager = new EffectManager();
@@ -180,6 +202,14 @@ export class Scene {
   readonly ssao: SsaoSettings = createDefaultSsaoSettings();
 
   /**
+   * PBR 渲染配置（G-Buffer 材质通道 + GGX + 解析 IBL）。缺省 `enabled: true`，但只在场景
+   * 里存在 PBR 图元（`primitives.hasPbr`，即 `Model.fromGltfAsync({ shadingModel: 'pbr' })`）
+   * 时才激活着色器变体——无 PBR 图元的页面着色器文本与像素逐字节不变（零回归）。
+   * `render()` 每帧把 `primitives.hasPbr && pbr.enabled` 与 `pbr.iblScale` 同步给 LightingPass。
+   */
+  readonly pbr: PbrConfig = { enabled: true, iblScale: 1, derivativeTbn: false };
+
+  /**
    * TAA（时域抗锯齿）配置与状态机（第 ② 波；惰性创建 = 纯 CPU 对象，不碰 GPU）。
    * 缺省 `enabled = false`：不建任何 TAA 资源、不抖动相机、命令流与引入前逐条相同。
    * 开启后 `render()` 走 TAA 分支（Overlay 延后到 resolve 之后、特效按 scene/post 分层）。
@@ -252,10 +282,12 @@ export class Scene {
   private _backgroundPass: BackgroundPass | null = null;
   /** 3D 高斯泼溅 pass（Background 之后、Overlay 之前；空集合时 execute 零命令）。 */
   private _splatPass: SplatPass | null = null;
+  /** 点云 pass（Splat 之后、Overlay 之前；空集合时 execute 零命令、不建资源）。 */
+  private _pointCloudPass: PointCloudPass | null = null;
 
   /**
    * Frame pipeline: render()/resize()/destroy() walk this array in order
-   * (gbuffer → lighting → [background] → [splat] → overlay → transparent).  Populated in initialize().
+   * (gbuffer → lighting → [background] → [splat] → [pointCloud] → overlay → transparent).  Populated in initialize().
    */
   private _renderPasses: IPass[] = [];
 
@@ -633,6 +665,16 @@ export class Scene {
         this._sceneColorFormat
       );
 
+      // 点云 pass：Splat 之后、Overlay 之前（深度只读挂 GBuffer 深度，alpha 混合到场景色）。
+      // 构造不建资源；首次 execute 遇到可见批次才建（空集合零命令、零资源）。
+      this._pointCloudPass = new PointCloudPass(
+        this._context,
+        this._gbufferPass,
+        this._cameraUniformBuffer!,
+        this.pointClouds,
+        this._sceneColorFormat
+      );
+
       // Transparent pass (accumulation + composite encapsulated in execute)
       // 第 6 参 = _sceneColorFormat（composite 目标）；accum/reveal 是内部
       // 纹理（rgba16float / r8unorm）不受影响。LDR 切换经 setTargetFormat。
@@ -672,6 +714,7 @@ export class Scene {
         this._lightingPass,
         this._backgroundPass,
         this._splatPass,
+        this._pointCloudPass,
         this._overlayPass,
         this._transparentPass,
       ];
@@ -838,6 +881,11 @@ export class Scene {
     // binding 8）；关 → 摘除（null === null 早退，零开销）──────────────────
     this._syncLocalLighting();
 
+    // ── PBR 挂点：有 PBR 图元且 scene.pbr.enabled → LightingPass 选 PBR 着色变体并下发
+    // IBL 强度；无 PBR 图元 / 关闭 → 原变体（着色器文本逐字节不变，零回归）─────────
+    this._lightingPass.setPbrActive(this.primitives.hasPbr && this.pbr.enabled);
+    this._lightingPass.setPbrIblScale(this.pbr.iblScale);
+
     // ── Pass loop: gbuffer → lighting → [background] → [splat] → [overlay] → transparent ─────
     const swapChainView = ctx.getCurrentTextureView();
     const time = performance.now() / 1000;
@@ -846,6 +894,14 @@ export class Scene {
     //（P2-5：经 updateDynamicEntities 幂等入口——requestRenderMode 下 Viewer
     // 在渲染决策前先行推进并读取脏标记，渲染帧内同 time 不会双跑。）
     this.updateDynamicEntities(time);
+
+    // ── 统一线性 HDR 色彩管线（设计 §2）────────────────────────────────────
+    // 规范：HDR（postProcess.enabled）且 toneMapping !== 'none' 时，场景颜色 RT 为线性域、
+    // 可 >1，显示编码只在 ToneMappingPass 发生一次（地表 / lit / unlit / 透明 / 标注全部
+    // 输出前转线性）。toneMapping === 'none' = 调试直通：各写入方输出显示域、不转换
+    //（与 BackgroundPass / SplatPass 的 setToneMapped 判据同源）；LDR 模式不变。
+    const hdr = this.postProcess.enabled;
+    const outputLinear = hdr && this.postProcess.toneMapping !== 'none';
 
     // ── P2 后处理 target 分叉（唯一回归敏感点）─────────────────────────────
     // enabled=false：target === swapChainView，后续所有调用与旧路径完全一致；
@@ -858,7 +914,7 @@ export class Scene {
     // T5 真 HDR：特效目标格式与 pass 循环同源（enabled → rgba16float 离屏
     // RT；否则交换链 preferredFormat —— LDR 旧路径零回归）。
     let effectTargetFormat: GPUTextureFormat = ctx.preferredFormat;
-    if (this.postProcess.enabled) {
+    if (hdr) {
       if (!this._sceneColorRT) {
         // extraUsage COPY_SRC：折射需要把本 RT 拷入 history（原构造无 COPY_SRC，
         // copyTextureToTexture 会触发 usage 校验错误）
@@ -868,8 +924,8 @@ export class Scene {
       this._sceneColorRT.ensure(this._width, this._height);
       target = this._sceneColorRT.view!;
       effectTargetFormat = this._sceneColorFormat;
-      // LightingShader 双路径同步：HDR 直通 vs 旧 Reinhard+gamma
-      this._lightingPass.setHdrOutput(true);
+      // LightingShader 双路径同步：线性尾段（outputLinear）vs 旧 Reinhard+gamma / 直通
+      this._lightingPass.setHdrOutput(true, outputLinear);
 
       // ── B1 场景颜色历史（折射 / 传感器滤镜数据源）───────────────────
       // 此处只创建并同步尺寸；真正的 RT → history 拷贝在 _renderPasses 全部
@@ -882,7 +938,7 @@ export class Scene {
       }
       this._sceneColorHistory.ensure(this._width, this._height);
     } else {
-      this._lightingPass.setHdrOutput(false);
+      this._lightingPass.setHdrOutput(false, false);
     }
 
     // ── TAA 目标分叉（设计稿 §5.5 ②）──────────────────────────────────────
@@ -933,6 +989,16 @@ export class Scene {
       !(this.postProcess.enabled && this.postProcess.toneMapping === 'none'),
     );
     this._splatPass?.setCameraJitter(jitter);
+    // 点云 pass：目标格式 / 线性输出与 Background / Splat 同源。TAA 抖动无需单独下发——
+    // 点云顶点着色器读共享相机 UBO 的 viewRotProj（Scene 已把抖动写进去，与 G-Buffer 同投影）。
+    this._pointCloudPass?.setTargetFormat(effectTargetFormat);
+    this._pointCloudPass?.setToneMapped(
+      !(this.postProcess.enabled && this.postProcess.toneMapping === 'none'),
+    );
+    // ── 统一线性 HDR：透明 / 标注写入方逐帧同步输出域（同值幂等早退；仅在切换帧重建管线）──
+    // LDR 或 toneMapping:'none' → false（显示域直写，管线 / UBO 与旧路径逐位相同）。
+    this._transparentPass?.setOutputLinear(outputLinear);
+    this._overlayPass?.setOutputLinear(outputLinear);
 
     // ── Pass loop: gbuffer → (SSAO) → lighting → [background] → [splat] → [overlay] → transparent ─────
     // TAA 开时 Overlay 延后到 resolve 之后执行（文字不进历史 = 结构上不可能拖影）；
@@ -971,8 +1037,9 @@ export class Scene {
 
       // ── P2 后处理链：sceneColor → bloom/flare/toneMapping → swapChain ──────
       if (this.postProcess.enabled) {
-        // E6 地表旁路：开关打开时每帧下发 GBuffer 法线视图作地表掩膜（GBuffer 随 resize 重建后
-        // 视图身份会变；setGlobeMask 对同一视图幂等早退）。缺省关 → 传 null = 旁路关闭、逐像素不变。
+        // E6 地表旁路（**已废弃**，字段保留仅为兼容、缺省关）：开关打开时每帧下发 GBuffer 法线视图作
+        // 地表掩膜（GBuffer 随 resize 重建后视图身份会变；setGlobeMask 对同一视图幂等早退）。
+        // HDR 线性化后地表像素已是线性值，旁路会把它钳到 [0,1] → 偏暗；缺省关 → 传 null = 旁路关闭。
         this.postProcess.setGlobeMask(
           this.postProcess.bypassGlobeSurface ? (this._gbufferPass?.textures.normalView ?? null) : null,
         );
@@ -1008,6 +1075,9 @@ export class Scene {
     // 必须早于 `_taa = null`：SplatModel.destroy 会经 taa getter 通知，若 _taa 已为 null，
     // 惰性 getter 会在销毁过程中重建一个 TaaController。
     this.splats.destroy();
+    // 点云批次：GPU 实例缓冲随批次释放（pass 的共享资源在下方 _renderPasses 循环里 destroy；
+    // PointCloudBatch.destroy 是幂等空操作，瓦片集 destroy 时再调一次安全）。
+    this.pointClouds.destroy();
     // TAA：释放 self-owned RT / 管线 / UBO，控制器随场景丢弃（纯 CPU 状态）。
     this._taaPassInstance?.destroy();
     this._taaPassInstance = null;
@@ -1033,6 +1103,7 @@ export class Scene {
     this._transparentPass = null;
     this._backgroundPass  = null;
     this._splatPass = null;
+    this._pointCloudPass = null;
     this.globe.destroy();
     this.primitives.removeAll();
     this._cameraUniformBuffer?.destroy();
@@ -1252,6 +1323,9 @@ export class Scene {
 
   /** The 3D 高斯泼溅 pass (null before initialize() / after destroy()). */
   get splatPass(): SplatPass | null { return this._splatPass; }
+
+  /** The point-cloud pass (null before initialize() / after destroy()). */
+  get pointCloudPass(): PointCloudPass | null { return this._pointCloudPass; }
 
   /** The shared opaque render pipeline used by the G-Buffer pass (null before initialize()). */
   getOpaquePipeline(): GPURenderPipeline | null { return this._opaquePipeline; }

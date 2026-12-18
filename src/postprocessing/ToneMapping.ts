@@ -68,10 +68,15 @@ export function toneMapFunction(mode: 'none' | 'reinhard' | 'aces'): ToneMapping
  * ToneMappingPass 片元逻辑的 CPU 标量参考（灰像素等价；不含 dither / ACES 的 chroma 提升，
  * 灰像素的 chroma 提升是恒等）——F 清单包 E6。与 `ToneMappingShader.ts` 的 fs_main 同一约定：
  *  1. `c = 场景值 × exposure`（exposure 经 sanitizeExposure：非有限回 1、夹到 [0, 16]）；
- *  2. `displayDomain = true`（地表像素旁路）→ `clamp(c, 0, 1)` 直通，不过曲线、不过 gamma；
+ *  2. `displayDomain = true`（地表旁路，**已废弃**）→ `clamp(c, 0, 1)` 直通，不过曲线、不过 gamma；
  *  3. 否则 none → `c`；reinhard → `pow(c/(1+c), 1/2.2)`；aces → `pow(aces(c), 1/2.2)`。
- * 「场景值」对地表像素是 sRGB 显示色（不是线性值）——把它喂给 reinhard/aces 就是重复 gamma，
- * 这正是本函数存在的目的：把这条事实钉成可测的数（见 tests/postprocess/toneMappingDomain.spec.ts）。
+ *
+ * 色彩域口径（统一线性 HDR，2026-12-18 起）：场景值在 HDR 路径（postProcess.enabled 且
+ * toneMapping !== 'none'）下已由各写入方（Lighting / Transparent / Overlay）转成**线性值**，
+ * 本函数第 3 条即「线性 → 显示」的唯一一次编码；`displayDomain` 旁路保留仅为与
+ * ToneMappingShader / 旧 API 兼容（缺省 `bypassGlobeSurface = false`）——对已是线性的地表值
+ * 它会钳到 [0,1]、把画面压暗，故废弃（见 tests/postprocess/toneMappingDomain.spec.ts ②）。
+ * `toneMapping:'none'` 为调试直通：写入方输出显示域，本函数第 3 条也不转换。
  */
 export function toneMapScalar(
   mode: 'none' | 'reinhard' | 'aces',

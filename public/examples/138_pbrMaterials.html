@@ -1,0 +1,574 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 138：PBR 材质与色彩管线 - CesiumGPU</title>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;width:340px;max-height:calc(100% - 24px);
+      overflow:auto;padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 6px;color:#9fd0ff}
+    .cg-panel .hint{font-size:12px;line-height:1.5;color:#8fa8c8;margin:0 0 8px}
+    .cg-panel button{margin:2px 4px 2px 0;padding:4px 12px;font-size:12px;cursor:pointer;
+      background:rgba(40,80,140,.55);color:#d8e8ff;border:1px solid rgba(120,180,255,.35);border-radius:5px}
+    .cg-panel button.active{background:rgba(30,140,90,.85);border-color:#4ade80}
+    .cg-panel label{display:flex;align-items:center;gap:8px;margin:5px 0;font-size:12px;color:#9db8d8}
+    .cg-panel input[type=range]{flex:1}
+    .cg-panel #info{font:12px/1.6 Consolas,Menlo,monospace;color:#b5e3a8;white-space:pre-wrap;
+      background:rgba(0,0,0,.25);border-radius:6px;padding:6px 8px;margin-top:8px}
+    .cg-hud{position:absolute;right:12px;bottom:12px;z-index:9000;padding:6px 10px;border-radius:6px;
+      background:rgba(10,18,30,.82);color:#8ecafc;font:12px/1.5 Consolas,Menlo,monospace}
+  </style>
+</head>
+<body>
+  <div id="cesiumContainer"></div>
+  <div class="cg-panel">
+    <h1>138 · PBR 材质与色彩管线</h1>
+    <p class="hint">
+      5×3 球阵（横轴 metallic 0 / 0.5 / 1 × 纵轴 roughness 0.05 / 0.45 / 1.0）+ 法线贴图球 +
+      自发光块 + MASK 孔洞样件 + doubleSided 背面样件。太阳来自物理大气 <code>AtmosphereSky</code>
+      （<code>scene.aerialSource</code> 接入 PBR IBL）。切 Legacy 对比旧 Blinn-Phong 路径。
+    </p>
+    <div>
+      <button id="btnPbr" class="active">PBR 模式</button>
+      <button id="btnLegacy">Legacy 模式</button>
+    </div>
+    <label>IBL 强度 <input id="iblRange" type="range" min="0" max="2" step="0.05" value="1"><b id="iblVal">1.00</b></label>
+    <label>太阳强度 <input id="sunRange" type="range" min="0" max="4" step="0.1" value="2.4"><b id="sunVal">2.4</b></label>
+    <div id="info">初始化…</div>
+  </div>
+  <div class="cg-hud" id="hud">pbr --</div>
+  <script src="./js/demo-utils.js"></script>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+
+    const DEG = Math.PI / 180;
+    /** 站点（上海附近）。场景全建在它的局部东北天坐标系：x = 东、y = 北、z = 天，单位米。 */
+    const SITE = { lon: 121.499, lat: 31.239 };
+    /** 地平抬高（米）：避开回到 0 的粗多面体椭球底。 */
+    const LIFT_M = 0.5;
+    const RE = engine.Camera.EARTH_SCALE;            // 归一化 ECEF：1 单位 = 6378137 m
+    const E2 = 1 - engine.Camera.WGS84_POLAR_RATIO * engine.Camera.WGS84_POLAR_RATIO;
+
+    const P0 = [0, 0, 0];
+    engine.ecefFromLonLatHeight(SITE.lon, SITE.lat, LIFT_M, P0);   // 归一化 ECEF
+    const sLon = Math.sin(SITE.lon * DEG), cLon = Math.cos(SITE.lon * DEG);
+    const sLat = Math.sin(SITE.lat * DEG), cLat = Math.cos(SITE.lat * DEG);
+    const E = [-sLon, cLon, 0];
+    const N = [-sLat * cLon, -sLat * sLon, cLat];
+    const U = [cLat * cLon, cLat * sLon, sLat];
+
+    /** 局部偏移（米）→ 相对 P0 的归一化 ECEF 偏移（小量，f32 无损）。 */
+    function rel(e, n, u) {
+      return [
+        (E[0] * e + N[0] * n + U[0] * u) / RE,
+        (E[1] * e + N[1] * n + U[1] * u) / RE,
+        (E[2] * e + N[2] * n + U[2] * u) / RE,
+      ];
+    }
+    /** 局部偏移（米）→ 绝对归一化 ECEF。 */
+    function world(e, n, u) {
+      const r = rel(e, n, u);
+      return [P0[0] + r[0], P0[1] + r[1], P0[2] + r[2]];
+    }
+    /** 局部东北天方向 → 世界 ECEF 方向。 */
+    function dirWorld(v) {
+      return [
+        E[0] * v[0] + N[0] * v[1] + U[0] * v[2],
+        E[1] * v[0] + N[1] * v[1] + U[1] * v[2],
+        E[2] * v[0] + N[2] * v[1] + U[2] * v[2],
+      ];
+    }
+    function normalize3(v) {
+      const l = Math.hypot(v[0], v[1], v[2]) || 1;
+      return [v[0] / l, v[1] / l, v[2] / l];
+    }
+    /** 局部偏移（米）→ camera.setView 的 { lon, lat, height }（与 135 页同款反解）。 */
+    function geoTarget(e, n, u) {
+      const p = world(e, n, u);
+      const lat = Math.atan(p[2] / Math.hypot(p[0], p[1]) / (1 - E2));
+      const s = Math.sin(lat);
+      const surfaceR = Math.hypot(Math.cos(lat), (1 - E2) * s) / Math.sqrt(1 - E2 * s * s);
+      return {
+        lon: Math.atan2(p[1], p[0]) / DEG,
+        lat: lat / DEG,
+        height: (Math.hypot(p[0], p[1], p[2]) / surfaceR - 1) * RE,
+      };
+    }
+
+    // ── 几何（局部米制；顶点按 origin RTC 约定存相对 P0 的归一化 ECEF 偏移）──
+
+    /** UV 球：位置（相对中心）、世界法线、uv、解析切线（4 float：xyz + w = sign(N×T·B) = -1）。 */
+    function uvSphere(radius, segU = 32, segV = 20, center = [0, 0, 0]) {
+      const pos = [], nrm = [], uv = [], tan = [], idx = [];
+      for (let iv = 0; iv <= segV; iv++) {
+        const theta = (iv / segV) * Math.PI;          // 0 = 顶（+U）
+        const st = Math.sin(theta), ct = Math.cos(theta);
+        for (let iu = 0; iu <= segU; iu++) {
+          const phi = (iu / segU) * Math.PI * 2;
+          const cp = Math.cos(phi), sp = Math.sin(phi);
+          // 局部 ENU 方向
+          const lx = st * cp, ly = st * sp, lz = ct;
+          const lpx = center[0] + radius * lx, lpy = center[1] + radius * ly, lpz = center[2] + radius * lz;
+          const pr = rel(lpx, lpy, lpz);
+          pos.push(pr[0], pr[1], pr[2]);
+          const nw = dirWorld([lx, ly, lz]);
+          nrm.push(nw[0], nw[1], nw[2]);
+          // +U 方向切线（局部 ENU）= (-sinφ, cosφ, 0)；v 随 θ 增大 → w = sign(N×T·B) = -1
+          const tw = dirWorld([-sp, cp, 0]);
+          tan.push(tw[0], tw[1], tw[2], -1);
+          uv.push(iu / segU, iv / segV);
+        }
+      }
+      const row = segU + 1;
+      for (let iv = 0; iv < segV; iv++) {
+        for (let iu = 0; iu < segU; iu++) {
+          const a = iv * row + iu, b = a + row, c = b + 1, d = a + 1;
+          idx.push(a, b, d, b, c, d);
+        }
+      }
+      return { vertices: interleave(pos, nrm, uv), indices: new Uint32Array(idx), tangents: new Float32Array(tan) };
+    }
+
+    /** 交错缓冲 [pos(3), normal(3), uv(2)]×N。 */
+    function interleave(pos, nrm, uv) {
+      const count = pos.length / 3;
+      const v = new Float32Array(count * 8);
+      for (let i = 0; i < count; i++) {
+        const o = i * 8;
+        v[o] = pos[i * 3]; v[o + 1] = pos[i * 3 + 1]; v[o + 2] = pos[i * 3 + 2];
+        v[o + 3] = nrm[i * 3]; v[o + 4] = nrm[i * 3 + 1]; v[o + 5] = nrm[i * 3 + 2];
+        v[o + 6] = uv[i * 2]; v[o + 7] = uv[i * 2 + 1];
+      }
+      return v;
+    }
+
+    /** 竖直四边形：中心 (e, n, u)，宽 w 高 h；front = 'south'（面朝相机）或 'north'（背对相机）。 */
+    function vQuad(e, n, u, w, h, front = 'south') {
+      const hw = w / 2;
+      // 朝南（-N）：左下→右下→右上→左上 从相机看逆时针 = 正面
+      const local = front === 'south'
+        ? [[-hw, 0, -h / 2], [hw, 0, -h / 2], [hw, 0, h / 2], [-hw, 0, h / 2]]
+        : [[hw, 0, -h / 2], [-hw, 0, -h / 2], [-hw, 0, h / 2], [hw, 0, h / 2]];
+      const nLocal = front === 'south' ? [0, -1, 0] : [0, 1, 0];
+      const tLocal = front === 'south' ? [1, 0, 0] : [-1, 0, 0];
+      const pos = [], uv = [];
+      for (const p of local) {
+        const q = rel(e + p[0], n + p[1], u + p[2]);
+        pos.push(q[0], q[1], q[2]);
+      }
+      uv.push(0, 0, 1, 0, 1, 1, 0, 1);
+      const nw = dirWorld(nLocal), tw = dirWorld(tLocal);
+      const nrm = [nw[0], nw[1], nw[2], nw[0], nw[1], nw[2], nw[0], nw[1], nw[2], nw[0], nw[1], nw[2]];
+      const tan = [];
+      for (let i = 0; i < 4; i++) tan.push(tw[0], tw[1], tw[2], 1);
+      return {
+        vertices: interleave(pos, nrm, uv),
+        indices: new Uint32Array([0, 1, 2, 0, 2, 3]),
+        tangents: new Float32Array(tan),
+      };
+    }
+
+    /** 平地圆盘（unlit 深灰；半径 70 m，盖住近场）。 */
+    function groundDisc(radius, seg = 48) {
+      const pos = [], nrm = [], uv = [], idx = [];
+      const up = dirWorld([0, 0, 1]);
+      pos.push(0, 0, 0); nrm.push(up[0], up[1], up[2]); uv.push(0.5, 0.5);
+      for (let i = 0; i <= seg; i++) {
+        const a = (i / seg) * Math.PI * 2;
+        const q = rel(radius * Math.cos(a), radius * Math.sin(a), 0);
+        pos.push(q[0], q[1], q[2]);
+        nrm.push(up[0], up[1], up[2]);
+        uv.push(0.5 + 0.5 * Math.cos(a), 0.5 + 0.5 * Math.sin(a));
+      }
+      for (let i = 1; i <= seg; i++) idx.push(0, i, i + 1);   // 从上方看逆时针（法向朝上）
+      return { vertices: interleave(pos, nrm, uv), indices: new Uint32Array(idx) };
+    }
+
+    // ── 样件布局（局部东北天，米）──────────────────────────────────────────
+    const SPHERE_R = 0.55;
+    const METALLIC = [0, 0.5, 1];
+    const ROUGHNESS = [0.05, 0.45, 1.0];
+    const GRID_E = [-1.7, 0, 1.7];
+    const GRID_N = [2.6, 1.4, 0.2];
+    const BASE_COLOR = [0.95, 0.72, 0.42];
+    const CENTERS = {
+      normal_sphere: [4.2, 2.0, 0.6],
+      emissive:      [-4.2, 2.0, 0.8],
+      mask:          [-1.2, -2.6, 0.8],
+      double_true:   [1.2, -2.6, 0.8],
+      double_false:  [2.9, -2.6, 0.8],
+    };
+    for (let ci = 0; ci < METALLIC.length; ci++) {
+      for (let ri = 0; ri < ROUGHNESS.length; ri++) {
+        CENTERS[`m${METALLIC[ci]}_r${ROUGHNESS[ri]}`] = [GRID_E[ci], GRID_N[ri], SPHERE_R];
+      }
+    }
+
+    /** 场景主体：建在 SITE 的局部东北天坐标系里；返回后 window.__pbr 已可用。 */
+    function demo(viewer) {
+      const scene = viewer.scene;
+      const context = viewer.context;
+      const device = context.device;
+      const $ = (id) => document.getElementById(id);
+
+      // ── 太阳 + 物理大气（PBR IBL 的 hasSky 来源）────────────────────────
+      // 局部 ENU 太阳方向（西南方高仰角）→ 归一化 ECEF；light.direction = 传播方向 = -SUN
+      const SUN = normalize3(dirWorld(normalize3([-0.35, -0.45, 0.82])));
+      const sky = new engine.AtmosphereSky(context, {
+        sunDirection: SUN,
+        starIntensity: 0,        // 白昼关星
+        sunIntensity: 8.0,
+        sunDiskIntensity: 0.6,
+        mieG: 0.8,
+        mieScale: 0.05,
+        rayleighScale: 1.2,
+      });
+      sky.setDepthView(() => (scene.gbufferPass ? scene.gbufferPass.getDepthView() : null));
+      scene.effects.add(sky);
+      // Track A 大气透视 + PBR IBL：getter 每帧惰性求值（sky prepare 后资源才存在）
+      scene.aerialSource = () => {
+        const v = sky.skyViewTexture, b = sky.atmosphereParamsBuffer;
+        return (v && b) ? { view: v, atmosphereParamsBuffer: b, sunDir: sky.sunDirection } : null;
+      };
+      scene.aerialPerspective = { strength: 0.15, distM: 25000 };
+      scene.lights[0].direction = [-SUN[0], -SUN[1], -SUN[2]];
+      scene.lights[0].color = [1.0, 0.98, 0.92];
+      scene.lights[0].intensity = 2.4;
+      scene.lights[0].ambientIntensity = 0.08;
+
+      // ── 程序化贴图数据（CPU 侧只生成一次；GPUTexture 每次重建场景新上传）──
+      const NM = 128;
+      const normalData = new Uint8Array(NM * NM * 4);
+      for (let y = 0; y < NM; y++) {
+        for (let x = 0; x < NM; x++) {
+          const u = x / NM, v = y / NM;
+          const nx = 0.55 * Math.sin(u * Math.PI * 8) * Math.cos(v * Math.PI * 8);
+          const ny = 0.55 * Math.cos(u * Math.PI * 8) * Math.sin(v * Math.PI * 8);
+          const nz = Math.sqrt(Math.max(1 - nx * nx - ny * ny, 0.05));
+          const o = (y * NM + x) * 4;
+          normalData[o] = Math.round((nx * 0.5 + 0.5) * 255);
+          normalData[o + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+          normalData[o + 2] = Math.round((nz * 0.5 + 0.5) * 255);
+          normalData[o + 3] = 255;
+        }
+      }
+      const MK = 64;
+      const maskData = new Uint8Array(MK * MK * 4);
+      for (let y = 0; y < MK; y++) {
+        for (let x = 0; x < MK; x++) {
+          const hole = ((x >> 3) + (y >> 3)) % 2 === 1;   // 8px 棋盘：白格 alpha=0 = 孔洞
+          const o = (y * MK + x) * 4;
+          maskData[o] = 235; maskData[o + 1] = 90; maskData[o + 2] = 45;
+          maskData[o + 3] = hole ? 0 : 255;
+        }
+      }
+      function makeTexture(rgba, w, h, label) {
+        const tex = device.createTexture({
+          label,
+          size: { width: w, height: h },
+          format: 'rgba8unorm',
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+        });
+        device.queue.writeTexture({ texture: tex }, rgba, { bytesPerRow: w * 4 }, { width: w, height: h });
+        return tex;
+      }
+
+      // ── 几何缓存 ──────────────────────────────────────────────────────────
+      const groundGeo = groundDisc(70);
+      const sphereCache = new Map();
+      function sphereGeo(radius, center) {
+        const key = `${radius}|${center.join(',')}`;
+        let g = sphereCache.get(key);
+        if (!g) {
+          g = uvSphere(radius, 32, 20, center);
+          sphereCache.set(key, g);
+        }
+        return g;
+      }
+      const quadGeo = (front, center, w, h) => vQuad(center[0], center[1], center[2], w, h, front);
+
+      // ── 建 / 重建场景（legacy ↔ pbr A/B 用）───────────────────────────────
+      let prims = [];
+      let pbrTextures = [];       // 页面持有、随重建销毁的 PBR 辅助贴图（baseColor 贴图由 Primitive 释放）
+      let mode = 'pbr';
+      function addPrim(options, name) {
+        const prim = new engine.Primitive(context, { ...options, origin: [P0[0], P0[1], P0[2]] });
+        scene.addPrimitive(prim);
+        prims.push(prim);
+        if (name) samplePrims.set(name, prim);
+        return prim;
+      }
+      const samplePrims = new Map();
+      function clearScene() {
+        for (const p of prims) scene.primitives.remove(p);   // 内部会调用 prim.destroy()
+        prims = [];
+        for (const t of pbrTextures) t.destroy();
+        pbrTextures = [];
+        samplePrims.clear();
+      }
+
+      function buildScene(nextMode) {
+        clearScene();
+        const pbr = nextMode === 'pbr';
+
+        // 1) 平地（unlit 深灰圆盘，半径 70 m）——不参与 PBR，A/B 两模式相同
+        addPrim({
+          vertices: groundGeo.vertices, indices: groundGeo.indices,
+          color: new engine.Color(0.085, 0.095, 0.11, 1), unlit: true,
+        });
+
+        // 2) 5×3 球阵：metallic × roughness
+        for (let ci = 0; ci < METALLIC.length; ci++) {
+          for (let ri = 0; ri < ROUGHNESS.length; ri++) {
+            const center = [GRID_E[ci], GRID_N[ri], SPHERE_R];
+            const geo = sphereGeo(SPHERE_R, center);
+            const options = {
+              vertices: geo.vertices, indices: geo.indices,
+              color: new engine.Color(BASE_COLOR[0], BASE_COLOR[1], BASE_COLOR[2], 1),
+            };
+            if (pbr) options.pbr = { metallicFactor: METALLIC[ci], roughnessFactor: ROUGHNESS[ri] };
+            addPrim(options, `m${METALLIC[ci]}_r${ROUGHNESS[ri]}`);
+          }
+        }
+
+        // 3) 法线贴图球（解析切线 + 正弦法线贴图）
+        {
+          const geo = sphereGeo(0.6, CENTERS.normal_sphere);
+          const options = {
+            vertices: geo.vertices, indices: geo.indices,
+            color: new engine.Color(0.78, 0.8, 0.84, 1),
+          };
+          if (pbr) {
+            const nmTex = makeTexture(normalData, NM, NM, 'Demo138.NormalMap');
+            pbrTextures.push(nmTex);
+            options.tangents = geo.tangents;
+            options.pbr = { metallicFactor: 0, roughnessFactor: 0.45, normalScale: 1.0, normalTexture: nmTex };
+          }
+          addPrim(options, 'normal_sphere');
+        }
+
+        // 4) 自发光块（emissiveFactor 线性 RGB 0..1；>1 截断——emissive RT 是 rgba8unorm）
+        {
+          const geo = quadGeo('south', CENTERS.emissive, 1.3, 1.3);
+          const options = {
+            vertices: geo.vertices, indices: geo.indices,
+            color: new engine.Color(0.05, 0.05, 0.05, 1),
+          };
+          if (pbr) options.pbr = { metallicFactor: 0, roughnessFactor: 1, emissiveFactor: [1.0, 0.55, 0.18] };
+          addPrim(options, 'emissive');
+        }
+
+        // 5) MASK 孔洞样件（baseColor 贴图 alpha=0 的格子被 alphaCutoff discard）
+        {
+          const geo = quadGeo('south', CENTERS.mask, 1.5, 1.5);
+          const options = {
+            vertices: geo.vertices, indices: geo.indices,
+            color: new engine.Color(1, 1, 1, 1),
+          };
+          if (pbr) options.pbr = { metallicFactor: 0, roughnessFactor: 0.7, alphaCutoff: 0.5 };
+          const prim = addPrim(options, 'mask');
+          const baseTex = makeTexture(maskData, MK, MK, 'Demo138.MaskBaseColor');
+          prim.setTexture(baseTex);   // 由 Primitive.destroy() 释放
+        }
+
+        // 6) doubleSided 样件：两块起点朝北（背对相机）的面板
+        //    double_true 背面可见（法线翻转）；double_false 背面剔除（屏幕上是洞）
+        {
+          const geoA = quadGeo('north', CENTERS.double_true, 1.3, 1.3);
+          const optionsA = {
+            vertices: geoA.vertices, indices: geoA.indices,
+            color: new engine.Color(0.85, 0.3, 0.25, 1),
+          };
+          if (pbr) optionsA.pbr = { metallicFactor: 0, roughnessFactor: 0.5, doubleSided: true };
+          addPrim(optionsA, 'double_true');
+
+          const geoB = quadGeo('north', CENTERS.double_false, 1.3, 1.3);
+          const optionsB = {
+            vertices: geoB.vertices, indices: geoB.indices,
+            color: new engine.Color(0.85, 0.3, 0.25, 1),
+          };
+          if (pbr) optionsB.pbr = { metallicFactor: 0, roughnessFactor: 0.5, doubleSided: false };
+          addPrim(optionsB, 'double_false');
+        }
+      }
+
+      // ── 机位（局部米）：南侧 10.5 m、高 6 m，俯视 25° ─────────────────────
+      const CAM = [0, -10.5, 6.0];
+      const LOOK = [0, 1.0, 0.6];
+      viewer.camera.setView({
+        destination: geoTarget(CAM[0], CAM[1], CAM[2]),
+        orientation: {
+          heading: Math.atan2(LOOK[0] - CAM[0], LOOK[1] - CAM[1]),
+          pitch: -Math.atan2(CAM[2] - LOOK[2], Math.hypot(LOOK[0] - CAM[0], LOOK[1] - CAM[1])),
+          roll: 0,
+        },
+      });
+
+      // ── 探针：GPU 回读单像素（画布 reconfigure 出 COPY_SRC，本帧末尾 copyTextureToBuffer）──
+      // 与验收 harness（smoke-core.cjs）同款配方：在 Scene.render 的 frameHooks 里拷贝
+      // 交换链纹理（此时本帧全部渲染命令已编码），提交后 mapAsync。设备像素坐标、左上原点。
+      const gpuCanvas = viewer.canvas.getContext('webgpu');
+      gpuCanvas.configure({
+        device,
+        format: context.preferredFormat,
+        alphaMode: 'opaque',
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+      });
+      async function probe(x, y) {
+        const canvas = viewer.canvas;
+        const px = Math.max(0, Math.min(canvas.width - 1, Math.round(x)));
+        const py = Math.max(0, Math.min(canvas.height - 1, Math.round(y)));
+        const buf = device.createBuffer({
+          size: 256,
+          usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+        });
+        let copied = false;
+        const doCopy = (encoder) => {
+          if (copied) return;
+          copied = true;
+          encoder.copyTextureToBuffer(
+            { texture: gpuCanvas.getCurrentTexture(), origin: { x: px, y: py } },
+            { buffer: buf, bytesPerRow: 256, rowsPerImage: 1 },
+            [1, 1, 1],
+          );
+        };
+        scene.frameHooks.push(doCopy);
+        const t0 = performance.now();
+        while (!copied && performance.now() - t0 < 10000) {
+          await new Promise((resolve) => requestAnimationFrame(resolve));
+        }
+        const i = scene.frameHooks.indexOf(doCopy);
+        if (i !== -1) scene.frameHooks.splice(i, 1);
+        if (!copied) {
+          buf.destroy();
+          throw new Error('probe: 抓帧钩子 10 s 内未执行（rAF 停了？）');
+        }
+        await device.queue.onSubmittedWorkDone();
+        await buf.mapAsync(GPUMapMode.READ);
+        const src = new Uint8Array(buf.getMappedRange());
+        const bgra = context.preferredFormat === 'bgra8unorm';
+        const out = {
+          x: px, y: py,
+          r: bgra ? src[2] : src[0],
+          g: src[1],
+          b: bgra ? src[0] : src[2],
+          a: 255,
+        };
+        buf.unmap();
+        buf.destroy();
+        return out;
+      }
+      /** 局部偏移（米）→ 画布设备像素（当前相机投影）。 */
+      function projectLocal(e, n, u) {
+        const p = world(e, n, u);
+        const m = viewer.camera.viewProjectionMatrix.values;
+        const cx = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12];
+        const cy = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13];
+        const cw = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
+        const canvas = viewer.canvas;
+        const ndcX = cx / cw, ndcY = cy / cw;
+        return {
+          x: Math.round((ndcX * 0.5 + 0.5) * canvas.width),
+          y: Math.round((0.5 - ndcY * 0.5) * canvas.height),
+        };
+      }
+      /** 样件中心（可加局部米制偏移，如 mask 孔洞格中心 [0.28, 0, 0]）→ 画布设备像素。 */
+      function point(name, offset) {
+        const c = CENTERS[name];
+        if (!c) throw new RangeError(`point: 未知样件 '${name}'，可用：${Object.keys(CENTERS).join(' / ')}`);
+        const d = offset || [0, 0, 0];
+        return projectLocal(c[0] + d[0], c[1] + d[1], c[2] + d[2]);
+      }
+
+      // ── UI + 读数 ─────────────────────────────────────────────────────────
+      function updateReadout() {
+        const errs = Array.isArray(window.__errors) ? window.__errors.length : 0;
+        const s = scene.pbr;
+        $('info').textContent =
+          `模式: ${mode === 'pbr' ? 'PBR (GGX + 解析 IBL)' : 'Legacy (Blinn-Phong)'}\n` +
+          `scene.pbr: enabled=${s.enabled} iblScale=${s.iblScale.toFixed(2)} derivativeTbn=${s.derivativeTbn}\n` +
+          `图元: ${prims.length} 个 · hasPbr=${scene.primitives.hasPbr} · IBLhasSky=${scene.aerialSource?.() != null}\n` +
+          `太阳强度: ${scene.lights[0].intensity.toFixed(1)} · 探针: await __pbr.probe(x, y)`;
+        $('hud').textContent =
+          `pbr ${mode === 'pbr' ? 'ON' : 'OFF'} · ibl ${s.iblScale.toFixed(2)} · sun ${scene.lights[0].intensity.toFixed(1)} · errors ${errs}`;
+        $('hud').style.color = errs > 0 ? '#ff6369' : '#8ecafc';
+      }
+
+      let ready = false;
+      function setMode(next) {
+        if (next !== 'pbr' && next !== 'legacy') throw new RangeError("setMode: 'pbr' | 'legacy'");
+        mode = next;
+        buildScene(mode);
+        $('btnPbr').classList.toggle('active', mode === 'pbr');
+        $('btnLegacy').classList.toggle('active', mode === 'legacy');
+        updateReadout();
+      }
+      function setIblScale(v) {
+        const n = Number(v);
+        if (!Number.isFinite(n)) throw new TypeError('setIblScale: 需要有限数字');
+        scene.pbr.iblScale = Math.max(0, n);
+        $('iblRange').value = String(scene.pbr.iblScale);
+        $('iblVal').textContent = scene.pbr.iblScale.toFixed(2);
+        updateReadout();
+      }
+      function setSunIntensity(v) {
+        const n = Number(v);
+        if (!Number.isFinite(n)) throw new TypeError('setSunIntensity: 需要有限数字');
+        scene.lights[0].intensity = Math.max(0, n);
+        $('sunRange').value = String(scene.lights[0].intensity);
+        $('sunVal').textContent = scene.lights[0].intensity.toFixed(1);
+        updateReadout();
+      }
+
+      // 验收 / 自动化接口（名字固定）
+      window.__pbr = {
+        viewer, scene,
+        get ready() { return ready; },
+        get mode() { return mode; },
+        names: () => Object.keys(CENTERS),
+        probe, point, setMode, setIblScale, setSunIntensity,
+        prims: samplePrims,
+      };
+
+      $('btnPbr').addEventListener('click', () => setMode('pbr'));
+      $('btnLegacy').addEventListener('click', () => setMode('legacy'));
+      $('iblRange').addEventListener('input', (e) => setIblScale(e.target.value));
+      $('sunRange').addEventListener('input', (e) => setSunIntensity(e.target.value));
+
+      buildScene('pbr');
+      updateReadout();
+      setInterval(updateReadout, 500);
+      requestAnimationFrame(() => requestAnimationFrame(() => { ready = true; updateReadout(); }));
+    }
+
+    // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return）────────────────
+    (async () => {
+      let viewer;
+      window.viewer = null;   // debug hook for QA probes
+      window.__pbr = null;
+      try {
+        ({ viewer } = await DemoUtils.startup({
+          engine,
+          view: null,        // demo 内自行 setView
+          imagery: 'none',   // 离线：只用显式平地 + 样件 + 物理大气
+          title: '138 · PBR 材质与色彩管线',
+        }));
+      } catch (err) {
+        window.__DEMO_OK = false;
+        return; // 错误面板已由 DemoUtils 显示（无 WebGPU 环境属正常降级）
+      }
+      try {
+        window.viewer = viewer;
+        demo(viewer);
+        if (DemoUtils.showCode) DemoUtils.showCode(demo, '138 · PBR 材质与色彩管线 · 核心代码');
+        window.__DEMO_OK = true;
+      } catch (err) {
+        window.__DEMO_OK = false;
+        DemoUtils.showError('示例逻辑执行失败', err);
+      }
+    })();
+  </script>
+</body>
+</html>

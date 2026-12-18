@@ -3,18 +3,44 @@ import { Context } from '../../renderer/Context';
 import { Frustum } from '../../renderer/Frustum';
 import { Camera } from '../Camera';
 import { Globe } from '../Globe';
-import { PrimitiveCollection } from '../Primitive';
+import {
+  PrimitiveCollection,
+  buildPbrPipelines,
+  selectPbrPipeline,
+  type PbrPipelines,
+} from '../Primitive';
 import type { IPass } from './IPass';
+
+/**
+ * G-Buffer 渲染目标表（材质与色彩 PBR 改造 W1 · T3）：
+ *   Attachment 0 – albedo    (rgba8unorm)
+ *   Attachment 1 – normal    (rgba16float) world-space normals
+ *   Attachment 2 – worldPos  (rgba32float) world-space positions（w = 偏置编码）
+ *   Attachment 3 – material  (rgba8unorm) R metallic / G roughness / B ao / A shadingModel÷255
+ *   Attachment 4 – emissive  (rgba8unorm) sRGB 编码自发光，A = 0
+ *   Depth        – depth32float
+ * legacy 五条管线对 3 / 4 `writeMask: 0`（清空 0 ⇒ shadingModel 0 = legacy），PBR 管线全写。
+ */
+export const GBUFFER_ATTACHMENT_COUNT = 5;
+
+/** G-Buffer 深度格式（_create 与 PBR 管线构建同源；Scene 建 legacy 管线时传同值）。 */
+const GBUFFER_DEPTH_FORMAT: GPUTextureFormat = 'depth32float';
 
 export interface GBufferTextures {
   albedo:   GPUTexture;
   normal:   GPUTexture;
   worldPos: GPUTexture;
+  /** 材质通道（metallic / roughness / ao / shadingModel），rgba8unorm + COPY_SRC（真机回读验收）。 */
+  material: GPUTexture;
+  /** 自发光通道（sRGB 编码，A = 0），rgba8unorm + COPY_SRC。 */
+  emissive: GPUTexture;
   depth:    GPUTexture;
 
   albedoView:   GPUTextureView;
   normalView:   GPUTextureView;
   worldPosView: GPUTextureView;
+  materialView: GPUTextureView;
+  emissiveView: GPUTextureView;
   depthView:    GPUTextureView;
 }
 
@@ -53,11 +79,15 @@ export interface GBufferDrawInputs {
  *   Attachment 0 – albedo    (rgba8unorm)
  *   Attachment 1 – normal    (rgba16float) world-space normals
  *   Attachment 2 – worldPos  (rgba32float) world-space positions
+ *   Attachment 3 – material  (rgba8unorm)  metallic / roughness / ao / shadingModel（W1 PBR）
+ *   Attachment 4 – emissive  (rgba8unorm)  自发光（W1 PBR）
  *   Depth        – depth32float
  *
  * Implements {@link IPass}: `execute` opens the G-Buffer render pass and draws
  * the globe plus every opaque primitive (switching to the unlit pipeline for
- * emissive geometry).  Downstream passes consume the targets through
+ * emissive geometry, or to a PBR pipeline variant for `prim.isPbr` primitives
+ * — built lazily by {@link buildPbrPipelines} the first time one is drawn).
+ * Downstream passes consume the targets through
  * {@link getDepthView} / `textures` instead of Scene reaching into internals.
  */
 export class GBufferPass implements IPass {
@@ -70,6 +100,11 @@ export class GBufferPass implements IPass {
   private _camera: Camera | null = null;
   private _textures: GBufferTextures | null = null;
   private _sampler: GPUSampler | null = null;
+  /**
+   * PBR 管线四变体 + 组 2 布局（材质与色彩 PBR 改造 W1）：惰性——`prepare()` 见到集合里有
+   * PBR 图元才建（`primitives.hasPbr`），无 PBR 图元的页面零成本（不编译 PBR 着色器模块）。
+   */
+  private _pbrPipelines: PbrPipelines | null = null;
 
   constructor(context: Context, width: number, height: number, inputs: GBufferDrawInputs) {
     this._context = context;
@@ -78,11 +113,14 @@ export class GBufferPass implements IPass {
     this._inputs  = inputs;
   }
 
-  /** Idempotent: G-Buffer targets and the sampler are built on first use. */
+  /** Idempotent: G-Buffer targets and the sampler are built on first use; PBR pipelines on first PBR primitive. */
   prepare(): void {
     if (!this._textures) this._create();
     if (!this._sampler) {
       this._sampler = this._context.createSampler({ minFilter: 'nearest', magFilter: 'nearest' });
+    }
+    if (!this._pbrPipelines && this._inputs.primitives.hasPbr) {
+      this._pbrPipelines = buildPbrPipelines(this._context, GBUFFER_DEPTH_FORMAT, this._inputs.opaquePipeline);
     }
   }
 
@@ -106,6 +144,16 @@ export class GBufferPass implements IPass {
   /** World-position texture for GPU-pick readback (carries COPY_SRC usage). */
   getWorldPosTexture(): GPUTexture {
     return this.textures.worldPos;
+  }
+
+  /** Material texture（W1 PBR 材质通道，carries COPY_SRC for real-machine readback）。 */
+  getMaterialTexture(): GPUTexture {
+    return this.textures.material;
+  }
+
+  /** Emissive texture（W1 PBR 自发光通道，carries COPY_SRC for real-machine readback）。 */
+  getEmissiveTexture(): GPUTexture {
+    return this.textures.emissive;
   }
 
   /**
@@ -193,7 +241,8 @@ export class GBufferPass implements IPass {
         : null;
 
     // Other opaque primitives (switch to the unlit pipeline for emissive
-    // geometry — bind groups are layout-compatible with both pipelines)
+    // geometry, or to a PBR pipeline variant for PBR primitives — bind groups
+    // are layout-compatible with all of them: group 0/1 share the opaque BGLs)
     const opaquePipeline = inputs.opaquePipeline;
     const unlitPipeline  = inputs.unlitPipeline;
     let currentPipeline  = opaquePipeline;
@@ -201,6 +250,19 @@ export class GBufferPass implements IPass {
       if (frustum) {
         const bs = prim.boundingSphere;
         if (!frustum.intersectsSphere(bs.center, bs.radius)) continue;
+      }
+      if (prim.isPbr) {
+        // PBR 管线（材质与色彩 PBR 改造 W1）：prepare() 已按 hasPbr 建好；图元后加时这里兜底
+        if (!this._pbrPipelines) {
+          this._pbrPipelines = buildPbrPipelines(this._context, GBUFFER_DEPTH_FORMAT, opaquePipeline);
+        }
+        const wanted = selectPbrPipeline(this._pbrPipelines, prim.doubleSided, prim.hasTangents);
+        if (wanted !== currentPipeline) {
+          pass.setPipeline(wanted);
+          currentPipeline = wanted;
+        }
+        prim.drawPbr(pass, inputs.cameraBindGroup, wanted);
+        continue;
       }
       const wanted = prim.unlit && unlitPipeline ? unlitPipeline : opaquePipeline;
       if (wanted !== currentPipeline) {
@@ -242,15 +304,21 @@ export class GBufferPass implements IPass {
     // (depth32float cannot: WebGPU only allows full-subresource copies of
     // depth/stencil formats, so a 1×1 depth readback is not possible)
     const worldPos = makeRT('rgba32float',  'GBuffer.WorldPos', GPUTextureUsage.COPY_SRC);
+    // W1 PBR 材质通道：R metallic / G roughness / B ao / A shadingModel ÷ 255；COPY_SRC 供真机回读验收
+    const material = makeRT('rgba8unorm',   'GBuffer.Material', GPUTextureUsage.COPY_SRC);
+    // W1 PBR 自发光通道：sRGB 编码自发光，A = 0；COPY_SRC 供真机回读验收
+    const emissive = makeRT('rgba8unorm',   'GBuffer.Emissive', GPUTextureUsage.COPY_SRC);
     // depth carries COPY_SRC for the synthetic-sensor channel (F3 SensorCam):
     // full-subresource copyTextureToBuffer → linearised metric depth per frame.
     const depth    = makeRT('depth32float', 'GBuffer.Depth', GPUTextureUsage.COPY_SRC);
 
     this._textures = {
-      albedo, normal, worldPos, depth,
+      albedo, normal, worldPos, material, emissive, depth,
       albedoView:   albedo.createView(),
       normalView:   normal.createView(),
       worldPosView: worldPos.createView(),
+      materialView: material.createView(),
+      emissiveView: emissive.createView(),
       depthView:    depth.createView(),
     };
   }
@@ -279,6 +347,20 @@ export class GBufferPass implements IPass {
           loadOp:  'clear',
           storeOp: 'store',
         },
+        {
+          // W1 材质通道：清空 (0,0,0,0) ⇒ shadingModel 0 = legacy（legacy 管线 writeMask: 0 不写）
+          view: tex.materialView,
+          clearValue: { r: 0, g: 0, b: 0, a: 0 },
+          loadOp:  'clear',
+          storeOp: 'store',
+        },
+        {
+          // W1 自发光通道：清空 0（legacy 像素不写）
+          view: tex.emissiveView,
+          clearValue: { r: 0, g: 0, b: 0, a: 0 },
+          loadOp:  'clear',
+          storeOp: 'store',
+        },
       ],
       depthStencilAttachment: {
         view:              tex.depthView,
@@ -294,6 +376,8 @@ export class GBufferPass implements IPass {
     this._textures.albedo.destroy();
     this._textures.normal.destroy();
     this._textures.worldPos.destroy();
+    this._textures.material.destroy();
+    this._textures.emissive.destroy();
     this._textures.depth.destroy();
     this._textures = null;
   }

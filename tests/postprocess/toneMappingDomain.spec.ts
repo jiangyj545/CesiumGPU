@@ -8,12 +8,14 @@
  *   ① 根因数值：CPU 公式 `255·pow(aces(c), 1/2.2)` 复现真机三段灰带（±2/255）；中灰抬 36%、
  *      深灰抬 146%；ACES 曲线本身对线性输入中灰保持（不是曲线的问题）；曝光修不了——三段灰
  *      各自对回原值所需曝光 0.14 / 0.48 / 0.98，没有共同值；
- *   ② 修法语义（CPU 参考 toneMapScalar）：地表旁路 = 显示色直通（与关后处理逐值相同）；
- *      非地表像素照常曲线 + gamma；exposure 是曲线前的线性乘子、none 模式同样生效；
+ *   ② 修法语义（CPU 参考 toneMapScalar）：地表旁路 = 显示色直通（**已废弃**，2026-12-18 统一线性
+ *      HDR：地表在 HDR 场景 RT 里已是线性值，旁路会把它钳到 [0,1] 压暗——字段 / 旁路分支保留
+ *      仅为兼容，缺省关）；非地表像素照常曲线 + gamma；exposure 是曲线前的线性乘子、none 模式同样生效；
+ *      线性地表值走正常曲线后回到 LDR 显示色（这才是现在的修法）；
  *   ③ 配置：sanitizeExposure / validate / 缺省 1 / 构造合并 / getConfig 快照；
  *   ④ Manager（记录型桩 device）：UBO 48B 布局（mode@0 dither@16 exposure@32 bypass@36）、
- *      缺省 exposure=1 且 bypass=0、越界 / NaN 夹取后才写 UBO、setGlobeMask 换绑定组第 4 项
- *      且置 bypass=1、同身份不重建、摘除回占位；fxaa 路径同样带上两参数；
+ *      缺省 exposure=1 且 bypass=0、`bypassGlobeSurface` 缺省 false（废弃字段）、越界 / NaN 夹取后
+ *      才写 UBO、setGlobeMask 换绑定组第 4 项且置 bypass=1、同身份不重建、摘除回占位；fxaa 路径同样带上两参数；
  *   ⑤ WGSL 文本守卫（node 自检盲区）：掩膜绑定、曝光乘法、旁路分支、判据常数与
  *      GBufferShader / LightingShader 同源、UBO 大小 = struct 字节数、入口点 IO 属性、
  *      dither 锚点仍唯一且只在「做过曲线」时执行。
@@ -107,8 +109,8 @@ describe('① 根因：显示色被再编码一次 gamma', () => {
 
 // ── ② 修法语义（CPU 参考）──────────────────────────────────────────────────
 
-describe('② toneMapScalar：地表旁路 = 显示色直通；非地表照常', () => {
-  it('displayDomain=true 时三种模式都原样输出（与关后处理逐值相同）', () => {
+describe('② toneMapScalar：地表旁路（已废弃）= 显示色直通；线性地表走曲线', () => {
+  it('displayDomain=true 时三种模式都原样输出（旁路分支保留，兼容旧行为）', () => {
     for (const mode of ['none', 'reinhard', 'aces'] as const) {
       for (const v of [0, 0.19, 0.5, 0.86, 1]) {
         expect(toneMapScalar(mode, v, 1, true)).toBeCloseTo(v, 12);
@@ -125,6 +127,34 @@ describe('② toneMapScalar：地表旁路 = 显示色直通；非地表照常',
   it('旁路钳到 [0, 1]（= LDR 尾段写 bgra8unorm 的钳位）；>1 的 HDR 地表值不溢出', () => {
     expect(toneMapScalar('aces', 1.4, 1, true)).toBe(1);
     expect(toneMapScalar('aces', 2, 3, true)).toBe(1);
+  });
+
+  it('现行修法：地表已是线性值 → 不旁路、走正常曲线，LDR 三段灰带回到原显示色（暗 / 中灰 ±3/255）', () => {
+    // LightingPass 在 HDR + toneMapping !== 'none' 时输出 pow(display, 2.2)；ACES 对线性中灰保持，
+    // gamma 一次即回到显示色——不再有「显示色被再 gamma」的 +36% / +146%。
+    const [dark, mid, light] = LDR_GROUND.map((v) => toneMapScalar('aces', (v / 255) ** 2.2) * 255);
+    expect(Math.abs(dark - 49)).toBeLessThanOrEqual(3);
+    expect(Math.abs(mid - 137)).toBeLessThanOrEqual(3);
+    // 浅灰 / 白走 ACES 肩部压缩（设计：白 → 0.88–0.93·c；219 实测 ≈ 0.944·c，略亮于白，同属压缩）
+    expect(light / 219).toBeGreaterThan(0.93);
+    expect(light / 219).toBeLessThan(0.97);
+    // 对照：把同一个线性值当「显示色」旁路直通 → 输出就是线性值本身（明显偏暗）
+    const midLinear = (137 / 255) ** 2.2;
+    expect(toneMapScalar('aces', midLinear, 1, true) * 255).toBeLessThan(70);
+    expect(Math.abs(toneMapScalar('aces', midLinear) * 255 - 137)).toBeLessThanOrEqual(3);
+  });
+
+  it('废弃理由：对线性地表值，旁路直通跳过 gamma 提亮 → 暗部 / 中灰偏暗 ≥ 30%，浅灰也偏暗', () => {
+    for (const v of [49, 137, 219]) {
+      const linear = (v / 255) ** 2.2;
+      const bypassed = toneMapScalar('aces', linear, 1, true);
+      const curved = toneMapScalar('aces', linear);
+      expect(curved).toBeGreaterThan(bypassed);          // 旁路把线性值原样输出 → 暗
+      const rel = (curved - bypassed) / curved;
+      expect(rel).toBeGreaterThan(v <= 137 ? 0.3 : 0.08);
+    }
+    // 线性 >1 的高光：旁路钳到 1（丢掉 ACES 肩部），正常曲线保留 >1 到输出钳位
+    expect(toneMapScalar('aces', 2, 1, true)).toBe(1);
   });
 
   it('exposure 是曲线前的线性乘子，三种模式一致；非法值按 sanitizeExposure 回落', () => {
@@ -280,6 +310,8 @@ describe('④ PostProcessManager：exposure + 地表掩膜', () => {
     expect(p.bypass).toBe(0);
     expect(p.mode).toBe(2); // 缺省 aces
     expect(manager.globeMask).toBeNull();
+    // 废弃字段保留、缺省关（统一线性 HDR 后不应再打开）
+    expect(manager.bypassGlobeSurface).toBe(false);
     const bg = toneBg(h)[0];
     expect(bg.entries).toHaveLength(4);
     expect(binding(bg, 3)).toBeTruthy();

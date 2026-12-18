@@ -241,7 +241,14 @@ describe('buildTerrainPipelines：两条地形管线，布局三组', () => {
     ]);
     for (const p of h.pipelines) {
       expect(p.vertex.entryPoint).toBe('vs_main');
-      expect(p.fragment.targets?.map((t) => t.format)).toEqual(['rgba8unorm', 'rgba16float', 'rgba32float']);
+      // PBR 改造（2026-12-18）：G-Buffer 增 material / emissive 两张 rgba8unorm；
+      // 旧地形管线对这两张只清空不写入（writeMask: 0），前三个目标格式不变
+      const targets = p.fragment.targets ?? [];
+      expect(targets.map((t) => t.format)).toEqual([
+        'rgba8unorm', 'rgba16float', 'rgba32float', 'rgba8unorm', 'rgba8unorm',
+      ]);
+      expect((targets[3]?.writeMask ?? 0xF) as number).toBe(0);
+      expect((targets[4]?.writeMask ?? 0xF) as number).toBe(0);
       expect(p.depthStencil?.format).toBe('depth32float');
       expect(p.depthStencil?.depthCompare).toBe('less');
       expect(p.depthStencil?.depthWriteEnabled).toBe(true);

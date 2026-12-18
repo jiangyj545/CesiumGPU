@@ -6,6 +6,7 @@ import type { IPass } from './IPass';
 import { CAMERA_UBO_SIZE, writeCameraUniforms } from '../../renderer/CameraUniforms';
 import {
   LIGHTING_GROUP3_BINDINGS,
+  PBR_PARAMS_UBO_BYTES,
   selectLightingShader,
 } from '../../shaders/LightingShader';
 import { AERIAL_PARAMS_UBO_BYTES } from '../../shaders/AtmosphereSkyShader';
@@ -89,6 +90,25 @@ export class LightingPass implements IPass {
    * ToneMappingPass）。默认 false —— 旧 LDR 路径行为逐字节不变。
    */
   private _hdr = false;
+
+  /**
+   * W1 线性输出开关（`setHdrOutput(hdr, outputLinear)` 第 2 参）：HDR 且
+   * `postProcess.toneMapping !== 'none'` 时为 true → 吐出线性值（legacy / 地表 / unlit
+   * 像素输出前 gamma 2.2 解码，PBR 像素已在线性域）——修地表二次 gamma。缺省 false
+   * 保持旧行为（`toneMapping:'none'` 调试直通 / LDR 页面零变化）。
+   */
+  private _hdrLinear = false;
+
+  /**
+   * W1 PBR 开关：场景里有 PBR 图元且 `scene.pbr.enabled`（Scene.render 每帧同步）。
+   * true → 着色器变体选 GGX 分派 + IBL（`selectLightingShader` 第 6 参 pbr），组 3 加
+   * binding 11 PbrParams。缺省 false = 原变体（逐字节零回归）。
+   */
+  private _pbrActive = false;
+  /** PbrParams UBO（16 B：x = iblScale；本 pass 所有，`setPbrIblScale` 写）。 */
+  private _pbrParamsUBO: GPUBuffer;
+  /** 当前 IBL 标定系数（缺省 1；`scene.pbr.iblScale` 待真机标定）。 */
+  private _pbrIblScale = 1;
 
   /**
    * A1 CSSM 阴影源（ShadowMap.receiverBinding()）。null = 无阴影管线
@@ -188,17 +208,58 @@ export class LightingPass implements IPass {
       addressModeU:  'clamp-to-edge',
       addressModeV:  'clamp-to-edge',
     });
+
+    // W1 PbrParams UBO（16 B，布局 = PbrParams：x = iblScale）——恒建（16 B），PBR 激活才绑
+    this._pbrParamsUBO = device.createBuffer({
+      label: 'LightingPass.PbrParamsUBO',
+      size:  PBR_PARAMS_UBO_BYTES,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this._writePbrParams();
   }
 
   /**
-   * P2 后处理开关（Scene.render 每帧同步 postProcess.enabled）。
+   * P2 后处理开关（Scene.render 每帧同步 postProcess.enabled）+ W1 线性输出开关
+   * （`outputLinear` = postProcess.enabled && toneMapping !== 'none'；缺省 false 保持旧行为）。
    * 仅在状态变化时重建 pipeline（bindGroup 与 shader 布局无关，沿用）。
    */
-  setHdrOutput(hdr: boolean): void {
-    if (hdr === this._hdr) return;
+  setHdrOutput(hdr: boolean, outputLinear: boolean = false): void {
+    const linear = hdr && outputLinear;
+    if (hdr === this._hdr && linear === this._hdrLinear) return;
     this._hdr = hdr;
+    this._hdrLinear = linear;
     this._pipeline = null;
     this.prepare();
+  }
+
+  /**
+   * W1 PBR 开关（Scene.render 每帧传 `primitives.hasPbr && scene.pbr.enabled`；同值零开销早退）。
+   * true → 管线切到含 GGX 分派 + IBL 的变体并把 PbrParams（binding 11）并入组 3；
+   * false → 回到原变体（零回归）。
+   */
+  setPbrActive(active: boolean): void {
+    if (active === this._pbrActive) return;
+    this._pbrActive = active;
+    this._pipeline = null;
+    this.prepare();
+  }
+
+  /**
+   * W1 IBL 标定系数（`scene.pbr.iblScale`；0 = 关间接光）：只写 UBO，不重建管线。
+   * 非有限值忽略（不写 NaN 进 UBO）。
+   */
+  setPbrIblScale(scale: number): void {
+    if (!Number.isFinite(scale)) return;
+    if (scale === this._pbrIblScale) return;
+    this._pbrIblScale = scale;
+    this._writePbrParams();
+  }
+
+  /** PbrParams UBO 写入（x = iblScale，y/z/w = 0）。 */
+  private _writePbrParams(): void {
+    const data = new Float32Array(PBR_PARAMS_UBO_BYTES / 4); // 4 floats
+    data[0] = this._pbrIblScale;
+    this._context.writeBuffer(this._pbrParamsUBO, 0, data);
   }
 
   /**
@@ -324,9 +385,14 @@ export class LightingPass implements IPass {
     const ssao = this._ssaoSource;
     const ssaoReady = this._ssaoActive && ssao !== null && !!ssao.view && !!ssao.sampler;
     const advancedActive = localReady || ssaoReady;
+    // W1（材质与色彩改造）：线性 HDR 输出（hdr 且 toneMapping !== 'none'）与 PBR 像素（GGX + IBL）
+    // 两个惰性开关 → selectLightingShader 第 6 参；都关 → 不传（原 16 + 48 变体逐字节零回归）。
+    const linearOutput = this._hdr && this._hdrLinear;
+    const pbrReady = this._pbrActive;
     const shaderCode = selectLightingShader(
       this._hdr, shadowReady, cloudReady, aerialReady,
-      advancedActive ? { localLights: localReady, ssao: ssaoReady } : false);
+      advancedActive ? { localLights: localReady, ssao: ssaoReady } : false,
+      (linearOutput || pbrReady) ? { linear: linearOutput, pbr: pbrReady } : undefined);
 
     const shader = device.createShaderModule({
       code: shaderCode,
@@ -354,6 +420,11 @@ export class LightingPass implements IPass {
         // 该绑定——布局里多出的绑定合法（着色器没用到即可），组 1 布局与 bind group
         // 因此不随阴影开关分叉。
         { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
+        // W1 PBR 材质 / 自发光通道（GBufferPass 的 material / emissive RT，rgba8unorm）：BGL1 恒声明、
+        // bind group 恒绑（基础变体不声明它们 → 合法多绑定，先例 binding 4）；只有 PBR 变体
+        //（injectPbrCore）在片元里 textureLoad。
+        { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
       ],
     });
 
@@ -413,6 +484,14 @@ export class LightingPass implements IPass {
           { binding: G3.ssaoTex, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
           { binding: G3.ssaoSampler, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
         );
+      }
+      // W1 PBR：PbrParams UBO（binding 11，本 pass 所有）——与云影 / AP / 局部光 / SSAO 共用组 3
+      if (pbrReady) {
+        entries.push({
+          binding: G3.pbrParamsUbo,
+          visibility: GPUShaderStage.FRAGMENT,
+          buffer: { type: 'uniform', minBindingSize: PBR_PARAMS_UBO_BYTES },
+        });
       }
       if (entries.length > 0) {
         bindGroupLayout3 = device.createBindGroupLayout({
@@ -487,6 +566,9 @@ export class LightingPass implements IPass {
         { binding: 3, resource: this._gbufferPass.sampler },
         // binding 4：阴影接收端重建位置用的深度（BGL1 恒声明，无阴影变体不读——多绑定合法）
         { binding: 4, resource: gb.depthView },
+        // binding 5 / 6：W1 材质 / 自发光通道（BGL1 恒声明，只有 PBR 变体 textureLoad）
+        { binding: 5, resource: gb.materialView },
+        { binding: 6, resource: gb.emissiveView },
       ],
     });
 
@@ -533,6 +615,10 @@ export class LightingPass implements IPass {
           { binding: G3.ssaoTex, resource: ssao.view },
           { binding: G3.ssaoSampler, resource: ssao.sampler },
         );
+      }
+      // W1 PBR：PbrParams UBO（binding 11）
+      if (pbrReady) {
+        bgEntries.push({ binding: G3.pbrParamsUbo, resource: { buffer: this._pbrParamsUBO } });
       }
       if (bgEntries.length > 0) {
         this._extBindGroup = device.createBindGroup({
@@ -611,6 +697,9 @@ export class LightingPass implements IPass {
         { binding: 3, resource: this._gbufferPass.sampler },
         // binding 4 与 prepare 同：深度视图随 G-Buffer 一起重建，必须换成新纹理的视图
         { binding: 4, resource: gb.depthView },
+        // binding 5 / 6 与 prepare 同：W1 材质 / 自发光通道视图
+        { binding: 5, resource: gb.materialView },
+        { binding: 6, resource: gb.emissiveView },
       ],
     });
   }
@@ -625,14 +714,14 @@ export class LightingPass implements IPass {
       console.warn('LightingPass.execute: not prepared yet');
       return;
     }
-    // 扩展组（云影 / AP / 局部光 / SSAO 任一就绪）的着色器变体声明了 group 3：组 3 bind
+    // 扩展组（云影 / AP / 局部光 / SSAO / W1 PBR 任一就绪）的着色器变体声明了 group 3：组 3 bind
     // group 缺失 = prepare 的 ready 并集与着色器不一致（内部不变量），显式跳过本帧并报警，
     // 不让整帧被级联作废。就绪条件与 prepare() 逐项一致（云影源非 null 但资源未齐时
     // prepare 走的是无组 3 的原变体，这里不得误判）。
     const cloudSrc = this._cloudShadowSource;
     const extGroupReady =
       (this._cloudShadowActive && cloudSrc !== null && !!cloudSrc.view && !!cloudSrc.ubo && !!cloudSrc.sampler) ||
-      this._aerialActive || this._localLightActive || this._ssaoActive;
+      this._aerialActive || this._localLightActive || this._ssaoActive || this._pbrActive;
     if (extGroupReady && !this._extBindGroup) {
       console.warn('LightingPass.execute: extended group 3 active without bind group — frame skipped');
       return;
@@ -674,6 +763,7 @@ export class LightingPass implements IPass {
     this._cameraUniformBuffer.destroy();
     this._lightingUniformBuffer.destroy();
     this._aerialUBO.destroy();
+    this._pbrParamsUBO.destroy();
   }
 }
 
