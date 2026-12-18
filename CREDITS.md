@@ -12,6 +12,12 @@ CesiumGPU 是**独立实现的 WebGPU 三维球引擎**：
 
 以下三类信息互相独立：代码移植/算法参考（表 1）、素材（表 2）、依赖与外部服务（表 3）。凡未明确记录来源的条目均列入文末「待确认清单」；本文件**不猜测、不编造**来源或许可证。
 
+## 分发边界
+
+- **npm 包分发（主通道）**：`npm pack` / `npm publish` 只打包 `dist-lib/` 引擎库与 `LICENSE`、`NOTICE`、`CREDITS.md`、`README.md`（由 `package.json` 的 `files` 白名单硬性保证，`tests/build/packageManifest.spec.ts` 有测试守卫）。**`public/` 下的演示素材不随 npm 包分发**，sourcemap 同样排除在包外。`dist-lib/` 产物内随包分发的第三方 wasm 解码器（`draco3dgltf`，Apache-2.0；`meshoptimizer` 内嵌解码，MIT）属于依赖本体而非演示素材，其归属声明见 `NOTICE` 第 13 / 14 条，属合规分发。
+- **仓库克隆 / 源码包分发**：`public/` 演示素材的合规风险仍然存在。文末「待确认清单」的 8 条未决素材已逐条登记「处置」列：权利人提出异议即移除，来源确认后同步更新本文件与 `NOTICE`。
+- **源码侧归属已闭环**：tidewater / Radix 为 MIT（`NOTICE` 已含版权与许可声明），lerc 为 Apache-2.0，Hillaire 2020 仅算法同源未复制代码，threejs-water-pro 仅观感与参数参考未复制代码——**npm 分发层面不携带任何未决素材**。
+
 ## 表 1 · 代码移植与算法参考
 
 ### tidewater（WebGPU 海洋/大气/云演示项目，本地参考副本 `.omc/tmp/tidewater/`）
@@ -121,6 +127,8 @@ CesiumGPU 是**独立实现的 WebGPU 三维球引擎**：
 | 包名 | 许可证 | 核实方式 |
 |---|---|---|
 | `pngjs` ^7.0.0 | MIT | 已核实（npm registry `registry.npmjs.org/pngjs/latest` → MIT，repo github.com/pngjs/pngjs） |
+| `draco3dgltf` 1.5.9 | Apache-2.0 | 已核实（本地 `node_modules/draco3dgltf/package.json`：version 1.5.9、license "Apache-2.0"、author "Google Draco Team"，repo github.com/google/draco）。用于 glTF `KHR_draco_mesh_compression` 网格解码（`src/loader/DracoDecoder.ts`、`src/loader/libAssetUrl.ts`）；wasm 解码器随库产物以相对 URL 加载 |
+| `meshoptimizer` 1.3.0 | MIT | 已核实（本地 `node_modules/meshoptimizer/package.json`：version 1.3.0、license MIT、author Arseny Kapoulkine；其 LICENSE.md 载 "Copyright (c) 2016-2026 Arseny Kapoulkine"，repo github.com/zeux/meshoptimizer）。用于 glTF `EXT_meshopt_compression` 解码，解码器内嵌进库产物 |
 
 ### 仅开发期依赖（devDependencies，不进入运行时）
 
@@ -141,16 +149,16 @@ CesiumGPU 是**独立实现的 WebGPU 三维球引擎**：
 
 ## 待确认清单（需补充来源）
 
-| # | 条目 | 已核查位置 | 需要补充 |
-|---|---|---|--|
-| ~~1~~ | ~~tidewater 上游仓库与许可证~~ **已解决（2026-12-03）**：上游 dgreenheck/tidewater，MIT，Copyright (c) 2026 DRG Software Solutions LLC（经 ledengmig29/tidewater-coast 的 THIRD_PARTY_NOTICES.md 溯源，GitHub 公开 API 核实） | 见表 1 tidewater 节 | — |
-| 2 | EarthView-CesiumModelTool 模型原始来源（CVN-76 / J10C / MisYJ88 / DF26 / 750kV 变压器 / z9） | 各 gltf 的 `asset.generator` 字段（本地核实，无 copyright 字段） | 原始模型作者与许可证 |
-| 3 | `city.gltf` 来源与许可证 | asset.generator "glTF-Transform v4.5.0"，无 copyright 字段 | 原始来源与许可证 |
-| 4 | vue3-threejs 上游（foam.ts / weather.ts 数值参考） | `.omc/tmp/vue3-threejs/`（package.json name "vue-project"，无 license/repository 字段；README 为 Vue 脚手架模板文本） | 上游项目地址与许可证 |
-| 5 | webgpu-cesium 上游仓库 URL | src/ 内 grep 零命中；无本地副本 | 仓库 URL 与许可证 |
-| 6 | geojson/json 数据（china.geojson、buildings.geojson、flights.json、deqing.json 等）与 skybox/图片素材 | `public/data/` 目录盘点，文件内无版权字段 | 各文件来源与许可证 |
-| 7 | mapbox_glyphs 字形 pbf（Arial Unicode MS Regular） | `public/data/json/mapbox_glyphs/` 目录盘点 | 字体许可（Arial Unicode MS 属商业字体家族） |
-| 8 | Saltline 上游是否补发 LICENSE | `.omc/tmp/saltline/` 本地副本；GitHub 镜像仓库文件列表仅 README.md + index.html（repo-listing.json 核实） | 若上游补发许可证，重新评估「技巧提炼」的定位 |
-| 9 | `public/data/splats/scarf_v3.spz` 自身许可（未直接核实） | 间接依据只有两条：上游数据合集 SharedTestModels 的 `LICENSE` 是 CC0 1.0 文本；Radix 提交 `3239102` 的 `examples/spz/catalog.ts` 把这批样例标注为 CC0（见表 2 SharedTestModels 节） | 向 SharedTestModels 或 Radix 维护者确认该镜像文件的许可，或换成上游仓库里可直接核实的文件 |
+| # | 条目 | 已核查位置 | 需要补充 | 处置 |
+|---|---|---|---|---|
+| ~~1~~ | ~~tidewater 上游仓库与许可证~~ **已解决（2026-12-03）**：上游 dgreenheck/tidewater，MIT，Copyright (c) 2026 DRG Software Solutions LLC（经 ledengmig29/tidewater-coast 的 THIRD_PARTY_NOTICES.md 溯源，GitHub 公开 API 核实） | 见表 1 tidewater 节 | — | 已闭环（MIT，声明见 `NOTICE` 第 7 条） |
+| 2 | EarthView-CesiumModelTool 模型原始来源（CVN-76 / J10C / MisYJ88 / DF26 / 750kV 变压器 / z9） | 各 gltf 的 `asset.generator` 字段（本地核实，无 copyright 字段） | 原始模型作者与许可证 | 仓库内演示用；不随 npm 分发；来源待所有者补充；异议即移除 |
+| 3 | `city.gltf` 来源与许可证 | asset.generator "glTF-Transform v4.5.0"，无 copyright 字段 | 原始来源与许可证 | 仓库内演示用；不随 npm 分发；来源待所有者补充；异议即移除 |
+| 4 | vue3-threejs 上游（foam.ts / weather.ts 数值参考） | `.omc/tmp/vue3-threejs/`（package.json name "vue-project"，无 license/repository 字段；README 为 Vue 脚手架模板文本） | 上游项目地址与许可证 | 仅数值对齐参考、未复制代码，非分发阻断项；上游补 LICENSE 后更新本表 |
+| 5 | webgpu-cesium 上游仓库 URL | src/ 内 grep 零命中；无本地副本 | 仓库 URL 与许可证 | 仅思路参考、未复制代码，非分发阻断项；上游补 LICENSE / URL 后更新本表 |
+| 6 | geojson/json 数据（china.geojson、buildings.geojson、flights.json、deqing.json 等）与 skybox/图片素材 | `public/data/` 目录盘点，文件内无版权字段 | 各文件来源与许可证 | 仓库内演示用；不随 npm 分发；来源待所有者补充；异议即移除 |
+| 7 | mapbox_glyphs 字形 pbf（Arial Unicode MS Regular） | `public/data/json/mapbox_glyphs/` 目录盘点 | 字体许可（Arial Unicode MS 属商业字体家族） | 不随 npm 分发（仅演示页使用）；建议所有者评估换成开源字体（如 Noto Sans）或登记购买凭证 |
+| 8 | Saltline 上游是否补发 LICENSE | `.omc/tmp/saltline/` 本地副本；GitHub 镜像仓库文件列表仅 README.md + index.html（repo-listing.json 核实） | 若上游补发许可证，重新评估「技巧提炼」的定位 | 仅技巧提炼、未复制代码，非分发阻断项；上游补 LICENSE 后更新本表 |
+| 9 | `public/data/splats/scarf_v3.spz` 自身许可（未直接核实） | 间接依据只有两条：上游数据合集 SharedTestModels 的 `LICENSE` 是 CC0 1.0 文本；Radix 提交 `3239102` 的 `examples/spz/catalog.ts` 把这批样例标注为 CC0（见表 2 SharedTestModels 节） | 向 SharedTestModels 或 Radix 维护者确认该镜像文件的许可，或换成上游仓库里可直接核实的文件 | CC0 依据为 Radix catalog 注释转述（未直接核实）；不随 npm 分发；权利人异议即移除（与表 2 承诺一致） |
 
 > 维护者补充来源后，请同步更新本文件与 `NOTICE`。

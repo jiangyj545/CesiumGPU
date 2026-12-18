@@ -31,5 +31,11 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: Import Boundaries
+        run: node scripts/check-imports.mjs
+
+      - name: Lib Build and Pack Manifest
+        run: npm run build:lib && node scripts/check-pack.mjs
+
       - name: API Docs (typedoc)
         run: node node_modules/typedoc/bin/typedoc

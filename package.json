@@ -2,7 +2,7 @@
   "name": "cesiumgpu",
   "version": "0.1.0",
   "description": "A Cesium-like WebGPU 3D rendering engine",
-  "main": "src/index.ts",
+  "main": "dist-lib/cesiumgpu.umd.js",
   "module": "dist-lib/cesiumgpu.es.js",
   "types": "dist-lib/types/index.d.ts",
   "exports": {
@@ -10,8 +10,33 @@
       "types": "./dist-lib/types/index.d.ts",
       "import": "./dist-lib/cesiumgpu.es.js",
       "require": "./dist-lib/cesiumgpu.umd.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
+  "files": [
+    "dist-lib",
+    "LICENSE",
+    "NOTICE",
+    "CREDITS.md",
+    "!dist-lib/**/*.map"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://gitee.com/jiangyunjie/cesium-gpu.git"
+  },
+  "homepage": "https://gitee.com/jiangyunjie/cesium-gpu#readme",
+  "bugs": {
+    "url": "https://gitee.com/jiangyunjie/cesium-gpu/issues"
+  },
+  "author": "jiangyj545",
+  "contributors": [
+    "jiangyj545",
+    "Hiwen"
+  ],
+  "prepublishOnly": "npm run build:lib",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
