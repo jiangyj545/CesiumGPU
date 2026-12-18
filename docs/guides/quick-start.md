@@ -2,7 +2,7 @@
 
 本指南带你从零搭建一个基于 **CesiumGPU** 的三维地球应用：安装依赖、配置 Vite、初始化 `Viewer`、加载影像、添加实体并接上交互。
 
-> 前置要求：浏览器需支持 **WebGPU**（Chrome / Edge 113+）。CesiumGPU 是纯 WebGPU 引擎，不依赖 WebGL。
+> 前置要求：浏览器需支持 **WebGPU**（Chrome / Edge 113+；Firefox 141+、Safari 26 见 README「浏览器支持」口径）。CesiumGPU 是纯 WebGPU 引擎，不提供 WebGL2 回退。
 
 ---
 
@@ -368,7 +368,7 @@ window.addEventListener('beforeunload', () => viewer.destroy());
 ## 10. 常见问题
 
 **Q: 页面白屏，控制台报 `navigator.gpu is undefined`？**
-浏览器不支持 WebGPU。使用 Chrome / Edge 113+，或在 `chrome://flags` 开启 WebGPU 实验开关。
+浏览器不支持 WebGPU。使用 Chrome / Edge 113+，或在 `chrome://flags` 开启 WebGPU 实验开关（Firefox 141+、Safari 26 已支持 WebGPU，验证口径见根目录 README「浏览器支持」）。代码侧可用 `Viewer.webgpuSupport()`（或 `Viewer.isWebGPUSupported()`）同步探测原因；`viewer.initialize()` 失败时 reject 的 `WebGPUInitError` 带稳定 `code` 字段，可据此分档给用户提示。
 
 **Q: `flyTo` 传了坐标但相机不动？**
 确认坐标在引擎世界空间内（归一化 ECEF，模长约 1.0）。`Cartesian3.fromDegrees` 的米制结果（模长 ≈ 6.37e6）用于**度量** API（`Measure`、`distance` 等）；相机/实体位置请归一化（见第 7 节 `lonLat` 帮助函数）。

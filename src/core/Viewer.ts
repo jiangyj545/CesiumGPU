@@ -1,4 +1,6 @@
 import { Context } from '../renderer/Context';
+import { detectWebGPUSupport, WebGPUInitError } from '../renderer/webgpuSupport';
+import type { WebGPUSupportInfo } from '../renderer/webgpuSupport';
 import { Scene } from '../scene/Scene';
 import { Cartesian3 } from '../math/Cartesian3';
 import { Camera } from '../scene/Camera';
@@ -126,6 +128,19 @@ export class Viewer {
   onPick: ((result: PickResult | null, position: ScreenSpacePosition) => void) | null = null;
 
   /**
+   * Optional callback invoked when the WebGPU device is lost at runtime
+   * (before the viewer stops the render loop and shows its overlay).
+   * A deliberate `destroy()` never triggers it. Throw inside and the error is
+   * logged without blocking the default handling; recovery path is to
+   * `viewer.destroy()` and create a new Viewer with the content re-attached.
+   *
+   * ```typescript
+   * viewer.onDeviceLost = (info) => console.error('GPU lost', info.reason, info.message);
+   * ```
+   */
+  onDeviceLost: ((info: { reason: string; message: string }) => void) | null = null;
+
+  /**
    * When true (drawing tools active, e.g. DrawHandler), camera drag handlers
    * are suppressed so pointer input drives drawing instead of orbiting.
    * Wheel / pinch zoom stay active.
@@ -187,6 +202,24 @@ export class Viewer {
   static readonly INERTIA = 0.8;
   /** 滚轮每单位 deltaY 的对数缩放量（±100 一档 ≈ ×0.8 / ×1.25）。 */
   static readonly WHEEL_ZOOM = 0.0022;
+
+  /**
+   * 同步检测当前浏览器是否暴露 WebGPU（`navigator.gpu`）。
+   * 薄封装、不缓存、立即返回；node / SSR 下无 `navigator` 时返回 `false` 不抛错。
+   * 只判同步可见性——能否真正拿到适配器要等 `initialize()` 异步结果。
+   */
+  static isWebGPUSupported(): boolean {
+    return Viewer.webgpuSupport().supported;
+  }
+
+  /**
+   * 同步能力检测明细：`{ supported, reason }`，`reason` 为
+   * `'supported'` / `'no-navigator-gpu'` / `'insecure-context'`。
+   * 供页面在创建 Viewer 前显示具体原因；不缓存、不抛错。
+   */
+  static webgpuSupport(): WebGPUSupportInfo {
+    return detectWebGPUSupport(typeof navigator === 'undefined' ? undefined : navigator);
+  }
 
   private _destroyed = false;
   private _initPromise: Promise<void> | null = null;
@@ -263,6 +296,8 @@ export class Viewer {
   get canvas(): HTMLCanvasElement { return this._canvas; }
   /** WebGPU device context. Valid after {@link initialize}. */
   get context(): Context { return this._context; }
+  /** True once the underlying WebGPU device has been lost (rendering is no longer possible). */
+  get deviceLost(): boolean { return this._context.deviceLost; }
   /** The canvas input abstraction (T1.2). Null before {@link initialize}. */
   get screenSpaceEventHandler(): ScreenSpaceEventHandler | null { return this._handler; }
 
@@ -290,19 +325,36 @@ export class Viewer {
   /**
    * Initialize WebGPU and prepare all render resources.
    * Must be awaited before the viewer is usable.
+   *
+   * WebGPU 初始化失败（无 WebGPU / 无适配器 / 无 canvas context 等）时，容器内显示
+   * 友好 `[data-gpu-error]` 提示层并原样 rethrow {@link WebGPUInitError}；
+   * `_scene.initialize()` 等其它失败不走该分档提示。因为 init promise 缓存 rejection，
+   * 重试前请 `destroy()` 后新建 Viewer。
    */
   async initialize(): Promise<void> {
     if (this._initPromise) return this._initPromise;
 
     this._initPromise = (async () => {
       // 只有显式给了 autoQuality（truthy）才申请 GPU 时间戳特性；缺省时 Context 收到的选项与以往相同
-      await this._context.initialize({
-        optionalFeatures: this._autoQualityOpt ? ['timestamp-query'] : undefined,
-      });
+      try {
+        await this._context.initialize({
+          optionalFeatures: this._autoQualityOpt ? ['timestamp-query'] : undefined,
+        });
+      } catch (err) {
+        // 容器内友好提示（按 WebGPUInitError.code 分档），原样 rethrow 供调用方处理
+        this._showInitErrorOverlay(err);
+        throw err;
+      }
 
       // Stop the render loop and surface a message as soon as the device is lost.
-      this._context.onDeviceLost = () => {
-        if (this._destroyed) return; // deliberate destroy() also resolves device.lost
+      this._context.onDeviceLost = (reason: string, message: string) => {
+        if (this._destroyed || reason === 'destroyed') return; // deliberate destroy() also resolves device.lost
+        // 用户回调先于默认处理（停循环 + 提示层）；回调抛错只记日志，不阻断默认处理
+        try {
+          this.onDeviceLost?.({ reason, message });
+        } catch (err) {
+          console.error('[Viewer] onDeviceLost callback threw:', err);
+        }
         this._stopRenderLoop();
         this._showDeviceLostMessage();
       };
@@ -349,6 +401,8 @@ export class Viewer {
     this._scene.destroy();
     this._context.destroy();
     this._canvas.remove();
+    // 清理 GPU 提示层（初始化失败提示 / device.lost 遮罩），避免 destroy 后残留覆盖容器
+    this._container.querySelectorAll('[data-gpu-lost],[data-gpu-error]').forEach((el) => el.remove());
   }
 
   // ── 4K 视频输出（委托 VideoRecorder） ─────────────────────────────────────
@@ -553,15 +607,44 @@ export class Viewer {
 
   /** Show a device-lost overlay in the container (created once). */
   private _showDeviceLostMessage(): void {
-    if (this._container.querySelector('[data-gpu-lost]')) return;
+    this._showOverlay('data-gpu-lost', 'WebGPU device lost — rendering stopped. Reload the page to recover.');
+  }
+
+  /** Create the absolute-positioned GPU message overlay (once per attribute) inside the container. */
+  private _showOverlay(attr: string, text: string): void {
+    // destroy() 后不再重插遮罩：用户在 onDeviceLost 回调里同步 destroy()（文档推荐恢复路径），
+    // 或 destroy 先于 initialize reject 时，回调返回后不得把提示层重新插回
+    if (this._destroyed) return;
+    if (this._container.querySelector(`[${attr}]`)) return;
     const el = document.createElement('div');
-    el.setAttribute('data-gpu-lost', '');
+    el.setAttribute(attr, '');
     el.style.cssText =
       'position:absolute;inset:0;display:flex;align-items:center;justify-content:center;' +
       'background:rgba(0,0,0,0.75);color:#fff;font:14px/1.5 system-ui,sans-serif;' +
       'text-align:center;padding:16px;z-index:10;';
-    el.textContent = 'WebGPU device lost — rendering stopped. Reload the page to recover.';
+    el.textContent = text;
     this._container.appendChild(el);
+  }
+
+  /** Show a friendly `[data-gpu-error]` overlay; wording depends on `WebGPUInitError.code`. */
+  private _showInitErrorOverlay(err: unknown): void {
+    let text: string;
+    const code = err instanceof WebGPUInitError ? err.code : null;
+    switch (code) {
+      case 'no-navigator-gpu':
+        text = '此浏览器不支持 WebGPU。请使用 Chrome/Edge 113+、Firefox 141+ 或 Safari 26，并确认页面通过 HTTPS/localhost 打开。';
+        break;
+      case 'insecure-context':
+        text = 'WebGPU 需要 HTTPS 或 localhost 安全上下文。';
+        break;
+      case 'no-adapter':
+        text = '未能获取 GPU 适配器（显卡驱动被禁用/黑名单或远程桌面环境）。';
+        break;
+      default:
+        text = `WebGPU 初始化失败：${err instanceof Error ? err.message : String(err)}`;
+        break;
+    }
+    this._showOverlay('data-gpu-error', text);
   }
 
   private _startRenderLoop(): void {
