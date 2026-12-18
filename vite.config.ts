@@ -1,9 +1,18 @@
+import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 import { wgslLoaderPlugin, examplesDirectoryIndexPlugin } from './vite.plugins';
 
 export default defineConfig({
   root: '.',
   publicDir: 'public',
+  resolve: {
+    // scripts/bench/pages/*.html 用 `@engine` 别名导入引擎（bench 临时 vite 配置里也定义了同名
+    // 别名）；根配置的依赖扫描会扫到这些页面，这里定义同一别名避免 "could not be resolved" 噪音。
+    alias: {
+      '@engine': fileURLToPath(new URL('./src/index.ts', import.meta.url)),
+      '@engine-src': fileURLToPath(new URL('./src', import.meta.url)),
+    },
+  },
   build: {
     outDir: 'dist',
     sourcemap: true,

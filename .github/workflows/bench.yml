@@ -1,0 +1,90 @@
+name: bench
+
+on:
+  workflow_dispatch:
+    inputs:
+      scenes:
+        description: '逗号分隔的场景名（留空 = 全部）'
+        required: false
+        default: ''
+      check:
+        description: '启用预算 / 回归判定（--check）'
+        type: boolean
+        required: false
+        default: true
+      repeat:
+        description: '每场景重复次数（门禁建议 3）'
+        required: false
+        default: '3'
+      compare:
+        description: '是否运行 CesiumJS 同机对比（需 compare-cesium.mjs 与本地缓存）'
+        type: boolean
+        required: false
+        default: false
+  schedule:
+    - cron: '0 4 * * 1' # 每周一 04:00 UTC 定时跑
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    # 真 WebGPU 计时需要 GPU：GitHub 托管 runner 没有 GPU，只能跑 self-hosted GPU runner。
+    # 不挂 PR / push 必过门禁（同 e2e.yml）：手动触发 + 每周定时。
+    runs-on: [self-hosted, gpu]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: List bench scenes
+        run: node scripts/bench/run.mjs --list
+
+      - name: Run benchmark gate
+        shell: bash
+        env:
+          SCENES: ${{ inputs.scenes }}
+          CHECK: ${{ inputs.check || 'true' }}
+          REPEAT: ${{ inputs.repeat || '3' }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          args=(--repeat "${REPEAT}" --out ".omc/tmp/bench/run-${RUN_ID}")
+          if [ "${CHECK}" != "false" ]; then args+=(--check); fi
+          if [ -n "${SCENES}" ]; then args+=(--scene "${SCENES}"); fi
+          echo "node scripts/bench/run.mjs ${args[*]}"
+          node scripts/bench/run.mjs "${args[@]}"
+
+      - name: Detect comparison script
+        id: cmp
+        shell: bash
+        run: |
+          if [ -f scripts/bench/compare-cesium.mjs ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run CesiumJS comparison (optional)
+        if: ${{ inputs.compare == true && steps.cmp.outputs.exists == 'true' }}
+        shell: bash
+        env:
+          REPEAT: ${{ inputs.repeat || '3' }}
+        run: node scripts/bench/compare-cesium.mjs --repeat "${REPEAT}" --offline
+
+      - name: Upload bench artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-results-${{ github.run_id }}
+          # 只传本次 run 的结果目录 + 对比结果目录（不传 .omc/tmp/bench-cesium 缓存 / 历史 run）
+          path: |
+            .omc/tmp/bench/run-${{ github.run_id }}/
+            .omc/tmp/bench-cesium-runs/
+          if-no-files-found: warn

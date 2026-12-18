@@ -1,0 +1,513 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>bench - splats-1m</title>
+<style>html,body,#cesiumContainer{margin:0;padding:0;height:100%;overflow:hidden;background:#000}</style>
+</head>
+<body>
+<div id="cesiumContainer"></div>
+<script type="module">
+/*
+ * bench page: splats-1m (S4).
+ * One page, four modes (same deterministic scene/view target covering the whole 300x300 m field):
+ *   full       - SplatModel full 1M splats (LOD off), static camera (SplatPass static shortcut active)
+ *   fullOrbit  - SplatModel full 1M, camera orbits the view target with heading +0.5 deg/frame
+ *                (every frame changes heading+position, so SplatPass's static-camera fingerprint
+ *                never matches and the per-frame projection/sort compute path actually runs)
+ *   lod        - SplatLayer runtime tiling, maxVisibleSplats=Infinity (cull only)
+ *   budget200k - SplatLayer runtime tiling, maxVisibleSplats=200000 (budget drop)
+ * Protocol: window.__bench = { gpuSupported, timingSource, ready, sample, done } (__BENCH alias);
+ *           window.__setMode(mode) -> Promise<{ mode, loadMs, visibleSplats, passStats }>.
+ * LOD feature detect: typeof engine.SplatLayer?.fromDataAsync === 'function'.
+ */
+const q = new URLSearchParams(location.search);
+const numParam = (name, dflt) => {
+  const v = parseFloat(q.get(name));
+  return Number.isFinite(v) ? v : dflt;
+};
+const WARMUP = Math.max(1, Math.floor(numParam('warmup', 120)));
+const FRAMES = Math.max(10, Math.floor(numParam('frames', 300)));
+const ENGINE_URL = q.get('engineUrl');
+const FIXTURE = q.get('fixture') || '/fixtures/splats-1m/splats-1m.ply';
+const SITE_LON = numParam('lon', 114.4057);
+const SITE_LAT = numParam('lat', 30.507);
+const CAM = (() => {
+  const p = (q.get('cam') || '').split(',').map(Number);
+  if (p.length === 5 && p.every(Number.isFinite)) {
+    return { lon: p[0], lat: p[1], height: p[2], headingDeg: p[3], pitchDeg: p[4] };
+  }
+  // 机位对准 tile-0007（站点南侧外围环块内 (60,90) 处密集团块）：budget 200k 按「面积/高斯数」评分
+  // 该块排第一、必被选中；正对场地中心时引擎选中的是外侧两块、中心探针全空（sim-tiles.mjs 模拟）。
+  // ENU 偏移：east 60 m / north -136.8 m（南 90 m 目标 + 46.8 m pitch 补偿）。
+  return { lon: SITE_LON + 0.000626, lat: SITE_LAT - 0.001229, height: 220, headingDeg: 0, pitchDeg: -78 };
+})();
+const TILE_TARGET = 65536;
+const BUDGET_SPLATS = 200000;
+// M8 orbit variant: heading advances 0.5 deg/frame while the camera orbits the static-mode view
+// target at the same ground distance (height / tan(|pitch|)), so the center probe still looks at
+// the same target regardless of how far the orbit has progressed (static full probe target).
+const ORBIT_STEP_DEG = 0.5;
+const ORBIT_RADIUS_M = CAM.height / Math.tan((Math.abs(CAM.pitchDeg) * Math.PI) / 180);
+const METERS_PER_DEG_LAT = 111194.9;
+
+window.__errors = [];
+addEventListener('error', (e) => window.__errors.push(String((e && (e.message || e.error)) || 'error')));
+addEventListener('unhandledrejection', (e) => {
+  const r = e && e.reason;
+  window.__errors.push(String((r && (r.stack || r.message)) || r || 'unhandledrejection'));
+});
+window.__benchStart = performance.now();
+
+let resolveReady = null;
+let rejectReady = null;
+const readyPromise = new Promise((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
+let sampling = false;
+const cpuSamples = [];
+let viewer = null;
+let scene = null;
+let engineRef = null;
+let activeMode = null;
+let activeModel = null;
+let activeLayer = null;
+let lodUnsupportedReason = null;
+let orbitHeadingDeg = CAM.headingDeg;
+
+const bench = {
+  gpuSupported: false,
+  timingSource: 'raf-fallback',
+  lodSupported: false,
+  ready: readyPromise,
+  sample: null,
+  setMode: null,
+  done: false,
+};
+window.__bench = bench;
+window.__BENCH = bench; // alias: scenes use __bench; both spellings refer to the same object
+setTimeout(() => {
+  if (!bench.done) {
+    const err = new Error('bench: ready timeout (180s)');
+    window.__errors.push(err.message);
+    rejectReady(err);
+  }
+}, 180000);
+
+function buildMatrix(engine) {
+  const ecef = engine.Cartesian3.fromDegrees(SITE_LON, SITE_LAT, 0);
+  const enu = engine.Transforms.eastNorthUpToFixedFrame(ecef);
+  const yUp = engine.Matrix4.fromRotationX(Math.PI / 2);
+  return engine.Matrix4.multiply(enu, yUp, new engine.Matrix4());
+}
+
+function setBaseCamera() {
+  viewer.camera.setView({
+    destination: engineRef.Cartesian3.fromDegrees(CAM.lon, CAM.lat, CAM.height),
+    orientation: {
+      heading: (CAM.headingDeg * Math.PI) / 180,
+      pitch: (CAM.pitchDeg * Math.PI) / 180,
+      roll: 0,
+    },
+  });
+}
+
+// Orbit around the static view target T: T = base ground point + ORBIT_RADIUS_M along base heading;
+// camera C(theta) = T + ORBIT_RADIUS_M * (-sin theta, -cos theta), always looking at T (heading theta).
+// theta = base heading reduces to the exact static camera pose.
+function orbitCamera(thetaDeg) {
+  const th = (thetaDeg * Math.PI) / 180;
+  const h0 = (CAM.headingDeg * Math.PI) / 180;
+  const east = ORBIT_RADIUS_M * (Math.sin(h0) - Math.sin(th));
+  const north = ORBIT_RADIUS_M * (Math.cos(h0) - Math.cos(th));
+  const lat = CAM.lat + north / METERS_PER_DEG_LAT;
+  const lon = CAM.lon + east / (METERS_PER_DEG_LAT * Math.cos((CAM.lat * Math.PI) / 180));
+  viewer.camera.setView({
+    destination: engineRef.Cartesian3.fromDegrees(lon, lat, CAM.height),
+    orientation: { heading: th, pitch: (CAM.pitchDeg * Math.PI) / 180, roll: 0 },
+  });
+}
+
+async function boot() {
+  let engine = null;
+  if (ENGINE_URL) {
+    try {
+      engine = await import(/* @vite-ignore */ ENGINE_URL);
+    } catch (e) {
+      window.__engineFallback = 'engineUrl import failed: ' + String((e && e.message) || e);
+    }
+  }
+  if (!engine) engine = await import('@engine');
+  engineRef = engine;
+  viewer = new engine.Viewer('cesiumContainer', { autoQuality: false, requestRenderMode: false, gpuTiming: true });
+  await viewer.initialize();
+  scene = viewer.scene;
+  const device = viewer.context && viewer.context.device;
+  if (device && device.addEventListener) {
+    device.addEventListener('uncapturederror', (ev) => {
+      const msg = (ev && ev.error && ev.error.message) || String(ev);
+      window.__errors.push('GPU uncaptured error: ' + msg);
+    });
+  }
+  setBaseCamera();
+
+  // M8 orbit variant: every frame advances the heading by ORBIT_STEP_DEG and moves the camera on
+  // the orbit circle around the view target; any camera change breaks SplatPass's static-camera
+  // fingerprint (viewRotProjMatrix / position), so projection+sort re-runs each frame.
+  viewer.preRender = () => {
+    if (activeMode !== 'fullOrbit') return;
+    orbitHeadingDeg = (orbitHeadingDeg + ORBIT_STEP_DEG) % 360;
+    orbitCamera(orbitHeadingDeg);
+  };
+
+  // CPU timing: wrap Scene.render() synchronous duration (same definition as T2 cpuMs).
+  const origRender = scene.render.bind(scene);
+  scene.render = function wrappedRender() {
+    const t0 = performance.now();
+    const r = origRender.apply(scene, arguments);
+    if (sampling) cpuSamples.push(performance.now() - t0);
+    return r;
+  };
+
+  bench.gpuSupported = Array.isArray(scene.gpuFrameSamples);
+  bench.timingSource = bench.gpuSupported ? 'timestamp-query' : 'raf-fallback';
+
+  // LOD feature detect: SplatLayer must be exported from src/index.ts.
+  bench.lodSupported = typeof engine.SplatLayer === 'function'
+    && typeof engine.SplatLayer.fromDataAsync === 'function';
+  if (!bench.lodSupported) lodUnsupportedReason = 'engine.SplatLayer.fromDataAsync not exported';
+
+  bench.setMode = setMode;
+  window.__setMode = setMode;
+  await setMode('full');
+  bench.done = true;
+  const st = passStats();
+  resolveReady({
+    loadMs: performance.now() - window.__benchStart,
+    readyInfo: {
+      criterion: 'SplatModel full ready + visibleSplats>0 for 10 consecutive frames',
+      visibleSplats: currentVisible(),
+      passStats: st,
+      lodSupported: bench.lodSupported,
+      lodUnsupportedReason: lodUnsupportedReason,
+    },
+  });
+}
+
+function passStats() {
+  const pass = scene && scene.splatPass;
+  if (pass && typeof pass.debugStats === 'function') {
+    try { return pass.debugStats(); } catch (e) { return null; }
+  }
+  return null;
+}
+
+function currentVisible() {
+  const ps = passStats();
+  if (ps && typeof ps.visibleSplats === 'number') return ps.visibleSplats;
+  if (activeLayer) {
+    try { return activeLayer.stats().visibleSplats; } catch (e) { return 0; }
+  }
+  if (activeModel && activeModel.isReady) return activeModel.splatCount || 0;
+  return 0;
+}
+
+function destroyActive() {
+  if (activeModel) {
+    try { activeModel.destroy(); } catch (e) { window.__errors.push('destroy model: ' + String((e && e.message) || e)); }
+    activeModel = null;
+  }
+  if (activeLayer) {
+    try { activeLayer.destroy(); } catch (e) { window.__errors.push('destroy layer: ' + String((e && e.message) || e)); }
+    activeLayer = null;
+  }
+  activeMode = null;
+}
+
+async function waitStableVisible(timeoutMs) {
+  const t0 = performance.now();
+  let stable = 0;
+  while (performance.now() - t0 < timeoutMs) {
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    if (currentVisible() > 0) {
+      stable++;
+      if (stable >= 10) return;
+    } else {
+      stable = 0;
+    }
+  }
+  throw new Error('splats: visibleSplats>0 not stable within ' + timeoutMs + 'ms');
+}
+
+async function setMode(mode) {
+  const t0 = performance.now();
+  if (mode !== 'full' && mode !== 'fullOrbit' && !bench.lodSupported) {
+    throw new Error('splats: SplatLayer not available for mode ' + mode);
+  }
+  destroyActive();
+  // Reset to the exact static pose + orbit phase so every mode starts (and non-orbit modes stay)
+  // on the deterministic base camera, regardless of where a previous orbit run left the camera.
+  orbitHeadingDeg = CAM.headingDeg;
+  setBaseCamera();
+  await new Promise((resolve) => requestAnimationFrame(resolve));
+  if (mode === 'full' || mode === 'fullOrbit') {
+    activeModel = await engineRef.SplatModel.fromUrlAsync({
+      url: FIXTURE,
+      scene: scene,
+      modelMatrix: buildMatrix(engineRef),
+      scale: 1 / engineRef.Camera.EARTH_SCALE,
+      axis: 'y-up',
+    });
+  } else {
+    activeLayer = await engineRef.SplatLayer.fromDataAsync({
+      url: FIXTURE,
+      scene: scene,
+      modelMatrix: buildMatrix(engineRef),
+      scale: 1 / engineRef.Camera.EARTH_SCALE,
+      axis: 'y-up',
+      tileTarget: TILE_TARGET,
+      maxVisibleSplats: mode === 'budget200k' ? BUDGET_SPLATS : Infinity,
+    });
+  }
+  activeMode = mode;
+  await waitStableVisible(120000);
+  cpuSamples.length = 0;
+  return {
+    mode: mode,
+    loadMs: performance.now() - t0,
+    visibleSplats: currentVisible(),
+    passStats: passStats(),
+  };
+}
+
+function lastGpuSeq() {
+  if (!bench.gpuSupported) return -1;
+  const arr = scene.gpuFrameSamples;
+  return arr.length > 0 ? arr[arr.length - 1].seq : -1;
+}
+
+// Next encoded GPU frame seq: Scene._gpuTimingSeq is incremented synchronously inside
+// Scene.render() when gpuTiming is active. Returns null when unavailable (caller falls back).
+function nextGpuSeq() {
+  if (!bench.gpuSupported) return null;
+  return typeof scene._gpuTimingSeq === 'number' ? scene._gpuTimingSeq : null;
+}
+
+function rafDelay(n) {
+  return new Promise((resolve) => {
+    let left = n;
+    requestAnimationFrame(function tick() {
+      if (--left <= 0) resolve();
+      else requestAnimationFrame(tick);
+    });
+  });
+}
+
+function rafIntervals(n, out) {
+  return new Promise((resolve) => {
+    let prevTs = null;
+    let got = 0;
+    requestAnimationFrame(function tick(ts) {
+      if (prevTs !== null) {
+        out.push(ts - prevTs);
+        got++;
+        if (got >= n) { resolve(); return; }
+      }
+      prevTs = ts;
+      requestAnimationFrame(tick);
+    });
+  });
+}
+
+async function sample() {
+  await rafDelay(WARMUP);
+  const frameMs = [];
+  // L17: bound the GPU sample window by encoded frame seq, not by arrived samples. Samples are
+  // pushed asynchronously on readback (lastGpuSeq() lags by frames and can even be -1 when rAF
+  // outruns readback); _gpuTimingSeq is the seq the next Scene.render() will take, so the
+  // sampling window is [seqStart, seqEnd] = [nextAtStart, nextAtEnd - 1]. The probe's frameHook
+  // copy renders 1-3 extra frames afterwards (seq > seqEnd) which must not be counted in gpuMs.
+  const nextAtStart = nextGpuSeq();
+  const seqMark = nextAtStart !== null ? nextAtStart - 1 : lastGpuSeq();
+  sampling = true;
+  await rafIntervals(FRAMES, frameMs);
+  sampling = false;
+  const nextAtEnd = nextGpuSeq();
+  const seqMarkEnd = nextAtEnd !== null ? nextAtEnd - 1 : lastGpuSeq();
+  const probe = await runProbe();
+  let gpuMs = null;
+  if (bench.gpuSupported) {
+    gpuMs = [];
+    for (const s of scene.gpuFrameSamples) {
+      if (s && s.seq > seqMark && s.seq <= seqMarkEnd && typeof s.gpuMs === 'number' && Number.isFinite(s.gpuMs)) gpuMs.push(s.gpuMs);
+    }
+  }
+  return {
+    frameMs,
+    cpuMs: cpuSamples.slice(),
+    cpuSource: 'scene.render-wrap',
+    gpuMs: gpuMs,
+    gpuSource: gpuMs !== null && gpuMs.length > 0 ? 'timestamp-query' : null,
+    probe: probe,
+    workload: collectWorkload(),
+    state: collectState(),
+    memory: collectMemory(),
+    pageErrors: window.__errors.slice(),
+  };
+}
+bench.sample = sample;
+
+// 中心 64x64 GPU 回读探针（copyTextureToBuffer + frameHook；与 cmp-engine-common.js 同式）
+async function runProbe() {
+  const context = viewer.context;
+  const device = context && context.device;
+  const format = context && context.preferredFormat;
+  const canvas = viewer.canvas;
+  const gpuCanvas = canvas.getContext('webgpu');
+  if (!device || !gpuCanvas || !format) return { error: 'no webgpu device/canvas/format' };
+  const W = 64;
+  const H = 64;
+  const bytesPerRow = 256;
+  const x = Math.max(0, Math.floor((canvas.width - W) / 2));
+  const y = Math.max(0, Math.floor((canvas.height - H) / 2));
+  let buf = null;
+  try {
+    gpuCanvas.configure({
+      device: device,
+      format: format,
+      alphaMode: 'opaque',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+    });
+    buf = device.createBuffer({ size: bytesPerRow * H, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    let copied = false;
+    const doCopy = (encoder) => {
+      if (copied) return;
+      copied = true;
+      encoder.copyTextureToBuffer(
+        { texture: gpuCanvas.getCurrentTexture(), origin: { x: x, y: y } },
+        { buffer: buf, bytesPerRow: bytesPerRow, rowsPerImage: H },
+        [W, H, 1],
+      );
+    };
+    scene.frameHooks.push(doCopy);
+    const t0 = performance.now();
+    while (!copied && performance.now() - t0 < 10000) {
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    }
+    const idx = scene.frameHooks.indexOf(doCopy);
+    if (idx !== -1) scene.frameHooks.splice(idx, 1);
+    if (!copied) { buf.destroy(); return { error: 'probe: frameHook not executed within 10s' }; }
+    await device.queue.onSubmittedWorkDone();
+    await buf.mapAsync(GPUMapMode.READ);
+    const src = new Uint8Array(buf.getMappedRange());
+    const bgra = format === 'bgra8unorm' || format === 'bgra8unorm-srgb';
+    const rgba = new Uint8Array(W * H * 4);
+    for (let i = 0; i < W * H; i++) {
+      const o = i * 4;
+      rgba[o] = bgra ? src[o + 2] : src[o];
+      rgba[o + 1] = src[o + 1];
+      rgba[o + 2] = bgra ? src[o] : src[o + 2];
+      rgba[o + 3] = 255;
+    }
+    buf.unmap();
+    buf.destroy();
+    return analyzePixels(rgba, W, H, { x: x, y: y, w: W, h: H, source: 'webgpu-copyTextureToBuffer' });
+  } catch (e) {
+    try { if (buf) buf.destroy(); } catch (e2) { /* cleanup only */ }
+    return { error: String((e && e.message) || e) };
+  }
+}
+
+function analyzePixels(buf, W, H, region) {
+  const bgR = buf[0];
+  const bgG = buf[1];
+  const bgB = buf[2];
+  let nonBg = 0;
+  let sumL = 0;
+  let sumL2 = 0;
+  let sr = 0;
+  let sg = 0;
+  let sb = 0;
+  const n = W * H;
+  for (let i = 0; i < n; i++) {
+    const r = buf[i * 4];
+    const g = buf[i * 4 + 1];
+    const b = buf[i * 4 + 2];
+    if (Math.abs(r - bgR) + Math.abs(g - bgG) + Math.abs(b - bgB) > 30) nonBg++;
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    sumL += lum;
+    sumL2 += lum * lum;
+    sr += r;
+    sg += g;
+    sb += b;
+  }
+  const meanL = sumL / n;
+  return {
+    region: region,
+    nonBgRatio: nonBg / n,
+    variance: sumL2 / n - meanL * meanL,
+    means: [sr / n, sg / n, sb / n],
+    bg: [bgR, bgG, bgB],
+  };
+}
+
+function collectWorkload() {
+  const ps = passStats();
+  let layerStats = null;
+  if (activeLayer) {
+    try { layerStats = activeLayer.stats(); } catch (e) { layerStats = { error: String((e && e.message) || e) }; }
+  }
+  let splatCount = null;
+  if (activeModel) splatCount = activeModel.splatCount;
+  return {
+    scene: 'splats-1m',
+    mode: activeMode,
+    orbitStepDeg: activeMode === 'fullOrbit' ? ORBIT_STEP_DEG : null,
+    splats: splatCount,
+    visibleSplats: ps ? ps.visibleSplats : currentVisible(),
+    visibleModels: ps ? ps.visibleModels : null,
+    capacity: ps ? ps.capacity : null,
+    layerStats: layerStats,
+    points: 0,
+    triangles: null,
+  };
+}
+
+function collectState() {
+  const diag = viewer ? viewer.getDiagnostics() : null;
+  const sceneDiag = diag ? diag.scene : null;
+  const viewerDiag = diag ? diag.viewer : null;
+  return {
+    width: window.innerWidth,
+    height: window.innerHeight,
+    canvasWidth: viewer.canvas.width,
+    canvasHeight: viewer.canvas.height,
+    dpr: window.devicePixelRatio,
+    // Real runtime values (L11): diag.scene.taa only means "TaaController instance exists";
+    // the actual enabled flags come from the live controllers.
+    autoQuality: !!(scene && scene.autoQuality && scene.autoQuality.enabled === true),
+    renderScale: viewerDiag ? viewerDiag.renderScale : null,
+    requestRenderMode: viewerDiag ? viewerDiag.requestRenderMode : null,
+    taa: !!(scene && scene.taa && scene.taa.enabled === true),
+    taaController: sceneDiag ? sceneDiag.taa : null,
+    shadows: sceneDiag ? sceneDiag.shadow : null,
+    postProcess: !!(scene && scene._postProcess && scene._postProcess.enabled === true),
+    postProcessStages: sceneDiag ? sceneDiag.postProcessStages : null,
+    imageryLayers: sceneDiag ? sceneDiag.imageryLayers : null,
+    tilesets: sceneDiag ? sceneDiag.tilesets : null,
+    primitives: sceneDiag ? sceneDiag.primitives : null,
+  };
+}
+
+function collectMemory() {
+  const perf = window.performance;
+  const used = perf && perf.memory && typeof perf.memory.usedJSHeapSize === 'number'
+    ? Math.round((perf.memory.usedJSHeapSize / 1048576) * 10) / 10 : null;
+  return { jsHeapMB: used, vramEstimateMB: null, note: 'Chromium performance.memory usedJSHeapSize；vram 未估算' };
+}
+
+boot().catch((e) => {
+  window.__errors.push('bench: init failed: ' + String((e && e.stack) || e));
+  rejectReady(new Error('init failed: ' + String((e && e.message) || e)));
+});
+</script>
+</body>
+</html>

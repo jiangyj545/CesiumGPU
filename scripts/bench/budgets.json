@@ -1,0 +1,255 @@
+{
+  "schemaVersion": 1,
+  "referenceMachine": {
+    "gpuFingerprintPrefix": "nvidia-",
+    "browserMajor": 158
+  },
+  "defaults": {
+    "warmupFrames": 120,
+    "sampleFrames": 300,
+    "repeat": 1,
+    "minValidSamples": 60,
+    "maxBaselineSpreadPct": 25,
+    "probes": {
+      "nonBgRatioMin": 0.05,
+      "varianceMin": 100
+    }
+  },
+  "scenes": {
+    "city-tiles": {
+      "warmupFrames": 240,
+      "limits": {
+        "gpu.medianMs": {
+          "max": 0.18
+        },
+        "gpu.p95Ms": {
+          "max": 0.22
+        },
+        "cpu.medianMs": {
+          "max": 0.51
+        },
+        "load.ms": {
+          "max": 2507.25
+        }
+      },
+      "regression": {
+        "gpu.medianMs": {
+          "pct": 20,
+          "minAbsMs": 0.02
+        },
+        "gpu.p95Ms": {
+          "pct": 30,
+          "minAbsMs": 0.02
+        },
+        "cpu.medianMs": {
+          "pct": 25,
+          "minAbsMs": 0.05
+        },
+        "load.ms": {
+          "pct": 35,
+          "minAbsMs": 150
+        }
+      },
+      "probes": {
+        "nonBgRatioMin": 0.05,
+        "varianceMin": 100
+      }
+    },
+    "gltf-model": {
+      "limits": {
+        "gpu.medianMs": {
+          "max": 0.2
+        },
+        "gpu.p95Ms": {
+          "max": 0.27
+        },
+        "cpu.medianMs": {
+          "max": 1.01
+        },
+        "load.ms": {
+          "max": 9745.75
+        }
+      },
+      "regression": {
+        "gpu.medianMs": {
+          "pct": 20,
+          "minAbsMs": 0.02
+        },
+        "gpu.p95Ms": {
+          "pct": 30,
+          "minAbsMs": 0.02
+        },
+        "cpu.medianMs": {
+          "pct": 25,
+          "minAbsMs": 0.05
+        },
+        "load.ms": {
+          "pct": 35,
+          "minAbsMs": 150
+        }
+      },
+      "probes": {
+        "nonBgRatioMin": 0.05,
+        "varianceMin": 100
+      }
+    },
+    "points-1m": {
+      "limits": {
+        "gpu.medianMs": {
+          "max": 3.03
+        },
+        "gpu.p95Ms": {
+          "max": 9.31
+        },
+        "cpu.medianMs": {
+          "max": 0.51
+        },
+        "load.ms": {
+          "max": 2383.75
+        }
+      },
+      "regression": {
+        "gpu.medianMs": {
+          "pct": 20,
+          "minAbsMs": 0.02
+        },
+        "gpu.p95Ms": {
+          "pct": 30,
+          "minAbsMs": 0.02
+        },
+        "cpu.medianMs": {
+          "pct": 25,
+          "minAbsMs": 0.05
+        },
+        "load.ms": {
+          "pct": 35,
+          "minAbsMs": 150
+        }
+      },
+      "probes": {
+        "nonBgRatioMin": 0.1,
+        "varianceMin": 100
+      }
+    },
+    "splats-1m": {
+      "limits": {
+        "gpu.medianMs": {
+          "max": 1.66
+        },
+        "gpu.p95Ms": {
+          "max": 5.25
+        },
+        "cpu.medianMs": {
+          "max": 0.51
+        },
+        "load.ms": {
+          "max": 3005
+        }
+      },
+      "regression": {
+        "gpu.medianMs": {
+          "pct": 20,
+          "minAbsMs": 0.02
+        },
+        "gpu.p95Ms": {
+          "pct": 30,
+          "minAbsMs": 0.02
+        },
+        "cpu.medianMs": {
+          "pct": 25,
+          "minAbsMs": 0.05
+        },
+        "load.ms": {
+          "pct": 35,
+          "minAbsMs": 150
+        }
+      },
+      "probes": {
+        "nonBgRatioMin": 0.05,
+        "varianceMin": 100
+      }
+    },
+    "splats-1m:fullOrbit": {
+      "limits": {
+        "gpu.medianMs": {
+          "max": 1.66
+        },
+        "gpu.p95Ms": {
+          "max": 5.25
+        },
+        "cpu.medianMs": {
+          "max": 0.51
+        },
+        "load.ms": {
+          "max": 1068
+        }
+      },
+      "regression": {
+        "gpu.medianMs": {
+          "pct": 20,
+          "minAbsMs": 0.02
+        },
+        "gpu.p95Ms": {
+          "pct": 30,
+          "minAbsMs": 0.02
+        },
+        "cpu.medianMs": {
+          "pct": 25,
+          "minAbsMs": 0.05
+        },
+        "load.ms": {
+          "pct": 35,
+          "minAbsMs": 150
+        }
+      },
+      "probes": {
+        "nonBgRatioMin": 0.05,
+        "varianceMin": 100
+      }
+    },
+    "terrain-imagery": {
+      "warmupFrames": 240,
+      "limits": {
+        "gpu.medianMs": {
+          "max": 0.84
+        },
+        "gpu.p95Ms": {
+          "max": 0.9
+        },
+        "cpu.medianMs": {
+          "max": 12.5
+        },
+        "load.ms": {
+          "max": 9296.25
+        }
+      },
+      "regression": {
+        "gpu.medianMs": {
+          "pct": 20,
+          "minAbsMs": 0.02
+        },
+        "gpu.p95Ms": {
+          "pct": 30,
+          "minAbsMs": 0.02
+        },
+        "cpu.medianMs": {
+          "pct": 25,
+          "minAbsMs": 0.05
+        },
+        "load.ms": {
+          "pct": 35,
+          "minAbsMs": 150
+        }
+      },
+      "probes": {
+        "nonBgRatioMin": 0.05,
+        "varianceMin": 100
+      }
+    }
+  },
+  "calibrated": {
+    "date": "2026-12-19",
+    "fingerprint": "nvidia-blackwell-chrome158-1280x720",
+    "note": "limits.max = ceil(实测中位 ×（gpu 3 / cpu 5 / load 2.5），0.01)；仅参考机指纹匹配（referenceMachine）时生效；相对回归为主判据"
+  }
+}

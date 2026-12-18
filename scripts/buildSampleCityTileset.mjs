@@ -9,8 +9,12 @@
  * （name/height/floors，支撑 P1-E feature 挑拣）。
  *
  * 用法：node scripts/buildSampleCityTileset.mjs   （幂等：固定种子、覆盖输出）
+ *   --out <dir>        输出目录（缺省 public/data/tilesets/sample-city，原行为不变）
+ *   --scale <n>        城市网格放大倍数（正整数 ≥1；GRID = 32n×40n 栋，瓦片 8n×10n×2）
+ *   --gltf-content     写 3D Tiles 1.1 glb content（.glb 直链 tileset，供 CesiumJS 对照）；
+ *                      缺省（不带该 flag）写 b3dm，与已提交样例布局一致
  *
- * 产出 public/data/tilesets/sample-city/：
+ * 缺省产出 public/data/tilesets/sample-city/：
  *   tileset.json           root(REPLACE, GE 6000) → 20×L0(GE 600) → 20×L1(GE 100)
  *   tiles/l0_{r}_{c}.b3dm  远档：每栋 10 三角体块（4 墙 + 平顶，无底面）
  *   tiles/l1_{r}_{c}.b3dm  近档：墙(8) + 坡屋顶(4) + 屋顶设备盒(10) = 22 三角/栋
@@ -34,21 +38,24 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const OUT_DIR = join(REPO_ROOT, 'public/data/tilesets/sample-city');
+/** 缺省输出目录（缺省用法与 HEAD 行为逐字节一致）。 */
+const DEFAULT_OUT_DIR = join(REPO_ROOT, 'public/data/tilesets/sample-city');
+/** 城市网格基数（32×40 栋）；`--scale n` 把网格放大为 32n×40n。 */
+const BASE_COLS = 32;
+const BASE_ROWS = 40;
+
+let OUT_DIR = DEFAULT_OUT_DIR;
+let GRID_COLS = BASE_COLS;        // 东西向 cell 数
+let GRID_ROWS = BASE_ROWS;        // 南北向 cell 数（合计 1280 栋 ≥ 1000）
 
 // ── 城市参数（固定种子 → 幂等可回归）────────────────────────────────────────
 const LON_DEG = 114.4057;   // 光谷广场附近
 const LAT_DEG = 30.5070;
-
-const GRID_COLS = 32;        // 东西向 cell 数
-const GRID_ROWS = 40;        // 南北向 cell 数（合计 1280 栋 ≥ 1000）
 const CELL = 100;            // cell 边长（米）＝ 街区 60 + 街道 40
 const BLOCK = 60;            // 建筑footprint最大边（米，每 cell 居中一栋）
 
 const TILE_COLS = 8;         // 每 L0 瓦片 8×8 cell
 const TILE_ROWS = 8;
-const TILES_X = GRID_COLS / TILE_COLS;   // 4
-const TILES_Y = GRID_ROWS / TILE_ROWS;   // 5
 
 const GE_ROOT = 6000;
 const GE_L0 = 600;
@@ -251,8 +258,8 @@ function padJson8(payload, startOffset) {
   return out;
 }
 
-function packB3dm(glbJson, bin, batchCount, batchTable) {
-  // 先打 GLB（JSON chunk + BIN chunk），再裹 b3dm 头
+/** 序列化 GLB 容器（12B 头 + JSON chunk + BIN chunk；JSON 空格补齐、BIN 零补齐到 4B）。 */
+function packGlb(glbJson, bin) {
   const jsonBytes = new TextEncoder().encode(JSON.stringify(glbJson));
   const jsonPad = (4 - (jsonBytes.length % 4)) % 4;
   const binPad = (4 - (bin.length % 4)) % 4;
@@ -272,6 +279,13 @@ function packB3dm(glbJson, bin, batchCount, batchTable) {
   gdv.setUint32(off, bin.length + binPad, true);
   gdv.setUint32(off + 4, 0x004E4942, true); // 'BIN\0'
   gbytes.set(bin, off + 8);
+  return gbytes;
+}
+
+function packB3dm(glbJson, bin, batchCount, batchTable) {
+  // 先打 GLB（JSON chunk + BIN chunk），再裹 b3dm 头
+  const gbytes = packGlb(glbJson, bin);
+  const glbLen = gbytes.length;
 
   const HEADER = 28;
   // 表段无二进制（ftBinLen = btBinLen = 0）：28B 头已 8 对齐（28 % 8 = 4，故 ftJson 补到 28+len ≡ 0 mod 8）
@@ -337,7 +351,65 @@ function enuBox(e0, n0, u0, e1, n1, u1) {
 
 // ── 主流程 ───────────────────────────────────────────────────────────────────
 
-function main() {
+/**
+ * 解析 CLI 参数（纯函数，tests/bench/fixtures.spec.ts 直接单测）。
+ * `--out <dir>` 输出目录；`--scale <n>` 城市网格放大倍数（正整数 1..16）；
+ * `--gltf-content` 写 3D Tiles 1.1 `.glb` 直链 content（不写 b3dm）。
+ * 未知参数忽略（便于被 vitest 等宿主进程 import 时不干扰）。
+ * @returns {{ out: string | null, scale: number, gltfContent: boolean }}
+ */
+export function parseCliArgs(argv) {
+  let out = null;
+  let scale = 1;
+  let gltfContent = false;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--out') {
+      const v = argv[i + 1];
+      if (v === undefined || v === '') throw new Error('--out 需要一个目录参数');
+      out = v;
+      i += 1;
+    } else if (a === '--scale') {
+      const raw = argv[i + 1];
+      const n = Number(raw);
+      if (!Number.isInteger(n) || n < 1 || n > 16) {
+        throw new Error(`--scale 需要 1..16 的整数，收到 ${JSON.stringify(raw)}`);
+      }
+      scale = n;
+      i += 1;
+    } else if (a === '--gltf-content') {
+      gltfContent = true;
+    }
+  }
+  return { out, scale, gltfContent };
+}
+
+/** `--scale n` 的几何计划（纯函数，供单测与日志）。 */
+export function planForScale(scale) {
+  if (!Number.isInteger(scale) || scale < 1 || scale > 16) {
+    throw new Error(`scale 需要 1..16 的整数，收到 ${scale}`);
+  }
+  return {
+    gridCols: BASE_COLS * scale,
+    gridRows: BASE_ROWS * scale,
+    tilesX: (BASE_COLS * scale) / TILE_COLS,
+    tilesY: (BASE_ROWS * scale) / TILE_ROWS,
+    buildings: BASE_COLS * BASE_ROWS * scale * scale,
+    tileCount: 2 * ((BASE_COLS * scale) / TILE_COLS) * ((BASE_ROWS * scale) / TILE_ROWS),
+    eastMeters: BASE_COLS * CELL * scale,
+    northMeters: BASE_ROWS * CELL * scale,
+  };
+}
+
+function main(argv = process.argv.slice(2)) {
+  const cli = parseCliArgs(argv);
+  const plan = planForScale(cli.scale);
+  OUT_DIR = cli.out === null ? DEFAULT_OUT_DIR : resolve(process.cwd(), cli.out);
+  GRID_COLS = plan.gridCols;
+  GRID_ROWS = plan.gridRows;
+  const TILES_X = plan.tilesX;
+  const TILES_Y = plan.tilesY;
+
   const t0 = Date.now();
   const buildings = generateBuildings();
   const tilesDir = join(OUT_DIR, 'tiles');
@@ -375,18 +447,26 @@ function main() {
       };
 
       const g0 = buildGlb(meshL0);
-      const l0 = packB3dm(g0.json, g0.bin, slice.length, table);
-      const l0Name = `l0_${ty}_${tx}.b3dm`;
-      writeFileSync(join(tilesDir, l0Name), l0);
-
       const g1 = buildGlb(meshL1);
-      const l1 = packB3dm(g1.json, g1.bin, slice.length, table);
-      const l1Name = `l1_${ty}_${tx}.b3dm`;
-      writeFileSync(join(tilesDir, l1Name), l1);
+      let l0Name, l1Name, l0Bytes, l1Bytes;
+      if (cli.gltfContent) {
+        // 3D Tiles 1.1 glb content：tileset 直接指向 .glb（CesiumJS 对照路径）
+        l0Name = `l0_${ty}_${tx}.glb`;
+        l1Name = `l1_${ty}_${tx}.glb`;
+        l0Bytes = packGlb(g0.json, g0.bin);
+        l1Bytes = packGlb(g1.json, g1.bin);
+      } else {
+        l0Name = `l0_${ty}_${tx}.b3dm`;
+        l1Name = `l1_${ty}_${tx}.b3dm`;
+        l0Bytes = packB3dm(g0.json, g0.bin, slice.length, table);
+        l1Bytes = packB3dm(g1.json, g1.bin, slice.length, table);
+      }
+      writeFileSync(join(tilesDir, l0Name), l0Bytes);
+      writeFileSync(join(tilesDir, l1Name), l1Bytes);
 
       triL0 += meshL0.idx.length / 3;
       triL1 += meshL1.idx.length / 3;
-      bytesL0 += l0.length; bytesL1 += l1.length;
+      bytesL0 += l0Bytes.length; bytesL1 += l1Bytes.length;
 
       children.push({
         boundingVolume: { box },
@@ -416,12 +496,15 @@ function main() {
   };
   writeFileSync(join(OUT_DIR, 'tileset.json'), JSON.stringify(tileset, null, 1));
 
-  console.log(`[buildSampleCity] 建筑 ${buildings.length} 栋（${GRID_COLS}×${GRID_ROWS} cell × ${CELL}m）`);
-  console.log(`[buildSampleCity] 瓦片 ${children.length}×2（L0 ${TILES_X}×${TILES_Y} + L1 同构），refine=REPLACE`);
+  console.log(`[buildSampleCity] 建筑 ${buildings.length} 栋（${GRID_COLS}×${GRID_ROWS} cell × ${CELL}m，scale=${cli.scale}）`);
+  console.log(`[buildSampleCity] 瓦片 ${children.length}×2（L0 ${TILES_X}×${TILES_Y} + L1 同构），refine=REPLACE，` +
+    `content=${cli.gltfContent ? 'glb (3D Tiles 1.1)' : 'b3dm'}`);
   console.log(`[buildSampleCity] 三角 L0 ${triL0}（${(triL0 / buildings.length).toFixed(0)}/栋）` +
     ` / L1 ${triL1}（${(triL1 / buildings.length).toFixed(0)}/栋，${(triL1 / triL0).toFixed(1)}×）`);
   console.log(`[buildSampleCity] 字节 L0 ${(bytesL0 / 1024).toFixed(0)}KB / L1 ${(bytesL1 / 1024).toFixed(0)}KB` +
     ` / ${Date.now() - t0}ms → ${OUT_DIR}`);
 }
 
-main();
+const IS_MAIN = process.argv[1] !== undefined
+  && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (IS_MAIN) main();

@@ -47,6 +47,23 @@ import { SceneDiagnostics } from '../core/SceneDiagnostics';
 import type { SceneDiagnosticsSnapshot } from '../core/SceneDiagnostics';
 import { TaaController } from './TaaController';
 import { TAAPass } from './passes/TAAPass';
+import { GpuFrameTimer } from '../renderer/GpuFrameTimer';
+
+/**
+ * GPU 帧计时（ViewerOptions.gpuTiming）常量：
+ * - RING_SLOTS = 256：每槽同时最多一个在途 mapAsync（回读延迟通常几 ms）；基准无头 Chrome 加
+ *   `--disable-frame-rate-limit --disable-gpu-vsync` 后帧间隔可低至 0.1–0.3 ms，槽位少时在途
+ *   readback 会把环绕回（`_mapped[slot]` 长期在飞 → `endFrame` 跳过拷贝 → 样本被饿死：4 槽实测
+ *   1033 帧只回来 4 个，64 槽仍被吞掉 ~80% 只剩 N≈46–55 < minValidSamples），故按最坏
+ *   0.1 ms/帧 × 十数 ms 回读延迟取 256 槽（resolve 缓冲 256 B × 256 = 64 KB、querySet 512 个
+ *   时间戳、256 × 16 B staging，均在 WebGPU 限制内、无害）。autoQuality 仍用 GpuFrameTimer
+ *   默认 4 槽，不受影响。
+ * - MAX_SAMPLES = 4096：公开样本上限（超出丢最旧）。
+ * - MAX_PENDING = 1024：seq → cpuMs 配对表上限（正常 ≤ 环槽数 256；仅 readback 停用时兜底淘汰）。
+ */
+const GPU_TIMING_RING_SLOTS = 256;
+const GPU_TIMING_MAX_SAMPLES = 4096;
+const GPU_TIMING_MAX_PENDING = 1024;
 
 /**
  * PBR 渲染配置（{@link Scene.pbr}，设计 §4）。
@@ -321,6 +338,20 @@ export class Scene {
    */
   readonly autoQuality: AutoQualityRuntime;
 
+  /**
+   * GPU 帧计时 opt-in（`ViewerOptions.gpuTiming`；缺省 false = 零回归：不建 GpuFrameTimer、
+   * 不编码时间戳命令）。与 `autoQuality` 的计时路径互不共用（后者超预算会降画质）。
+   */
+  private readonly _gpuTiming: boolean;
+  /** 帧计时器：initialize() 时创建；适配器不支持 timestamp-query 时 supported=false（方法全 no-op）。 */
+  private _gpuTimer: GpuFrameTimer | null = null;
+  /** gpuTiming 帧序号（每编码一帧 +1）。 */
+  private _gpuTimingSeq = 0;
+  /** seq → 该帧 `Scene.render()` 同步耗时（等 readback 到账后配对成样本）。 */
+  private readonly _gpuPendingCpu = new Map<number, number>();
+  /** 公开样本（上限 GPU_TIMING_MAX_SAMPLES，超出丢最旧；`{ seq, gpuMs, cpuMs }`）。 */
+  private readonly _gpuFrameSamples: Array<{ seq: number; gpuMs: number; cpuMs: number }> = [];
+
   /** 局部光源管理器（{@link localLights} 惰性创建；默认关闭的页面永不创建）。 */
   private _localLights: LocalLightManager | null = null;
   /** 局部光 UBO（localLightingEnabled 首次为 true 时创建，size = LOCAL_LIGHT_UBO_BYTES）。 */
@@ -344,8 +375,14 @@ export class Scene {
   /** 销毁诊断采集器（纯 CPU 只读采样；`getDiagnostics()` 的唯一实现）。 */
   private readonly _diagnostics: SceneDiagnostics;
 
-  constructor(context: Context) {
+  /**
+   * @param options.gpuTiming 性能基准 GPU 帧计时（缺省 false）：true 时在 initialize() 建
+   *   `GpuFrameTimer`，每帧编码起止时间戳并把 `{ seq, gpuMs, cpuMs }` 推入
+   *   `gpuFrameSamples`。
+   */
+  constructor(context: Context, options: { gpuTiming?: boolean } = {}) {
     this._context = context;
+    this._gpuTiming = options?.gpuTiming === true;
 
     // None of these touch context.device — safe to call before initialize().
     this.shadow = new ShadowMap(context);
@@ -526,6 +563,41 @@ export class Scene {
    */
   get readiness(): SceneReadinessSnapshot {
     return this._readiness.snapshot();
+  }
+
+  /**
+   * GPU 帧计时是否可用：`ViewerOptions.gpuTiming: true` 且适配器支持 `timestamp-query`。
+   * 缺省关闭 / adapter 不支持时恒 false（此时 `gpuFrameSamples` 恒空）。
+   */
+  get gpuTimingSupported(): boolean {
+    return this._gpuTimer?.supported === true;
+  }
+
+  /**
+   * GPU 帧计时样本（`ViewerOptions.gpuTiming: true` 时逐帧推入 `{ seq, gpuMs, cpuMs }`；
+   * 上限 4096，超出丢最旧；`cpuMs` = `Scene.render()` 同步耗时；缺省关闭时恒空）。
+   * 与 `autoQuality` 的计时路径完全独立。
+   */
+  get gpuFrameSamples(): ReadonlyArray<{ seq: number; gpuMs: number; cpuMs: number }> {
+    return this._gpuFrameSamples;
+  }
+
+  /** gpuTiming 开启时在 device 就绪后建 GpuFrameTimer；重复调用幂等。 */
+  private _ensureGpuTimer(): void {
+    if (!this._gpuTiming || this._gpuTimer) return;
+    const device = this._context.device;
+    if (!device) return;
+    const timer = new GpuFrameTimer(device, GPU_TIMING_RING_SLOTS);
+    timer.onSample = (seq: number, gpuMs: number) => {
+      const cpuMs = this._gpuPendingCpu.get(seq);
+      this._gpuPendingCpu.delete(seq);
+      if (cpuMs === undefined || !Number.isFinite(gpuMs)) return;
+      this._gpuFrameSamples.push({ seq, gpuMs, cpuMs });
+      if (this._gpuFrameSamples.length > GPU_TIMING_MAX_SAMPLES) {
+        this._gpuFrameSamples.splice(0, this._gpuFrameSamples.length - GPU_TIMING_MAX_SAMPLES);
+      }
+    };
+    this._gpuTimer = timer;
   }
 
   /**
@@ -719,6 +791,9 @@ export class Scene {
         this._transparentPass,
       ];
 
+      // GPU 帧计时（gpuTiming opt-in）：device 已就绪才建 GpuFrameTimer。
+      this._ensureGpuTimer();
+
       this._prepared = true;
     })();
 
@@ -815,7 +890,17 @@ export class Scene {
 
     const ctx     = this._context;
     const device  = ctx.device;
+    // GPU 帧计时（gpuTiming opt-in）：cpuStart 只在计时器可用时取，缺省路径多一次 null 判断即返回。
+    const gpuTimer = this._gpuTimer;
+    const gpuOn = gpuTimer !== null && gpuTimer.supported;
+    const cpuStart = gpuOn ? performance.now() : 0;
     const encoder = device.createCommandEncoder({ label: 'Frame Encoder' });
+    // GPU 帧计时括号（帧首）：空 compute pass 写 beginning 时间戳；关闭时 gpuSeq = -1、不编码任何命令。
+    let gpuSeq = -1;
+    if (gpuOn && gpuTimer) {
+      gpuSeq = this._gpuTimingSeq++;
+      gpuTimer.beginFrame(encoder, gpuSeq);
+    }
     // 自动画质 GPU 时间戳括号（帧首）：只有被显示循环 armDisplayFrame() 点过名的这一次 render()
     // 才编码（SensorCam 等一帧内的额外 render() 拿不到点名，返回 -1）；关闭时首行早退、不编码任何命令。
     const aqSeq = this.autoQuality.beginFrameEncode(encoder);
@@ -1049,11 +1134,23 @@ export class Scene {
     }
 
     // ── Submit ────────────────────────────────────────────────────────────
+    // GPU 帧计时括号（帧尾）：空 pass 写 end 时间戳 + resolve + 拷到 staging（gpuSeq < 0 时 no-op）
+    let gpuCopied = false;
+    if (gpuOn && gpuTimer && gpuSeq >= 0) gpuCopied = gpuTimer.endFrame(encoder, gpuSeq);
     // 自动画质时间戳括号（帧尾）：空 pass 写 end 时间戳 + resolve + 拷到 staging（seq < 0 时 no-op）
     this.autoQuality.endFrameEncode(encoder, aqSeq);
     ctx.submit([encoder.finish()]);
     // 提交之后才能 mapAsync 回读（挂起映射的缓冲不能再当拷贝目的地）；顺带做一次队列探针
     this.autoQuality.afterFrameSubmit(aqSeq);
+    if (gpuOn && gpuTimer && gpuSeq >= 0 && gpuCopied) {
+      // cpuMs = Scene.render() 同步耗时（含编码与提交）；先登记再回读，等 onSample 配对
+      this._gpuPendingCpu.set(gpuSeq, performance.now() - cpuStart);
+      if (this._gpuPendingCpu.size > GPU_TIMING_MAX_PENDING) {
+        const oldest = this._gpuPendingCpu.keys().next().value;
+        if (oldest !== undefined) this._gpuPendingCpu.delete(oldest);
+      }
+      gpuTimer.readback(gpuSeq);
+    }
     // 就绪信号采样点：本帧已提交（计数含 temporal:false 的传感器帧；传感器帧不采样不解锁）
     this._framesRendered++;
     this._readiness.onFrame(temporal);
@@ -1066,6 +1163,11 @@ export class Scene {
     this._readiness.destroyAll();
     // 自动画质：释放时间戳查询集与 staging 缓冲（未开启 / 已释放时 no-op）
     this.autoQuality.destroy();
+    // GPU 帧计时（gpuTiming opt-in）：释放计时器与在途 pending / 样本（未开启时 no-op）
+    this._gpuTimer?.destroy();
+    this._gpuTimer = null;
+    this._gpuPendingCpu.clear();
+    this._gpuFrameSamples.length = 0;
     this.shadow.destroy();
     this._pickPass?.destroy();
     this._pickPass = null;

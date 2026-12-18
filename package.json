@@ -57,7 +57,11 @@
     "parity:all": "node scripts/cesium-parity/run.mjs --groups camera,flick,ctrl,terrain",
     "parity:shots": "node scripts/cesium-parity/run.mjs --groups shots",
     "e2e": "node scripts/e2e/run.mjs",
-    "e2e:list": "node scripts/e2e/run.mjs --list"
+    "e2e:list": "node scripts/e2e/run.mjs --list",
+    "bench": "node scripts/bench/run.mjs",
+    "bench:list": "node scripts/bench/run.mjs --list",
+    "bench:check": "node scripts/bench/run.mjs --check --repeat 3",
+    "bench:compare": "node scripts/bench/compare-cesium.mjs"
   },
   "devDependencies": {
     "@typescript-eslint/eslint-plugin": "^7.0.0",

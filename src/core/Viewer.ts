@@ -35,6 +35,13 @@ export interface ViewerOptions {
    */
   autoQuality?: boolean | AutoQualityOptions;
   /**
+   * 性能基准 GPU 帧计时（opt-in，缺省 false = 零回归：不申请 `timestamp-query`、设备创建
+   * 与以往逐位相同）。true 时申请可选 `timestamp-query` 特性，并由 Scene 为每帧编码起止
+   * 时间戳、把 `{ seq, gpuMs, cpuMs }` 推入 `scene.gpuFrameSamples`。与 `autoQuality`
+   * 的计时路径互相独立（不共用计时器、不改变画质）。
+   */
+  gpuTiming?: boolean;
+  /**
    * P2-5 按需渲染（Cesium requestRenderMode 对齐）：场景静止时跳过
    * Scene.render 省 CPU。`scene.requestRender()` / 相机 / 实体 / 图元 /
    * 瓦片 / 特效 / resize 变化自动触发渲染。默认 false（每帧渲染）。
@@ -241,6 +248,8 @@ export class Viewer {
 
   /** 自动画质选项（构造时记下；initialize 据此决定是否申请 timestamp-query 特性）。 */
   private _autoQualityOpt: boolean | AutoQualityOptions | undefined;
+  /** GPU 帧计时 opt-in（ViewerOptions.gpuTiming；initialize 据此申请 timestamp-query，传给 Scene）。 */
+  private _gpuTimingEnabled = false;
   /**
    * 渲染分辨率系数（自动画质经 scene.autoQuality.renderScale 下发；1 = 不缩放）。
    * 画布 dpr = min(devicePixelRatio, _dprCap) × _renderScale——系数为 1 时乘法精确，行为逐位不变。
@@ -273,8 +282,9 @@ export class Viewer {
     this._canvas.style.cssText = 'display:block;width:100%;height:100%;';
     this._container.appendChild(this._canvas);
 
+    this._gpuTimingEnabled = options.gpuTiming === true;
     this._context = new Context(this._canvas);
-    this._scene   = new Scene(this._context);
+    this._scene   = new Scene(this._context, { gpuTiming: this._gpuTimingEnabled });
     this._tracker = new EntityTracker(this._scene.camera);
     // P2-5 按需渲染：调度器 + scene.requestRender 钩子。
     this._requestRenderMode = options.requestRenderMode ?? false;
@@ -335,10 +345,10 @@ export class Viewer {
     if (this._initPromise) return this._initPromise;
 
     this._initPromise = (async () => {
-      // 只有显式给了 autoQuality（truthy）才申请 GPU 时间戳特性；缺省时 Context 收到的选项与以往相同
+      // 只有显式给了 autoQuality（truthy）或 gpuTiming 才申请 GPU 时间戳特性；缺省时 Context 收到的选项与以往相同
       try {
         await this._context.initialize({
-          optionalFeatures: this._autoQualityOpt ? ['timestamp-query'] : undefined,
+          optionalFeatures: (this._autoQualityOpt || this._gpuTimingEnabled) ? ['timestamp-query'] : undefined,
         });
       } catch (err) {
         // 容器内友好提示（按 WebGPUInitError.code 分档），原样 rethrow 供调用方处理

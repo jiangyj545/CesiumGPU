@@ -1,0 +1,124 @@
+{
+  "nvidia-blackwell-chrome158-1280x720": {
+    "city-tiles": {
+      "gpu.medianMs": 0.059247999999999995,
+      "gpu.p95Ms": 0.070464,
+      "cpu.medianMs": 0.10000000149011612,
+      "load.ms": 1002.8999999985099,
+      "frame.medianMs": 0.2999999999999545,
+      "frame.p95Ms": 0.6000000000001364,
+      "spreadPct": {
+        "gpu.medianMs": 0.48609235754792834,
+        "gpu.p95Ms": 2.1798365122615744,
+        "cpu.medianMs": 0,
+        "load.ms": 9.971083857572955
+      },
+      "p95SpreadPct": 9.971083857572955
+    },
+    "gltf-model": {
+      "gpu.medianMs": 0.06416,
+      "gpu.p95Ms": 0.08912,
+      "cpu.medianMs": 0.20000000298023224,
+      "load.ms": 3898.2999999970198,
+      "frame.medianMs": 0.3000000000001819,
+      "frame.p95Ms": 4.600000000000364,
+      "spreadPct": {
+        "gpu.medianMs": 10.548628428927687,
+        "gpu.p95Ms": 4.70377019748652,
+        "cpu.medianMs": 0,
+        "load.ms": 15.945412102761852
+      },
+      "p95SpreadPct": 15.945412102761852
+    },
+    "points-1m": {
+      "gpu.medianMs": 1.009808,
+      "gpu.p95Ms": 3.102176,
+      "cpu.medianMs": 0.10000000149011612,
+      "load.ms": 953.5,
+      "frame.medianMs": 0.20000000000004547,
+      "frame.p95Ms": 1.699999999999818,
+      "spreadPct": {
+        "gpu.medianMs": 2.7236860868600514,
+        "gpu.p95Ms": 3.8961038961038987,
+        "cpu.medianMs": 0,
+        "load.ms": 9.701101206082853
+      },
+      "p95SpreadPct": 9.701101206082853
+    },
+    "splats-1m:full": {
+      "gpu.medianMs": 0.244416,
+      "gpu.p95Ms": 0.573408,
+      "cpu.medianMs": 0.10000000149011612,
+      "load.ms": 1202,
+      "frame.medianMs": 0.1999999999998181,
+      "frame.p95Ms": 0.599999999999909,
+      "spreadPct": {
+        "gpu.medianMs": 0.28148730034040087,
+        "gpu.p95Ms": 14.057704112952724,
+        "cpu.medianMs": 0,
+        "load.ms": 13.377703826707135
+      },
+      "p95SpreadPct": 14.057704112952724
+    },
+    "splats-1m:fullOrbit": {
+      "gpu.medianMs": 0.55328,
+      "gpu.p95Ms": 1.747424,
+      "cpu.medianMs": 0.10000000149011612,
+      "load.ms": 427.19999999552965,
+      "frame.medianMs": 0.1999999999998181,
+      "frame.p95Ms": 0.6999999999998181,
+      "spreadPct": {
+        "gpu.medianMs": 4.574898785425101,
+        "gpu.p95Ms": 63.06883732854761,
+        "cpu.medianMs": 0,
+        "load.ms": 6.250000000763022
+      },
+      "p95SpreadPct": 63.06883732854761
+    },
+    "splats-1m:lod": {
+      "gpu.medianMs": 0.241824,
+      "gpu.p95Ms": 0.56672,
+      "cpu.medianMs": 0.10000000149011612,
+      "load.ms": 618.3000000044703,
+      "frame.medianMs": 0.1000000000003638,
+      "frame.p95Ms": 0.3000000000001819,
+      "spreadPct": {
+        "gpu.medianMs": 0.45653036919411066,
+        "gpu.p95Ms": 4.641445511010727,
+        "cpu.medianMs": 0.000007450580485901527,
+        "load.ms": 4.997573992930046
+      },
+      "p95SpreadPct": 4.997573992930046
+    },
+    "splats-1m:budget200k": {
+      "gpu.medianMs": 0.084384,
+      "gpu.p95Ms": 0.094976,
+      "cpu.medianMs": 0.10000000149011612,
+      "load.ms": 551.9000000059605,
+      "frame.medianMs": 0.1999999999998181,
+      "frame.p95Ms": 0.3000000000001819,
+      "spreadPct": {
+        "gpu.medianMs": 0.682593856655282,
+        "gpu.p95Ms": 2.2911051212937976,
+        "cpu.medianMs": 0,
+        "load.ms": 10.780938575712522
+      },
+      "p95SpreadPct": 10.780938575712522
+    },
+    "terrain-imagery": {
+      "gpu.medianMs": 0.278496,
+      "gpu.p95Ms": 0.299776,
+      "cpu.medianMs": 2.5,
+      "load.ms": 3718.5,
+      "frame.medianMs": 2.699999999999818,
+      "frame.p95Ms": 4.099999999999454,
+      "spreadPct": {
+        "gpu.medianMs": 0.5630242445133912,
+        "gpu.p95Ms": 47.374039282664384,
+        "cpu.medianMs": 28.00000011920929,
+        "load.ms": 2.3826811886914108
+      },
+      "p95SpreadPct": 47.374039282664384
+    }
+  }
+}
