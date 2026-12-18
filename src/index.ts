@@ -206,6 +206,56 @@ export { SplatCollection } from './splats/SplatCollection';
 export type { SplatModelOptions } from './splats/SplatModel';
 export type { SplatSceneHost } from './splats/SplatModel';
 export type { SplatData, SplatShDegree } from './splats/SplatData';
+// 3D 高斯泼溅分块 LOD / 流送（perf-splat-lod 第二波）：分块层、运行时分区 / 选块 / manifest 纯函数、
+// 流送缓存类与相关类型（SplatPass 不进 barrel；scene.splatPass 深路径可达）
+export { SplatLayer, SPLAT_LAYER_DEFAULTS } from './splats/SplatLayer';
+export type {
+  SplatLayerOptions,
+  SplatLayerSource,
+  SplatLayerManifestSource,
+  SplatLayerStats,
+  SplatTile,
+  SplatTileFetcher,
+} from './splats/SplatLayer';
+export { mortonEncode, partitionSplatsIntoChunks } from './splats/SplatTiles';
+export type {
+  SplatBounds,
+  SplatChunk,
+  SplatPartitionInput,
+  SplatPartitionOptions,
+  SplatRawDataInput,
+  SplatTileDescriptor,
+} from './splats/SplatTiles';
+export type { SplatRawInput } from './splats/SplatData';
+export {
+  estimateProjectedRadiusPx,
+  extractFrustumPlanes,
+  selectSplatTiles,
+} from './splats/SplatTileSelector';
+export type {
+  SplatFrustumPlane,
+  SplatFrustumPlanes,
+  SplatTileSelection,
+  SplatTileSelectionResult,
+  SplatTileSelectorOptions,
+  SplatViewport,
+} from './splats/SplatTileSelector';
+export { parseSplatManifest, resolveChunkUrl, serializeSplatManifest } from './splats/SplatManifest';
+export type {
+  SplatManifest,
+  SplatManifestBounds,
+  SplatManifestSerializeOptions,
+  SplatManifestSource,
+  SplatManifestTile,
+} from './splats/SplatManifest';
+export { LruTileCache } from './splats/SplatTileCache';
+export type {
+  SplatTileCacheEntry,
+  SplatTileCacheOptions,
+  SplatTileLoader,
+  SplatTileState,
+} from './splats/SplatTileCache';
+export type { SplatLayerLike } from './splats/SplatCollection';
 
 // Imagery (tile streaming)
 export { TileKey } from './imagery/TileKey';

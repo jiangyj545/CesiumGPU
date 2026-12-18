@@ -134,8 +134,8 @@ export function uploadSplatData(
   return { chunks };
 }
 
-/** 模型加载来源：url（fetch）或 buffer（调用方已拿到字节）。 */
-type SplatSource = 'url' | 'buffer';
+/** 模型加载来源：url（fetch）、buffer（调用方已拿到字节）或 data（已解码的 SplatData）。 */
+type SplatSource = 'url' | 'buffer' | 'data';
 
 /**
  * 3DGS 模型：加载解码 → 分块上传 GPU → 自加入 `scene.splats`。
@@ -157,14 +157,14 @@ export class SplatModel implements SplatRenderable {
   private _notify: (() => void) | null = null;
   private _destroyed = false;
 
-  private constructor(options: SplatModelOptions, source: SplatSource) {
+  private constructor(options: SplatModelOptions, source: SplatSource, predecoded?: SplatData) {
     this._scene = options.scene;
     this._axis = options.axis ?? 'auto';
     this._maxShDegree = options.maxShDegree;
     this._show = options.show ?? true;
     this.scale = options.scale ?? 1 / Camera.EARTH_SCALE;
     this.modelMatrix = options.modelMatrix ? options.modelMatrix.clone() : Matrix4.identity();
-    this.readyPromise = this._load(options, source).then(() => this);
+    this.readyPromise = this._load(options, source, predecoded).then(() => this);
   }
 
   static fromUrlAsync(options: SplatModelOptions): Promise<SplatModel> {
@@ -179,6 +179,17 @@ export class SplatModel implements SplatRenderable {
       return Promise.reject(new Error('SplatModel.fromBufferAsync: 缺少 buffer'));
     }
     return new SplatModel(options, 'buffer').readyPromise;
+  }
+
+  /**
+   * 由已解码的 {@link SplatData} 直接建模型（分块层的块模型走这里）：跳过识别与解码，
+   * 坐标系修正 / GPU 上传 / 加入集合与其它路径完全相同。`data` 由调用方持有，引擎不改写它。
+   */
+  static fromDataAsync(options: SplatModelOptions & { data: SplatData }): Promise<SplatModel> {
+    if (options.data === undefined) {
+      return Promise.reject(new Error('SplatModel.fromDataAsync: 缺少 data'));
+    }
+    return new SplatModel(options, 'data', options.data).readyPromise;
   }
 
   get isReady(): boolean {
@@ -242,10 +253,20 @@ export class SplatModel implements SplatRenderable {
     this._notify = null;
   }
 
-  /** 加载解码 → 坐标系修正 → 上传 GPU → 挂进集合并通知 TAA。 */
-  private async _load(options: SplatModelOptions, source: SplatSource): Promise<void> {
+  /**
+   * 加载解码（url / buffer）或直接取用已解码数据（data）→ 坐标系修正 → 上传 GPU →
+   * 挂进集合并通知 TAA。
+   */
+  private async _load(
+    options: SplatModelOptions,
+    source: SplatSource,
+    predecoded?: SplatData,
+  ): Promise<void> {
     let data: SplatData;
-    if (source === 'url') {
+    if (source === 'data') {
+      if (predecoded === undefined) throw new Error('SplatModel: 内部错误——data 未提供');
+      data = predecoded;
+    } else if (source === 'url') {
       const url = options.url;
       if (url === undefined) throw new Error('SplatModel: 内部错误——url 未提供');
       data = await fetchSplatData(url, { maxShDegree: this._maxShDegree });

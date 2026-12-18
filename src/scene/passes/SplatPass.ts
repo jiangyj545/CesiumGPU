@@ -6,7 +6,10 @@
 //  · R26：本机适配器 maxBindGroups = 4，所有 compute 管线布局最多 4 个组槽，空槽放空 BGL。
 //  · R34：不申请 maxStorageBuffersPerShaderStage；布局按内核类裁剪（组 1 两个变体 + 投影专用
 //    变体、组 2 四个变体、排序管线不带组 3，每阶段存储 ≤ 8）。绘制用单独的只读组 1。
-//  · 帧缓冲容量 = 可见总数向上取整到 SPLAT_SORT_BLOCK；只增不减；words 超设备上限即抛错。
+//  · 帧缓冲容量 = 可见总数向上取整到 SPLAT_SORT_BLOCK；只增不减（O4 容量回收须显式
+//    setCapacityReclaim 开启）；words 超设备上限即抛错。
+//  · 分块层挂点（perf-splat-lod）：execute 在 visible() 之前调 collection.update(camera, viewport)，
+//    层只在块集变化时翻块模型 show（集合版本递增）；相机静止且块集不变时静态短路照常。
 //  · 调试探针（Task 18；正常渲染不走）：debugSort / debugProject / debugModelFrames——在独立 encoder
 //    上编码同一套内核，拷进 MAP_READ 暂存回读。它们复用帧缓冲，所以会覆盖帧路径的缓冲内容。
 
@@ -41,8 +44,25 @@ const FRAME_PARAMS_BYTES = 64;
 const CHUNK_PARAMS_STRUCT_BYTES = 128;
 /** 每阶段存储缓冲上限（缺省设备；R34 不提高）。 */
 const MAX_STORAGE_PER_STAGE = 8;
+/**
+ * 投影内核的工作组大小（与 SplatProjectShader.ts 的 `@workgroup_size(256)` 一致）。
+ * 每块派发 ceil(count / 256) 个工作组：块内实际高斯数 < 262,144 时不再空转满 1024 组。
+ * 越界线程在 project_main 读任何缓冲之前就 return（SplatProjectShader.ts:392-394），
+ * 因此与写死 1024 的派发逐字节等价（ceil(count/256) ≤ 1024 恒成立，因 count ≤ SPLAT_CHUNK）。
+ */
+const PROJECT_WORKGROUP_SIZE = 256;
 /** 相机指纹的 f32 段数：view(16) + proj(16) + viewRotProj(16) + camHi(4) + camLo(4) + viewportSize(2)。 */
 const FINGERPRINT_FLOATS = 58;
+
+/** 帧缓冲容量回收策略（O4，显式 opt-in；缺省关闭，保持「只增不减」的既有语义）。 */
+export interface SplatCapacityReclaim {
+  /** 是否启用回收；false 时行为与旧版完全一致。 */
+  enabled: boolean;
+  /** 连续多少帧低于阈值才缩容（缺省 120）。 */
+  stableFrames?: number;
+  /** 可见规模 ≤ 容量 × shrinkRatio 才视为可回收（缺省 0.5，须在 (0, 1) 内）。 */
+  shrinkRatio?: number;
+}
 
 /** 一帧的全局帧缓冲（容量相关的全部缓冲 + 常驻小缓冲）。 */
 interface SplatFrameBuffers {
@@ -160,6 +180,18 @@ export class SplatPass implements IPass, TargetFormatAware {
   private _fingerprintCapacity = -1;
   /** 最近一次写 chunkParams 用的每块 CPU 参数（debugModelFrames 原样取用，不重算）。 */
   private _chunkFrames: readonly SplatChunkFrame[] | null = null;
+  /** 容量回收（O4，缺省关）的当前配置与连续低占用帧计数。 */
+  private _reclaim: { enabled: boolean; stableFrames: number; shrinkRatio: number } = {
+    enabled: false,
+    stableFrames: 120,
+    shrinkRatio: 0.5,
+  };
+  private _reclaimLowFrames = 0;
+  /**
+   * 每 GPU 块的组 3 绑定组缓存（O2）：以分块对象为键，同一块跨帧复用同一绑定组。
+   * 缓冲重建（chunkParams 换新）时整体作废（_destroyBuffers / destroy 置 null，_createBindGroups 新建）。
+   */
+  private _chunkBindGroups: WeakMap<SplatGpuChunk, GPUBindGroup> | null = null;
 
   private _layouts: SplatLayouts | null = null;
   /** 编码时消费；与布局分开守卫（布局成功、管线失败不留半状态）。 */
@@ -215,6 +247,26 @@ export class SplatPass implements IPass, TargetFormatAware {
   }
 
   /**
+   * 帧缓冲容量回收开关（O4，显式 opt-in）：缺省关闭，容量只增不减。
+   * 启用后，连续 `stableFrames` 帧可见规模 ≤ 容量 × `shrinkRatio` 时把帧缓冲缩到
+   * 当前需求（`ceil(visible / 2048) × 2048`，chunkParams 按当前可见块数），并整组重建
+   * 缓冲与绑定组；缩容当帧因容量变化会强制重新投影（静态短路失效一次）。
+   * 参数非法（stableFrames 非正整数 / shrinkRatio 不在 (0,1)）直接抛错。
+   */
+  setCapacityReclaim(options: SplatCapacityReclaim): void {
+    const stableFrames = options.stableFrames ?? 120;
+    const shrinkRatio = options.shrinkRatio ?? 0.5;
+    if (!Number.isInteger(stableFrames) || stableFrames < 1) {
+      throw new Error(`SplatPass: setCapacityReclaim 的 stableFrames 须为正整数（收到 ${stableFrames}）`);
+    }
+    if (!Number.isFinite(shrinkRatio) || shrinkRatio <= 0 || shrinkRatio >= 1) {
+      throw new Error(`SplatPass: setCapacityReclaim 的 shrinkRatio 须在 (0, 1) 内（收到 ${shrinkRatio}）`);
+    }
+    this._reclaim = { enabled: options.enabled, stableFrames, shrinkRatio };
+    this._reclaimLowFrames = 0;
+  }
+
+  /**
    * @inheritdoc IPass
    * 首行判 destroyed / 设备丢失 / 可见总数为 0：对 encoder 零命令、不建资源。
    * 有可见模型时确保帧缓冲就绪（容量只增不减），然后每帧写参数并编码：
@@ -227,12 +279,21 @@ export class SplatPass implements IPass, TargetFormatAware {
   execute(encoder: GPUCommandEncoder, target: GPUTextureView, _time: number): void {
     if (this._destroyed || this._context.deviceLost) return;
 
+    const camera = this._camera;
+    // 分块层挂点：在 visible() 之前驱动层按当前相机 / 视口选块（首帧 0 可见也能选出块）。
+    // 层只在块集变化时翻转块模型 show → 集合版本递增；块集不变时静态短路照常生效。
+    if (camera) {
+      this._collection.update(camera, {
+        width: this._context.drawingBufferWidth,
+        height: this._context.drawingBufferHeight,
+      });
+    }
+
     const visible = this._collection.visible();
     const { splats: visibleSplats, chunks: chunkCount } = SplatPass._visibleTotals(visible);
     if (visibleSplats === 0) return;
 
     this._ensureResources(visibleSplats, chunkCount);
-    const camera = this._camera;
     const buffers = this._buffers;
     if (!camera || !buffers) return;
 
@@ -478,11 +539,15 @@ export class SplatPass implements IPass, TargetFormatAware {
 
   /**
    * 投影段（上面 ①；debugProject 复用）：逐可见块投影，组 3 动态偏移 = [0, 0, 块序号 × 256]。
-   * 组 3 的分块绑定组按块现建（依赖每帧可见分块）。
+   * 组 3 的分块绑定组按分块对象缓存（O2）：同一块跨帧复用，chunkParams 重建（容量变化）
+   * 后缓存作废重建，避免引用已销毁的缓冲。
+   * 每块派发 ceil(count / 256) 个工作组（O1）：越界线程在着色器入口即返回，与固定 1024
+   * 组逐字节等价（见 PROJECT_WORKGROUP_SIZE 注释）。
    */
   private _encodeProject(pass: GPUComputePassEncoder, visible: readonly SplatModel[]): void {
     const { buffers, layouts, pipelines, groups } = this._requireResources();
     const device = this._context.device;
+    const cache = this._chunkBindGroups ?? (this._chunkBindGroups = new WeakMap());
     pass.setPipeline(pipelines.project);
     pass.setBindGroup(0, groups.camera);
     pass.setBindGroup(1, groups.g1Project);
@@ -490,21 +555,26 @@ export class SplatPass implements IPass, TargetFormatAware {
     let chunkIndex = 0;
     for (const model of visible) {
       for (const chunk of SplatPass._chunksOf(model)) {
-        const chunkGroup = device.createBindGroup({
-          label: `Splat.BG.G3.chunk#${chunkIndex}`,
-          layout: layouts.g3Chunk,
-          entries: [
-            { binding: 0, resource: { buffer: chunk.statics } },
-            { binding: 1, resource: { buffer: chunk.sh } },
-            // uniform 绑定显式给 128 B：动态偏移按 256 B 走，缺省 size 会按整块缓冲校验越界
-            {
-              binding: 2,
-              resource: { buffer: buffers.chunkParams, offset: 0, size: CHUNK_PARAMS_STRUCT_BYTES },
-            },
-          ],
-        });
+        let chunkGroup = cache.get(chunk);
+        if (chunkGroup === undefined) {
+          chunkGroup = device.createBindGroup({
+            label: `Splat.BG.G3.chunk#${chunkIndex}`,
+            layout: layouts.g3Chunk,
+            entries: [
+              { binding: 0, resource: { buffer: chunk.statics } },
+              { binding: 1, resource: { buffer: chunk.sh } },
+              // uniform 绑定显式给 128 B：动态偏移按 256 B 走，缺省 size 会按整块缓冲校验越界
+              {
+                binding: 2,
+                resource: { buffer: buffers.chunkParams, offset: 0, size: CHUNK_PARAMS_STRUCT_BYTES },
+              },
+            ],
+          });
+          cache.set(chunk, chunkGroup);
+        }
         pass.setBindGroup(3, chunkGroup, [0, 0, chunkIndex * SPLAT_CHUNK_PARAM_BYTES]);
-        pass.dispatchWorkgroups(1024, 1, 1);
+        const workgroups = Math.max(1, Math.ceil(chunk.count / PROJECT_WORKGROUP_SIZE));
+        pass.dispatchWorkgroups(workgroups, 1, 1);
         chunkIndex++;
       }
     }
@@ -784,6 +854,8 @@ export class SplatPass implements IPass, TargetFormatAware {
     this._fingerprintVersion = -1;
     this._fingerprintCapacity = -1;
     this._chunkFrames = null;
+    this._reclaimLowFrames = 0;
+    this._chunkBindGroups = null;
   }
 
   /** 可见模型的分块数（就绪模型带 GPU 分块；没有时按 SPLAT_CHUNK 推算）。 */
@@ -802,15 +874,32 @@ export class SplatPass implements IPass, TargetFormatAware {
     return { splats, chunks };
   }
 
-  /** 容量只增不减：同一可见规模直接复用；增长时先校验上限再重建缓冲与绑定组。 */
+  /**
+   * 容量只增不减（缺省）：同一可见规模直接复用；增长时先校验上限再重建缓冲与绑定组。
+   * 开启 O4 容量回收后，连续 `stableFrames` 帧可见规模 ≤ 容量 × `shrinkRatio` 时把容量缩到
+   * 当前需求并整组重建（容量变化会让静态短路指纹失效，下一帧重算）。
+   */
   private _ensureResources(visibleSplats: number, chunkCount: number): void {
-    const capacity = Math.max(
-      this._capacity,
-      Math.ceil(visibleSplats / SPLAT_SORT_BLOCK) * SPLAT_SORT_BLOCK,
-    );
-    const chunkParamCapacity = Math.max(this._chunkParamCapacity, chunkCount, 1);
-    if (this._buffers && capacity === this._capacity && chunkParamCapacity === this._chunkParamCapacity) {
-      return;
+    const needed = Math.ceil(visibleSplats / SPLAT_SORT_BLOCK) * SPLAT_SORT_BLOCK;
+    let capacity = Math.max(this._capacity, needed);
+    let chunkParamCapacity = Math.max(this._chunkParamCapacity, chunkCount, 1);
+    const fits = this._buffers !== null
+      && capacity === this._capacity
+      && chunkParamCapacity === this._chunkParamCapacity;
+    if (fits) {
+      const reclaim = this._reclaim;
+      if (!reclaim.enabled || needed > this._capacity * reclaim.shrinkRatio) {
+        this._reclaimLowFrames = 0;
+        return;
+      }
+      this._reclaimLowFrames++;
+      if (this._reclaimLowFrames < reclaim.stableFrames) return;
+      // 回收：缩到当前需求（needed ≤ 容量 × shrinkRatio < 容量，必然触发重建）。
+      this._reclaimLowFrames = 0;
+      capacity = needed;
+      chunkParamCapacity = Math.max(chunkCount, 1);
+    } else {
+      this._reclaimLowFrames = 0;
     }
 
     this._validateCapacity(capacity);
@@ -1094,7 +1183,7 @@ export class SplatPass implements IPass, TargetFormatAware {
 
   /**
    * 建常驻绑定组（相机 / 组 1 四个变体 / 组 2 五个），缓冲换新时整体重建。
-   * 组 3 的分块绑定组依赖每帧可见分块，由 Task 15 在编码时按块建。
+   * 组 3 的分块绑定组按分块对象缓存在 _chunkBindGroups（随本方法换新而作废）。
    */
   private _createBindGroups(): void {
     const b = this._buffers;
@@ -1177,12 +1266,15 @@ export class SplatPass implements IPass, TargetFormatAware {
     this._bindGroups = {
       camera, empty, g1Compact, g1Sort, g1Project, g1Draw, g2Compact, g2Radix, g2BlockScan, g2Args,
     };
+    // chunkParams 已随缓冲换新：组 3 分块绑定组缓存作废（防引用已销毁的 chunkParams）。
+    this._chunkBindGroups = new WeakMap();
   }
 
   private _destroyBuffers(): void {
     for (const buffer of this._bufferList) buffer.destroy();
     this._bufferList.length = 0;
     this._buffers = null;
+    this._chunkBindGroups = null;
   }
 }
 

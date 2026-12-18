@@ -405,7 +405,7 @@ fn project_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 /**
  * 投影阶段的完整 WGSL：SPLAT_WGSL_COMMON（绑定契约单一来源）+ 位域编码 + 球谐 + 内核。
- * 入口 project_main，`@workgroup_size(256)`；每个分块 dispatchWorkgroups(1024)。
+ * 入口 project_main，`@workgroup_size(256)`；每个分块按 `ceil(count / 256)` 个工作组派发。
  */
 export const SPLAT_PROJECT_WGSL =
   SPLAT_WGSL_COMMON + SPLAT_PROJECT_ENCODE + SPLAT_PROJECT_SH + SPLAT_PROJECT_KERNEL;

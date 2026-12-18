@@ -3,18 +3,18 @@
 `scene.splats` / `SplatModel` 是本引擎的 3DGS 渲染入口：把训练得到的几十万个带颜色、
 不透明度、各向异性尺度与旋转的「高斯椭球」在 GPU 上逐帧投影、排序、叠加，得到可自由
 视角浏览的实景重建。缺省不加载任何模型；**没有可见模型时 `SplatPass` 不创建 GPU 资源、
-对命令编码器零调用**（`src/scene/passes/SplatPass.ts:227-232`）。
+对命令编码器零调用**（`src/scene/passes/SplatPass.ts` 的 `SplatPass.execute` 入口守卫）。
 
 约定：
 
 - 坐标统一「归一化 ECEF（地球半径 = 1）」，与其它指南一致。`modelMatrix` 把源文件局部
   坐标映射到归一化世界；`scale` 是附带的均匀乘子，单位是「归一化单位 / 数据单位」
-  （`src/splats/SplatModel.ts:2-4`）。
+  （`src/splats/SplatModel.ts` 文件头注释）。
 - `scale = 1 / Camera.EARTH_SCALE` 表示「1 数据单位 = 1 米」，也是缺省值
-  （`src/splats/SplatModel.ts:165`）。想完全按源文件单位摆放就显式传 `scale: 1`。
+  （`src/splats/SplatModel.ts` 构造函数里的 `scale` 缺省值）。想完全按源文件单位摆放就显式传 `scale: 1`。
 - 源文件颜色是训练时的显示色（sRGB）。只有「线性颜色目标 + 下游做色调映射」时才转成
-  线性再混合（`src/scene/passes/SplatPass.ts:258-261`、
-  `src/shaders/SplatDrawShader.ts:207-221`）。
+  线性再混合（`src/scene/passes/SplatPass.ts` 的 `linearOutput` / `_writeFrameParams`、
+  `src/shaders/SplatDrawShader.ts` 片元输出）。
 
 ## 0. 大白话解释
 
@@ -56,8 +56,10 @@
 
 不适合：
 
-- 当成实体模型做裁剪、拾取、阴影投射或受光着色（见第 7 节）。
-- 超大场景的 LoD / 流式 / 分页浏览：本波不做，所有可见高斯全量常驻并每帧重排。
+- 当成实体模型做裁剪、拾取、阴影投射或受光着色（见第 8 节）。
+- 多级简化 LoD / 海量场景的无缝浏览：`SplatLayer`（第 7 节）只做**单级**空间分块 +
+  视锥 / 亚像素裁剪 + 预算，不做抽稀 / 合并的多级简化；开预算后远处小块会整体消失
+  （有损），不是无缝 LoD。
 - 点云：只有 `x/y/z/rgb` 的点云 PLY 不满足 3DGS 必需属性，会直接报错。
 
 ## 2. 最小用法
@@ -86,16 +88,16 @@ model.destroy();          // 释放 GPU 缓冲并移出 scene.splats（幂等）
 
 要点：
 
-- **模型会自己加入 `scene.splats`**，不需要手动 `add`（`SplatModel.ts:269-274`）。
+- **模型会自己加入 `scene.splats`**，不需要手动 `add`（`SplatModel._load` 就绪收尾）。
 - 已有字节时用 `SplatModel.fromBufferAsync({ buffer, fileName, scene, ... })`；
-  `fileName` 只用于格式识别的扩展名回退与报错（`SplatModel.ts:177-182`、
-  `SplatLoader.ts:27-37`）。
+  `fileName` 只用于格式识别的扩展名回退与报错（`SplatModel.fromBufferAsync`、
+  `SplatLoader.ts` 的 `detectSplatFormat`）。
 - 解析失败、格式不支持、缓冲超上限都会 reject / throw，不会静默画空
-  （`SplatLoader.ts:51-54`、`SplatModel.ts:99-104`）。
+  （`SplatLoader.decodeSplatBuffer`、`uploadSplatData` 上限检查）。
 - 同一场景可以加载多个模型；它们共用同一逐帧投影 / 排序 / 绘制阶段（投影按 262,144
-  高斯分块 dispatch；`SplatPass.ts:308-320`）。
+  高斯分块 dispatch；`SplatPass._buildChunkFrames`）。
 - 销毁后再调用 `applyModelMatrix()` / `destroy()` 是安全的空操作
-  （`SplatModel.ts:216-234`）。
+  （`SplatModel.applyModelMatrix` / `destroy`）。
 
 ## 3. API 表
 
@@ -119,6 +121,7 @@ model.destroy();          // 释放 GPU 缓冲并移出 scene.splats（幂等）
 |---|---|
 | `static fromUrlAsync(options)` | 加载并返回 `Promise<SplatModel>`；缺 `url` 直接 reject |
 | `static fromBufferAsync(options)` | 从 `ArrayBuffer` 加载；缺 `buffer` 直接 reject |
+| `static fromDataAsync(options)` | 由已解码的 `SplatData` 直接上传（跳过解码）；分块层的块模型走这里 |
 | `readyPromise` | 就绪 promise，解析为模型自身 |
 | `isReady` | 解码 + 上传完成且未销毁 |
 | `show`（get/set） | 可见性；翻转会递增集合版本并通知 TAA |
@@ -139,8 +142,12 @@ model.destroy();          // 释放 GPU 缓冲并移出 scene.splats（幂等）
 | `version` | 状态版本号：add / remove / `show` 翻转 / `applyModelMatrix()` 时递增 |
 | `add(model)` | 加入模型（重复加入是空操作），返回传入模型 |
 | `remove(model)` | 移出模型；不在集合中返回 `false` |
+| `layers` | 当前挂接的分块层（只读数组） |
+| `addLayer(layer)` | 挂接分块层（如 `SplatLayer`；重复挂接是空操作） |
+| `removeLayer(layer)` | 摘除分块层；不在集合中返回 `false` |
+| `update(camera, viewport)` | 驱动全部分块层选块；`SplatPass` 每帧在 `visible()` 之前调用（手动调用亦安全） |
 | `visible()` | 已就绪且 `show` 为真的模型新数组 |
-| `destroy()` | 销毁集合中的全部模型（GPU 缓冲随模型释放） |
+| `destroy()` | 级联销毁挂接的层与集合中的全部模型（GPU 缓冲随模型释放） |
 
 ### 3.4 `SplatData`
 
@@ -158,7 +165,7 @@ model.destroy();          // 释放 GPU 缓冲并移出 scene.splats（幂等）
 ### 3.5 单帧渲染参数（`SplatParams`）
 
 这些是投影 / 排序 / 绘制的内部参数。**本波没有公开的运行时 setter**：`SplatPass` 每帧
-直接读 `SPLAT_DEFAULT_PARAMS`（`src/scene/passes/SplatPass.ts:271`），改值需要改源码并
+直接读 `SPLAT_DEFAULT_PARAMS`（`src/scene/passes/SplatPass.ts` 的 `_writeFrameParams`），改值需要改源码并
 重新构建。
 
 | 字段 | 缺省 | 说明 |
@@ -172,7 +179,7 @@ model.destroy();          // 释放 GPU 缓冲并移出 scene.splats（幂等）
 | `maxPixelRadius` | `512` | 最大像素半径，防近处高斯糊满屏 |
 | `sortBits` | `24` | 排序键位宽（24 = 3 趟 × 8 位） |
 
-参数缺省值出自 Radix 的 `src/render/splatParams.ts`（MIT，见第 9 节）。
+参数缺省值出自 Radix 的 `src/render/splatParams.ts`（MIT，见第 10 节）。
 
 ## 4. 数据格式
 
@@ -234,22 +241,25 @@ G-Buffer → [SSAO] → Lighting → [Background] → [Splat] → [Overlay] → 
    块大小 2048），键升序即从远到近，**全程不回读 CPU、不开 Worker**
    （`SplatParams.ts:54-57`、`SplatSortKeys.ts:6-8`）。
 4. **间接绘制**：GPU 内核写 `drawArgs`，一次 `drawIndexedIndirect` 画完；每实例
-   1024 个四边形，无顶点缓冲、无顶点属性（`SplatPass.ts:570-593`、
-   `SplatParams.ts:48-52`）。
+   1024 个四边形，无顶点缓冲、无顶点属性（`SplatPass._encodeRender`、
+   `SplatParams.ts` 的 `SPLAT_QUADS_PER_INSTANCE`）。
 5. **深度与混合**：只读重挂 G-Buffer 深度（`depthReadOnly: true`），
    `depthCompare: 'less-equal'`、`depthWriteEnabled: false`；颜色 / alpha 均为预乘 over
-   （`one / one-minus-src-alpha`），不剔除（`SplatPass.ts:579-618`）。
+   （`one / one-minus-src-alpha`），不剔除（`SplatPass._encodeRender` / `_getDrawPipeline`）。
 6. **静态相机短路**：相机指纹与集合 `version` 都没变时，跳过投影 / 排序 compute，复用
-   上一帧顺序，只做绘制（`SplatPass.ts:244-255`）。`show` 翻转、`applyModelMatrix()`、
-   add / remove 都会递增版本，强制重算。
+   上一帧顺序，只做绘制（`SplatPass._cameraFingerprint` / `_fingerprintMatches`）。`show` 翻转、`applyModelMatrix()`、
+   add / remove 都会递增版本，强制重算；挂接 `SplatLayer` 时块集变化（块模型 `show`
+   翻转 / 新块就绪 / 驱逐）同样递增版本，相机静止且块集不变则短路照常生效。
+   投影按每块 `ceil(count / 256)` 个工作组派发（越界线程在入口即返回，与固定 1024 组
+   逐字节等价），每块的组 3 绑定组按分块对象缓存、缓冲重建时作废。
 7. **与不透明几何互挡**：高斯读 G-Buffer 深度，所以在地形 / 建筑后面的高斯会被正确
-   挡住；但高斯**不写深度**，后续 Overlay / 半透明通道不会被高斯遮挡（见第 7 节）。
+   挡住；但高斯**不写深度**，后续 Overlay / 半透明通道不会被高斯遮挡（见第 8 节）。
 8. **色域**：目标是线性浮点 RT 且下游开色调映射时，片元把 sRGB 转线性后预乘输出；LDR
-   交换链或 `toneMapping = 'none'` 时按显示色直写（`SplatDrawShader.ts:126-129`、
-   `:207-221`、`SplatPass.ts:258-261`）。
+   交换链或 `toneMapping = 'none'` 时按显示色直写（`SplatDrawShader.ts` 片元输出、
+   `SplatPass.linearOutput`）。
 9. **TAA**：`SplatPass` 在 TAA resolve 之前，高斯会进入历史；模型就绪、`show` 翻转、
    `applyModelMatrix()`、销毁都会调 `scene.taa.notifyContentChange()`，避免长历史把新
-   内容压住（`SplatModel.ts:192-197`、`:216-234`、`:269-274`）。
+   内容压住（`SplatModel` 的 `show` setter、`applyModelMatrix`、`_load` 就绪收尾与 `destroy`）。
 
 ## 6. 性能
 
@@ -276,9 +286,199 @@ G-Buffer → [SSAO] → Lighting → [Background] → [Splat] → [Overlay] → 
 换高斯数量时，按「每百万高斯每帧毫秒」折算只能作粗略估计，请以目标机器实测为准。
 
 显存随可见高斯数增长：帧缓冲包含 16 B/高斯的投影字与多份 4 B/高斯的排序键 / 下标缓冲；
-另有每高斯 64 B 的 statics 与 f16 球谐常驻。帧缓冲容量只增不减（`SplatPass.ts:9`）。
+另有每高斯 64 B 的 statics 与 f16 球谐常驻。帧缓冲容量缺省只增不减（`SplatPass.ts` 文件头的硬约束）；
+需要回收时由调用方显式开启：`scene.splatPass.setCapacityReclaim({ enabled: true, stableFrames: 120, shrinkRatio: 0.5 })`
+——连续 120 帧可见规模 ≤ 容量的一半时缩到当前需求并重建缓冲（容量变化当帧会重算一次）。
+缺省关闭是为了保持「换小模型不缩容」的既有语义（`SplatPass.setCapacityReclaim`）。
 
-## 7. 已知限制
+分块 LOD（第 7 节）实测（主会话真机 `scripts/bench/` 的 `splats-1m` 场景三档，静态机位，
+repeat 3 基线）：`full` 1,048,576 高斯 → GPU **0.252 ms**；`lod-frustum`（视锥 / 亚像素裁剪）
+649,698 高斯 → **0.248 ms**；`lod-budget200k` 93,798 高斯 → **0.094 ms**（约为 1M 全量的
+0.37 倍 ≈ 2.7× 降；设计目标的 ≥ 3× 未在静态机位达成，orbit 运动相机变体走 `scripts/bench/`
+场景工人补充）。预算下帧缓冲容量上界 = `roundUp(budget, 2048)`；选块 CPU 开销（`selectionMs`）
+与 `scene.splatPass.debugStats()` 同批记录在基准报告里（`docs/perf/`）。
+
+## 7. 分块 LOD 与流送（`SplatLayer`）
+
+### 7.1 大白话
+
+- **为什么要分块**：百万高斯每帧全量投影 + 排序 + 绘制，成本基本随数量线性涨；一个
+  `.spz` 文件也得整份下载、整份上传后才看得到。切成空间小块以后，相机看不到的块
+  （视锥外、或屏幕上小到不足 1 像素）不参与投影 / 排序 / 绘制；还可以设一个「预算」，
+  只画屏幕上最划算的那些块；配合离线切块 + `manifest.json`，首屏只下载看得见的块。
+- **预算是什么**：`maxVisibleSplats` 限制每帧参与排序 / 绘制的高斯总数。超出时丢掉
+  「每单位预算换到的屏幕面积」最小的块——这是**有损**的：被丢掉的块整块不画（远处 /
+  侧面会缺块），不是逐点抽稀，也不保证平滑过渡。
+- **它不是什么**：只有**一级**（不做多级简化 / 抽稀 / 合并），没有 octree 自适应分块，
+  也没有 SPZ 编码器；块文件直接复用现有 `.ply`（或 `.spz`）格式。
+
+### 7.2 专业说明
+
+`SplatLayer` 把一份高斯数据切成若干块（tile）：**每块 = 一个 `SplatModel`**（带自己的
+`center` / `boundsRadius`，即块级重定心），拼进同一个 `SplatCollection`，复用 SplatPass
+既有的多模型合并路径（一次全局投影 / 排序 + 一次 `drawIndexedIndirect`，**零着色器改动**）。
+
+每帧 `SplatPass.execute` 在 `visible()` 之前调用 `collection.update(camera, viewport)`，
+`SplatLayer.update` 依次做：
+
+1. **选块**（`src/splats/SplatTileSelector.ts` 纯函数）：
+   - 视锥裁剪：块包围球 vs 6 个视锥平面（由 `proj · viewRotProj` 提取，与投影内核同一
+     RTC 口径）；
+   - 亚像素剔除：投影半径 `r_px = radius_m / max(|pRel_m|, radius_m) × focalPx` 小于
+     `minProjectedRadiusPx` 的块剔除；
+   - 排序：`score = areaFrac / count`（每单位预算换到的屏幕面积）降序，平局按 `areaFrac`
+     降、`id` 升（确定性）；上一帧选中的块 `score × hysteresis` 参与排序（防抖）；
+   - 预算：按 `score` 累加 `count` 取前缀，最多 `maxVisibleSplats`；首个块超预算仍保留
+     一个（保证有进展）。被丢的块计入 `stats().droppedByBudget`。
+2. **翻转块模型 `show`**：只对状态变化的块赋值；块集变化 → 集合 `version++` →
+   SplatPass 重算。相机静止且块集不变 → 静态短路照常生效。
+3. **按需加载 / 驱逐**（manifest 源）：选中但不在常驻集的块进入加载队列（并发 ≤
+   `maxConcurrentLoads`，失败重试 `loadRetries` 次、退避 250·2^k ms，耗尽转 `failed` 并
+   回调 `onTileError`）；常驻高斯超过 `maxResidentSplats` 时按「最后被选中帧」升序驱逐
+   未选中的块（`destroy()` 释放 GPU 并移出集合，之后再选到时重新下载）。
+
+### 7.3 用法
+
+运行时切块（已有单个 `.spz` / `.ply` / 字节 / 已解码 `SplatData`，整份先在内存里切）：
+
+```ts
+import { SplatLayer, Matrix4, Transforms, Cartesian3, Camera } from 'cesiumgpu';
+
+const site = Cartesian3.fromDegrees(116.3868, 40.0025, 2.6);
+const enu = Transforms.eastNorthUpToFixedFrame(site);
+const yUpFix = Matrix4.fromRotationX(Math.PI / 2);
+
+const layer = await SplatLayer.fromDataAsync({
+  url: '/data/splats/scarf_v3.spz',            // 也可用 { buffer, fileName } 或 { data }
+  scene: viewer.scene,
+  modelMatrix: Matrix4.multiply(enu, yUpFix, new Matrix4()),
+  scale: 1 / Camera.EARTH_SCALE,               // 1 数据单位 = 1 米（缺省值）
+  tileTarget: 65536,                           // 每块目标高斯数
+  // maxVisibleSplats: 200_000,                // 可选预算（缺省 Infinity：只做视锥 / 亚像素裁剪）
+});
+// SplatPass 每帧自动调 layer.update(camera, viewport)；不经 SplatPass 时可手动调：
+// layer.update(viewer.scene.camera, { width: canvas.width, height: canvas.height });
+console.table(layer.stats());
+layer.show = false;   // 隐藏全部块并暂停选块 / 新加载（已排队的在途加载完成后保持隐藏）；恢复 true 后下一帧重新选块
+layer.destroy();      // 销毁全部块模型并摘除挂点（幂等）
+```
+
+离线切块 + 懒加载（首屏只下载 `manifest.json`，选到哪块才下哪块）：
+
+```bash
+node scripts/splats-chunk.mjs --in public/data/splats/scarf_v3.spz --out .omc/tmp/scarf-chunks \
+  --tile-target 65536 --seed 0
+```
+
+产物：`manifest.json` + `tile-0000.ply`、`tile-0001.ply`…（`binary_little_endian` 标准 3DGS
+PLY 属性布局，直流色）。页面侧：
+
+```ts
+import { SplatLayer, Matrix4, Transforms, Cartesian3, Camera } from 'cesiumgpu';
+
+const layer = await SplatLayer.fromManifestAsync({
+  url: '/data/splats/scarf-chunks/manifest.json',
+  scene: viewer.scene,
+  modelMatrix: Matrix4.multiply(enu, yUpFix, new Matrix4()),
+  scale: 1 / Camera.EARTH_SCALE,
+  maxVisibleSplats: 200_000,
+  maxResidentSplats: 600_000,                  // 常驻上限（缺省 max(2×预算, 2_000_000)）
+  maxConcurrentLoads: 4,
+  loadRetries: 2,
+  onTileError: (tile, err) => console.warn('tile 加载失败', tile.id, err),
+});
+```
+
+> 切块脚本读 `.spz` / `.ply`，经 `src/splats/SplatLoader.ts` 解码 → `src/splats/SplatTiles.ts`
+> 的确定性分区（包围盒按轴比例取网格 → 每轴 10 bit Morton 码 → 按 Morton 排序贪心装箱到
+> 每块 ≥ `tileTarget`）→ 每块写 PLY + `serializeSplatManifest` 写 `manifest.json`。
+> PLY 写的是解码后数据的逆变换（`scale = ln(s)`、`opacity = logit(p)`、
+> `f_dc = (rgb − 0.5) / 0.28209479`、`rot_0..3 = w,x,y,z`，位置写块中心 + 相对量的绝对
+> 源坐标）。**只写直流色（SH 阶 0）**：带高阶球谐的输入切块后只剩基色；SPZ 输入的坐标系
+> 记在 `manifest.source.coordinateSystem`，`SplatLayer` 据此推 `axis`（RUB → `y-up`、
+> RDF → `y-down`），避免 PLY 缺省 RDF 造成的二次翻转。
+
+### 7.4 `SplatLayerOptions`（`fromDataAsync` / `fromManifestAsync` 共用）
+
+| 字段 | 类型 | 缺省 | 说明 |
+|---|---|---|---|
+| `scene` | `SplatSceneHost` | 必填 | 传 `viewer.scene`；块模型自动加入 `scene.splats` |
+| `modelMatrix` / `scale` / `axis` / `maxShDegree` | 同 `SplatModelOptions` | — | 所有块共用同一摆放 / 缩放 / 朝向 |
+| `show` | `boolean` | `true` | `false` 时隐藏全部块并暂停选块 / 新加载（在途加载完成后保持隐藏），`true` 后下一帧重新选块 |
+| `tileTarget` | `number` | `65536` | 运行时切块每块目标高斯数（manifest 源忽略，块划分以 manifest 为准） |
+| `maxVisibleSplats` | `number` | `Infinity` | 每帧参与排序 / 绘制的预算上限；`Infinity` = 不丢内容，只做视锥 / 亚像素裁剪 |
+| `minProjectedRadiusPx` | `number` | `1` | 投影半径小于它的块整块剔除（亚像素） |
+| `hysteresis` | `number` | `1.25` | 上一帧选中块的分数倍率（防边界块反复翻转） |
+| `maxResidentSplats` | `number` | `max(2 × 预算, 2_000_000)` | 常驻高斯上限；超出时 LRU 驱逐未选中的块（选中集永不驱逐） |
+| `maxConcurrentLoads` | `number` | `4` | 同时加载的块数上限（manifest 源） |
+| `loadRetries` | `number` | `2` | 每块失败重试次数（退避 250·2^k ms），耗尽后标 `failed` 并回调 `onTileError` |
+| `onTileError` | `(tile, err) => void` | — | 块加载最终失败的可见回调（不吞错） |
+| `fetchTile` | `(url, init?) => Promise<ArrayBuffer>` | `fetchArrayBuffer` | 可选注入：测试 / 自定义传输 |
+
+输入三选一：`{ data: SplatData }`、`{ buffer: ArrayBuffer; fileName?: string }`、
+`{ url: string }`（`fromDataAsync`）；`fromManifestAsync` 接受 `{ url }` 或 `{ manifest }`。
+
+### 7.5 `SplatLayer` 成员
+
+| 成员 | 说明 |
+|---|---|
+| `static fromDataAsync(options)` | 解码 / 取用数据 → 运行时分区 → 建块模型（全部常驻）→ 返回 `Promise<SplatLayer>` |
+| `static fromManifestAsync(options)` | 读 manifest（`parseSplatManifest`）→ 建层并挂接；块按需懒加载 |
+| `readyPromise` | 解析为层自身 |
+| `isReady` | 数据 / manifest 已就绪且未销毁 |
+| `show`（get/set） | 可见性；`false` 立即隐藏全部块并暂停选块 / 新加载，`true` 后下一次 `update` 重新选块显示 |
+| `modelMatrix` / `scale` | 与 `SplatModel` 同义；改 `modelMatrix` 后调 `applyModelMatrix()` |
+| `applyModelMatrix()` | 块模型沿用层矩阵；通知集合版本递增与 TAA 内容变化 |
+| `tiles`（只读） | 块描述与状态数组：`{ descriptor, state, model, selected }`（`model` 未常驻时为 `null`；`selected` = 最近一次 `update` 是否选中），`state ∈ pending \| loading \| resident \| failed` |
+| `update(camera, viewport)` | 选块 → 翻 `show` → 触发加载 / 驱逐（`SplatPass` 每帧自动调，可手动调） |
+| `stats()` | 见下表 |
+| `retryTile(id \| url)` | 把 `failed` 块重置并交回缓存**立即重新入队加载**（在并发上限内，不要求该块当前被选中）；对非 `failed` 块是空操作 |
+| `destroy()` | 取消在途加载、销毁全部块模型、移出集合与挂点；`stats()` 归零；幂等 |
+
+`stats()` 字段：
+
+| 字段 | 含义 |
+|---|---|
+| `tileCount` | 块总数 |
+| `visibleTiles` / `visibleSplats` | 最近一次 `update` 选中的块数 / 高斯数（含尚未加载完的块；实际绘制见 `scene.splatPass.debugStats().visibleSplats`） |
+| `residentTiles` / `residentSplats` | 已建块模型（含未选中）的块数 / 高斯数 |
+| `loadingTiles` / `pendingTiles` / `failedTiles` | 加载中 / 未加载（含等待重试） / 最终失败的块数 |
+| `droppedByFrustum` / `droppedByBudget` / `droppedByTiny` | 最近一次 `update` 因视锥 / 预算 / 亚像素被丢的块数 |
+| `evictedTiles` | 层生命周期内累计被 LRU 驱逐的块数 |
+| `selectionMs` | 最近一次 `update` 的 CPU 耗时（毫秒） |
+
+### 7.6 诚实说明与已知限制
+
+- **单级块，没有多级简化**：块不会随距离变粗或变细；预算模式下丢的是整块（画面缺块，
+  可能跳变），`hysteresis` 只抑制边界抖动，不提供无缝过渡。多级简化（抽稀 / 合并）与
+  octree 自适应留后续波次。
+- **块数护栏**：块数超过 512 时构造期告警一次（不拒绝；manifest 本身上限 65,536 块）；
+  每块都是独立的 `SplatModel`，每帧 CPU 侧开销随可见块数线性涨，`tileTarget` 不宜低于 65,536。
+- **失败块不自动重试**：重试额度耗尽后块进入 `failed` 终态（回调一次 `onTileError`），之后
+  只有 `layer.retryTile(id | url)` 才会重新入队并立即尝试加载（在并发上限内）；退避等待期间
+  即使块仍被选中也不会提前重试。
+- **manifest 契约**（`src/splats/SplatManifest.ts`）：`format: "cesiumgpu-splat-tiles"`、
+  `version: 1`、`source: { format, coordinateSystem, shDegree }`、
+  `bounds: { center, radius }`、`tiles: [{ id, url, count, center, radius, level, bbox? }]`；
+  `url` 相对 manifest 地址解析（manifest 地址可为绝对 / 根相对 / 纯相对：纯相对按页面
+  `document.baseURI` 解析成完整 URL，Node 无 document 时兜底 `http://localhost/`）；非法 /
+  未知 version / 重复 id / 重复 url / 非有限数一律拒绝。
+- **空间分块是数据坐标系的均匀网格**（不是八叉树 / 自适应）：分布极不均匀的场景会有
+  小块或空区，但守恒（Σ 块数 = N、每个高斯恰属一块）。
+- **流送依赖 HTTP 缓存**：被 LRU 驱逐的块再次选中时重新 fetch；`destroy()` 后迟到的加载
+  被忽略（不提交到集合）。
+- **预算模式 + 移动相机会压低 TAA 历史**：选中集随相机逐帧变化时，块模型 `show` 翻转会调
+  `scene.taa.notifyContentChange()`；若几乎每帧都有块进出，TAA 历史累积长期受限（画面更噪、
+  拖影更少）。这是「内容变化即重置历史」的正确行为，但预算模式 / 低滞后下更明显；相机静止
+  或小幅移动时不受影响。
+- **manifest 块坐标系**：PLY 块恒按 RDF 报告坐标系 → 按 `manifest.source.coordinateSystem`
+  推朝向（RUB → 恒等、RDF / null → 绕 X 180°），避免 RUB 源二次翻转；`source.format = 'spz'`
+  且 `coordinateSystem = null` 时透传 SPZ 文件自带的坐标系记录（缺省 RUB），不强制 `y-down`。
+- **切块脚本对高阶球谐告警**：源 `maxShDegree > 0` 时 `scripts/splats-chunk.mjs` 会在 stderr
+  打印一行 warn（块 PLY 只写直流色）；`--seed` 当前不参与确定性分区，仅记录进 `manifest.generator`。
+- 其余限制见第 8 节（不受光照 / 不写深度 / 主线程解码 / 数量上限等）。
+
+## 8. 已知限制
 
 1. **不受光照、不投影、不接收阴影**：高斯不进 G-Buffer，不进阴影 caster 列表，也不在
    LightingPass 里着色；片元直接输出预乘色（`SplatDrawShader.ts:207-221`；设计稿
@@ -287,15 +487,19 @@ G-Buffer → [SSAO] → Lighting → [Background] → [Splat] → [Overlay] → 
 2. **不参与拾取**：拾取会穿透高斯，落到后面的地形 / 模型上（设计稿 §1.2、§4.8）。
 3. **不写深度**：高斯会被不透明几何挡住（读深度 + `less-equal`），但不会遮挡后续的
    Overlay（标注）与 Transparent（WBOIT 半透明）。标注和半透明图元总在高斯之上，
-   与三维前后关系无关（`SplatPass.ts:603-618`、`Scene.ts:508-515`）。
-4. **没有 LoD / 流式 / 分页**：所有可见高斯全量常驻 GPU；相机或集合变化时全量投影 +
-   排序（静止时走静态短路复用），适合「一个场景一份重建」，不适合超大场景。可以同时加
-   多个模型，但它们共用同一份逐帧预算（设计稿 §1.2）。
+   与三维前后关系无关（`SplatPass._getDrawPipeline`、`Scene.ts:508-515`）。
+4. **LoD 是单级分块 + 预算，无多级简化**：`SplatModel` 路径仍是所有可见高斯全量常驻 GPU、
+   全量投影 + 排序（静止时走静态短路复用），适合「一个场景一份重建」；`SplatLayer`
+   （第 7 节）提供视锥 / 亚像素裁剪与预算，但**不做抽稀 / 合并的多级简化**，预算不足时
+   远处小块整体消失（有损缺块），不是无缝 LoD。可以同时加多个模型 / 层，它们共用同一份
+   逐帧预算（设计稿 §1.2）。
 5. **主线程解码**：解码在主线程进行，每 65536 个高斯让出一次事件循环，但没有 Worker；
    特别大的文件在加载期间仍可能卡顿（设计稿 §1.2）。
 6. **数量上限**：每高斯 16 B 的投影字缓冲不得超过设备 `maxStorageBufferBindingSize`；
    设备缺省 128 MiB 时约 838 万个高斯。超限在**加载时**抛错，不会画到一半失败
-   （`SplatModel.ts:98-104`）。
+   （`uploadSplatData` 上限检查）。开 `SplatLayer` 预算后帧缓冲上界 = `roundUp(预算, 2048)`
+   （预算 512k ≈ 19 MB）；帧缓冲容量缺省只增不减，换场景后要回收须显式
+   `scene.splatPass.setCapacityReclaim({ enabled: true })`（第 6 节）。
 7. **数据里的漂浮高斯照常渲染**：解码与绘制都不做空间离群点清理；训练残留的漂浮物、
    噪声高斯会原样出现。
 8. **TAA 开启时高斯进入历史**：`SplatPass` 在 resolve 之前，近处高斯在相机运动时可能
@@ -307,9 +511,14 @@ G-Buffer → [SSAO] → Lighting → [Background] → [Splat] → [Overlay] → 
    容器、RUB / RDF 之外的坐标系都不支持；跨坐标系需要调用方在预处理阶段转换
    （`axis` 只能覆盖上下方向，不能放过不支持的源坐标系；第 4 节）。
 10. **渲染参数本波不可运行时调**：`SplatParams` 固定为 `SPLAT_DEFAULT_PARAMS`，没有
-    公开 setter（第 3.5 节）。
+    公开 setter（第 3.5 节）。`SplatLayer` 的 `tileTarget` / `maxVisibleSplats` /
+    `minProjectedRadiusPx` / `hysteresis` 等是**层构造时的选项**，改它们需要重建层，与
+    `SplatParams` 无关。
+11. **切块工具只写直流色**：`scripts/splats-chunk.mjs` 输出的块 PLY 不含高阶球谐
+    （SH 阶 0）；需要高阶球谐的流送块请自行按 `manifest.json` 的块划分导出 `.spz` /
+    `.ply`（本波没有 SPZ 编码器）。
 
-## 8. 示例页
+## 9. 示例页
 
 [136_gaussianSplatting.html](http://localhost:3000/examples/136_gaussianSplatting.html)：
 北京奥林匹克森林公园附近的平地上加载 `scarf_v3.spz`，摆成包围球直径约 30 m；面板有
@@ -331,7 +540,7 @@ URL 参数（`public/examples/136_gaussianSplatting.html:41-51`）：
   `show`（`136_gaussianSplatting.html:80-81`）。
 - `window.__DEMO_OK`：示例初始化成功 / 失败的布尔标志。
 
-## 9. 许可
+## 10. 许可
 
 - **实现**：投影、排序、绘制与解码移植自 [Radix](https://github.com/sparkjsdev/radix)
   （MIT，Copyright © 2026 WORLD LABS TECHNOLOGIES, INC.）。逐文件对应关系见

@@ -14,7 +14,15 @@ describe('index.ts 高斯泼溅导出', () => {
   it('SplatModel / SplatCollection 可从包入口导入', async () => {
     const engine = await import('../../src/index');
     expect(typeof engine.SplatModel.fromBufferAsync).toBe('function');
+    expect(typeof engine.SplatModel.fromDataAsync).toBe('function');
     expect(typeof engine.SplatCollection).toBe('function');
     expect(typeof _check).toBe('function');
+  });
+
+  it('SplatLayer（分块 LOD / 流送）可从包入口导入', async () => {
+    const engine = await import('../../src/index');
+    expect(typeof engine.SplatLayer.fromDataAsync).toBe('function');
+    expect(typeof engine.SplatLayer.fromManifestAsync).toBe('function');
+    expect(engine.SPLAT_LAYER_DEFAULTS.tileTarget).toBe(65_536);
   });
 });

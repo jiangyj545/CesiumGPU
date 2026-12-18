@@ -1,6 +1,13 @@
 // SplatPass 骨架（Task 14）：空集合零命令、生命周期、帧缓冲容量与布局契约。
 // Task 15：投影 / 绘制参数 / 绘制编码、静态相机短路、线性输出三态与绘制管线缓存。
 // Task 16：压缩三内核 + 三趟基数排序的派发次序与组 2 绑定轮换。
+// perf-splat-lod（T5）：O1 投影派发按 ceil(count/256)、O2 组 3 绑定组按分块缓存、O4 容量回收
+// opt-in、collection.update 挂点在 visible() 之前。红-proof（先看它红）：
+//   · O1 改回写死 1024 → 「O1：投影派发按 ceil(count / 256)」红（期望 [2,3] / [1024,1]）；
+//   · O2 缓存不在缓冲重建时作废 → 「O2：…容量重建后换新」红（旧 chunkParams 已 destroyed）；
+//   · O4 缺省打开 → 「容量只增不减」与「O4：缺省关闭」红；
+//   · 挂点挪到 visible() 之后 / 未 updateCamera 也调层 → 「挂点」用例红（seenWhileUpdating 应为 [0]）；
+//   · 层每帧翻 show（即使块集不变）→ 「静态短路在分块层挂接时仍生效」红。
 import { describe, expect, it } from 'vitest';
 import { Cartesian3 } from '../../src/math/Cartesian3';
 import { Matrix4 } from '../../src/math/Matrix4';
@@ -294,10 +301,11 @@ describe('SplatPass 投影 / 绘制编码（Task 15）', () => {
     return h;
   }
 
-  it('一个可见模型：投影一次 1024 派发（首）→ 绘制参数一次（末）→ 只读深度重挂的渲染 pass → 间接绘制一次', () => {
+  it('一个可见模型：投影一次派发（首，工作组数 = ceil(100 / 256) = 1，O1）→ 绘制参数一次（末）→ 只读深度重挂的渲染 pass → 间接绘制一次', () => {
     const h = encoded();
     const ds = h.computePasses[0].dispatches.map((d) => [d.pipeline, d.kind, d.x]);
-    expect(ds[0]).toEqual(['project', 'direct', 1024]);
+    // O1：按块内实际高斯数派发（旧版写死 1024）；越界线程在 project_main 入口即返回，逐字节等价
+    expect(ds[0]).toEqual(['project', 'direct', 1]);
     expect(ds[ds.length - 1]).toEqual(['write_draw_args', 'direct', 1]);
     // 组 3 的动态偏移：statics / sh 偏移 0，chunk uniform = 块序号 × 256
     const g3 = h.computePasses[0].boundGroups.filter((b) => b.index === 3);
@@ -714,7 +722,7 @@ describe('SplatPass 压缩与基数排序编码（Task 16）', () => {
     const h = encodedWith(5000); // 容量 6144 = 3 × 2048
     const ds = dispatchList(h).map((d) => `${d.pipeline}:${d.kind === 'indirect' ? 'I' : d.x}`);
     expect(ds).toEqual([
-      'project:1024',
+      'project:20', // ceil(5000 / 256)：O1 按块内实际数派发
       'compact_counts:3', 'compact_scan:1', 'compact_scatter:3', 'write_dispatch_args:1',
       'radix_histogram:I', 'radix_block_scan:256', 'radix_scatter:I',
       'radix_histogram:I', 'radix_block_scan:256', 'radix_scatter:I',
@@ -787,6 +795,233 @@ describe('SplatPass 压缩与基数排序编码（Task 16）', () => {
     expect(dispatchList(h)).toHaveLength(0);
     expect(h.renderPasses).toHaveLength(1);
     expect(h.renderPasses[0].draws).toHaveLength(1);
+  });
+});
+
+describe('SplatPass O1/O2/O4 与分块层挂点（perf-splat-lod）', () => {
+  /** 第 n 次绑到组 3 的绑定组对象（按 compute pass 内 setBindGroup 记录顺序）。 */
+  function g3Groups(h: SplatHarness): unknown[] {
+    return h.computePasses.flatMap((p) =>
+      p.boundGroups.filter((b) => b.index === 3).map((b) => b.group));
+  }
+
+  /** 同名标签最近一次创建的缓冲字节数（重建后看新缓冲，不看已销毁的旧缓冲）。 */
+  function lastSizeOf(h: SplatHarness, label: string): number | undefined {
+    const list = h.buffers.filter((b) => b.label === label);
+    return list[list.length - 1]?.size;
+  }
+
+  it('O1：投影派发按 ceil(count / 256)；同一模型多块各按块内数派发（含不满一组与满 1024 组）', () => {
+    const h = makeSplatHarness();
+    // 300 → 1 块，ceil(300/256) = 2；600 → 1 块，ceil(600/256) = 3
+    h.collection.add(model(300));
+    h.collection.add(model(600));
+    h.pass.updateCamera(h.camera);
+    h.pass.execute(h.encoder, h.target, 0);
+    const project = dispatchList(h).filter((d) => d.pipeline === 'project');
+    expect(project.map((d) => [d.kind, d.x])).toEqual([['direct', 2], ['direct', 3]]);
+
+    // SPLAT_CHUNK + 1 → 块 0（262144 个）= 1024 组，块 1（1 个）= 1 组
+    const h2 = makeSplatHarness();
+    h2.collection.add(model(SPLAT_CHUNK + 1));
+    h2.pass.updateCamera(h2.camera);
+    h2.pass.execute(h2.encoder, h2.target, 0);
+    expect(dispatchList(h2).filter((d) => d.pipeline === 'project').map((d) => d.x))
+      .toEqual([1024, 1]);
+  });
+
+  it('O2：同一分块的组 3 绑定组跨帧复用（相机变化重算也不新建）；容量重建后换新且指向新 chunkParams', () => {
+    const h = makeSplatHarness();
+    h.collection.add(model(100));
+    h.pass.updateCamera(h.camera);
+    h.pass.execute(h.encoder, h.target, 0);
+    const first = g3Groups(h);
+    expect(first).toHaveLength(1);
+    const firstGroup = first[0] as { entries: readonly GPUBindGroupEntry[] };
+    const firstChunkParams = h.bufferByLabel('Splat.chunkParams');
+    expect((firstGroup.entries[2].resource as { buffer: unknown }).buffer).toBe(firstChunkParams);
+    const bgCountAfterFirst = h.bindGroups.length;
+
+    // 第二帧：相机移动强制重算 → 同一块复用同一个绑定组对象，不新建
+    h.resetRecords();
+    h.camera.position.x = 0.001;
+    h.pass.execute(h.encoder, h.target, 0);
+    expect(dispatchList(h).filter((d) => d.pipeline === 'project')).toHaveLength(1);
+    expect(g3Groups(h)[0]).toBe(first[0]);
+    expect(h.bindGroups.length).toBe(bgCountAfterFirst);
+
+    // 容量增长（+5000 个 → 6144）：缓冲整体重建，绑定组缓存作废；新组 3 不指向已销毁的旧 chunkParams
+    h.resetRecords();
+    h.collection.add(model(5000));
+    h.pass.execute(h.encoder, h.target, 0);
+    const after = g3Groups(h);
+    expect(after).toHaveLength(2);
+    expect(after[0]).not.toBe(first[0]);
+    expect((firstGroup.entries[2].resource as { buffer: { destroyed?: boolean } }).buffer.destroyed).toBe(true);
+    const newChunkParams = h.bufferByLabel('Splat.chunkParams');
+    expect(newChunkParams).not.toBe(firstChunkParams);
+    for (const group of after) {
+      const entries = (group as { entries: readonly GPUBindGroupEntry[] }).entries;
+      expect(entries[2].resource).toMatchObject({ buffer: newChunkParams, offset: 0, size: 128 });
+    }
+
+    // 重建后再次跨帧复用（新缓存生效）
+    h.resetRecords();
+    h.camera.position.x = 0.002;
+    h.pass.execute(h.encoder, h.target, 0);
+    const again = g3Groups(h);
+    expect(again[0]).toBe(after[0]);
+    expect(again[1]).toBe(after[1]);
+  });
+
+  it('O4：缺省关闭——即使稳定多帧低占用也不缩容；opt-in 后连续 stableFrames 帧才缩并重建', () => {
+    const h = makeSplatHarness();
+    const big = model(5000);
+    h.collection.add(big);
+    h.pass.updateCamera(h.camera);
+    h.pass.execute(h.encoder, h.target, 0);
+    expect(h.pass.debugStats().capacity).toBe(6144);
+    h.collection.remove(big);
+    h.collection.add(model(100)); // 需要 2048 ≤ 6144 × 0.5
+
+    // 缺省关闭：10 帧后仍不缩
+    for (let i = 0; i < 10; i++) h.pass.execute(h.encoder, h.target, 0);
+    expect(h.pass.debugStats().capacity).toBe(6144);
+
+    // opt-in（但只设 enabled:false 也不行）
+    h.pass.setCapacityReclaim({ enabled: false, stableFrames: 1, shrinkRatio: 0.9 });
+    h.pass.execute(h.encoder, h.target, 0);
+    expect(h.pass.debugStats().capacity).toBe(6144);
+  });
+
+  it('O4 opt-in：连续 stableFrames 帧低占用 → 缩到当前需求、重建缓冲/绑定组、当帧重算', () => {
+    const h = makeSplatHarness();
+    const big = model(5000);
+    h.collection.add(big);
+    h.pass.updateCamera(h.camera);
+    h.pass.execute(h.encoder, h.target, 0);
+    const oldWords = h.bufferByLabel('Splat.words')!;
+    const oldChunkParams = h.bufferByLabel('Splat.chunkParams')!;
+    expect(h.pass.debugStats().capacity).toBe(6144);
+
+    h.collection.remove(big);
+    h.collection.add(model(100));
+    h.pass.setCapacityReclaim({ enabled: true, stableFrames: 3, shrinkRatio: 0.5 });
+
+    // 第 1 帧（集合变了 → 重算）：低占用计数 1/3，容量不变
+    h.resetRecords();
+    h.pass.execute(h.encoder, h.target, 0);
+    expect(h.pass.debugStats().capacity).toBe(6144);
+    expect(dispatchList(h).length).toBeGreaterThan(0);
+    // 第 2 帧（静态短路）：计数 2/3，仍不缩、零 compute
+    h.resetRecords();
+    h.pass.execute(h.encoder, h.target, 0);
+    expect(h.pass.debugStats().capacity).toBe(6144);
+    expect(dispatchList(h)).toHaveLength(0);
+    // 第 3 帧：缩到 2048，整组重建（旧缓冲销毁），容量变化使指纹失效 → 当帧重算
+    h.resetRecords();
+    h.pass.execute(h.encoder, h.target, 0);
+    expect(h.pass.debugStats()).toEqual({ visibleModels: 1, visibleSplats: 100, capacity: 2048 });
+    expect(lastSizeOf(h, 'Splat.words')).toBe(2048 * 16);
+    expect(oldWords.destroyed).toBe(true);
+    expect(oldChunkParams.destroyed).toBe(true);
+    expect(h.bufferByLabel('Splat.words')).not.toBe(oldWords);
+    expect(dispatchList(h).filter((d) => d.pipeline === 'project')).toHaveLength(1);
+    expect(h.renderPasses).toHaveLength(1);
+    // 新 chunk 绑定组指向新 chunkParams
+    const group = g3Groups(h)[0] as { entries: readonly GPUBindGroupEntry[] };
+    expect((group.entries[2].resource as { buffer: unknown }).buffer).toBe(h.bufferByLabel('Splat.chunkParams'));
+
+    // 之后不再缩（2048 不大于 2048 × 0.5）
+    h.resetRecords();
+    for (let i = 0; i < 5; i++) h.pass.execute(h.encoder, h.target, 0);
+    expect(h.pass.debugStats().capacity).toBe(2048);
+    expect(lastSizeOf(h, 'Splat.words')).toBe(2048 * 16);
+  });
+
+  it('O4 setCapacityReclaim 非法参数直接抛错', () => {
+    const h = makeSplatHarness();
+    expect(() => h.pass.setCapacityReclaim({ enabled: true, stableFrames: 0 })).toThrow(/stableFrames/);
+    expect(() => h.pass.setCapacityReclaim({ enabled: true, stableFrames: 1.5 })).toThrow(/stableFrames/);
+    expect(() => h.pass.setCapacityReclaim({ enabled: true, shrinkRatio: 0 })).toThrow(/shrinkRatio/);
+    expect(() => h.pass.setCapacityReclaim({ enabled: true, shrinkRatio: 1 })).toThrow(/shrinkRatio/);
+    expect(() => h.pass.setCapacityReclaim({ enabled: true, shrinkRatio: Number.NaN })).toThrow(/shrinkRatio/);
+  });
+
+  it('挂点：collection.update 在 visible() 之前被调用（首帧 0 可见也能被层选出块）；无相机不调', () => {
+    const h = makeSplatHarness();
+    const tile = makeStubModel(100, 0);
+    const seenWhileUpdating: number[] = [];
+    const viewports: Array<{ width: number; height: number }> = [];
+    h.collection.addLayer({
+      update(_camera, viewport) {
+        seenWhileUpdating.push(h.collection.visible().length);
+        viewports.push(viewport);
+        // 模拟流式块就绪：在 update 内加入集合，本帧就应可见
+        if (h.collection.list.length === 0) h.collection.add(tile as unknown as SplatModel);
+      },
+    });
+    // 尚未 updateCamera：execute 只做资源准备，不调层
+    h.pass.execute(h.encoder, h.target, 0);
+    expect(seenWhileUpdating).toEqual([]);
+    expect(h.calls).toEqual([]);
+
+    h.pass.updateCamera(h.camera);
+    h.pass.execute(h.encoder, h.target, 0);
+    expect(seenWhileUpdating).toEqual([0]); // 选块时集合还空 → 层已先被调用
+    expect(viewports).toEqual([{ width: 1000, height: 1000 }]);
+    expect(h.computePasses).toHaveLength(1); // 首帧即画出来
+    expect(h.renderPasses).toHaveLength(1);
+    expect(h.collection.visible()).toEqual([tile]);
+  });
+
+  it('静态短路在分块层挂接时仍生效：相机静止 + 块集不变 → 零 compute；层翻 show → 重算', () => {
+    const h = makeSplatHarness();
+    const tile = makeStubModel(100, 0);
+    h.collection.add(tile as unknown as SplatModel);
+    h.pass.updateCamera(h.camera);
+    let updates = 0;
+    let flips = 0;
+    h.collection.addLayer({
+      update() {
+        updates++;
+        if (flips > 0) { flips--; tile.show = !tile.show; }
+      },
+    });
+    h.pass.execute(h.encoder, h.target, 0);
+    expect(dispatchList(h).length).toBeGreaterThan(0);
+
+    h.resetRecords();
+    h.pass.execute(h.encoder, h.target, 0);
+    expect(updates).toBe(2); // 层每帧都被调
+    expect(dispatchList(h)).toHaveLength(0); // 块集不变 → 短路
+    expect(h.renderPasses).toHaveLength(1);
+
+    // 层翻转块 show（模拟选块变化）→ 版本递增 → 必须重算
+    flips = 1;
+    h.resetRecords();
+    h.pass.execute(h.encoder, h.target, 0);
+    expect(tile.show).toBe(false);
+    expect(dispatchList(h)).toHaveLength(0); // 翻成不可见 → 零可见早退
+    expect(h.renderPasses).toHaveLength(0);
+
+    flips = 1;
+    h.resetRecords();
+    h.pass.execute(h.encoder, h.target, 0);
+    expect(tile.show).toBe(true);
+    expect(dispatchList(h).filter((d) => d.pipeline === 'project')).toHaveLength(1);
+    expect(h.renderPasses).toHaveLength(1);
+  });
+
+  it('collection.destroy 级联销毁分块层；layers 同步清空', () => {
+    const h = makeSplatHarness();
+    let destroyed = 0;
+    h.collection.addLayer({ update() { /* noop */ }, destroy() { destroyed++; } });
+    expect(h.collection.layers).toHaveLength(1);
+    h.collection.destroy();
+    expect(destroyed).toBe(1);
+    expect(h.collection.layers).toEqual([]);
+    expect(h.collection.list).toEqual([]);
   });
 });
 
