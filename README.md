@@ -165,6 +165,18 @@ CesiumGPU 是**纯 WebGPU 引擎**，不提供 WebGL2 回退。需要支持 **We
   `viewer.initialize()` 以 `WebGPUInitError`（带 `code`）reject，并在容器内显示友好提示（`[data-gpu-error]`）。
 - 运行时设备丢失（`device.lost`）会停止渲染并在容器内提示；详见 `Viewer.onDeviceLost` 文档。
 
+## 性能基准
+
+`scripts/bench/` 提供可重复的真机微基准（城市 3D Tiles / glTF / 百万点云 / 百万高斯含分块 LOD / 地形影像流送），输出 GPU（`timestamp-query`）、CPU、帧间隔与加载耗时，并按机器指纹做相对回归门禁：
+
+```bash
+npm run bench            # 全量 5 场景（首次自动生成离线夹具到 .omc/tmp/bench/fixtures）
+npm run bench:check      # 预算门禁（--check --repeat 3；CI 用）
+npm run bench:compare    # 与 CesiumJS 1.148.1 同机同夹具对比（需联网缓存一次）
+```
+
+方法、口径与局限见 [docs/perf/README.md](docs/perf/README.md)；实测数字见 [2026-12-19 Blackwell 报告](docs/perf/bench-2026-12-19-blackwell.md)。
+
 ## 技术栈
 
 - **WebGPU** + **WGSL** 着色器
