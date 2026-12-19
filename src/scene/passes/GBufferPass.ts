@@ -157,6 +157,16 @@ export class GBufferPass implements IPass {
   }
 
   /**
+   * PBR 材质组 2 的 BGL 身份（材质与色彩 W3 · R2：阴影 alpha 裁切深度管线与
+   * `Primitive._pbrBindGroup` 共用同一布局），或 null = 本 pass 尚未建 PBR 管线
+   * （惰性：集合里还没有 PBR 图元）。Scene 可在 `prepare()` 后经
+   * `shadow.setPbrMaterialBGL(...)` 下发；ShadowMap 自身也会按 caster 惰性取同一身份，不依赖时序。
+   */
+  getPbrMaterialBGL(): GPUBindGroupLayout | null {
+    return this._pbrPipelines?.materialBindGroupLayout ?? null;
+  }
+
+  /**
    * Depth texture for the synthetic-sensor channel (F3 SensorCam full-frame
    * metric-depth readback). Carries COPY_SRC; depth/stencil formats only
    * allow full-subresource copies, so the copy must span the whole texture.

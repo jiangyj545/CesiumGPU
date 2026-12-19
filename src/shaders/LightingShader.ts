@@ -24,7 +24,7 @@ import {
   AERIAL_PARAMS_STRUCT_WGSL,
   ATMO_AERIAL_WGSL,
 } from './AtmosphereSkyShader';
-import { LOCAL_LIGHT_WGSL_MODULE } from '../scene/LocalLight';
+import { LOCAL_LIGHT_PBR_WGSL_MODULE, LOCAL_LIGHT_WGSL_MODULE } from '../scene/LocalLight';
 
 /**
  * 地表环境光下限：地球表面（影像 / 地形瓦片、底座椭球、极地填充）在光照循环后
@@ -832,14 +832,34 @@ const PBR_MATERIAL_LOAD = `
   }`;
 
 /**
+ * 局部光累加行（`injectLocalLightCore` 注入的 FLOOR_LOCAL_LIGHTS 唯一一行）：
+ * PBR 变体在需要时把它拆成 `if (gShadingModel >= PBR_SHADING_MODEL_ID) { GGX } else { 旧公式 }`
+ * （else 分支逐字保留原行）。无局部光 / 非 PBR 的变体不触碰本行。
+ */
+const LOCAL_LIGHT_ACCUM_LINE = '  color += evaluateLocalLightsWGSL(worldPos, normal, viewDir, albedo, localLights, gAmbientOcclusion, gGlobeSpecScale);';
+/** 局部光 receiver 模块存在标记（`injectLocalLightCore` 的 binding 声明，唯一一处）。 */
+const LOCAL_LIGHT_DECL_MARKER = 'localLights : LocalLightBlock;';
+/** PBR 像素的局部光分派文本（材质与色彩 W3 · R1；else 分支 = 旧累加行逐字）。 */
+const LOCAL_LIGHT_PBR_DISPATCH = `  // PBR 像素走精确 GGX 局部光（不计半球环境光——环境光由 pbrIndirect 独家提供）；
+  // 其余像素逐字走旧 Blinn-Phong 公式（材质与色彩 W3 · R1）。
+  if (gShadingModel >= PBR_SHADING_MODEL_ID) {
+    color += evaluateLocalLightsPbrWGSL(worldPos, normal, viewDir, albedo, localLights, gGlobeSpecScale);
+  } else {
+    color += evaluateLocalLightsWGSL(worldPos, normal, viewDir, albedo, localLights, gAmbientOcclusion, gGlobeSpecScale);
+  }`;
+
+/**
  * PBR 模块（组 1 binding 5/6、组 3 binding 11 声明 + GGX / IBL 函数 + 分派器）。
  * `hasSky` = 该变体已含 AP（组 3 binding 4-7 可用，`atmAerialColor` 可调）：IBL 走 6 方向
  * 天空辐照 + 反射方向天空；否则退回半球环境光（向上白体 = 旧 ambient 逐值同口径）。
  * `occluded` = SSAO 已注入（`gAmbientOcclusion` 存在）：IBL 再乘它（AO 只乘间接光）。
+ * `withLocalLights` = 该变体同时含局部光模块（W3 · R1）：追加 `evaluateLocalLightsPbrWGSL`
+ * （与旧 Blinn-Phong 局部光并存，像素内按 gShadingModel 分派）；false 时模块文本与 W1 逐字节相同。
  * 与 `src/math/Brdf.ts` 逐式同式（单测 / 138 页探针对账）。
  */
-function buildPbrCoreModule(hasSky: boolean, occluded: boolean): string {
+function buildPbrCoreModule(hasSky: boolean, occluded: boolean, withLocalLights = false): string {
   const occlusion = occluded ? ' * gAmbientOcclusion' : '';
+  const localLightModule = withLocalLights ? LOCAL_LIGHT_PBR_WGSL_MODULE : '';
   const indirectFn = hasSky
     ? `fn pbrIndirect(normal: vec3<f32>, viewDir: vec3<f32>, up: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
   let nDotV = max(dot(normal, viewDir), 0.0);
@@ -1018,7 +1038,7 @@ fn computeDirectionalLight(
   }
   return legacyDirectionalLight(light, normal, viewDir, albedo);
 }
-`;
+${localLightModule}`;
 }
 
 /** `injectPbrCore` 的可选配置。 */
@@ -1050,12 +1070,22 @@ export function injectPbrCore(core: string, options: InjectPbrOptions = {}): str
     );
   }
   const occluded = core.includes(OCCLUSION_DECL);
-  const module = buildPbrCoreModule(hasSky, occluded);
-  return core
+  const withLocalLights = core.includes(LOCAL_LIGHT_DECL_MARKER);
+  if (withLocalLights && countOccurrences(core, LOCAL_LIGHT_ACCUM_LINE) !== 1) {
+    throw new Error(
+      'LightingShader.injectPbrCore: anchors drifted — local-light accumulation line not found exactly once (update LOCAL_LIGHT_ACCUM_LINE)'
+    );
+  }
+  const module = buildPbrCoreModule(hasSky, occluded, withLocalLights);
+  let out = core
     .replace(ALBEDO_ANCHOR, () => '  var albedo   = albedo4.rgb;')
     .replace(DIRECTIONAL_FN_HEAD, () => module + '\n' + DIRECTIONAL_LEGACY_HEAD)
     .replace(GLOBE_SPEC_ANCHOR, () => GLOBE_SPEC_ANCHOR + PBR_MATERIAL_LOAD)
     .replace(FLOOR_ANCHOR, () => PBR_INDIRECT_BLOCK + FLOOR_ANCHOR);
+  if (withLocalLights) {
+    out = out.replace(LOCAL_LIGHT_ACCUM_LINE, () => LOCAL_LIGHT_PBR_DISPATCH);
+  }
+  return out;
 }
 
 /** 4 参数原选择逻辑（16 变体，逐字节零回归；被带高级参数的入口复用）。 */

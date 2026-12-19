@@ -199,6 +199,27 @@ baseColor 仍走 `PrimitiveOptions.color` / `alpha` / `Primitive.setTexture()`�
 - `Model.fromGltfAsync({ shadingModel: 'pbr' })` 时：四张辅助贴图（Bitmap → `copyExternalImageToTexture`，
   KTX2 → `Ktx2Decoder.decodeToGpuTexture`）上传为 `rgba8unorm` `GPUTexture`，记入模型、`destroy()` 时释放；
   只有实际有法线贴图且几何有切线时才把 `tangents` 交给图元。`alphaMode: 'BLEND'` 仍走半透明旧路径。
+- **`KHR_materials_unlit`（W3 · R3）**：白名单已收录（`extensionsRequired` 不抛错）；材质
+  `extensions.KHR_materials_unlit` 存在（空对象即算）→ `ParsedMaterial.unlit = true`。`Model` 对 unlit 材质
+  **不构造 PBR 输入**（不上传辅助贴图、不进 PBR 管线），改走既有 `PrimitiveOptions.unlit`（`fs_unlit` 原样输出
+  基色，零着色器改动）——legacy 与 pbr 两种 `shadingModel` 下都生效。其它 `KHR_materials_*` 仍不支持（W4）。
+  **限制**：unlit 材质当前恒为单面剔除（`buildUnlitPipeline` 只有 `cullMode: 'back'` 一条变体，没有双面版本）——
+  glTF 材质上的 `doubleSided: true` 对 unlit 不生效（`primitive.doubleSided` 仍为 `false`），需要双面渲染请改用
+  PBR 着色模型。
+- **glTF 节点 TRS 动画（W3 · R4）**：`ParsedGltfModel` 增 `nodes`（TRS / matrix / children / mesh，按 JSON 原序）
+  与 `animations`（`translation` / `rotation` / `scale` 通道；`LINEAR` 向量 lerp / 四元数 slerp 最短弧、`STEP`、
+  `CUBICSPLINE` Hermite，`output` 每帧 `[inTangent, value, outTangent]`、四元数分量求值后归一化）；
+  `ParsedMeshPrimitive.nodeIndex` 指向所属节点。`nodeMatrix` 仍是初始世界矩阵——无动画 glb 的顶点 / 索引 /
+  `nodeMatrix` 输出逐字节不变、不出现 `animations` 字段。`Model.animations` 给出 `{ name, duration }`；
+  `model.playAnimation(index | name, { loop = true, speed = 1, startTime = 0 })`、`pauseAnimation()`、
+  `updateAnimation(timeSec)`、`animationTime`；`fromGltfAsync({ animation })` 载入后自动播放。
+  切换动画（再调 `playAnimation`）时先把全部节点复位到 glTF 静态 TRS 再求值新动画——上一条动画独有
+  的通道值不会残留；`loop: false` 播到末帧后自动暂停（`animationPlaying` 变 false、逐帧回调摘除），
+  仍可手动 `updateAnimation(t)` 回拖。按需渲染模式（`requestRenderMode: true`）下播放中的动画会持续出帧
+  （`Scene.preFrameUpdaters` 非空即视为脏源）；host 不是 `Scene`（没有 `addPreFrameUpdater`）时 warn 一次并
+  需手动 `updateAnimation` 驱动。
+  **限制**：无蒙皮（skins）/ 形变（`weights` 通道忽略并 warn 一次）；动画模型 + TAA 会有拖影（无速度缓冲，W4）；
+  图元包围球按图元矩阵更新（根级），节点摆幅超出初始局部球时可能被视锥剔除（W4 预留 padding）。
 
 ## 8. 示例页与验收探针
 
@@ -215,19 +236,38 @@ baseColor 仍走 `PrimitiveOptions.color` / `alpha` / `Primitive.setTexture()`�
 - 端到端场景：`node scripts/e2e/run.mjs --only pbr-smoke`（`scripts/e2e/scenarios/pbr-smoke.mjs`）：
   断言 `__errors` 为空、`__pbr.ready === true`，并把 3 个探针数值写进 `details.probes`。
 - CPU 参考：`src/math/Brdf.ts`（GGX D / Smith G / Schlick F / `envBrdfApprox` / 直接光与 IBL 参考实现，
-  WGSL 与它同式）；`tests/math/brdf.spec.ts` 钉能量守恒 / 互易 / 归一化。
+  WGSL 与它同式）；`tests/math/brdf.spec.ts` 钉能量守恒 / 互易 / 归一化。局部光的 PBR CPU 参考是
+  `evaluateLocalLightingPbr`（`src/scene/LocalLight.ts`，与 `LOCAL_LIGHT_PBR_WGSL_MODULE` 同式；
+  `tests/scene/localLightPbr.spec.ts`）。
+- 节点动画页：[139_gltfAnimation.html](http://localhost:3000/examples/139_gltfAnimation.html)（页面内纯 JS
+  生成 GLB，离线）：父节点公转 + 子节点自转 + STEP 闪烁方块；`window.__anim` 暴露 `ready` / `time` /
+  `playing` / `setTime(t)`（暂停并步进到 t，供周期闭合对拍：t=T 回到 t=0 姿态）/ `play()` / `pause()` /
+  `probe(x, y)` / `projectLocal(e, n, u)`。
 
 ## 9. 已知限制
 
 W1 范围内的取舍（W2 处理）：
-- **局部光**（点 / 聚光 / 矩形光）在 PBR 像素上仍沿用 Blinn-Phong（`LOCAL_LIGHT_WGSL_MODULE` 被多份测试
-  钉文本，矩形光需 LTC 单独验证）。
-- **BLEND 透明 PBR** 未实现（透明图元走 WBOIT 前向着色，无 GGX 变体）；`alphaMode: 'MASK'` 的**阴影**也
-  不裁切（阴影深度 pass 不看 alpha）。
+- **局部光 GGX（W3 · R1 已落地）**：PBR 像素（`gShadingModel ≥ 1`）的局部光改走精确 GGX
+  （`LightingShader.injectPbrCore` 在 pbr ∧ localLights 交叉变体里追加 `LOCAL_LIGHT_PBR_WGSL_MODULE`，
+  像素内按 `gShadingModel` 在 `evaluateLocalLightsPbrWGSL` 与旧 Blinn-Phong 间分派）。与 W1 前的差别：
+  - **不再计 `localLights.hemisphere`**（环境光由 `pbrIndirect` 独家提供，消除 W1 的双重半球环境光）；
+  - `LocalLightManager.specularScale`（UBO `header.w`）× 着色器侧 `gGlobeSpecScale` 仍是高光总乘子；
+  - 矩形面光沿用「最近代表点投影 + GGX」（无面积高光拉长；LTC 明确 defer W4）；
+  - legacy 像素与 `pbr = false` 的变体文本逐字节不变（旧 `evaluateLocalLightsWGSL` 保留）。
+- **alpha 裁切阴影（W3 · R2 已落地）**：`shadingModel: 'pbr'` 且 `alphaMode: 'MASK'`（`PrimitiveOptions.pbr.alphaCutoff`
+  给出 → `Primitive.isAlphaMask`）的投影图元在阴影深度 pass 走独立裁切管线（`SHADOW_DEPTH_CUTOUT_SHADER`：
+  `baseColor.a × baseColorFactor.a < alphaCutoff` → `discard`，双面 caster 走 `cullMode: 'none'`），投影带孔；
+  legacy 图元与 OPAQUE caster 仍走旧深度管线（`SHADOW_DEPTH_SHADER` 文本不变）。详见 [级联阴影](./shadows.md)。
+- **BLEND 透明 PBR** 未实现（透明图元走 WBOIT 前向着色，无 GGX 变体；`alphaMode: 'MASK'` + unlit 材质
+  的 alpha 裁切也不生效——`fs_unlit` 不看 alpha）。
 - **IBL 是解析近似**：6 方向天空辐照采样 + `EnvBRDFApprox` split-sum；没有粗糙度卷积 cubemap / SH9，
   金属会反射天空色但不会反射场景里的其它物体；`iblScale` 真机观感标定以示例页为准。
-- **KHR_materials_\*** 扩展（emissive_strength / clearcoat / transmission…）未解析（`extensionsRequired`
-  门禁会拒绝未知 required 扩展）；每贴图独立 sampler 与 `TEXCOORD_1` 不支持（`texCoord ≠ 0` 忽略）。
+- **`KHR_materials_*`**：W3 只支持 `KHR_materials_unlit`（见 §7）；`emissive_strength` / clearcoat /
+  transmission / volume / ior / sheen / `KHR_texture_transform` 等未解析（`extensionsRequired` 门禁仍会拒绝
+  未知 required 扩展）；每贴图独立 sampler 与 `TEXCOORD_1` 不支持（`texCoord ≠ 0` 忽略）。
+- **glTF 节点动画**（W3 · R4）：只做节点 TRS（无蒙皮 / 形变；`weights` 通道忽略并 warn 一次）；节点动画
+  逐帧重算父子世界矩阵并写入 `prim.modelMatrix`，但 TAA 对动画模型有拖影（无速度缓冲，W4）；模型包围球随
+  根矩阵更新，节点摆幅远超初始局部球时可能被视锥剔除。
 - **没有切线时的屏幕导数 TBN** 未启用（`scene.pbr.derivativeTbn` 预留 `false`）；无 `TANGENT`、无 UV 的
   法线贴图会被忽略。
 - **色彩残留**：多数内置特效未按 HDR 线性化（见 [effects.md](./effects.md) 第 11 节）；96 页海洋的折射
@@ -240,9 +280,9 @@ W1 范围内的取舍（W2 处理）：
   （着色器共 10 张片元纹理，仍在 16 张上限内）；只有含 PBR 图元或 HDR 线性的页面才编译新变体。
 - **非均匀缩放下的切线**：`worldTangent` 用 `normalMatrix`（模型矩阵逆转置）变换，对法线正确，但切线在
   非均匀缩放下会被拉斜；片元端 Gram-Schmidt 只能部分补偿（正交化后方向仍略偏）。均匀缩放 / 无缩放下精确。
-- **`toneMapping: 'none'` 调试直通与 PBR**：直通模式下各写入方输出显示域，但 PBR 像素的着色结果本质是
-  **线性值**（不做 `pow(1/2.2)` 编码）→ 观感偏暗；Legacy 像素按显示域直通不受影响。需要 A/B 观感对比时
-  请用默认 `aces` / `reinhard`。
+- **`toneMapping: 'none'` 调试直通与 PBR**：直通模式下 PBR 像素（`gShadingModel ≥ 1`）在线性域 → 输出前由
+  `TAIL_PASSTHROUGH_PBR` 做 `pow(c, 1/2.2)` gamma 编码到显示域（不做色调映射）；legacy / 地表 / unlit 像素
+  已是显示域，原样直通（`tests/scene/pbrLighting.spec.ts` 钉住尾段文本）。
 - **大气透视（AP）雾的混合域**：HDR 线性化后 `LightingPass` 仍在线性化之前的显示域里按旧系数混入 AP 雾
   （与 LDR 观感一致），再统一 `pow(2.2)` 转线性——即雾不是物理线性域的散射；属已知残留，W2 随大气
   透视重做统一。

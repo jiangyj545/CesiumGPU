@@ -151,6 +151,33 @@ receiver 侧 `relEye` 的误差主要来自深度纹素的量化：≈ 距离² 
 偏置的反解（`gbufGroundBiasW` / `shadowUndoGroundBiasExact` / 顶点级偏置量 `shadowGroundBiasStd`）在
 同目录的 `src/shadow/shadowGroundBias.ts`，同样逐步 f32、与 WGSL 同序。
 
+## 3.1 alpha 裁切投影（W3 · R2）
+
+带洞贴图（`alphaMode: 'MASK'`）的 **PBR 投影图元**可以投出带孔的影子：
+
+- 判据：`Primitive.isAlphaMask`（`PrimitiveOptions.pbr.alphaCutoff` 给出即为 true；legacy 图元的
+  `baseColorFactor.a < 1` 仍走半透明旧路径、不投影，行为不变）。
+- 着色器：独立模块 `SHADOW_DEPTH_CUTOUT_SHADER`（`src/shaders/ShadowShader.ts`；旧 `SHADOW_DEPTH_SHADER`
+  文本不变）。`vs_cutout` 复刻 `vs_main` 的三条 RTC 裁剪路径并输出 uv；`fs_alpha` 用组 1 的
+  `baseColorTexture` × 组 2 `PbrMaterial` 的 `baseColorFactor.a`，`alpha < params1.x`（alphaCutoff）→
+  `discard`（与 `GBufferShader.fs_pbr` 同式）；片元无颜色输出，只裁剪深度写入。
+- 管线：两条惰性建的深度管线（单面 `cullMode: 'back'` / 双面 `cullMode: 'none'`，按 `Primitive.doubleSided`），
+  布局 `[camBGL, 组 1 = G-Buffer opaque BGL1（身份复用）, 组 2 = PbrMaterial BGL（与 GBufferPass PBR 管线
+  同身份，按设备缓存 `getPbrMaterialBindGroupLayout`）]`；每个级联里切换 caster 时按需在普通深度管线与
+  裁切管线间切回，并 `setBindGroup(2, caster.pbrMaterialBindGroup)`（绑定为 null 时见下一条按需建出）。
+- 组 2 绑定按需建出：PBR 材质绑定（PbrMaterial UBO + 贴图）通常由 G-Buffer 的 `drawPbr` 首次绘制时建出；
+  但深度 pass 先于 G-Buffer 执行、且 G-Buffer 默认做视锥剔除，首帧与**从未进过主相机视锥**的 MASK caster
+  根本没有机会建绑定。`ShadowMap.execute` 遇到 `isAlphaMask` 且绑定尚为 null 的 caster 时，会用同一份
+  BGL 身份调 `Primitive.ensurePbrMaterialBindGroup(layout)` 即时建出，再走裁切管线——不再依赖「先被主
+  画面画过一次」。
+- 兜底（退回普通深度管线、影子整块实心）只在三种情况出现：① 按需建绑定仍返回 null（非 PBR / 缺 PBR
+  资源）；② 裁切管线仍在异步构建中（`createRenderPipelineAsync` 未 resolve，通常只是首次遇到 MASK caster
+  的那一帧）；③ 裁切管线构建被校验拒绝（Promise reject）——此时记录一次 `console.error`
+  （`alpha-cutout pipeline creation failed`）、置失败闸，之后永久退回普通深度管线，不关总开关。
+  Scene 可在 `GBufferPass.prepare()` 后调用 `shadow.setPbrMaterialBGL(gbufferPass.getPbrMaterialBGL())`
+  （幂等）；不调用时 ShadowMap 遇到 MASK caster 会自动取同一缓存身份。
+- 注意：`fs_unlit`（`KHR_materials_unlit`）不看 alpha，unlit + MASK 不裁切。
+
 ## 4. 已知限制
 
 1. **实例化 / 批量图元不投影**：`Primitive.drawShadow` 只画一次普通的索引绘制；自带渲染管线的
@@ -229,6 +256,7 @@ receiver 侧 `relEye` 的误差主要来自深度纹素的量化：≈ 距离² 
 | 改了 `mapSize` 后一帧没影子 | 不应出现：`setMapSize` 只置「需要重建」，旧纹理到下一次绘制的 `prepare` 才退役并重建（同一帧内完成）；若持续没有，查控制台的 `ShadowMap.prepare failed` |
 | 海面上的影子偏硬或略错位 | 海面特效走旧接收端（绝对坐标 + 归一化 `depthBias`）；可调旧字段 `depthBias` |
 | 阴影自动关闭并打印 `ShadowMap.prepare failed` | GPU 资源创建 / 校验失败时的自保：强制 `enabled = false`，按 `window.__errors` 里第一条 WebGPU 错误排查 |
+| MASK 贴图（棋盘格 / 植被）的影子仍是整块实心 | 只对 `shadingModel: 'pbr'` 且 `alphaCutoff` 给出的图元生效（`prim.isAlphaMask`）；确认 caster 已注册、不是 legacy / unlit 材质，并查 `window.__errors` 是否有 `alpha-cutout pipeline creation failed`（管线被校验拒绝会回退普通深度管线）。按需建绑定与裁切管线异步构建完成前的那一帧也会投实心影子——只在首帧出现属正常 |
 
 ## 6. 性能与显存
 
@@ -243,6 +271,8 @@ receiver 侧 `relEye` 的误差主要来自深度纹素的量化：≈ 距离² 
 （`shadow.debugCastersDrawn`）。深度 pass 与阴影采样只在 `enabled` 且有 caster 时产生；`updateFrame`
 （级联拟合，纯 CPU）每帧都跑、不看开关（见开头）。GPU 耗时以真机实测
 为准（设计目标：楼宇场景 1080p 下 PCSS 开 − 关 ≤ 1.0 ms、3×3 PCF ≤ 0.4 ms）。
+alpha 裁切 caster（W3 · R2）只在其自身深度绘制上多一次 baseColor 纹理采样 + alpha 比较（普通 caster
+仍走无 fragment 阶段的旧管线，零额外片元开销）。
 
 ## 示例页
 

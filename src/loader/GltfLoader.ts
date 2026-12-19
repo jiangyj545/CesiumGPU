@@ -19,6 +19,12 @@
  *  - KHR_mesh_quantization (integer POSITION/TEXCOORD/NORMAL accessors are read as floats)
  *  - TANGENT attribute passthrough; missing tangents generated from UVs when a
  *    normal map is present (src/math/TangentSpace.ts)
+ *  - KHR_materials_unlit（W3 · R3）：`extensions.KHR_materials_unlit` 存在 → `ParsedMaterial.unlit = true`
+ *    （Model 走既有 unlit 管线原样输出基色，零着色器改动）
+ *  - Node TRS animations（W3 · R4）：`ParsedGltfModel.nodes` / `animations` 保留节点层级与
+ *    translation / rotation / scale 通道（LINEAR / STEP / CUBICSPLINE，时间读数复用 async accessor
+ *    读取）；`ParsedMeshPrimitive.nodeIndex` 指向所属节点。`nodeMatrix` 仍是初始世界矩阵——无动画
+ *    glb 的顶点 / 索引 / nodeMatrix 输出逐字节不变。weights（形变）通道由 GltfAnimation 忽略。
  *  - extensionsRequired gate: unknown required extensions hard-fail with names
  */
 
@@ -27,6 +33,7 @@ import { readBufferView } from './BufferViewReader';
 import { DracoDecoder } from './DracoDecoder';
 import type { DecodedDracoPrimitive } from './DracoDecoder';
 import { generateTangents } from '../math/TangentSpace';
+import { multiplyMat4, trsToMatrix } from './GltfAnimation';
 
 // ── GLTF JSON type definitions ────────────────────────────────────────────────
 
@@ -43,8 +50,23 @@ interface GltfJson {
   accessors?: GltfAccessor[];
   bufferViews?: GltfBufferView[];
   buffers?: GltfBuffer[];
+  animations?: GltfAnimation[];
   extensionsUsed?: string[];
   extensionsRequired?: string[];
+}
+
+/** glTF 关键帧动画（W3 · R4；只解析节点 TRS 通道）。 */
+interface GltfAnimation {
+  name?: string;
+  channels?: Array<{
+    sampler?: number;
+    target?: { node?: number; path?: string };
+  }>;
+  samplers?: Array<{
+    input?: number;
+    output?: number;
+    interpolation?: string; // 'LINEAR'（缺省）| 'STEP' | 'CUBICSPLINE'
+  }>;
 }
 
 interface GltfNode {
@@ -118,6 +140,11 @@ interface GltfMaterial {
   alphaMode?: 'OPAQUE' | 'MASK' | 'BLEND';
   alphaCutoff?: number;
   doubleSided?: boolean;
+  /** 材质扩展（W3 · R3）：只认 `KHR_materials_unlit`（存在即 unlit；其它 KHR_materials_* 仍 W4）。 */
+  extensions?: {
+    KHR_materials_unlit?: object;
+    [key: string]: unknown;
+  };
 }
 
 interface GltfTexture {
@@ -229,6 +256,12 @@ export interface ParsedMaterial {
   /** alphaMode === 'MASK' 时的裁切阈值，glTF 缺省 0.5。 */
   alphaCutoff: number;
   doubleSided: boolean;
+  /**
+   * KHR_materials_unlit（W3 · R3）：true = 材质声明了 `extensions.KHR_materials_unlit`。
+   * Model 据此跳过 PBR 输入、改走既有 `PrimitiveOptions.unlit`（fs_unlit 原样输出基色），
+   * legacy / pbr 两种 shadingModel 下都生效；缺省 false（旧 glb 行为不变）。
+   */
+  unlit: boolean;
 }
 
 /** One GPU-ready mesh primitive (vertices interleaved, uint32 indices). */
@@ -253,6 +286,73 @@ export interface ParsedMeshPrimitive {
    * the primitive has TEXCOORD_0. Absent otherwise (no normal map).
    */
   tangents?: Float32Array;
+  /**
+   * 所属 glTF 节点的下标（W3 · R4；`ParsedGltfModel.nodes[nodeIndex]`）。节点动画播放时
+   * `Model` 用当前节点世界矩阵重算本图元的 `modelMatrix`；`nodeMatrix` 仍保持加载时的初始
+   * 世界矩阵（无动画 glb 输出逐字节不变）。b3dm / i3dm 等离开场景图单独构造的图元可缺省。
+   */
+  nodeIndex?: number;
+}
+
+/** glTF 节点层级（W3 · R4）：按 JSON 原序保存 TRS / matrix / children / mesh。 */
+export interface ParsedGltfNode {
+  /** 在 `json.nodes` 中的下标。 */
+  index: number;
+  /** `node.name`（可缺省）。 */
+  name?: string;
+  /** 子节点下标（`node.children`；缺省空数组）。 */
+  children: number[];
+  /** 静态平移（缺省 `[0, 0, 0]`）。 */
+  translation: [number, number, number];
+  /** 静态旋转四元数 `[x, y, z, w]`（缺省 `[0, 0, 0, 1]`）。 */
+  rotation: [number, number, number, number];
+  /** 静态缩放（缺省 `[1, 1, 1]`）。 */
+  scale: [number, number, number];
+  /** 列主序 4×4 局部矩阵（节点声明 `matrix` 时覆盖 TRS；无则 undefined）。 */
+  matrix?: Float32Array;
+  /** `node.mesh` 下标（可缺省）。 */
+  mesh?: number;
+}
+
+/** 动画通道目标路径（W3 · R4；`weights` 形变通道解析后由 GltfAnimation 忽略并 warn 一次）。 */
+export type GltfAnimationPath = 'translation' | 'rotation' | 'scale' | 'weights';
+
+/** 关键帧插值方式（glTF 缺省 LINEAR）。 */
+export type GltfAnimationInterpolation = 'LINEAR' | 'STEP' | 'CUBICSPLINE';
+
+/** 单个动画通道：把 sampler 的结果写进 node 的 path 属性。 */
+export interface ParsedGltfAnimationChannel {
+  /** 目标节点下标（`json.nodes` 下标）。 */
+  node: number;
+  /** 目标属性路径（`weights` 保留给求值端 warn 并忽略）。 */
+  path: GltfAnimationPath;
+  /** `animation.samplers` 下标。 */
+  sampler: number;
+}
+
+/**
+ * 动画采样器：input = 关键帧时间（SCALAR float，秒）；output = 值数组。
+ *  - LINEAR / STEP：每关键帧 `valueSize` 个分量（translation/scale = 3，rotation = 4）；
+ *  - CUBICSPLINE：每关键帧 `3 × valueSize` 个分量，布局 `[inTangent, value, outTangent]`
+ *    （同时存在于 `output` 数组内，按 glTF 规范顺序）。
+ */
+export interface ParsedGltfAnimationSampler {
+  /** 关键帧时间（秒，SCALAR float）。 */
+  input: Float32Array;
+  /** 关键帧值（分量按插值方式排布，见接口说明）。 */
+  output: Float32Array;
+  /** 插值方式（非法值解析时 warn 并回退 LINEAR）。 */
+  interpolation: GltfAnimationInterpolation;
+}
+
+/** 一条 glTF 动画（name / channels / samplers；duration 由 GltfAnimation.animationDuration 计算）。 */
+export interface ParsedGltfAnimation {
+  /** `animation.name`（可缺省）。 */
+  name?: string;
+  /** 通道列表（TRS 通道 + `weights` 保留项）。 */
+  channels: ParsedGltfAnimationChannel[];
+  /** 采样器列表（通道的 `sampler` 下标指向它）。 */
+  samplers: ParsedGltfAnimationSampler[];
 }
 
 /** The full result of parsing a GLTF/GLB file. */
@@ -264,6 +364,16 @@ export interface ParsedGltfModel {
    * matrix. Absent when no accessor declares min/max.
    */
   bounds?: { min: number[]; max: number[] };
+  /**
+   * glTF 节点表（W3 · R4；`json.nodes` 原序）。仅在 glb 声明了节点时给出；无动画模型
+   * Model 不读取本字段（走原静态 `nodeMatrix` 路径，零开销）。
+   */
+  nodes?: ParsedGltfNode[];
+  /**
+   * 解析后的动画表（W3 · R4）。只在 `json.animations` 非空时给出；没有动画的 glb 不出现
+   * 本字段（输出结构与旧版一致）。
+   */
+  animations?: ParsedGltfAnimation[];
 }
 
 // ── Component-type constants ──────────────────────────────────────────────────
@@ -287,7 +397,8 @@ const ACCESSOR_TYPE_COUNT: Record<string, number> = {
  *  - KHR_texture_basisu：KTX2 贴图字节交给 GPU 侧 Ktx2Decoder；
  *  - KHR_draco_mesh_compression：Draco 压缩图元（DracoDecoder）；
  *  - EXT_meshopt_compression：meshopt 压缩 bufferView（BufferViewReader）；
- *  - KHR_mesh_quantization：整数/量化属性按浮点读取。
+ *  - KHR_mesh_quantization：整数/量化属性按浮点读取；
+ *  - KHR_materials_unlit（W3 · R3）：材质扩展标记 → `ParsedMaterial.unlit`（Model 走 unlit 管线）。
  * required 里有白名单之外的扩展 → 抛错列名；仅 used → console.warn 降级。
  */
 const SUPPORTED_EXTENSIONS = [
@@ -295,6 +406,7 @@ const SUPPORTED_EXTENSIONS = [
   'KHR_draco_mesh_compression',
   'EXT_meshopt_compression',
   'KHR_mesh_quantization',
+  'KHR_materials_unlit',
 ];
 
 // ── GltfLoader ────────────────────────────────────────────────────────────────
@@ -546,6 +658,10 @@ export class GltfLoader {
       await GltfLoader._visitNode(json, buffers, images, ktx2Sources, nodeIndex, identityMatrix, result);
     }
 
+    // W3 · R4：保留节点层级 / 动画；没有动画或节点声明的旧 glb 不新增字段（输出结构不变）。
+    GltfLoader._collectNodes(json, result);
+    await GltfLoader._parseAnimations(json, buffers, result);
+
     GltfLoader._accumulateBounds(json, result);
 
     return result;
@@ -642,7 +758,7 @@ export class GltfLoader {
         for (const prim of mesh.primitives) {
           const parsed = await GltfLoader._parsePrimitive(json, buffers, images, ktx2Sources, prim);
           if (parsed) {
-            result.primitives.push({ ...parsed, nodeMatrix: worldMatrix });
+            result.primitives.push({ ...parsed, nodeMatrix: worldMatrix, nodeIndex });
           }
         }
       }
@@ -652,6 +768,86 @@ export class GltfLoader {
     for (const childIndex of (node.children ?? [])) {
       await GltfLoader._visitNode(json, buffers, images, ktx2Sources, childIndex, worldMatrix, result);
     }
+  }
+
+  /**
+   * 节点表（W3 · R4）：按 `json.nodes` 原序保存 TRS（缺省 = glTF 规范缺省值）/ `matrix` /
+   * children / mesh。只在 glb 声明了节点时写 `result.nodes`。
+   */
+  private static _collectNodes(json: GltfJson, result: ParsedGltfModel): void {
+    const nodes = json.nodes;
+    if (!nodes || nodes.length === 0) return;
+    result.nodes = nodes.map((node, index): ParsedGltfNode => ({
+      index,
+      ...(node.name !== undefined ? { name: node.name } : {}),
+      children: [...(node.children ?? [])],
+      translation: node.translation
+        ? [node.translation[0], node.translation[1], node.translation[2]]
+        : [0, 0, 0],
+      rotation: node.rotation
+        ? [node.rotation[0], node.rotation[1], node.rotation[2], node.rotation[3]]
+        : [0, 0, 0, 1],
+      scale: node.scale ? [node.scale[0], node.scale[1], node.scale[2]] : [1, 1, 1],
+      ...(node.matrix ? { matrix: new Float32Array(node.matrix) } : {}),
+      ...(node.mesh !== undefined ? { mesh: node.mesh } : {}),
+    }));
+  }
+
+  /**
+   * 动画表（W3 · R4）：解析 `json.animations` 的 samplers（input 时间 / output 值，经
+   * `_readFloatAccessor` 读成 Float32Array；分量数取 accessor 类型）与 channels（node / path /
+   * sampler）。`weights` 通道原样保留（求值端忽略并 warn 一次）；非法通道跳过、非法 sampler
+   * 以空采样器占位（保持 sampler 下标对齐）。
+   */
+  private static async _parseAnimations(
+    json: GltfJson,
+    buffers: ArrayBuffer[],
+    result: ParsedGltfModel
+  ): Promise<void> {
+    const jsonAnims = json.animations;
+    if (!jsonAnims || jsonAnims.length === 0) return;
+    const out: ParsedGltfAnimation[] = [];
+    for (const anim of jsonAnims) {
+      const samplers: ParsedGltfAnimationSampler[] = [];
+      for (const raw of (anim.samplers ?? [])) {
+        if (raw.input === undefined || raw.output === undefined) {
+          console.warn('GltfLoader: animation sampler missing input/output accessor – skipped');
+          samplers.push({ input: new Float32Array(0), output: new Float32Array(0), interpolation: 'LINEAR' });
+          continue;
+        }
+        const inputComps = ACCESSOR_TYPE_COUNT[json.accessors?.[raw.input]?.type ?? 'SCALAR'] ?? 1;
+        const outputComps = ACCESSOR_TYPE_COUNT[json.accessors?.[raw.output]?.type ?? 'VEC4'] ?? 4;
+        const input = await GltfLoader._readFloatAccessor(json, buffers, raw.input, inputComps);
+        const output = await GltfLoader._readFloatAccessor(json, buffers, raw.output, outputComps);
+        const rawInterp = raw.interpolation ?? 'LINEAR';
+        let interpolation: GltfAnimationInterpolation = 'LINEAR';
+        if (rawInterp === 'STEP' || rawInterp === 'CUBICSPLINE') {
+          interpolation = rawInterp;
+        } else if (rawInterp !== 'LINEAR') {
+          console.warn(`GltfLoader: unsupported animation interpolation "${rawInterp}" – using LINEAR`);
+        }
+        samplers.push({ input, output, interpolation });
+      }
+      const channels: ParsedGltfAnimationChannel[] = [];
+      for (const ch of (anim.channels ?? [])) {
+        const node = ch.target?.node;
+        const rawPath = ch.target?.path;
+        const sampler = ch.sampler;
+        if (node === undefined || rawPath === undefined || sampler === undefined) continue;
+        if (rawPath !== 'translation' && rawPath !== 'rotation' && rawPath !== 'scale' && rawPath !== 'weights') {
+          console.warn(`GltfLoader: unsupported animation channel path "${rawPath}" – skipped`);
+          continue;
+        }
+        if (sampler < 0 || sampler >= samplers.length) continue;
+        channels.push({ node, path: rawPath, sampler });
+      }
+      out.push({
+        ...(anim.name !== undefined ? { name: anim.name } : {}),
+        channels,
+        samplers,
+      });
+    }
+    result.animations = out;
   }
 
   // ── Mesh primitive parsing ───────────────────────────────────────────────────
@@ -1226,6 +1422,7 @@ export class GltfLoader {
       alphaMode:       'OPAQUE',
       alphaCutoff:     0.5,
       doubleSided:     false,
+      unlit:           false,
     };
 
     if (materialIndex === undefined || !json.materials) return defaults;
@@ -1241,6 +1438,10 @@ export class GltfLoader {
     const doubleSided     = mat.doubleSided ?? false;
     const emissiveFactor  = (mat.emissiveFactor ?? [0, 0, 0]) as [number, number, number];
     const alphaCutoff     = mat.alphaCutoff ?? 0.5;
+    // KHR_materials_unlit（W3 · R3）：扩展对象存在即 unlit（规范里它没有任何属性）。
+    const extensions = mat.extensions;
+    const unlit = extensions !== undefined && extensions !== null
+      && extensions.KHR_materials_unlit !== undefined && extensions.KHR_materials_unlit !== null;
 
     // 五张贴图统一解析（KTX2 优先；texCoord≠0 忽略）
     const base = GltfLoader._resolveTexture(json, images, ktx2Sources, pbr.baseColorTexture);
@@ -1259,6 +1460,7 @@ export class GltfLoader {
       normalTexture: nor.image, normalKtx2: nor.ktx2, normalScale,
       occlusionTexture: occ.image, occlusionKtx2: occ.ktx2, occlusionStrength,
       emissiveTexture: emi.image, emissiveKtx2: emi.ktx2, emissiveFactor,
+      unlit,
     };
   }
 
@@ -1365,62 +1567,22 @@ export class GltfLoader {
 
   /**
    * Convert TRS (translation / rotation / scale) to a column-major 4×4 matrix.
+   * 逐式实现在 `GltfAnimation.trsToMatrix`（loader / Model 动画共用单一实现，输出逐位相同）。
    */
   private static _trsToMatrix(
     translation: [number, number, number],
     rotation:    [number, number, number, number],
     scale:       [number, number, number]
   ): Float32Array {
-    const [tx, ty, tz] = translation;
-    const [qx, qy, qz, qw] = rotation;
-    const [sx, sy, sz] = scale;
-
-    // Quaternion → rotation matrix
-    const x2 = qx + qx, y2 = qy + qy, z2 = qz + qz;
-    const xx = qx * x2, xy = qx * y2, xz = qx * z2;
-    const yy = qy * y2, yz = qy * z2, zz = qz * z2;
-    const wx = qw * x2, wy = qw * y2, wz = qw * z2;
-
-    const m = new Float32Array(16);
-    // Column 0
-    m[0] = (1 - (yy + zz)) * sx;
-    m[1] = (xy + wz) * sx;
-    m[2] = (xz - wy) * sx;
-    m[3] = 0;
-    // Column 1
-    m[4] = (xy - wz) * sy;
-    m[5] = (1 - (xx + zz)) * sy;
-    m[6] = (yz + wx) * sy;
-    m[7] = 0;
-    // Column 2
-    m[8]  = (xz + wy) * sz;
-    m[9]  = (yz - wx) * sz;
-    m[10] = (1 - (xx + yy)) * sz;
-    m[11] = 0;
-    // Column 3 (translation)
-    m[12] = tx;
-    m[13] = ty;
-    m[14] = tz;
-    m[15] = 1;
-
-    return m;
+    return trsToMatrix(translation, rotation, scale);
   }
 
   /**
    * Multiply two column-major 4×4 matrices: result = a × b.
+   * 逐式实现在 `GltfAnimation.multiplyMat4`（loader / Model 动画共用单一实现）。
    */
   private static _multiplyMat4(a: Float32Array, b: Float32Array): Float32Array {
-    const r = new Float32Array(16);
-    for (let col = 0; col < 4; col++) {
-      for (let row = 0; row < 4; row++) {
-        let sum = 0;
-        for (let k = 0; k < 4; k++) {
-          sum += a[k * 4 + row] * b[col * 4 + k];
-        }
-        r[col * 4 + row] = sum;
-      }
-    }
-    return r;
+    return multiplyMat4(a, b);
   }
 }
 

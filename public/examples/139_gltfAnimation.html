@@ -1,0 +1,515 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 139：glTF 节点 TRS 动画 - CesiumGPU</title>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;width:330px;max-height:calc(100% - 24px);
+      overflow:auto;padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 6px;color:#9fd0ff}
+    .cg-panel .hint{font-size:12px;line-height:1.5;color:#8fa8c8;margin:0 0 8px}
+    .cg-panel button{margin:2px 4px 2px 0;padding:4px 12px;font-size:12px;cursor:pointer;
+      background:rgba(40,80,140,.55);color:#d8e8ff;border:1px solid rgba(120,180,255,.35);border-radius:5px}
+    .cg-panel button.active{background:rgba(30,140,90,.85);border-color:#4ade80}
+    .cg-panel label{display:flex;align-items:center;gap:8px;margin:5px 0;font-size:12px;color:#9db8d8}
+    .cg-panel input[type=range]{flex:1}
+    .cg-panel #info{font:12px/1.6 Consolas,Menlo,monospace;color:#b5e3a8;white-space:pre-wrap;
+      background:rgba(0,0,0,.25);border-radius:6px;padding:6px 8px;margin-top:8px}
+    .cg-hud{position:absolute;right:12px;bottom:12px;z-index:9000;padding:6px 10px;border-radius:6px;
+      background:rgba(10,18,30,.82);color:#8ecafc;font:12px/1.5 Consolas,Menlo,monospace}
+  </style>
+</head>
+<body>
+  <div id="cesiumContainer"></div>
+  <div class="cg-panel">
+    <h1>139 · glTF 节点 TRS 动画</h1>
+    <p class="hint">
+      页面内用纯 JS 生成最小 GLB（零外部素材）：父节点公转（rotation 通道）+ 子节点自转
+      （父子层级带动）+ 方块 STEP 闪烁（scale 通道）。动画 <code>demo</code> 周期 4 s，
+      LINEAR 四元数 slerp + STEP 阶梯。API：<code>model.playAnimation / pauseAnimation / updateAnimation</code>。
+    </p>
+    <div>
+      <button id="btnPlay" class="active">暂停</button>
+      <button id="btnLoop" class="active">循环: 开</button>
+    </div>
+    <label>时间 t <input id="timeRange" type="range" min="0" max="4" step="0.05" value="0"><b id="timeVal">0.00</b></label>
+    <div id="info">初始化…</div>
+  </div>
+  <div class="cg-hud" id="hud">anim --</div>
+  <script src="./js/demo-utils.js"></script>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+
+    const DEG = Math.PI / 180;
+    const SITE = { lon: 121.499, lat: 31.239 };
+    const RE = engine.Camera.EARTH_SCALE;
+    const E2 = 1 - engine.Camera.WGS84_POLAR_RATIO * engine.Camera.WGS84_POLAR_RATIO;
+    const DURATION = 4;                 // 动画周期（秒）
+    const UNIT_M = 5;                   // 1 glTF 单位 = 5 m
+
+    const P0 = [0, 0, 0];
+    engine.ecefFromLonLatHeight(SITE.lon, SITE.lat, 0.5, P0);
+    const sLon = Math.sin(SITE.lon * DEG), cLon = Math.cos(SITE.lon * DEG);
+    const sLat = Math.sin(SITE.lat * DEG), cLat = Math.cos(SITE.lat * DEG);
+    const E = [-sLon, cLon, 0];
+    const N = [-sLat * cLon, -sLat * sLon, cLat];
+    const U = [cLat * cLon, cLat * sLon, sLat];
+
+    function rel(e, n, u) {
+      return [
+        (E[0] * e + N[0] * n + U[0] * u) / RE,
+        (E[1] * e + N[1] * n + U[1] * u) / RE,
+        (E[2] * e + N[2] * n + U[2] * u) / RE,
+      ];
+    }
+    function world(e, n, u) {
+      const r = rel(e, n, u);
+      return [P0[0] + r[0], P0[1] + r[1], P0[2] + r[2]];
+    }
+    function dirWorld(v) {
+      return [
+        E[0] * v[0] + N[0] * v[1] + U[0] * v[2],
+        E[1] * v[0] + N[1] * v[1] + U[1] * v[2],
+        E[2] * v[0] + N[2] * v[1] + U[2] * v[2],
+      ];
+    }
+    function normalize3(v) {
+      const l = Math.hypot(v[0], v[1], v[2]) || 1;
+      return [v[0] / l, v[1] / l, v[2] / l];
+    }
+    function geoTarget(e, n, u) {
+      const p = world(e, n, u);
+      const lat = Math.atan(p[2] / Math.hypot(p[0], p[1]) / (1 - E2));
+      const s = Math.sin(lat);
+      const surfaceR = Math.hypot(Math.cos(lat), (1 - E2) * s) / Math.sqrt(1 - E2 * s * s);
+      return {
+        lon: Math.atan2(p[1], p[0]) / DEG,
+        lat: lat / DEG,
+        height: (Math.hypot(p[0], p[1], p[2]) / surfaceR - 1) * RE,
+      };
+    }
+    /** 模型矩阵：站点局部 ENU（米）→ 归一化 ECEF；glTF Y-up → 引擎 Z-up（同 36 页 placeMatrix）。 */
+    function placeMatrix(e, n, u, headingDeg) {
+      const p = world(e, n, u);
+      const ecefMeters = new engine.Cartesian3(p[0] * RE, p[1] * RE, p[2] * RE);
+      const enu = engine.Transforms.eastNorthUpToFixedFrame(ecefMeters);
+      const rot = engine.Matrix4.fromRotationZ(headingDeg * DEG);
+      const yUp = engine.Matrix4.fromRotationX(Math.PI / 2);
+      return engine.Matrix4.multiply(enu, engine.Matrix4.multiply(rot, yUp, new engine.Matrix4()), new engine.Matrix4());
+    }
+
+    function interleave(pos, nrm, uv) {
+      const count = pos.length / 3;
+      const v = new Float32Array(count * 8);
+      for (let i = 0; i < count; i++) {
+        const o = i * 8;
+        v[o] = pos[i * 3]; v[o + 1] = pos[i * 3 + 1]; v[o + 2] = pos[i * 3 + 2];
+        v[o + 3] = nrm[i * 3]; v[o + 4] = nrm[i * 3 + 1]; v[o + 5] = nrm[i * 3 + 2];
+        v[o + 6] = uv[i * 2]; v[o + 7] = uv[i * 2 + 1];
+      }
+      return v;
+    }
+    function groundDisc(radius, seg = 48) {
+      const pos = [], nrm = [], uv = [], idx = [];
+      const up = dirWorld([0, 0, 1]);
+      pos.push(0, 0, 0); nrm.push(up[0], up[1], up[2]); uv.push(0.5, 0.5);
+      for (let i = 0; i <= seg; i++) {
+        const a = (i / seg) * Math.PI * 2;
+        const q = rel(radius * Math.cos(a), radius * Math.sin(a), 0);
+        pos.push(q[0], q[1], q[2]);
+        nrm.push(up[0], up[1], up[2]);
+        uv.push(0.5 + 0.5 * Math.cos(a), 0.5 + 0.5 * Math.sin(a));
+      }
+      for (let i = 1; i <= seg; i++) idx.push(0, i, i + 1);
+      return { vertices: interleave(pos, nrm, uv), indices: new Uint32Array(idx) };
+    }
+
+    // ── 纯 JS 生成最小 GLB：父节点公转 + 子节点自转 + STEP 闪烁（全离线）──
+    function buildAnimGlb() {
+      const h = 0.28;
+      const faces = [
+        { n: [1, 0, 0],  u: [0, 0, 1], v: [0, 1, 0] },
+        { n: [-1, 0, 0], u: [0, 0, 1], v: [0, 1, 0] },
+        { n: [0, 1, 0],  u: [1, 0, 0], v: [0, 0, 1] },
+        { n: [0, -1, 0], u: [1, 0, 0], v: [0, 0, 1] },
+        { n: [0, 0, 1],  u: [1, 0, 0], v: [0, 1, 0] },
+        { n: [0, 0, -1], u: [1, 0, 0], v: [0, 1, 0] },
+      ];
+      const positions = [], normals = [], uvs = [], indices = [];
+      faces.forEach((f, fi) => {
+        for (const [su, sv] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
+          positions.push(
+            f.n[0] * h + f.u[0] * h * su + f.v[0] * h * sv,
+            f.n[1] * h + f.u[1] * h * su + f.v[1] * h * sv,
+            f.n[2] * h + f.u[2] * h * su + f.v[2] * h * sv,
+          );
+          normals.push(f.n[0], f.n[1], f.n[2]);
+          uvs.push((su + 1) / 2, (sv + 1) / 2);
+        }
+        const b = fi * 4;
+        indices.push(b, b + 1, b + 2, b, b + 2, b + 3);
+      });
+      const pos = new Float32Array(positions), nrm = new Float32Array(normals), uv = new Float32Array(uvs);
+      const idx = new Uint16Array(indices);
+      const times = new Float32Array([0, 1, 2, 3, 4]);
+      // 绕 Y 轴每 90° 一个关键帧（象限四元数 → slerp 走 90° 最短弧，组合成整圈）
+      const spins = [];
+      for (let k = 0; k < 5; k++) {
+        const a = (k / 4) * Math.PI * 2;
+        spins.push(0, Math.sin(a / 2), 0, Math.cos(a / 2));
+      }
+      const rotate = new Float32Array(spins);
+      const spin = new Float32Array(spins);
+      const blink = new Float32Array([
+        1, 1, 1,   0.001, 0.001, 0.001,   1, 1, 1,   0.001, 0.001, 0.001,   1, 1, 1,
+      ]);
+      const chunks = [pos, nrm, uv, idx, times, rotate, spin, blink];
+      const views = [];
+      const byteChunks = [];
+      let offset = 0;
+      for (const c of chunks) {
+        const bytes = new Uint8Array(c.buffer, c.byteOffset, c.byteLength);
+        const pad = (4 - (offset % 4)) % 4;
+        if (pad) { byteChunks.push(new Uint8Array(pad)); offset += pad; }
+        views.push({ buffer: 0, byteOffset: offset, byteLength: bytes.length });
+        byteChunks.push(bytes);
+        offset += bytes.length;
+      }
+      const padEnd = (4 - (offset % 4)) % 4;
+      if (padEnd) { byteChunks.push(new Uint8Array(padEnd)); offset += padEnd; }
+      const bin = new Uint8Array(offset);
+      let o = 0;
+      for (const c of byteChunks) { bin.set(c, o); o += c.length; }
+
+      const min = [-h, -h, -h], max = [h, h, h];
+      const json = {
+        asset: { version: '2.0', generator: 'CesiumGPU demo 139' },
+        scene: 0,
+        scenes: [{ nodes: [0, 2] }],
+        nodes: [
+          { name: 'orbitRoot', children: [1], translation: [0, 0.55, 0] },
+          { name: 'orbitBody', mesh: 0, translation: [1.4, 0, 0] },
+          { name: 'blinker', mesh: 1, translation: [-1.4, 0.85, 0] },
+        ],
+        meshes: [
+          { primitives: [{ attributes: { POSITION: 0, NORMAL: 1, TEXCOORD_0: 2 }, indices: 3, mode: 4, material: 0 }] },
+          { primitives: [{ attributes: { POSITION: 0, NORMAL: 1, TEXCOORD_0: 2 }, indices: 3, mode: 4, material: 1 }] },
+        ],
+        materials: [
+          { pbrMetallicRoughness: { baseColorFactor: [0.95, 0.55, 0.25, 1], metallicFactor: 0, roughnessFactor: 0.6 } },
+          { pbrMetallicRoughness: { baseColorFactor: [0.25, 0.75, 0.95, 1], metallicFactor: 0, roughnessFactor: 0.6 } },
+        ],
+        accessors: [
+          { bufferView: 0, componentType: 5126, count: pos.length / 3, type: 'VEC3', min, max },
+          { bufferView: 1, componentType: 5126, count: nrm.length / 3, type: 'VEC3' },
+          { bufferView: 2, componentType: 5126, count: uv.length / 2, type: 'VEC2' },
+          { bufferView: 3, componentType: 5123, count: idx.length, type: 'SCALAR' },
+          { bufferView: 4, componentType: 5126, count: 5, type: 'SCALAR' },
+          { bufferView: 5, componentType: 5126, count: 5, type: 'VEC4' },
+          { bufferView: 6, componentType: 5126, count: 5, type: 'VEC4' },
+          { bufferView: 7, componentType: 5126, count: 5, type: 'VEC3' },
+        ],
+        bufferViews: views,
+        buffers: [{ byteLength: bin.length }],
+        animations: [{
+          name: 'demo',
+          channels: [
+            { sampler: 0, target: { node: 0, path: 'rotation' } },
+            { sampler: 1, target: { node: 1, path: 'rotation' } },
+            { sampler: 2, target: { node: 2, path: 'scale' } },
+          ],
+          samplers: [
+            { input: 4, output: 5, interpolation: 'LINEAR' },
+            { input: 4, output: 6, interpolation: 'LINEAR' },
+            { input: 4, output: 7, interpolation: 'STEP' },
+          ],
+        }],
+      };
+      return buildGlbBlob(json, bin);
+    }
+
+    function buildGlbBlob(json, bin) {
+      const jsonBytes = new TextEncoder().encode(JSON.stringify(json));
+      const jsonPad = (4 - (jsonBytes.length % 4)) % 4;
+      const binPad = (4 - (bin.length % 4)) % 4;
+      const total = 12 + 8 + jsonBytes.length + jsonPad + 8 + bin.length + binPad;
+      const out = new ArrayBuffer(total);
+      const dv = new DataView(out);
+      const bytes = new Uint8Array(out);
+      dv.setUint32(0, 0x46546C67, true);
+      dv.setUint32(4, 2, true);
+      dv.setUint32(8, total, true);
+      let off = 12;
+      dv.setUint32(off, jsonBytes.length + jsonPad, true);
+      dv.setUint32(off + 4, 0x4E4F534A, true);
+      bytes.set(jsonBytes, off + 8);
+      bytes.fill(0x20, off + 8 + jsonBytes.length, off + 8 + jsonBytes.length + jsonPad);
+      off += 8 + jsonBytes.length + jsonPad;
+      dv.setUint32(off, bin.length + binPad, true);
+      dv.setUint32(off + 4, 0x004E4942, true);
+      bytes.set(bin, off + 8);
+      return new Blob([out], { type: 'model/gltf-binary' });
+    }
+
+    function demo(viewer) {
+      const scene = viewer.scene;
+      const context = viewer.context;
+      const $ = (id) => document.getElementById(id);
+
+      const SUN = normalize3(dirWorld(normalize3([-0.35, -0.45, 0.82])));
+      scene.lights[0].direction = [-SUN[0], -SUN[1], -SUN[2]];
+      scene.lights[0].color = [1.0, 0.98, 0.92];
+      scene.lights[0].intensity = 2.2;
+      scene.lights[0].ambientIntensity = 0.25;
+
+      // 平地（unlit 深灰圆盘，半径 40 m）
+      const ground = groundDisc(40);
+      const groundPrim = new engine.Primitive(context, {
+        vertices: ground.vertices, indices: ground.indices,
+        color: new engine.Color(0.085, 0.095, 0.11, 1), unlit: true,
+        origin: [P0[0], P0[1], P0[2]],
+      });
+      scene.addPrimitive(groundPrim);
+
+      const blobUrl = URL.createObjectURL(buildAnimGlb());
+      const modelUrl = blobUrl;
+
+      let model = null;
+      let ready = false;
+      let loopOn = true;
+      let manualClock = false;
+      let manualBase = 0;
+
+      // ── 探针：GPU 回读单像素（同 138 页配方：frameHooks 里拷交换链纹理，mapAsync）──
+      const gpuCanvas = viewer.canvas.getContext('webgpu');
+      const device = context.device;
+      gpuCanvas.configure({
+        device,
+        format: context.preferredFormat,
+        alphaMode: 'opaque',
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+      });
+      async function probe(x, y) {
+        const canvas = viewer.canvas;
+        const px = Math.max(0, Math.min(canvas.width - 1, Math.round(x)));
+        const py = Math.max(0, Math.min(canvas.height - 1, Math.round(y)));
+        const buf = device.createBuffer({ size: 256, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+        let copied = false;
+        const doCopy = (encoder) => {
+          if (copied) return;
+          copied = true;
+          encoder.copyTextureToBuffer(
+            { texture: gpuCanvas.getCurrentTexture(), origin: { x: px, y: py } },
+            { buffer: buf, bytesPerRow: 256, rowsPerImage: 1 },
+            [1, 1, 1],
+          );
+        };
+        scene.frameHooks.push(doCopy);
+        const t0 = performance.now();
+        while (!copied && performance.now() - t0 < 10000) {
+          await new Promise((resolve) => requestAnimationFrame(resolve));
+        }
+        const i = scene.frameHooks.indexOf(doCopy);
+        if (i !== -1) scene.frameHooks.splice(i, 1);
+        if (!copied) {
+          buf.destroy();
+          throw new Error('probe: capture hook did not run within 10 s');
+        }
+        await device.queue.onSubmittedWorkDone();
+        await buf.mapAsync(GPUMapMode.READ);
+        const src = new Uint8Array(buf.getMappedRange());
+        const bgra = context.preferredFormat === 'bgra8unorm';
+        const out = {
+          x: px, y: py,
+          r: bgra ? src[2] : src[0],
+          g: src[1],
+          b: bgra ? src[0] : src[2],
+          a: 255,
+        };
+        buf.unmap();
+        buf.destroy();
+        return out;
+      }
+      function projectLocal(e, n, u) {
+        const p = world(e, n, u);
+        const m = viewer.camera.viewProjectionMatrix.values;
+        const cx = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12];
+        const cy = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13];
+        const cw = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
+        const canvas = viewer.canvas;
+        return {
+          x: Math.round(((cx / cw) * 0.5 + 0.5) * canvas.width),
+          y: Math.round((0.5 - (cy / cw) * 0.5) * canvas.height),
+        };
+      }
+
+      function updateReadout() {
+        const errs = Array.isArray(window.__errors) ? window.__errors.length : 0;
+        if (!model) {
+          $('info').textContent = '加载中…';
+          return;
+        }
+        $('info').textContent =
+          `t = ${model.animationTime.toFixed(3)} s / ${DURATION} s\n` +
+          `playing=${model.animationPlaying} · active=${model.activeAnimationIndex} · loop=${loopOn}\n` +
+          `animations: ${model.animations.map((a, i) => `${i}:${a.name ?? '?'}(${a.duration}s)`).join(', ')}\n` +
+          `errors: ${errs}`;
+        $('hud').textContent = `anim t=${model.animationTime.toFixed(2)} · ${model.animationPlaying ? 'play' : 'pause'} · errors ${errs}`;
+        $('hud').style.color = errs > 0 ? '#ff6369' : '#8ecafc';
+        $('timeRange').value = String(model.animationTime);
+        $('timeVal').textContent = model.animationTime.toFixed(2);
+      }
+
+      function rafDrive(now) {
+        if (!model || !model.animationPlaying) return;
+        if (manualClock) model.updateAnimation((now - manualBase) / 1000);
+        requestAnimationFrame(rafDrive);
+      }
+
+      function startPlay() {
+        if (!model) return;
+        model.playAnimation(0, { loop: loopOn });
+        manualBase = performance.now();
+        const startWall = performance.now();
+        const startTime = model.animationTime;
+        requestAnimationFrame(rafDrive);
+        // Scene.preFrameUpdaters 未接线时（挂点补丁未合）页面兜底：320 ms 后仍停在起始时间 → 页面自己步进
+        setTimeout(() => {
+          if (model.animationPlaying && model.animationTime === startTime && performance.now() - startWall > 250) {
+            manualClock = true;
+            manualBase = performance.now();
+          }
+        }, 320);
+        $('btnPlay').classList.toggle('active', true);
+        $('btnPlay').textContent = '暂停';
+        updateReadout();
+      }
+      function pausePlay() {
+        if (!model) return;
+        model.pauseAnimation();
+        manualClock = false;
+        $('btnPlay').classList.remove('active');
+        $('btnPlay').textContent = '播放';
+        updateReadout();
+      }
+      /** 手动步进到时间 t（秒；loop 取模 → t=T 回到 t=0 姿态，供周期闭合验收）。 */
+      async function setTime(t) {
+        if (!model) throw new Error('setTime: model not ready');
+        const n = Number(t);
+        if (!Number.isFinite(n)) throw new TypeError('setTime: finite seconds required');
+        model.pauseAnimation();
+        manualClock = false;
+        if (model.activeAnimationIndex < 0) {
+          model.playAnimation(0, { loop: loopOn });
+          model.pauseAnimation();
+        }
+        model.updateAnimation(n);
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        $('btnPlay').classList.remove('active');
+        $('btnPlay').textContent = '播放';
+        updateReadout();
+        return model.animationTime;
+      }
+
+      window.__anim = {
+        viewer, scene,
+        get model() { return model; },
+        get ready() { return ready; },
+        get time() { return model ? model.animationTime : 0; },
+        get playing() { return model ? model.animationPlaying : false; },
+        duration: DURATION,
+        names: () => (model ? model.animations.map((a) => a.name) : []),
+        setTime, probe, projectLocal,
+        play: startPlay, pause: pausePlay,
+        groundPrim,
+      };
+
+      $('btnPlay').addEventListener('click', () => {
+        if (!model) return;
+        if (model.animationPlaying) pausePlay();
+        else startPlay();
+      });
+      $('btnLoop').addEventListener('click', () => {
+        loopOn = !loopOn;
+        $('btnLoop').classList.toggle('active', loopOn);
+        $('btnLoop').textContent = `循环: ${loopOn ? '开' : '关'}`;
+        if (model && model.animationPlaying) {
+          const at = model.animationTime;
+          model.playAnimation(0, { loop: loopOn, startTime: at });
+          manualBase = performance.now();
+        }
+        updateReadout();
+      });
+      $('timeRange').addEventListener('input', (e) => { setTime(Number(e.target.value)); });
+
+      // ── 加载模型（页面内生成 GLB → Blob URL；正确放置用 ENU × rot × yUp）──
+      (async () => {
+        try {
+          model = await engine.Model.fromGltfAsync({
+            url: modelUrl,
+            scene,
+            modelMatrix: placeMatrix(0, 0, 0.5, 0),
+            scale: UNIT_M / RE,
+            shadingModel: 'legacy',
+          });
+          URL.revokeObjectURL(blobUrl);
+          // 初始姿态 t=0
+          model.playAnimation(0, { loop: true });
+          model.pauseAnimation();
+          model.updateAnimation(0);
+
+          // 机位：南侧 22 m、高 9 m，看向模型中心（局部米）
+          const CAM = [0, -22, 9];
+          const LOOK = [0, 0.5, 3.5];
+          viewer.camera.setView({
+            destination: geoTarget(CAM[0], CAM[1], CAM[2]),
+            orientation: {
+              heading: Math.atan2(LOOK[0] - CAM[0], LOOK[1] - CAM[1]),
+              pitch: -Math.atan2(CAM[2] - LOOK[2], Math.hypot(LOOK[0] - CAM[0], LOOK[1] - CAM[1])),
+              roll: 0,
+            },
+          });
+
+          updateReadout();
+          setInterval(updateReadout, 250);
+          requestAnimationFrame(() => requestAnimationFrame(() => { ready = true; updateReadout(); }));
+          // 自动播放（若 Scene.preFrameUpdaters 已接线则逐帧推进；否则页面兜底步进）
+          startPlay();
+        } catch (err) {
+          window.__DEMO_OK = false;
+          DemoUtils.showError('139 页模型加载失败', err);
+        }
+      })();
+    }
+
+    // ── 标准启动模板 ────────────────────────────────────────────────────────────
+    (async () => {
+      let viewer;
+      window.viewer = null;
+      window.__anim = null;
+      try {
+        ({ viewer } = await DemoUtils.startup({
+          engine,
+          view: null,
+          imagery: 'none',
+          title: '139 · glTF 节点 TRS 动画',
+        }));
+      } catch (err) {
+        window.__DEMO_OK = false;
+        return;
+      }
+      try {
+        window.viewer = viewer;
+        demo(viewer);
+        if (DemoUtils.showCode) DemoUtils.showCode(demo, '139 · glTF 节点 TRS 动画 · 核心代码');
+        window.__DEMO_OK = true;
+      } catch (err) {
+        window.__DEMO_OK = false;
+        DemoUtils.showError('示例逻辑执行失败', err);
+      }
+    })();
+  </script>
+</body>
+</html>

@@ -364,3 +364,129 @@ fn cssmShadowFactor(px: vec2<f32>, relEye: vec3<f32>, normal: vec3<f32>, viewDis
 `;
 
 export default SHADOW_DEPTH_SHADER;
+
+/**
+ * Alpha 裁切阴影的独立深度模块（材质与色彩 W3 · R2）。
+ *
+ * 与 {@link SHADOW_DEPTH_SHADER} 并存（旧常量文本逐字节不变：非 MASK 图元仍走旧管线，
+ * 无 fragment 阶段）。只给 `shadingModel:'pbr'` 且 `alphaMode:'MASK'` 的投影图元使用：
+ *  - `vs_cutout`：与 `vs_main` 逐式相同的三条裁剪路径（矩阵 RTC / origin RTC / 世界坐标），
+ *    额外输出 `@location(0) uv` 给片元阶段采样 baseColor 贴图（顶点槽 0 布局同 G-Buffer，
+ *    取 `@location(0) position` 与 `@location(2) uv`）；
+ *  - `fs_alpha`：采样组 1 的 `baseColorTexture`（G-Buffer 组 1 身份复用），alpha =
+ *    `texel.a × PbrMaterial.baseColorFactor.a`，`alpha < params1.x`（alphaCutoff）→ `discard`；
+ *    `params1.y` 的 `PBR_FLAG_ALPHA_MASK` 位与 `GBufferShader.fs_pbr` 的 MASK 判据同式
+ *    （flags 位位域见 GBufferShader.PBR_FLAG_ALPHA_MASK）。片元无颜色输出——深度 pass
+ *    零颜色目标（fragment 阶段只做 discard，深度仍由光栅化写）。
+ *  - 组 2 = PbrMaterial UBO（复用 `buildPbrPipelines` 的组 2 BGL 身份，`Primitive._pbrBindGroup`）。
+ *  `ModelUniforms` / `ShadowView` 两段与 `SHADOW_DEPTH_SHADER` 逐字相同（组 0 / 组 1 共享绑定）。
+ */
+export const SHADOW_DEPTH_CUTOUT_SHADER = /* wgsl */`
+// ── Uniforms ──────────────────────────────────────────────────────────────────
+
+// 级联光源矩阵（每级联一个 bind group：同一 UBO 按 256B 对齐偏移，绑定前 96B）。
+// 布局单一来源：src/shadow/ShadowMap.ts（SHADOW_VIEW_UBO_SIZE）。全 vec4 / mat4x4。
+//   lightRotProj : @0   正交投影 × 光源旋转，平移列 = 0（顶点先减级联中心再乘它）
+//   centerHi     : @64  级联中心 double-single 高位（xyz；w 未用）
+//   centerLo     : @80  级联中心低位（xyz；w 未用）
+struct ShadowView {
+  lightRotProj : mat4x4<f32>,
+  centerHi     : vec4<f32>,
+  centerLo     : vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> shadowView : ShadowView;
+
+// Model uniforms — 与 GBufferShader 的 ModelUniforms 逐字相同（含注释；tests/shadow/
+// shadowShader.spec 逐字对账）。组 1 按身份复用 G-Buffer 管线的 BGL1，才能共用
+// Primitive 的模型 bind group；深度绘制不读 normalMatrix / originLo.w，但布局必须占位。
+struct ModelUniforms {
+  modelMatrix  : mat4x4<f32>,
+  normalMatrix : mat4x4<f32>,  // upper-left 3x3 of inverse-transpose model matrix
+  originHi     : vec4<f32>,    // @128 RTC: 几何中心高位（真 WGS84 归一化），w=flag(1=RTC)
+  originLo     : vec4<f32>,    // @144 RTC: 中心低位；顶点 attribute = 相对中心偏移
+}
+
+@group(1) @binding(0) var<uniform> model : ModelUniforms;
+// 基色纹理与采样器 = G-Buffer 组 1 的 binding 1/2（同一 bind group 身份复用）。
+@group(1) @binding(1) var baseColorTexture : texture_2d<f32>;
+@group(1) @binding(2) var baseColorSampler : sampler;
+
+// PBR 材质参数（组 2 binding 0；布局单一来源 PBR_MATERIAL_OFFSETS / PBR_MATERIAL_UBO_SIZE，
+// 与 GBufferShader 的 struct PbrMaterial 逐成员一致）。本模块只读 baseColorFactor.a 与 params1。
+struct PbrMaterial {
+  baseColorFactor : vec4<f32>,   // @0   线性 RGBA（glTF baseColorFactor）
+  params0         : vec4<f32>,   // @16  (metallicFactor, roughnessFactor, occlusionStrength, normalScale)
+  emissiveFactor  : vec4<f32>,   // @32  线性 RGB（w 未用）
+  params1         : vec4<f32>,   // @48  (alphaCutoff, flags, 0, 0)
+}
+
+@group(2) @binding(0) var<uniform> pbrMaterial : PbrMaterial;
+
+// params1.y 位标志（与 GBufferShader.PBR_FLAG_ALPHA_MASK 同值）
+const PBR_FLAG_ALPHA_MASK: u32 = 16u;
+
+// ── Cutout vertex / fragment ─────────────────────────────────────────────────
+
+struct CutoutVertexInput {
+  @location(0) position : vec3<f32>,
+  @location(2) uv       : vec2<f32>,
+}
+
+struct CutoutVertexOutput {
+  @builtin(position) clipPosition : vec4<f32>,
+  @location(0) uv                 : vec2<f32>,
+}
+
+// 三条裁剪路径与 SHADOW_DEPTH_SHADER.vs_main 逐式相同（矩阵 RTC / origin RTC / 世界坐标），
+// 额外把顶点 uv 传给片元阶段做 baseColor 采样。
+@vertex
+fn vs_cutout(in: CutoutVertexInput) -> CutoutVertexOutput {
+  var out: CutoutVertexOutput;
+  out.uv = in.uv;
+  if (model.originHi.w > 1.5) {
+    // 矩阵 RTC（flag = 2，须在 flag = 1 分支之前）：顶点 = 模型局部坐标，平移在 originHi / Lo。
+    let p3 = vec3<f32>(in.position);
+    let m3 = model.modelMatrix;
+    let local = vec3<f32>(
+      m3[0][0] * p3.x + m3[1][0] * p3.y + m3[2][0] * p3.z,
+      m3[0][1] * p3.x + m3[1][1] * p3.y + m3[2][1] * p3.z,
+      m3[0][2] * p3.x + m3[1][2] * p3.y + m3[2][2] * p3.z);
+    let pRelCenter = local + model.originLo.xyz
+                   + (model.originHi.xyz - shadowView.centerHi.xyz)
+                   - shadowView.centerLo.xyz;
+    out.clipPosition = shadowView.lightRotProj * vec4<f32>(pRelCenter, 1.0);
+  } else if (model.originHi.w > 0.5) {
+    // origin RTC（flag = 1）：顶点 = 相对几何中心的偏移。
+    let dHi = model.originHi.xyz - shadowView.centerHi.xyz;
+    let dLo = model.originLo.xyz - shadowView.centerLo.xyz;
+    let pRelCenter = in.position + dHi + dLo;
+    out.clipPosition = shadowView.lightRotProj * vec4<f32>(pRelCenter, 1.0);
+  } else {
+    // 世界坐标图元（flag = 0）：先按模型矩阵得到 f32 世界坐标，再减级联中心。
+    let worldPos4 = model.modelMatrix * vec4<f32>(in.position, 1.0);
+    let pRelCenter = worldPos4.xyz - shadowView.centerHi.xyz - shadowView.centerLo.xyz;
+    out.clipPosition = shadowView.lightRotProj * vec4<f32>(pRelCenter, 1.0);
+  }
+  return out;
+}
+
+// alphaMode = MASK 裁切：与 GBufferShader.fs_pbr 同式（alpha = texel.a × baseColorFactor.a，
+// alpha < params1.x → discard）。无颜色输出——只裁剪深度写入。
+@fragment
+fn fs_alpha(in: CutoutVertexOutput) {
+  let flags = u32(pbrMaterial.params1.y);
+  let baseTexel = textureSample(baseColorTexture, baseColorSampler, in.uv);
+  let baseAlpha = baseTexel.a * pbrMaterial.baseColorFactor.a;
+  if ((flags & PBR_FLAG_ALPHA_MASK) != 0u) {
+    if (baseAlpha < pbrMaterial.params1.x) {
+      discard;
+    }
+  }
+}
+`;
+
+/** 裁切阴影模块的顶点入口名（ShadowMap 建管线用 / 单测对账）。 */
+export const SHADOW_CUTOUT_VERTEX_ENTRY_POINT = 'vs_cutout';
+/** 裁切阴影模块的片元入口名（ShadowMap 建管线用 / 单测对账）。 */
+export const SHADOW_CUTOUT_FRAGMENT_ENTRY_POINT = 'fs_alpha';

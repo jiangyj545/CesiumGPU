@@ -1618,3 +1618,9 @@ export type {
 } from './tileset/TilesetMetadata';
 export { IonResource, buildIonEndpointUrl, parseIonEndpoint, ION_DEFAULT_SERVER } from './loader/IonResource';
 export type { IonAssetEndpoint, IonAssetEndpointAttribution, IonResourceFromAssetIdOptions, IonTilesetOptions } from './loader/IonResource';
+// glTF 节点 TRS 动画（W3 R4）
+export type { ModelAnimationInfo, ModelPlayAnimationOptions, PreFrameUpdater } from './scene/Model';
+export type {
+  ParsedGltfNode, ParsedGltfAnimation, ParsedGltfAnimationChannel, ParsedGltfAnimationSampler,
+  GltfAnimationPath, GltfAnimationInterpolation,
+} from './loader/GltfLoader';

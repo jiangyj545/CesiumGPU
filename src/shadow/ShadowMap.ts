@@ -2,10 +2,15 @@ import { Context } from '../renderer/Context';
 import { Frustum } from '../renderer/Frustum';
 import { Camera } from '../scene/Camera';
 import { DirectionalLight } from '../scene/DirectionalLight';
-import { Primitive } from '../scene/Primitive';
+import { Primitive, getPbrMaterialBindGroupLayout } from '../scene/Primitive';
 import { Cartesian3 } from '../math/Cartesian3';
 import { Matrix4 } from '../math/Matrix4';
-import { SHADOW_DEPTH_SHADER } from '../shaders/ShadowShader';
+import {
+  SHADOW_CUTOUT_FRAGMENT_ENTRY_POINT,
+  SHADOW_CUTOUT_VERTEX_ENTRY_POINT,
+  SHADOW_DEPTH_CUTOUT_SHADER,
+  SHADOW_DEPTH_SHADER,
+} from '../shaders/ShadowShader';
 import { snapCascadeBox, splitDoubleSingle } from './shadowMath';
 
 /**
@@ -63,6 +68,18 @@ export const SHADOW_RECEIVER_OFFSETS = {
 
 /** 每级联光源矩阵在共享 UBO 中的步长（minUniformBufferOffsetAlignment 安全值）。 */
 const CAM_UBO_STRIDE = 256;
+
+/**
+ * 裁切深度管线的顶点槽 0（W3 · R2）：与 G-Buffer 相同的 8 float 交错布局（arrayStride 32），
+ * 只声明位置（0）与 uv（2）——uv 给片元阶段采样 baseColor 贴图（见 SHADOW_DEPTH_CUTOUT_SHADER）。
+ */
+const SHADOW_CUTOUT_VERTEX_SLOT0: GPUVertexBufferLayout = {
+  arrayStride: 32,
+  attributes: [
+    { shaderLocation: 0, offset: 0, format: 'float32x3' },  // position
+    { shaderLocation: 2, offset: 24, format: 'float32x2' }, // uv
+  ],
+};
 
 /**
  * 第③波新增参数的缺省值：类属性的初值，也是 updateFrame 夹取时的回退值。
@@ -413,6 +430,29 @@ export class ShadowMap {
   private _prepared = false;
   private _failed = false;
 
+  // ── Alpha 裁切阴影（材质与色彩 W3 · R2）──────────────────────────────────────
+  /**
+   * PBR 材质组 2 的 BGL 身份（`GBufferPass.getPbrMaterialBGL()` 或
+   * `getPbrMaterialBindGroupLayout(device)` 同款缓存对象）。null = 尚未注入 / 尚无 PBR 图元：
+   * 遇到 MASK caster 时再惰性取同一身份（`setPbrMaterialBGL` 幂等；同一身份不重建）。
+   */
+  private _pbrMaterialBGL: GPUBindGroupLayout | null = null;
+  /** prepare 缓存的组 0 / 组 1 BGL 身份（裁切管线布局复用；teardown 置空）。 */
+  private _camBGL: GPUBindGroupLayout | null = null;
+  private _modelBGL: GPUBindGroupLayout | null = null;
+  /** 惰性建的裁切深度管线对（单面 cull back / 双面 cull none）+ 构建时用的组 2 身份。 */
+  private _cutoutSingle: GPURenderPipeline | null = null;
+  private _cutoutDouble: GPURenderPipeline | null = null;
+  private _cutoutPbrBGL: GPUBindGroupLayout | null = null;
+  /** 裁切管线构建失败（记录一次后永久退回普通深度管线，不影响其它 caster）。 */
+  private _cutoutFailed = false;
+  /** 异步裁切管线构建在途（`createRenderPipelineAsync` 未 resolve 前不重复发起）。 */
+  private _cutoutBuildPending = false;
+  /** 在途构建所用的组 2 BGL 身份（与 `_cutoutBuildPending` 配套）。 */
+  private _cutoutPendingBGL: GPUBindGroupLayout | null = null;
+  /** 构建代际：teardown / 换 BGL 后递增，迟到的旧 Promise 结果（resolve / reject）一律丢弃。 */
+  private _cutoutBuildToken = 0;
+
   /**
    * 每帧矩阵与参数（updateFrame 更新；execute / receiver UBO 消费）。`_viewProjs[i]` 是
    * 绝对坐标的 view-proj（fitLightOrtho 的 viewProjAbs）：裁剪视锥 + 接收端旧字段 cascadeMatrix；
@@ -475,6 +515,24 @@ export class ShadowMap {
     if (s === this.mapSize && !this._needsRebuild) return;
     this.mapSize = s;
     this._needsRebuild = true;
+  }
+
+  /**
+   * 下发 PBR 材质组 2 的 BGL 身份（alpha 裁切阴影，W3 · R2）。幂等：同一对象重复下发为 no-op；
+   * 换了对象 → 作废已建的裁切管线（下一次遇到 MASK caster 时按新身份重建）。传 null = 清空。
+   * Scene 可在 `GBufferPass.prepare()` 后调用；不调用也行——遇到 MASK caster 时按
+   * `getPbrMaterialBindGroupLayout(device)` 取同一缓存身份（与 `buildPbrPipelines` 同源）。
+   */
+  setPbrMaterialBGL(layout: GPUBindGroupLayout | null): void {
+    if (layout === this._pbrMaterialBGL) return;
+    this._pbrMaterialBGL = layout;
+    this._cutoutSingle = null;
+    this._cutoutDouble = null;
+    this._cutoutPbrBGL = null;
+    // 在途异步构建按代际丢弃（旧 BGL 的 resolve/reject 不得写到新 BGL 的缓存/失败闸）。
+    this._cutoutBuildPending = false;
+    this._cutoutPendingBGL = null;
+    this._cutoutBuildToken++;
   }
 
   // ── 帧驱动 ──────────────────────────────────────────────────────────────────
@@ -610,7 +668,8 @@ export class ShadowMap {
           depthStoreOp: 'store',
         },
       });
-      pass.setPipeline(this._pipeline);
+      let currentPipeline: GPURenderPipeline = this._pipeline;
+      pass.setPipeline(currentPipeline);
       pass.setBindGroup(0, camBG);
       for (const caster of this._casters) {
         if (frustum) {
@@ -619,6 +678,32 @@ export class ShadowMap {
             if (decision === 'culled') this.debugCastersCulled++;
             continue;
           }
+        }
+        // alpha 裁切阴影（W3 · R2）：PBR + MASK → 切裁切管线并绑组 2（PbrMaterial UBO + 贴图）。
+        // 组 2 绑定未由 `drawPbr` 建出（首帧 / 从未进过主视锥的 caster）时按需调
+        // `ensurePbrMaterialBindGroup` 即时建出；仍建不出 / 裁切管线仍在异步构建 → 普通深度管线。
+        let cutout: GPURenderPipeline | null = null;
+        let bindGroup2: GPUBindGroup | null = null;
+        if (caster.isAlphaMask === true && !this._cutoutFailed) {
+          bindGroup2 = caster.pbrMaterialBindGroup;
+          if (bindGroup2 == null) {
+            const bgl = this._pbrMaterialBGL ?? caster.pbrMaterialBindGroupLayout
+              ?? getPbrMaterialBindGroupLayout(this._context.device);
+            bindGroup2 = caster.ensurePbrMaterialBindGroup(bgl);
+          }
+          if (bindGroup2 != null) {
+            cutout = this._cutoutPipelineFor(caster.doubleSided === true, caster.pbrMaterialBindGroupLayout);
+          }
+        }
+        if (cutout !== null && bindGroup2 !== null) {
+          if (currentPipeline !== cutout) {
+            pass.setPipeline(cutout);
+            currentPipeline = cutout;
+          }
+          pass.setBindGroup(2, bindGroup2);
+        } else if (currentPipeline !== this._pipeline) {
+          pass.setPipeline(this._pipeline);
+          currentPipeline = this._pipeline;
         }
         // 逐 caster 绑定组 1（模型 UBO/纹理）+ 顶点索引缓冲并绘制。
         caster.drawShadow(pass, camBG);
@@ -701,10 +786,13 @@ export class ShadowMap {
       });
       // 组 1 按身份复用 G-Buffer 管线 BGL1 —— Primitive._opaqueModelBindGroup
       // 以该布局对象创建，跨管线共用必须同一身份（先例 buildUnlitPipeline）。
+      const modelBGL = opaquePipeline.getBindGroupLayout(1);
+      this._camBGL = camBGL;
+      this._modelBGL = modelBGL;
       this._pipeline = device.createRenderPipeline({
         label: 'Shadow.CascadeDepthPipeline',
         layout: device.createPipelineLayout({
-          bindGroupLayouts: [camBGL, opaquePipeline.getBindGroupLayout(1)],
+          bindGroupLayouts: [camBGL, modelBGL],
         }),
         vertex: {
           module: shader,
@@ -757,6 +845,115 @@ export class ShadowMap {
     }
   }
 
+  /**
+   * 取（或惰性构建）alpha 裁切深度管线（W3 · R2）。布局 = `[camBGL, 组1=opaque BGL1, 组2=PbrMaterial BGL]`
+   *（组 0 / 1 / 2 全部按身份复用：camBGL 来自本类 prepare，组 1 来自 opaquePipeline 的 BGL1，
+   * 组 2 来自 `setPbrMaterialBGL` / caster / `getPbrMaterialBindGroupLayout(device)` 同一缓存对象）。
+   * 两条变体：单面 cull back / 双面 cull none（`Primitive.doubleSided`）。
+   *
+   * 异步构建（审查 R2）：WebGPU 管线校验失败是「返回无效管线 / Promise reject」而非同步抛错，
+   * 故优先 `device.createRenderPipelineAsync`：未 resolve 前返回 null（本帧走普通深度管线），
+   * resolve 后缓存复用；reject 才置 `_cutoutFailed`（记录一次 `console.error`，后续 caster 永久
+   * 退回普通深度管线，不动 `enabled`）。旧桩设备缺 `createRenderPipelineAsync` 时退回同步
+   * `createRenderPipeline`（保留兼容）。返回 null = 当前不可用。
+   */
+  private _cutoutPipelineFor(
+    doubleSided: boolean,
+    casterBGL: GPUBindGroupLayout | null,
+  ): GPURenderPipeline | null {
+    if (this._cutoutFailed) return null;
+    if (!this._camBGL || !this._modelBGL) return null;
+    const pbrBGL = this._pbrMaterialBGL ?? casterBGL ?? getPbrMaterialBindGroupLayout(this._context.device);
+    if (this._cutoutSingle && this._cutoutDouble && this._cutoutPbrBGL === pbrBGL) {
+      return doubleSided ? this._cutoutDouble : this._cutoutSingle;
+    }
+    // 同一身份已有在途构建：等它 resolve（本帧继续走普通深度管线）。
+    if (this._cutoutBuildPending && this._cutoutPendingBGL === pbrBGL) return null;
+
+    // 开始新构建：作废旧缓存 / 旧在途构建（代际递增让迟到 Promise 的结果被丢弃）。
+    const token = ++this._cutoutBuildToken;
+    this._cutoutSingle = null;
+    this._cutoutDouble = null;
+    this._cutoutPbrBGL = null;
+    this._cutoutBuildPending = true;
+    this._cutoutPendingBGL = pbrBGL;
+    const fail = (e: unknown): void => {
+      if (token !== this._cutoutBuildToken) return; // 已被 teardown / 换 BGL 取代：忽略
+      this._cutoutFailed = true;
+      this._cutoutBuildPending = false;
+      this._cutoutPendingBGL = null;
+      this._cutoutSingle = null;
+      this._cutoutDouble = null;
+      this._cutoutPbrBGL = null;
+      // 失败闸：只关裁切（普通深度管线继续），记录一次错误不静默吞掉。
+      console.error('ShadowMap: alpha-cutout pipeline creation failed — falling back to opaque depth pipeline:', e);
+    };
+
+    const device = this._context.device;
+    try {
+      const shader = device.createShaderModule({
+        code: SHADOW_DEPTH_CUTOUT_SHADER,
+        label: 'ShadowDepthCutoutShader',
+      });
+      const layout = device.createPipelineLayout({
+        label: 'Shadow.CascadeDepthCutoutLayout',
+        bindGroupLayouts: [this._camBGL, this._modelBGL, pbrBGL],
+      });
+      const makeDesc = (label: string, cullMode: GPUCullMode): GPURenderPipelineDescriptor => ({
+        label,
+        layout,
+        vertex: {
+          module: shader,
+          entryPoint: SHADOW_CUTOUT_VERTEX_ENTRY_POINT,
+          buffers: [SHADOW_CUTOUT_VERTEX_SLOT0],
+        },
+        fragment: {
+          module: shader,
+          entryPoint: SHADOW_CUTOUT_FRAGMENT_ENTRY_POINT,
+          targets: [],
+        },
+        primitive: { topology: 'triangle-list', cullMode },
+        depthStencil: {
+          format: 'depth32float',
+          depthWriteEnabled: true,
+          depthCompare: 'less',
+        },
+      });
+
+      const createAsync = (device as {
+        createRenderPipelineAsync?: (d: GPURenderPipelineDescriptor) => Promise<GPURenderPipeline>;
+      }).createRenderPipelineAsync;
+      if (typeof createAsync === 'function') {
+        try {
+          const pSingle = createAsync.call(device, makeDesc('Shadow.CascadeDepthCutoutPipeline', 'back'));
+          const pDouble = createAsync.call(device, makeDesc('Shadow.CascadeDepthCutoutDoubleSidedPipeline', 'none'));
+          Promise.all([pSingle, pDouble]).then(([single, double]) => {
+            if (token !== this._cutoutBuildToken) return;
+            this._cutoutSingle = single;
+            this._cutoutDouble = double;
+            this._cutoutPbrBGL = pbrBGL;
+            this._cutoutBuildPending = false;
+            this._cutoutPendingBGL = null;
+          }).catch(fail);
+        } catch (e) {
+          fail(e);
+        }
+        return null; // 未 resolve 前：走普通深度管线，下一帧命中缓存
+      }
+
+      // 兼容旧桩设备（无 createRenderPipelineAsync）：同步创建。
+      this._cutoutSingle = device.createRenderPipeline(makeDesc('Shadow.CascadeDepthCutoutPipeline', 'back'));
+      this._cutoutDouble = device.createRenderPipeline(makeDesc('Shadow.CascadeDepthCutoutDoubleSidedPipeline', 'none'));
+      this._cutoutPbrBGL = pbrBGL;
+      this._cutoutBuildPending = false;
+      this._cutoutPendingBGL = null;
+      return doubleSided ? this._cutoutDouble : this._cutoutSingle;
+    } catch (e) {
+      fail(e);
+      return null;
+    }
+  }
+
   /** 释放纹理 / 缓冲 / 视图（bind group、pipeline 随之失效一并置空）。 */
   private _teardownGpu(): void {
     this._texture?.destroy();
@@ -772,6 +969,15 @@ export class ShadowMap {
     this._camBGs = [null, null, null];
     this._comparisonSampler = null;
     this._binding = null;
+    this._camBGL = null;
+    this._modelBGL = null;
+    this._cutoutSingle = null;
+    this._cutoutDouble = null;
+    this._cutoutPbrBGL = null;
+    this._cutoutFailed = false;
+    this._cutoutBuildPending = false;
+    this._cutoutPendingBGL = null;
+    this._cutoutBuildToken++; // 作废旧设备 / 旧布局的在途异步构建
     this._prepared = false;
   }
 
@@ -780,6 +986,28 @@ export class ShadowMap {
     this._teardownGpu();
     this._casters.clear();
     this._failed = false;
+  }
+
+  /**
+   * 释放全部 GPU 资源但保留配置与 caster 列表（`device.lost` 原地恢复用，见 `Scene.recover()`）：
+   * 与 {@link destroy} 的区别是不清 `_casters`、不复位 `enabled`；`_failed` / 裁切失败闸与
+   * 缓存的 BGL 身份一并复位（旧 device 的对象在恢复后不可再用），下一次 execute 会按新设备
+   * 重新 `prepare`。
+   */
+  disposeGpu(): void {
+    this._teardownGpu();
+    this._failed = false;
+    this._cutoutFailed = false;
+    this._pbrMaterialBGL = null;
+  }
+
+  /**
+   * 清空 caster 列表（不碰 GPU 资源、`enabled` 与其它配置）。`device.lost` 恢复后由
+   * `Scene.recover()` 调用：旧 Primitive 的缓冲随设备丢失 / 场景释放而失效，继续按它们画深度 pass
+   * 只会每帧校验失败；页面须在 `Viewer.onRecover` 里对重建的图元重新 {@link addCaster}。
+   */
+  clearCasters(): void {
+    this._casters.clear();
   }
 }
 

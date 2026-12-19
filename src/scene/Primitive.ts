@@ -458,6 +458,56 @@ export class Primitive {
   get doubleSided(): boolean { return this._pbr?.doubleSided === true; }
 
   /**
+   * PBR 图元是否为 alphaMode = MASK（`PrimitiveOptions.pbr.alphaCutoff` 给出；材质与色彩 W3 · R2）。
+   * 阴影 depth pass 对这类图元切到 alpha 裁切管线（`ShadowShader.SHADOW_DEPTH_CUTOUT_SHADER`）：
+   * 片元 alpha < alphaCutoff 不写深度，投影带孔。legacy 图元（`baseColorFactor.a < 1` 走透明旧路径）
+   * 恒 false，行为不变。
+   */
+  get isAlphaMask(): boolean { return this._pbr !== null && this._pbr.alphaCutoff !== undefined; }
+
+  /**
+   * PBR 组 2 绑定（PbrMaterial UBO + 4 张贴图）或 null：首次 `drawPbr` 时按 PBR 管线的组 2 BGL
+   * 身份建出（阴影裁切管线按同一身份建，直接复用本绑定）；也可由 `ShadowMap.execute` 经
+   * {@link ensurePbrMaterialBindGroup} 按需建出（图元从未进过主视锥时）。null = 非 PBR /
+   * 还没建 → 阴影退回普通深度管线。
+   */
+  get pbrMaterialBindGroup(): GPUBindGroup | null { return this._pbrBindGroup; }
+
+  /** PBR 组 2 绑定所用的 BGL 身份（与 `pbrMaterialBindGroup` 同时产生；null = 尚未建）。 */
+  get pbrMaterialBindGroupLayout(): GPUBindGroupLayout | null { return this._pbrBindGroupLayout; }
+
+  /**
+   * 取（或按给定 BGL 身份惰性建出）PBR 组 2 绑定：PbrMaterial UBO + 四张辅助贴图（缺省绑
+   * 1×1 白占位）。不依赖任何管线对象——`ShadowMap` 的 alpha 裁切深度管线在图元尚未被
+   * `drawPbr` 画过（首帧、或被主相机视锥剔除从未入镜）时，用同一份 BGL 身份
+   * （`getPbrMaterialBindGroupLayout(device)`）按需建出绑定，再直接 `setBindGroup(2, ...)`。
+   *
+   * @param layout 组 2 BGL 身份（`pipeline.getBindGroupLayout(2)` / `getPbrMaterialBindGroupLayout`）
+   * @returns 已缓存且身份一致时原样返回；否则新建并缓存；非 PBR 图元 / 缺 PBR 资源返回 null
+   */
+  ensurePbrMaterialBindGroup(layout: GPUBindGroupLayout): GPUBindGroup | null {
+    if (!this._pbr || !this._pbrUniformBuffer || !this._pbrPlaceholderTexture) return null;
+    if (!this._pbrBindGroup || this._pbrBindGroupLayout !== layout) {
+      const binds = PBR_MATERIAL_GROUP2_BINDINGS;
+      const placeholder = this._pbrPlaceholderTexture;
+      const view = (t: GPUTexture | undefined) => (t ?? placeholder).createView();
+      this._pbrBindGroup = this._context.device.createBindGroup({
+        label: 'Primitive.PbrMaterialBG',
+        layout,
+        entries: [
+          { binding: binds.materialUbo, resource: { buffer: this._pbrUniformBuffer } },
+          { binding: binds.metallicRoughnessTexture, resource: view(this._pbr.metallicRoughnessTexture) },
+          { binding: binds.normalTexture, resource: view(this._pbr.normalTexture) },
+          { binding: binds.occlusionTexture, resource: view(this._pbr.occlusionTexture) },
+          { binding: binds.emissiveTexture, resource: view(this._pbr.emissiveTexture) },
+        ],
+      });
+      this._pbrBindGroupLayout = layout;
+    }
+    return this._pbrBindGroup;
+  }
+
+  /**
    * 地表图元深度偏置开关（语义见 PrimitiveOptions.groundDepthBias）。可写：模型改
    * 位姿后按「原点是否在地表附近」整体切换。值没变时直接返回（不写 UBO），变了才
    * 重传模型 UBO——逐帧调用的模型不会多出下发。
@@ -608,29 +658,14 @@ export class Primitive {
     if (!this._opaqueModelBindGroup) this.buildOpaqueBindGroup(pipeline);
 
     const layout = pipeline.getBindGroupLayout(2);
-    if (!this._pbrBindGroup || this._pbrBindGroupLayout !== layout) {
-      const binds = PBR_MATERIAL_GROUP2_BINDINGS;
-      const placeholder = this._pbrPlaceholderTexture!;
-      const view = (t: GPUTexture | undefined) => (t ?? placeholder).createView();
-      this._pbrBindGroup = this._context.device.createBindGroup({
-        label: 'Primitive.PbrMaterialBG',
-        layout,
-        entries: [
-          { binding: binds.materialUbo, resource: { buffer: this._pbrUniformBuffer! } },
-          { binding: binds.metallicRoughnessTexture, resource: view(this._pbr.metallicRoughnessTexture) },
-          { binding: binds.normalTexture, resource: view(this._pbr.normalTexture) },
-          { binding: binds.occlusionTexture, resource: view(this._pbr.occlusionTexture) },
-          { binding: binds.emissiveTexture, resource: view(this._pbr.emissiveTexture) },
-        ],
-      });
-      this._pbrBindGroupLayout = layout;
-    }
+    const pbrBindGroup = this.ensurePbrMaterialBindGroup(layout);
+    if (!pbrBindGroup) return;
 
     this._updateModelUBO();
 
     pass.setBindGroup(0, cameraGroup);
     pass.setBindGroup(1, this._opaqueModelBindGroup!);
-    pass.setBindGroup(2, this._pbrBindGroup);
+    pass.setBindGroup(2, pbrBindGroup);
     pass.setVertexBuffer(0, this._vertexBuffer);
     if (this._tangentBuffer) pass.setVertexBuffer(1, this._tangentBuffer);
     pass.setIndexBuffer(this._indexBuffer, 'uint32');
@@ -1252,6 +1287,35 @@ const PBR_TANGENT_SLOT1: GPUVertexBufferLayout = {
 };
 
 /**
+ * PbrMaterial 组 2 BGL 的按设备缓存（材质与色彩 W3 · R2）：`buildPbrPipelines` 与
+ * `ShadowMap` 的 alpha 裁切深度管线都要用同一份组 2 布局身份（WebGPU 按身份比较 BGL——
+ * `Primitive._pbrBindGroup` 由 PBR 管线组 2 布局建出，裁切深度管线必须拿同一布局对象才能
+ * 直接 `setBindGroup(2, caster.pbrMaterialBindGroup)`）。缓存键 = `GPUDevice`（WeakMap），
+ * 同设备恒返回同一对象；条目（UBO + 4 张贴图，全 FRAGMENT 可见）与
+ * {@link PBR_MATERIAL_GROUP2_BINDINGS} 一一对应。
+ */
+const pbrMaterialBGLByDevice = new WeakMap<GPUDevice, GPUBindGroupLayout>();
+
+/** 取（或首次创建）本设备的 PbrMaterial 组 2 BGL 身份（见 {@link pbrMaterialBGLByDevice}）。 */
+export function getPbrMaterialBindGroupLayout(device: GPUDevice): GPUBindGroupLayout {
+  let bgl = pbrMaterialBGLByDevice.get(device);
+  if (bgl) return bgl;
+  const G2 = PBR_MATERIAL_GROUP2_BINDINGS;
+  bgl = device.createBindGroupLayout({
+    label: 'GBuffer.PbrMaterialBGL2',
+    entries: [
+      { binding: G2.materialUbo, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+      { binding: G2.metallicRoughnessTexture, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+      { binding: G2.normalTexture, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+      { binding: G2.occlusionTexture, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+      { binding: G2.emissiveTexture, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+    ],
+  });
+  pbrMaterialBGLByDevice.set(device, bgl);
+  return bgl;
+}
+
+/**
  * Build the PBR G-Buffer pipelines（材质与色彩 PBR 改造 W1 · T3；入口 vs_pbr / fs_pbr，
  * 模块 {@link GBUFFER_PBR_SHADER}）。四条变体 = 单面（cullMode 'back'）/ 双面（'none'）×
  * 带切线顶点槽 1 / 不带。与 `buildUnlitPipeline` 同款「身份复用」：组 0 / 组 1 取
@@ -1275,17 +1339,8 @@ export function buildPbrPipelines(
   // Identity-preserving layout reuse（见 buildUnlitPipeline）。
   const cameraBGL = opaquePipeline.getBindGroupLayout(0);
   const modelBGL  = opaquePipeline.getBindGroupLayout(1);
-  const G2 = PBR_MATERIAL_GROUP2_BINDINGS;
-  const materialBindGroupLayout = device.createBindGroupLayout({
-    label: 'GBuffer.PbrMaterialBGL2',
-    entries: [
-      { binding: G2.materialUbo, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-      { binding: G2.metallicRoughnessTexture, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-      { binding: G2.normalTexture, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-      { binding: G2.occlusionTexture, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-      { binding: G2.emissiveTexture, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-    ],
-  });
+  // 组 2 = PbrMaterial UBO + 四张辅助贴图（按设备缓存身份：阴影 alpha 裁切管线 W3 · R2 复用同一布局）。
+  const materialBindGroupLayout = getPbrMaterialBindGroupLayout(device);
   const layout = device.createPipelineLayout({ bindGroupLayouts: [cameraBGL, modelBGL, materialBindGroupLayout] });
 
   const build = (label: string, cullMode: GPUCullMode, withTangents: boolean): GPURenderPipeline =>

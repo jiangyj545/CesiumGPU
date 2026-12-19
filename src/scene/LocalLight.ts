@@ -1,4 +1,5 @@
 import { Cartesian3 } from '../math/Cartesian3';
+import { fresnelSchlickRgb, ggxD, pbrAlpha, pbrF0, smithG } from '../math/Brdf';
 
 /** 局部光源类型编码（与 WGSL 侧一致）。 */
 export const enum LocalLightKind {
@@ -468,6 +469,137 @@ export function evaluateLocalLighting(
 }
 
 /**
+ * PBR 像素的局部光 CPU 参考（材质与色彩 W3 · R1；与 WGSL `evaluateLocalLightsPbrWGSL` 逐式同式）。
+ * 与 {@link evaluateLocalLighting} 的差别只有两点：
+ *  - 着色项换成 GGX 直射（与 `Brdf.directLight` / WGSL `pbrDirectLight` 同式，E = lightColor · π，
+ *    lightColor = color · intensity · attenuation）；`specularScale` 乘在镜面项上；
+ *  - **不计半球环境光**（PBR 像素的环境光由 IBL / `pbrIndirect` 独家提供，消除 W1 的双重半球光）。
+ *
+ * 几何 / 衰减 / 聚光内外锥 smoothstep / 矩形面最近点代表光源与 `evaluateLocalLighting` 逐式相同。
+ * 与 `Brdf.directLight` 的关系：`specularScale === 1` 时逐通道恒等于
+ * `directLight({ albedo, metallic, roughness, lightColor: color·intensity·atten }, { n, v, l })`。
+ *
+ * @param metallic 金属度（glTF metallicFactor，钳到 [0,1]）
+ * @param roughness 感知粗糙度（glTF roughnessFactor，钳到 [0,1]；α = roughness² 带下限）
+ * @param specularScale 高光总乘子（= UBO `header.w` × 着色器侧 `gGlobeSpecScale`；地表像素为 0）
+ */
+export function evaluateLocalLightingPbr(
+  worldPos: Cartesian3,
+  normal: Cartesian3,
+  viewDir: Cartesian3,
+  albedo: RgbColor,
+  lights: readonly LocalLight[],
+  metallic = 0.0,
+  roughness = 0.5,
+  specularScale = 1.0,
+): RgbColor {
+  const nMag = Cartesian3.magnitude(normal);
+  const nx = nMag > 1e-12 ? normal.x / nMag : 0;
+  const ny = nMag > 1e-12 ? normal.y / nMag : 0;
+  const nz = nMag > 1e-12 ? normal.z / nMag : 1;
+
+  const vMag = Cartesian3.magnitude(viewDir);
+  const vx = vMag > 1e-12 ? viewDir.x / vMag : 0;
+  const vy = vMag > 1e-12 ? viewDir.y / vMag : 0;
+  const vz = vMag > 1e-12 ? viewDir.z / vMag : 1;
+
+  const metallicC = clamp01(metallic);
+  const alpha = pbrAlpha(roughness);
+  const f0 = pbrF0(albedo, metallicC);
+  const specScale = Number.isFinite(specularScale) ? Math.max(0, specularScale) : 1.0;
+  const PI = Math.PI;
+
+  let r = 0;
+  let g = 0;
+  let b = 0;
+
+  for (const light of lights) {
+    if (!light.enabled || light.intensity <= 0) continue;
+
+    let lx = light.position.x - worldPos.x;
+    let ly = light.position.y - worldPos.y;
+    let lz = light.position.z - worldPos.z;
+    let dist = Math.hypot(lx, ly, lz);
+
+    if (light instanceof RectAreaLight) {
+      // 矩形面光源：将着色点投影到矩形平面内找最近代表点（同 evaluateLocalLighting）
+      const rx = light.right.x;
+      const ry = light.right.y;
+      const rz = light.right.z;
+      const dx = light.direction.x;
+      const dy = light.direction.y;
+      const dz = light.direction.z;
+      const ux = dy * rz - dz * ry;
+      const uy = dz * rx - dx * rz;
+      const uz = dx * ry - dy * rx;
+      const toPx = -lx;
+      const toPy = -ly;
+      const toPz = -lz;
+      const projR = Math.max(-light.width * 0.5, Math.min(light.width * 0.5, toPx * rx + toPy * ry + toPz * rz));
+      const projU = Math.max(-light.height * 0.5, Math.min(light.height * 0.5, toPx * ux + toPy * uy + toPz * uz));
+      const cx = light.position.x + rx * projR + ux * projU;
+      const cy = light.position.y + ry * projR + uy * projU;
+      const cz = light.position.z + rz * projR + uz * projU;
+      lx = cx - worldPos.x;
+      ly = cy - worldPos.y;
+      lz = cz - worldPos.z;
+      dist = Math.hypot(lx, ly, lz);
+    }
+
+    if (dist >= light.range) continue;
+    const invD = dist > 1e-12 ? 1 / dist : 0;
+    const dirX = dist > 1e-12 ? lx * invD : nx;
+    const dirY = dist > 1e-12 ? ly * invD : ny;
+    const dirZ = dist > 1e-12 ? lz * invD : nz;
+
+    const ndotlRaw = nx * dirX + ny * dirY + nz * dirZ;
+    if (!(ndotlRaw > 0)) continue;
+
+    const decay = light instanceof PointLight ? light.decay : 2.0;
+    let atten = computeDistanceAttenuation(dist, light.range, decay);
+
+    if (light instanceof SpotLight) {
+      const cosAngle = -(dirX * light.direction.x + dirY * light.direction.y + dirZ * light.direction.z);
+      atten *= smoothstep(Math.cos(light.outerConeRad), Math.cos(light.innerConeRad), cosAngle);
+    } else if (light instanceof RectAreaLight) {
+      const facing = Math.max(0, -(dirX * light.direction.x + dirY * light.direction.y + dirZ * light.direction.z));
+      atten *= facing;
+    }
+
+    if (!(atten > 0)) continue;
+
+    // GGX 直射（与 Brdf.directLight 同式）：half = normalize(L + V)，L ≈ −V 时回退 N
+    const hx = dirX + vx;
+    const hy = dirY + vy;
+    const hz = dirZ + vz;
+    const hLen = Math.hypot(hx, hy, hz);
+    const hxN = hLen > 1e-6 ? hx / hLen : nx;
+    const hyN = hLen > 1e-6 ? hy / hLen : ny;
+    const hzN = hLen > 1e-6 ? hz / hLen : nz;
+    const ndotv = Math.max(nx * vx + ny * vy + nz * vz, 0);
+    const ndoth = Math.max(nx * hxN + ny * hyN + nz * hzN, 0);
+    const vdoth = Math.max(vx * hxN + vy * hyN + vz * hzN, 0);
+    const D = ggxD(ndoth, alpha);
+    const G = smithG(ndotv, ndotlRaw, alpha);
+    const F = fresnelSchlickRgb(vdoth, f0);
+    const kd = (1 - metallicC) / PI;
+
+    const weight = light.intensity * atten;
+    const E = PI * ndotlRaw * weight;
+    for (let c = 0; c < 3; c++) {
+      const diffuse = (1 - F[c]) * albedo[c] * kd;
+      const specular = D * G * F[c] * specScale;
+      const lit = (diffuse + specular) * light.color[c] * E;
+      if (c === 0) r += lit;
+      else if (c === 1) g += lit;
+      else b += lit;
+    }
+  }
+
+  return [r, g, b];
+}
+
+/**
  * 配套 WGSL 局部光源计算模块（全部使用 vec4<f32> 数组，兼容 Chrome 157+ WGSL 对齐规范）。
  * 未绑定 group：由 LightingShader.injectLocalLightCore 以 `@group(3) @binding(8)` 绑定后
  * 注入光照核心。CPU/GPU 单位约定：position / range / width / height 均为归一化 ECEF
@@ -587,5 +719,94 @@ fn evaluateLocalLightsWGSL(
     llAccum += (albedo * llNdotL + vec3<f32>(llSpec)) * llS1.rgb * llWeight;
   }
   return llAccum;
+}
+`;
+
+/**
+ * PBR 像素的局部光源 WGSL 模块（材质与色彩 W3 · R1）：由
+ * `LightingShader.injectPbrCore` 仅当变体同时含局部光累加行与 PBR 时追加进 PBR 模块。
+ * 依赖 PBR 模块的 `gRoughness` / `gMetallic` / `pbrAlphaFromRoughness` / `pbrDggx` /
+ * `pbrGsmith` / `pbrFschlick` / `PBR_DIELECTRIC_F0` / `PBR_PI`，以及局部光模块的
+ * `LocalLightBlock` / `computeLocalLightAtten` / `localLightRectRight`（WGSL 模块作用域
+ * 声明与顺序无关）。与 CPU `evaluateLocalLightingPbr` / `Brdf.directLight` 逐式同式：
+ *  - 点 / 聚光走精确 GGX 直射（E = lightColor · π，lightColor = color · intensity · atten）；
+ *  - 矩形面光沿用最近代表点投影 + GGX（无面积高光拉长；LTC 明确 defer W4）；
+ *  - **忽略 `block.header.y/.z` 半球环境光**（PBR 像素环境光由 `pbrIndirect` 独家提供）；
+ *  - `specularScale × block.header.w` = 高光总乘子（地表像素传统上为 0）。
+ */
+export const LOCAL_LIGHT_PBR_WGSL_MODULE = /* wgsl */ `
+// ══ PBR 像素的局部光源（W3 · R1）：精确 GGX 直射，无半球环境光 ═══════════════════
+// 与 CPU evaluateLocalLightingPbr / Brdf.directLight 同式；几何 / 衰减 / 聚光内外锥 /
+// 矩形面最近点与 evaluateLocalLightsWGSL 逐式相同，只有着色项换成 GGX。
+fn evaluateLocalLightsPbrWGSL(
+  worldPos: vec3<f32>,
+  normal: vec3<f32>,
+  viewDir: vec3<f32>,
+  albedo: vec3<f32>,
+  block: LocalLightBlock,
+  specularScale: f32,
+) -> vec3<f32> {
+  let lpN = normalize(normal);
+  let lpV = normalize(viewDir);
+  let lpAlpha = pbrAlphaFromRoughness(gRoughness);
+  let lpF0 = mix(vec3<f32>(PBR_DIELECTRIC_F0), albedo, gMetallic);
+  let lpSpecScale = block.header.w * specularScale;
+  var lpAccum = vec3<f32>(0.0);
+
+  let lpCount = min(16u, u32(max(0.0, block.header.x)));
+  for (var lpI: u32 = 0u; lpI < lpCount; lpI = lpI + 1u) {
+    let lpBase = lpI * 4u;
+    let lpS0 = block.slots[lpBase + 0u];
+    let lpS1 = block.slots[lpBase + 1u];
+    let lpS2 = block.slots[lpBase + 2u];
+    let lpS3 = block.slots[lpBase + 3u];
+
+    let lpDir = normalize(lpS2.xyz);
+    let lpKind = u32(lpS2.w + 0.5);
+    var lpToLight = lpS0.xyz - worldPos;
+
+    // 矩形面光源：把着色点投影到矩形平面内，取最近点作为代表光源位置
+    if (lpKind == 2u) {
+      let lpRight = localLightRectRight(lpDir, lpS3);
+      let lpUp = cross(lpDir, lpRight);
+      let lpToP = worldPos - lpS0.xyz;
+      let lpProjR = max(-lpS3.x * 0.5, min(lpS3.x * 0.5, dot(lpToP, lpRight)));
+      let lpProjU = max(-lpS3.y * 0.5, min(lpS3.y * 0.5, dot(lpToP, lpUp)));
+      lpToLight = lpRight * lpProjR + lpUp * lpProjU - lpToP;
+    }
+
+    let lpDist = length(lpToLight);
+    let lpRange = lpS0.w;
+    if (lpDist >= lpRange) { continue; }
+    let lpL = select(lpN, lpToLight / lpDist, lpDist > 1e-9);
+    let lpNdotL = dot(lpN, lpL);
+    if (lpNdotL <= 0.0) { continue; }
+
+    var lpAtten = computeLocalLightAtten(lpDist, lpRange, select(2.0, lpS3.x, lpKind == 0u));
+    if (lpKind == 1u) {
+      let lpCosA = dot(-lpL, lpDir);
+      lpAtten *= smoothstep(lpS3.z, lpS3.y, lpCosA);
+    } else if (lpKind == 2u) {
+      lpAtten *= max(0.0, dot(-lpL, lpDir));
+    }
+    if (lpAtten <= 0.0) { continue; }
+
+    // GGX 直射（与 pbrDirectLight 同式；E = lightColor · π，lightColor = s1.rgb · intensity · atten）
+    let lpNdotV = max(dot(lpN, lpV), 0.0);
+    let lpHalfRaw = lpL + lpV;
+    let lpHalfLen = length(lpHalfRaw);
+    let lpHalf = select(lpN, lpHalfRaw / max(lpHalfLen, 1e-6), lpHalfLen > 1e-6);
+    let lpNdotH = max(dot(lpN, lpHalf), 0.0);
+    let lpVdotH = max(dot(lpV, lpHalf), 0.0);
+    let lpD = pbrDggx(lpNdotH, lpAlpha);
+    let lpG = pbrGsmith(lpNdotV, lpNdotL, lpAlpha);
+    let lpF = pbrFschlick(lpVdotH, lpF0);
+    let lpKd = (vec3<f32>(1.0) - lpF) * (1.0 - gMetallic);
+    let lpDiffuse = lpKd * albedo / PBR_PI;
+    let lpSpecular = lpD * lpG * lpF * lpSpecScale;
+    let lpWeight = lpS1.w * lpAtten;
+    lpAccum += (lpDiffuse + lpSpecular) * lpS1.rgb * lpWeight * PBR_PI * lpNdotL;
+  }
+  return lpAccum;
 }
 `;
