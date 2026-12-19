@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { aggregateRepeats, evaluateSceneBudget, summarizeCheck } from '../../scripts/bench/lib/schema.mjs';
+import fs from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { aggregateRepeats, evaluateSceneBudget, resolveMinValidSamples, summarizeCheck } from '../../scripts/bench/lib/schema.mjs';
 
 /**
  * 预算判定红绿（设计稿 §4）：固定 result × budgets / baselines 夹具 → pass / 回归失败 / 绝对上限失败 /
@@ -278,6 +281,59 @@ describe('预算判定：红', () => {
   });
 });
 
+describe('minValidSamples 按指标覆写（第三波 F3：{ gpu?, cpu?, frame? }，缺省沿用统一值）', () => {
+  const sampleCounts = (gpu: number, cpu = N, frame = N) => scene({ gpuMs: seq(5, gpu), cpuMs: seq(1, cpu), frameMs: seq(16.5, frame) });
+
+  it('场景段对象 { gpu: 50 }：仅放宽 gpu 门槛，cpu/frame 仍沿用统一值 60', () => {
+    const budgets = { ...BUDGETS, scenes: { demo: { ...BUDGETS.scenes.demo, minValidSamples: { gpu: 50 } } } };
+    const pass = evalBudget(sampleCounts(50, 60, 60), { budgets }).budget;
+    expect(checkOf(pass, 'samples.gpu')).toMatchObject({ verdict: 'pass', limitMin: 50, value: 50 });
+    expect(checkOf(pass, 'samples.cpu')).toMatchObject({ verdict: 'pass', limitMin: 60 });
+    expect(checkOf(pass, 'samples.frame')).toMatchObject({ verdict: 'pass', limitMin: 60 });
+    expect(pass.verdict).toBe('pass');
+    // 红：gpu 49 < 50；cpu 59 < 60 仍按统一值拦
+    const gpuFail = evalBudget(sampleCounts(49, 60, 60), { budgets }).budget;
+    expect(checkOf(gpuFail, 'samples.gpu')).toMatchObject({ verdict: 'fail', limitMin: 50 });
+    expect(gpuFail.verdict).toBe('fail');
+    const cpuFail = evalBudget(sampleCounts(60, 59, 60), { budgets }).budget;
+    expect(checkOf(cpuFail, 'samples.cpu')).toMatchObject({ verdict: 'fail', limitMin: 60 });
+    expect(cpuFail.verdict).toBe('fail');
+  });
+
+  it('场景段数值仍统一覆盖三指标（旧行为兼容）', () => {
+    const budgets = { ...BUDGETS, scenes: { demo: { ...BUDGETS.scenes.demo, minValidSamples: 20 } } };
+    const b = evalBudget(sampleCounts(25, 25, 25), { budgets }).budget;
+    expect(checkOf(b, 'samples.gpu')?.limitMin).toBe(20);
+    expect(checkOf(b, 'samples.cpu')?.limitMin).toBe(20);
+    expect(checkOf(b, 'samples.frame')?.limitMin).toBe(20);
+    expect(b.verdict).toBe('pass');
+    const low = evalBudget(sampleCounts(19, 25, 25), { budgets }).budget;
+    expect(checkOf(low, 'samples.gpu')).toMatchObject({ verdict: 'fail', limitMin: 20 });
+  });
+
+  it('defaults 对象与场景对象逐层合并：场景覆盖对应指标，其余沿用 defaults / 硬缺省 60', () => {
+    const budgets = {
+      ...BUDGETS,
+      defaults: { ...BUDGETS.defaults, minValidSamples: { gpu: 40, frame: 30 } },
+      scenes: { demo: { ...BUDGETS.scenes.demo, minValidSamples: { gpu: 50 } } },
+    };
+    const b = evalBudget(sampleCounts(50, 60, 30), { budgets }).budget;
+    expect(checkOf(b, 'samples.gpu')?.limitMin).toBe(50);
+    expect(checkOf(b, 'samples.cpu')?.limitMin).toBe(60);
+    expect(checkOf(b, 'samples.frame')?.limitMin).toBe(30);
+    expect(b.verdict).toBe('pass');
+  });
+
+  it('resolveMinValidSamples：数值 / 对象 / 缺省 / 非法值回落', () => {
+    expect(resolveMinValidSamples({}, {})).toEqual({ gpu: 60, cpu: 60, frame: 60 });
+    expect(resolveMinValidSamples({ minValidSamples: 20 }, { minValidSamples: 30 })).toEqual({ gpu: 20, cpu: 20, frame: 20 });
+    expect(resolveMinValidSamples({ minValidSamples: { gpu: 50 } }, { minValidSamples: 30 })).toEqual({ gpu: 50, cpu: 30, frame: 30 });
+    expect(resolveMinValidSamples({ minValidSamples: { gpu: 'x', cpu: Number.NaN } }, { minValidSamples: { gpu: 40 } }))
+      .toEqual({ gpu: 40, cpu: 60, frame: 60 });
+    expect(resolveMinValidSamples({ minValidSamples: {} }, { minValidSamples: 25 })).toEqual({ gpu: 25, cpu: 25, frame: 25 });
+  });
+});
+
 describe('summarizeCheck', () => {
   it('统计 sceneFailures / budgetFailures / skipped，合并 warnings 去重', () => {
     const good = scene();
@@ -303,5 +359,49 @@ describe('summarizeCheck', () => {
     const sum2 = summarizeCheck([good, failed]);
     expect(sum2.sceneFailures).toBe(1);
     expect(sum2.ok).toBe(false);
+  });
+});
+
+describe('仓库真实 budgets.json / baselines.json 标定守卫（第三波审查修复）', () => {
+  const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+  const budgets = JSON.parse(fs.readFileSync(resolve(REPO, 'scripts/bench/budgets.json'), 'utf8'));
+  const baselines = JSON.parse(fs.readFileSync(resolve(REPO, 'scripts/bench/baselines.json'), 'utf8'));
+  const fp = budgets.calibrated.fingerprint;
+  const rows = baselines[fp];
+
+  it('cpu.medianMs 回归护栏 minAbsMs ≤ 0.15：放行单步量化抖动（0.1↔0.2），两个步长（0.1→0.3）必判回归', () => {
+    for (const [key, scene] of Object.entries(budgets.scenes)) {
+      const guard = scene.regression['cpu.medianMs'];
+      if (key === 'terrain-imagery') {
+        // 基线 1.5 ms、跨轮 1.3–1.9：护栏 40% / 0.5（回退到优化前 2.5 ms 仍判回归）
+        expect(guard).toEqual({ pct: 40, minAbsMs: 0.5 });
+        continue;
+      }
+      expect(guard.minAbsMs, `${key} cpu.medianMs minAbsMs`).toBeLessThanOrEqual(0.15);
+    }
+    // 行为：基线 0.1 ms 下 0.2 通过、0.3 判回归（用仓库真实护栏）
+    const real = budgets.scenes['city-tiles'];
+    const cpuScene = (v) => scene({ cpuMs: seq(v) });
+    const pass = evalBudget(cpuScene(0.2), { budgets: { ...BUDGETS, scenes: { demo: real } }, baselines: { [FP]: { demo: { ...BASELINE, 'cpu.medianMs': 0.1 } } } }).budget;
+    expect(checkOf(pass, 'cpu.medianMs')?.verdict).toBe('pass');
+    const fail = evalBudget(cpuScene(0.3), { budgets: { ...BUDGETS, scenes: { demo: real } }, baselines: { [FP]: { demo: { ...BASELINE, 'cpu.medianMs': 0.1 } } } }).budget;
+    expect(checkOf(fail, 'cpu.medianMs')?.verdict).toBe('fail');
+  });
+
+  it('每个基线场景都有独立 budgets 条目（变体不回退到基场景上限）', () => {
+    // 基线 `splats-1m:full` 由基键 `splats-1m` 承载；其余行必须一一对应
+    for (const key of Object.keys(rows)) {
+      const budgetKey = key === 'splats-1m:full' ? 'splats-1m' : key;
+      expect(budgets.scenes[budgetKey], `budgets 缺条目：${budgetKey}`).toBeDefined();
+    }
+    // 新变体各自的 limits 按公式来自自己的基线，而不是 fullOrbit 的复制
+    for (const key of ['splats-1m:lod', 'splats-1m:budget200k', 'splats-1m:lodOrbit', 'splats-1m:budget200kOrbit']) {
+      const m = rows[key];
+      const lim = budgets.scenes[key].limits;
+      expect(lim['gpu.medianMs'].max).toBe(Math.ceil(m['gpu.medianMs'] * 3 * 100 - 1e-9) / 100);
+      expect(lim['gpu.p95Ms'].max).toBe(Math.ceil(m['gpu.p95Ms'] * 3 * 100 - 1e-9) / 100);
+      expect(lim['cpu.medianMs'].max).toBe(Math.ceil(m['cpu.medianMs'] * 5 * 100 - 1e-9) / 100);
+      expect(lim['load.ms'].max).toBe(Math.ceil(m['load.ms'] * 2.5 * 100 - 1e-9) / 100);
+    }
   });
 });

@@ -90,6 +90,9 @@ export class TilesetTileCache {
   get capacity(): number { return this._capacity; }
   get size(): number { return this._entries.size; }
 
+  /** 墓碑中等待下一帧销毁的条目数（不分配对象；调度层快路径守卫用）。 */
+  get pendingDestroy(): number { return this._graveyard.size; }
+
   get stats(): TilesetTileCacheStats {
     return {
       capacity: this._capacity,

@@ -4,7 +4,7 @@
  *
  * 用法：node scripts/bench/run.mjs [--list] [--scene a,b] [--json] [--out dir] [--repeat n]
  *        [--warmup n] [--frames n] [--check] [--require-baseline] [--write-baseline] [--force]
- *        [--update-fixtures] [--keep] [--help]
+ *        [--update-fixtures] [--keep] [--compare <prev.json>] [--help]
  *
  * 退出码：0 全部通过（可有 warnings）｜1 场景硬失败或预算/回归失败｜2 用法 / 内部异常｜
  *         3 环境不可用（找不到浏览器 / 无 WebGPU adapter；显式红，不伪装 skip）。
@@ -23,7 +23,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs, UsageError, HELP_TEXT } from './lib/args.mjs';
 import { EXIT, SCHEMA_VERSION, aggregateRepeats, buildBaselineEntry, buildEnv, computeExitCode, emptySceneEntry,
   evaluateSceneBudget, gitInfo, summarizeCheck, validateResult, validateSceneRegistry } from './lib/schema.mjs';
-import { renderReport } from './lib/report.mjs';
+import { buildCompareSummary, renderReport } from './lib/report.mjs';
 import { REPO, rel, findBrowser, getSessionEnv, resetSessionEnv, withBenchSession } from './lib/session.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -240,6 +240,28 @@ function writeOutputs(runDir, result) {
   return { resultFile, reportFile };
 }
 
+/**
+ * `--compare <prev result.json>`：读上次结果 → 逐场景关键指标 delta（写进 result.compare 与 report.md）。
+ * 仅信息展示：读失败 / JSON 非法 / 不是 bench result → 记 warning 日志 + compare.error，不抛、不影响退出码。
+ */
+function buildCompare(file, entries, log) {
+  const read = readJsonFile(path.resolve(file));
+  if (!read.exists) {
+    log(`[bench] --compare 忽略：文件不存在 ${file}（仅信息展示，不影响预算/退出码）`);
+    return { file, error: `file not found: ${file}` };
+  }
+  if (read.error) {
+    log(`[bench] --compare 忽略：JSON 解析失败 ${file}: ${read.error}`);
+    return { file, error: `invalid JSON: ${read.error}` };
+  }
+  if (!read.data || typeof read.data !== 'object' || !Array.isArray(read.data.scenes)) {
+    log(`[bench] --compare 忽略：不是 bench result.json（缺 scenes 数组）${file}`);
+    return { file, error: 'not a bench result.json (missing scenes array)' };
+  }
+  log(`[bench] --compare: 对比上次 ${file}（prev runId=${read.data.runId ?? 'unknown'}，仅信息展示）`);
+  return buildCompareSummary(entries, read.data, { file });
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
@@ -391,6 +413,7 @@ async function main() {
     check,
   };
   if (args.writeBaseline) result.baselineWrite = baselineWrite;
+  if (args.compare) result.compare = buildCompare(args.compare, allEntries, log);
   const validation = validateResult(result);
   if (!validation.ok) {
     for (const err of validation.errors.slice(0, 20)) log(`[bench] schema 校验失败：${err}`);

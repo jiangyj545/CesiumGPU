@@ -29,6 +29,7 @@ export const HELP_TEXT = [
   '  --force                 允许 --write-baseline 在 repeat < 3 时写入，并整体替换当前指纹段',
   '  --update-fixtures       强制重建夹具（传给场景 ctx.args.updateFixtures）',
   '  --keep                  保留成功场景的临时工作目录（缺省清理干净即删）',
+  '  --compare <prev.json>    读上次 result.json，report.md 追加逐场景关键指标 delta 表（仅信息展示，不参与预算/退出码）',
   '  --help, -h              显示本帮助',
   '',
   '退出码：0 全部通过（可有 warnings）｜1 场景硬失败或预算/回归失败｜2 用法或内部异常｜3 环境不可用（无浏览器/无 WebGPU adapter）',
@@ -41,6 +42,7 @@ const VALUE_FLAGS = new Map([
   ['--repeat', 'repeat'],
   ['--warmup', 'warmup'],
   ['--frames', 'frames'],
+  ['--compare', 'compare'],
 ]);
 
 const BOOL_FLAGS = new Map([
@@ -71,7 +73,7 @@ function parseNonNegInt(raw, flag, { min = 0 } = {}) {
 /**
  * 解析 argv（不含 node / 脚本路径）。
  * @returns {{ scene: string[]|null, list: boolean, json: boolean, out: string|null,
- *   repeat: number|null, warmup: number|null, frames: number|null, check: boolean,
+ *   repeat: number|null, warmup: number|null, frames: number|null, compare: string|null, check: boolean,
  *   writeBaseline: boolean, force: boolean, requireBaseline: boolean,
  *   updateFixtures: boolean, keep: boolean, help: boolean }}
  */
@@ -84,6 +86,7 @@ export function parseArgs(argv = []) {
     repeat: null,
     warmup: null,
     frames: null,
+    compare: null,
     check: false,
     writeBaseline: false,
     force: false,
@@ -123,6 +126,9 @@ export function parseArgs(argv = []) {
       } else if (key === 'out') {
         if (!String(value ?? '').trim()) throw new UsageError(`${name} 需要非空目录路径`);
         opts.out = String(value);
+      } else if (key === 'compare') {
+        if (!String(value ?? '').trim()) throw new UsageError(`${name} 需要非空文件路径（上次 result.json）`);
+        opts.compare = String(value).trim();
       } else if (key === 'repeat') {
         opts.repeat = parseNonNegInt(value, name, { min: 1 });
       } else if (key === 'warmup') {

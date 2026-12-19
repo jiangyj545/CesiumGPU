@@ -142,6 +142,12 @@ export class Globe {
   private _primitive: Primitive | null = null;
   private _options: Required<GlobeOptions>;
   private _imageryTexture: GPUTexture | null = null;
+  /**
+   * 旧版单纹理底图（{@link loadImageryTexture} / {@link generateProceduralTexture}）的重放回调：
+   * `device.lost` 原地恢复时 {@link disposeGpu} 销毁 `_imageryTexture`，{@link initialize} 重建
+   * 底座图元后据此重新生成同样的纹理。null = 未使用旧版底图（走影像层路径）。正常首建时为 null。
+   */
+  private _legacyImageryReplay: (() => void) | null = null;
 
   // ── Tile rendering state (active when layers exist) ────────────────────────
   private _opaquePipeline: GPURenderPipeline | null = null;
@@ -255,6 +261,35 @@ export class Globe {
    */
   private _pinHolders = new Map<string, number>();
   /**
+   * `_pinHolders` 是否需要在新帧开头全量重建（第三波 C T2）：条目几何 / 绑定键的任何
+   * 增删都先经 {@link _addPinHolder} / {@link _releasePinHolder} 把这里标脏；无 pin 增删
+   * 的稳态帧跳过 O(条目×槽位) 的全量重建（表与当前条目逐项一致）。
+   */
+  private _pinHoldersDirty = true;
+  /** {@link _rebuildPinHolders} 进行中（其内部计数不应把表标脏）。 */
+  private _rebuildingPinHolders = false;
+  /**
+   * 地形覆盖表缓存：`terrainCoverageByTile` 的输出只依赖 renderTiles 的**坐标集**与切片
+   * 方案，而坐标集变化必经 `renderSetVersion`（成员键集变化）——版本不变直接复用。
+   */
+  private _coverageCache: {
+    layer: TerrainLayer;
+    scheme: TerrainTilingScheme;
+    version: number;
+    map: Map<string, TerrainCoverage>;
+  } | null = null;
+  /** 影像瓦片 key 集版本（`_tilePrimitives` 增删时 +1）；影像抑制集合签名缓存的失效依据。 */
+  private _tilePrimitivesRev = 0;
+  /** 地形图元内容版本（`_terrainPrimitives` 新建 / 替换 / 退役 / 重绑时 +1）；同上。 */
+  private _terrainPrimitivesRev = 0;
+  /** 上次计算影像抑制签名时的地形 / 影像版本（都没变 → ready 集与签名必然不变，跳过重算）。 */
+  private _imagerySkipTerrainRev = -1;
+  private _imagerySkipImageryRev = -1;
+  /** {@link _syncTerrainPrimitives} 稳态快路径快照（null = 尚无可用快照）。 */
+  private _terrainSyncSnapshot: TerrainSyncSnapshot | null = null;
+  /** {@link _syncTilePrimitives} 稳态快路径快照（null = 尚无可用快照）。 */
+  private _tileSyncSnapshot: TileSyncSnapshot | null = null;
+  /**
    * Imagery flat tiles to SUPPRESS in {@link drawTiles}: keys whose mercator
    * rectangle is FULLY covered by the terrain tile union (tile-exact — a
    * mesh-free gap keeps its imagery, no black holes). Rebuilt by
@@ -316,6 +351,10 @@ export class Globe {
     // 底座椭球是影像壳的一部分：挂地形后随壳整体径向下沉（_imageryShellScale，
     // 未挂地形时即单位阵），与影像瓦片 / 极地填充同一缩放量。
     Matrix4.fromUniformScale(this._imageryShellScale, this._primitive.modelMatrix);
+
+    // 恢复路径（device.lost 后重跑 initialize）：旧版单纹理底图按原来源重放（正常首建时为 null）
+    const replay = this._legacyImageryReplay;
+    if (replay !== null) replay();
 
     return this._primitive;
   }
@@ -407,6 +446,9 @@ export class Globe {
 
     this._clearTerrainPrimitives();
     this._terrainGeometryCache.clear();
+    // 地形没了 / 换了：稳态快路径快照与覆盖表缓存一并作废。
+    this._terrainSyncSnapshot = null;
+    this._coverageCache = null;
     // 地形没了 / 换了：上一批披覆子瓦片请求作废（新地形层的首次同步会整批重填）。
     this._clearDrapeRequests(this.layers.renderLayer);
     if (this._terrainLayer !== null) {
@@ -429,6 +471,7 @@ export class Globe {
         if (stale !== undefined) {
           this._destroyTilePrimitive(stale);
           this._terrainPrimitives.delete(`${z}/${x}/${y}`);
+          this._terrainPrimitivesRev++;
         }
         // 第十案：拆段条目 key 带 #n/#s 段后缀——真网格到达时与整块条目
         // 同语义失效（parent-mesh fallback 几何必须重建）。
@@ -437,6 +480,7 @@ export class Globe {
           if (staleSeg !== undefined) {
             this._destroyTilePrimitive(staleSeg);
             this._terrainPrimitives.delete(segKey);
+            this._terrainPrimitivesRev++;
           }
         }
       },
@@ -449,8 +493,16 @@ export class Globe {
   loadImageryTexture(image: HTMLImageElement): void {
     if (!this._primitive) return;
     const device = this._context.device;
+    // 恢复路径重放：同一张已加载的 HTMLImageElement 可再次 createImageBitmap
+    this._legacyImageryReplay = () => this.loadImageryTexture(image);
 
     createImageBitmap(image).then(bitmap => {
+      // 异步解码期间设备被 recreate() 换掉 / 底座图元被 disposeGpu() 释放：丢弃结果，
+      // 不用旧 device 建纹理（W3 审查 V2）。纹理创建前同步检查，不存在竞态窗口。
+      if (device !== this._context.device || !this._primitive) {
+        bitmap.close();
+        return;
+      }
       const texture = device.createTexture({
         label:  'Globe.Imagery',
         size:   { width: bitmap.width, height: bitmap.height },
@@ -494,6 +546,8 @@ export class Globe {
    */
   generateProceduralTexture(): void {
     if (!this._primitive) return;
+    // 恢复路径重放：程序化底图无需外部输入，直接重新生成
+    this._legacyImageryReplay = () => this.generateProceduralTexture();
 
     const W = 1024, H = 512;
     const canvas = document.createElement('canvas');
@@ -565,6 +619,11 @@ export class Globe {
 
     createImageBitmap(canvas).then(bitmap => {
       const device = this._context.device;
+      // 异步解码期间底座图元被释放（disposeGpu / destroy）：丢弃结果，不建孤儿纹理（W3 审查 V2）。
+      if (!this._primitive) {
+        bitmap.close();
+        return;
+      }
       const texture = device.createTexture({
         label:         'Globe.ProceduralEarth',
         size:          { width: bitmap.width, height: bitmap.height },
@@ -685,8 +744,9 @@ export class Globe {
     // 新层要在本帧下面的选层之前拿到系数；系数为 1 时零成本（新层缺省即 1）。
     if (this._sseScale !== 1) this._pushSseScale();
     // pin 持有数表每帧开头按当前条目重建一次（见 _pinHolders）——本帧内的创建 / 销毁
-    // 在它上面加减，减到 0 才真正 unpin。
-    this._rebuildPinHolders();
+    // 在它上面加减，减到 0 才真正 unpin。T2：只有上一帧/帧间发生过 pin 增删（标脏）才
+    // 重建；稳态帧持有数表与当前条目逐项一致，跳过 O(条目×槽位) 的全量重数。
+    if (this._pinHoldersDirty) this._rebuildPinHolders();
     if (!this._opaquePipeline) {
       this._clearTilePrimitives();
       this._clearTerrainPrimitives();
@@ -905,6 +965,10 @@ export class Globe {
 
   /** Reconcile tile primitives with the layer's selected set. */
   private _syncTilePrimitives(layer: ImageryLayer): void {
+    // T2 稳态快路径：选择集（key 序列）/ 纹理缓存（身份 + 代数）/ 条目 Map 都与上次同步
+    // 结束时逐项相同 ⇒ 本函数必然零动作，直接返回（见 _canSkipTileSync）。
+    if (this._canSkipTileSync(layer)) return;
+    let mutated = false;
     // 内容版本：记下进入时的顺序缓存；循环里的增删 / 重建会把它置空（函数末尾据此计数）。
     const orderBefore = this._imageryDrawOrder;
     const selected = layer.selectedTiles;
@@ -917,6 +981,7 @@ export class Globe {
         this._destroyTilePrimitive(entry);
         this._tilePrimitives.delete(key);
         this._imageryDrawOrder = null;
+        mutated = true;
       }
     }
 
@@ -965,6 +1030,7 @@ export class Globe {
           this._createTilePrimitive(tile, this._getTerrainFallbackTexture(), 0)
         );
         this._imageryDrawOrder = null;
+        mutated = true;
         continue;
       }
 
@@ -976,6 +1042,7 @@ export class Globe {
         entry = undefined;
         this._tilePrimitives.delete(tile.key);
         this._imageryDrawOrder = null;
+        mutated = true;
       }
       if (entry === undefined) {
         entry = this._createTilePrimitive(tile, resolved.texture, resolved.ancestorLevels);
@@ -989,11 +1056,87 @@ export class Globe {
         this._addPinHolder(entry.pinKey);
         this._tilePrimitives.set(tile.key, entry);
         this._imageryDrawOrder = null;
+        mutated = true;
       }
     }
     // 绘制集合变了（顺序缓存被置空）→ 内容版本 +1。进入时缓存本就为空的（首帧填充 /
     // 清空后重建）不计：那批内容对 TAA 是首帧，或已由开 TAA 时的 reset 兜底。
     if (orderBefore !== null && this._imageryDrawOrder === null) this._contentVersion++;
+    if (mutated) this._tilePrimitivesRev++;
+    this._recordTileSyncSnapshot(layer);
+  }
+
+  /**
+   * `_syncTilePrimitives` 稳态快路径守卫（T2）：只对真实 {@link ImageryLayer} 启用——其
+   * `resolveTexture` 只读纹理缓存（内容变化必经 `TileTextureCache.generation`）与 tile key，
+   * 所以「选择集坐标序列 + 缓存身份/代数 + 条目 Map 逐项同一」足以证明本函数零动作。
+   * keep-stale 条目的 pin 是 `Set` 成员、只会经 `_destroyTilePrimitive` 释放，缓存代数不变
+   * 时 `staleTextureLive` 结论不变，跳过重申等价。测试替身层（非 ImageryLayer 实例）恒走
+   * 慢路径。选择集按 level/x/y 数值比较、条目按 Map 迭代序核对——不拼 key 字符串（零分配）。
+   */
+  private _canSkipTileSync(layer: ImageryLayer): boolean {
+    const snap = this._tileSyncSnapshot;
+    if (snap === null || snap.layer !== layer || !(layer instanceof ImageryLayer)) return false;
+    const cache = layer.textureCache;
+    if (snap.cache !== cache || snap.cacheGeneration !== cache.generation) return false;
+    // 零分配比较（selectedTiles getter 每帧 map 新数组）：ImageryLayer 内部直接比 _selected。
+    if (!layer.selectedTilesMatch(snap.selectedCoords)) return false;
+    const map = this._tilePrimitives;
+    const keys = snap.mapKeys;
+    const entries = snap.mapEntries;
+    if (map.size !== keys.length) return false;
+    let i = 0;
+    for (const key of map.keys()) {
+      if (key !== keys[i]) return false;
+      i++;
+    }
+    i = 0;
+    for (const entry of map.values()) {
+      if (entry !== entries[i]) return false;
+      i++;
+    }
+    return true;
+  }
+
+  /**
+   * `_syncTilePrimitives` 末尾记录快照：每块选中瓦片都有条目、且 Map 里没有多余条目时
+   * 才可复用（否则置 null，下一帧照常全量）。
+   */
+  private _recordTileSyncSnapshot(layer: ImageryLayer): void {
+    const previous = this._tileSyncSnapshot;
+    this._tileSyncSnapshot = null;
+    if (!(layer instanceof ImageryLayer)) return;
+    const selected = layer.selectedTiles;
+    const map = this._tilePrimitives;
+    if (map.size !== selected.length) return;
+    const cache = layer.textureCache;
+    for (const tile of selected) {
+      const entry = map.get(tile.key);
+      if (entry === undefined) return;
+      if (entry.pinCache !== undefined && entry.pinCache !== cache) return;
+    }
+    // 复用上一份快照对象与数组（稳态外的慢帧也不每帧新建）。
+    const snap: TileSyncSnapshot = previous ?? {
+      layer, cache, cacheGeneration: 0,
+      selectedCoords: new Int32Array(0), mapKeys: [], mapEntries: [],
+    };
+    snap.layer = layer;
+    snap.cache = cache;
+    snap.cacheGeneration = cache.generation;
+    if (snap.selectedCoords.length !== selected.length * 3) snap.selectedCoords = new Int32Array(selected.length * 3);
+    for (let i = 0; i < selected.length; i++) {
+      const tile = selected[i];
+      snap.selectedCoords[i * 3] = tile.level;
+      snap.selectedCoords[i * 3 + 1] = tile.x;
+      snap.selectedCoords[i * 3 + 2] = tile.y;
+    }
+    snap.mapKeys.length = 0;
+    snap.mapEntries.length = 0;
+    for (const [key, entry] of map) {
+      snap.mapKeys.push(key);
+      snap.mapEntries.push(entry);
+    }
+    this._tileSyncSnapshot = snap;
   }
 
   /**
@@ -1323,6 +1466,9 @@ export class Globe {
   private _syncTerrainPrimitives(layer: ImageryLayer | null, camera: Camera): void {
     const terrainLayer = this._terrainLayer;
     if (terrainLayer === null) return;
+    // T2 稳态快路径：地形层 / 影像层 / 相机 / 缓存代数 / 渲染集内容 / 条目集都与上次同步
+    // 结束时逐项相同（且无宽限 / 无未决 drape 滞回）⇒ 本函数必然零动作，直接返回。
+    if (this._canSkipTerrainSync(terrainLayer, layer, camera)) return;
 
     // 第十案（按行拆段）：geographic 地形块跨 mercator 行界时拆 2 段 sub-primitive，
     // 条目 key 带 `#n`/`#s` 段后缀。keep 集**精确**到当前模式（2026-11-29）：拆不拆
@@ -1342,7 +1488,27 @@ export class Globe {
     // 有更细子瓦片落在其矩形内的瓦片（典型 = 没 mesh 的选中瓦片的整块祖先回退，z6
     // 280 km 块压在几百块 z12 子孙下面），几何只画未被盖住的部分——粗插值面不再从
     // 谷底穿出压住细地形。覆盖表按本帧渲染集算一次，子瓦片签名编入几何 key。
-    const coverageByTile = terrainCoverageByTile(terrainLayer.renderTiles, terrainLayer.provider.tilingScheme);
+    // T2：输出只依赖 renderTiles 的坐标集 + 切片方案，坐标集变化必推 renderSetVersion
+    //（成员键集变化）⇒ 按 (地形层, 方案, renderSetVersion) 复用，版本不变不重建。
+    const scheme = terrainLayer.provider.tilingScheme;
+    const coverageCache = this._coverageCache;
+    let coverageByTile: Map<string, TerrainCoverage>;
+    if (
+      coverageCache !== null &&
+      coverageCache.layer === terrainLayer &&
+      coverageCache.scheme === scheme &&
+      coverageCache.version === terrainLayer.renderSetVersion
+    ) {
+      coverageByTile = coverageCache.map;
+    } else {
+      coverageByTile = terrainCoverageByTile(terrainLayer.renderTiles, scheme);
+      this._coverageCache = {
+        layer: terrainLayer,
+        scheme,
+        version: terrainLayer.renderSetVersion,
+        map: coverageByTile,
+      };
+    }
     for (const tile of terrainLayer.renderTiles) {
       const baseKey = `${tile.z}/${tile.x}/${tile.y}`;
       const mesh = terrainLayer.getMesh(tile.z, tile.x, tile.y);
@@ -1385,6 +1551,7 @@ export class Globe {
           // texture; _destroyTilePrimitive releases the retention pin.
           this._destroyTilePrimitive(entry);
           this._terrainPrimitives.delete(key);
+          this._terrainPrimitivesRev++;
           continue;
         }
         // Hold the last primitive through brief render-set membership flaps
@@ -1398,6 +1565,7 @@ export class Globe {
       // release site — grace retire and normal retire balance identically).
       this._destroyTilePrimitive(entry);
       this._terrainPrimitives.delete(key);
+      this._terrainPrimitivesRev++;
     }
 
     // ── 多纹理披覆：本帧是否整批重新解析 ──────────────────────────────────
@@ -1537,9 +1705,18 @@ export class Globe {
         // rendered neighbourhood changes (e.g. a coarse fallback neighbour is
         // replaced by finer tiles) the stitched edge positions change and the
         // primitive must rebuild even though its texture did not.
-        const geometryKey = this._terrainGeometryKey(tile, textureLevels, refMerc, seg?.id, coverage?.signature);
+        // T2 keep 路径：按几何键输入分量比较，分量全同 ⇒ 几何键必同 ⇒ 跳过拼键。
+        const geometryInputs = this._terrainGeometryInputs(tile, textureLevels, refMerc, seg?.id, coverage?.signature);
         const key = seg === null ? `${tile.z}/${tile.x}/${tile.y}` : `${tile.z}/${tile.x}/${tile.y}#${seg.id}`;
         const entry = this._terrainPrimitives.get(key);
+        if (
+          entry !== undefined &&
+          entry.texture === texture &&
+          this._terrainGeometryMatches(entry, geometryInputs)
+        ) {
+          continue; // plan === 'keep'（terrainRebuildPlan 真值表：同纹理 + 同几何键）
+        }
+        const geometryKey = this._terrainGeometryKey(tile, textureLevels, refMerc, seg?.id, coverage?.signature);
         const plan = terrainRebuildPlan(
           entry !== undefined,
           entry !== undefined && entry.texture === texture,
@@ -1556,12 +1733,14 @@ export class Globe {
           // 同 pinKey 的新持有者 → 不真 unpin，纹理槽全程受保护。
           const rebuilt = this._createTerrainPrimitive(tile, mesh, texture, textureLevels, geometryKey, refMerc, pinKey, seg ?? undefined, undefined, coverage);
           if (rebuilt === null) continue; // 三角形全被非有限位置守卫跳过：保留原条目（无则由平面影像壳垫底）
+          rebuilt.geometryInputs = geometryInputs;
           if (rebuilt.pinKey !== undefined && layer !== null) {
             layer.textureCache.pin(rebuilt.pinKey); // bind-time pin (flicker fix)
             rebuilt.pinCache = layer.textureCache;
             this._addPinHolder(rebuilt.pinKey); // 持有数表 +1（旧条目随后对账 −1）
           }
           this._terrainPrimitives.set(key, rebuilt); // atomic swap: the new entry draws from this frame
+          this._terrainPrimitivesRev++;
           if (entry !== undefined) this._destroyTilePrimitive(entry); // old leaves the draw set; GPU buffers die on the retire queue
         }
       }
@@ -1586,11 +1765,180 @@ export class Globe {
     // merely leaves its own region's imagery unsuppressed, backstopped by
     // that flat shell. Signature-cached: rebuilt only when the ready-key /
     // imagery key sets change, never per stable frame.
-    const ready = readyTerrainSkipKeys(this._terrainPrimitives, this._terrainFallbackTexture);
-    const sig = [...ready].sort().join('|') + '#' + [...this._tilePrimitives.keys()].sort().join('|');
-    if (sig !== this._imagerySkipSig) {
-      this._imagerySkipSig = sig;
-      this._imagerySkipKeys = computeImagerySkipKeys(ready, this._tilePrimitives.keys());
+    // T2：ready 集只依赖地形条目的纹理 / 槽位（变化必经 `_terrainPrimitivesRev`），影像 key
+    // 集变化必推 `_tilePrimitivesRev`——两者都没变 ⇒ ready 集与签名必然不变，跳过排序/拼接。
+    if (
+      this._imagerySkipTerrainRev !== this._terrainPrimitivesRev ||
+      this._imagerySkipImageryRev !== this._tilePrimitivesRev
+    ) {
+      const ready = readyTerrainSkipKeys(this._terrainPrimitives, this._terrainFallbackTexture);
+      const sig = [...ready].sort().join('|') + '#' + [...this._tilePrimitives.keys()].sort().join('|');
+      this._imagerySkipTerrainRev = this._terrainPrimitivesRev;
+      this._imagerySkipImageryRev = this._tilePrimitivesRev;
+      if (sig !== this._imagerySkipSig) {
+        this._imagerySkipSig = sig;
+        this._imagerySkipKeys = computeImagerySkipKeys(ready, this._tilePrimitives.keys());
+      }
+    }
+
+    this._recordTerrainSyncSnapshot(terrainLayer, layer, camera, keep);
+  }
+
+  /**
+   * `_syncTerrainPrimitives` 稳态快路径守卫（T2，2026-12-19）：上次全量同步结束时的
+   * 全部输入与结果条目是否与本次逐项相同、且当时已无宽限通道 / 未决 drape 滞回。
+   * 成立时本函数直接返回（不重算覆盖表 / segments / keep / 几何键 / 槽位解析 / 抑制签名）。
+   *
+   * 守卫字段清单（任一变化都不得跳过）：
+   * - 地形层 / 影像层 / 地形管线引用（管线接入与否切换单纹理 ↔ 多纹理路径）；
+   * - `terrainLayer.renderSetVersion`（成员坐标集）、`terrainLayer.meshGeneration`（网格新增 /
+   *   替换 / 逐出 / 高度修改器几何变化）；renderTiles 逐块 `z/x/y/ancestorLevels/
+   *   stitchSignature/stitchedPositions`（版本号不变时祖先层级与缝合结果仍可变）；
+   * - 影像层存在时：`layer instanceof ImageryLayer`（替身层不启用）、`layer.textureCache`
+   *   身份与 `generation`（`resolveTexture` 的全部输入）；`_tilePrimitivesRev`（影像 key 集
+   *   变化会改影像抑制走查集）；
+   * - `_terrainPrimitives` 与上次快照逐 key 同一对象、数量相等且 `staleFrames` 归零
+   *   （宽限通道必须逐帧推进 / 退役）；
+   * - 多纹理路径：相机位置、`frustum.fovy`、`drawingBufferHeight`、披覆阈值
+   *   `terrainDrapingScreenSpaceError × sseScale`（与既有 `_drape*` 指纹同源）、
+   *   `_drapePendingSwitches === 0`（层级滞回候选必须逐帧推进）。
+   */
+  private _canSkipTerrainSync(
+    terrainLayer: TerrainLayer,
+    layer: ImageryLayer | null,
+    camera: Camera,
+  ): boolean {
+    const snap = this._terrainSyncSnapshot;
+    if (snap === null || snap.terrainLayer !== terrainLayer || snap.layer !== layer) return false;
+    if (snap.pipelines !== this._terrainPipelines) return false;
+    if (this._tilePrimitivesRev !== snap.tilePrimitivesRev) return false;
+    if (terrainLayer.meshGeneration !== snap.meshGeneration) return false;
+    if (terrainLayer.renderSetVersion !== snap.renderSetVersion) return false;
+    if (terrainLayer.provider.tilingScheme !== snap.scheme) return false;
+    if (layer !== null) {
+      if (layer.textureCache !== snap.cache || layer.textureCache.generation !== snap.cacheGeneration) {
+        return false;
+      }
+    }
+    const tiles = terrainLayer.renderTiles;
+    if (tiles.length !== snap.tileCount) return false;
+    const coords = snap.tileCoords;
+    const sigs = snap.tileStitchSig;
+    const stitched = snap.tileStitched;
+    for (let i = 0; i < tiles.length; i++) {
+      const t = tiles[i];
+      const o = i * 4;
+      if (
+        t.z !== coords[o] ||
+        t.x !== coords[o + 1] ||
+        t.y !== coords[o + 2] ||
+        t.ancestorLevels !== coords[o + 3]
+      ) {
+        return false;
+      }
+      if (t.stitchSignature !== sigs[i] || t.stitchedPositions !== stitched[i]) return false;
+    }
+    const map = this._terrainPrimitives;
+    const keys = snap.entryKeys;
+    const entries = snap.entries;
+    if (map.size !== entries.length) return false;
+    for (let i = 0; i < entries.length; i++) {
+      const entry = map.get(keys[i]);
+      if (entry !== entries[i]) return false;
+      if ((entry.staleFrames ?? 0) !== 0) return false;
+    }
+    if (this._terrainPipelines !== null && layer !== null) {
+      const p = camera.position;
+      if (p.x !== snap.camX || p.y !== snap.camY || p.z !== snap.camZ) return false;
+      if (camera.frustum.fovy !== snap.fovy) return false;
+      if (this._context.drawingBufferHeight !== snap.viewportHeight) return false;
+      if (this.terrainDrapingScreenSpaceError * this._sseScale !== snap.threshold) return false;
+      if (this._drapePendingSwitches !== 0) return false;
+    }
+    return true;
+  }
+
+  /**
+   * `_syncTerrainPrimitives` 末尾记录快路径快照。只有真实 {@link TerrainLayer}（有可靠
+   * `meshGeneration`）且影像层为 null 或真实 {@link ImageryLayer}、并且全部现存地形条目都
+   * 在 keep 集里（宽限计数已归零）、多纹理路径无未决层级候选时才记录；否则置 null。
+   */
+  private _recordTerrainSyncSnapshot(
+    terrainLayer: TerrainLayer,
+    layer: ImageryLayer | null,
+    camera: Camera,
+    keep: ReadonlySet<string>,
+  ): void {
+    const previous = this._terrainSyncSnapshot;
+    this._terrainSyncSnapshot = null;
+    if (!(terrainLayer instanceof TerrainLayer)) return;
+    if (layer !== null && !(layer instanceof ImageryLayer)) return;
+    for (const [key, entry] of this._terrainPrimitives) {
+      if (!keep.has(key) || (entry.staleFrames ?? 0) !== 0) return;
+    }
+    if (this._terrainPipelines !== null && layer !== null && this._drapePendingSwitches !== 0) return;
+
+    const tiles = terrainLayer.renderTiles;
+    // 复用上一份快照对象与数组（稳态外的慢帧也不每帧新建）。
+    const snap: TerrainSyncSnapshot = previous ?? {
+      terrainLayer,
+      layer,
+      pipelines: this._terrainPipelines,
+      scheme: terrainLayer.provider.tilingScheme,
+      cache: null,
+      cacheGeneration: -1,
+      meshGeneration: 0,
+      renderSetVersion: 0,
+      tilePrimitivesRev: 0,
+      camX: 0,
+      camY: 0,
+      camZ: 0,
+      fovy: 0,
+      viewportHeight: -1,
+      threshold: NaN,
+      tileCount: 0,
+      tileCoords: new Int32Array(0),
+      tileStitchSig: [],
+      tileStitched: [],
+      entryKeys: [],
+      entries: [],
+    };
+    this._terrainSyncSnapshot = snap;
+    snap.terrainLayer = terrainLayer;
+    snap.layer = layer;
+    snap.pipelines = this._terrainPipelines;
+    snap.scheme = terrainLayer.provider.tilingScheme;
+    snap.cache = layer !== null ? layer.textureCache : null;
+    snap.cacheGeneration = layer !== null ? layer.textureCache.generation : -1;
+    snap.meshGeneration = terrainLayer.meshGeneration;
+    snap.renderSetVersion = terrainLayer.renderSetVersion;
+    snap.tilePrimitivesRev = this._tilePrimitivesRev;
+    const p = camera.position;
+    snap.camX = p.x;
+    snap.camY = p.y;
+    snap.camZ = p.z;
+    snap.fovy = camera.frustum.fovy;
+    snap.viewportHeight = this._context.drawingBufferHeight;
+    snap.threshold = this.terrainDrapingScreenSpaceError * this._sseScale;
+    snap.tileCount = tiles.length;
+    if (snap.tileCoords.length !== tiles.length * 4) snap.tileCoords = new Int32Array(tiles.length * 4);
+    snap.tileStitchSig.length = tiles.length;
+    snap.tileStitched.length = tiles.length;
+    for (let i = 0; i < tiles.length; i++) {
+      const t = tiles[i];
+      const o = i * 4;
+      snap.tileCoords[o] = t.z;
+      snap.tileCoords[o + 1] = t.x;
+      snap.tileCoords[o + 2] = t.y;
+      snap.tileCoords[o + 3] = t.ancestorLevels;
+      snap.tileStitchSig[i] = t.stitchSignature;
+      snap.tileStitched[i] = t.stitchedPositions;
+    }
+    snap.entryKeys.length = 0;
+    snap.entries.length = 0;
+    for (const [key, entry] of this._terrainPrimitives) {
+      snap.entryKeys.push(key);
+      snap.entries.push(entry);
     }
   }
 
@@ -1615,23 +1963,31 @@ export class Globe {
     entry.pinCache = undefined;
   }
 
-  /** 每帧开头按当前条目重建 pin 持有数表（见 `_pinHolders`）。 */
+  /**
+   * 每帧开头按当前条目重建 pin 持有数表（见 `_pinHolders`）。T2：只在标脏时调用
+   * （`_pinHoldersDirty`）——重建过程中的内部计数不标脏，重建后清脏。
+   */
   private _rebuildPinHolders(): void {
     this._pinHolders.clear();
+    this._rebuildingPinHolders = true;
     for (const entry of this._terrainPrimitives.values()) {
       for (const key of entryPinKeys(entry)) this._addPinHolder(key);
     }
     for (const entry of this._tilePrimitives.values()) {
       for (const key of entryPinKeys(entry)) this._addPinHolder(key);
     }
+    this._rebuildingPinHolders = false;
+    this._pinHoldersDirty = false;
   }
 
   private _addPinHolder(key: string): void {
     this._pinHolders.set(key, (this._pinHolders.get(key) ?? 0) + 1);
+    if (!this._rebuildingPinHolders) this._pinHoldersDirty = true;
   }
 
   /** 持有数 −1；减到 0（或表里本就没有——帧外退役）才真正 unpin。 */
   private _releasePinHolder(key: string, cache: TileTextureCache | undefined): void {
+    this._pinHoldersDirty = true;
     const remaining = (this._pinHolders.get(key) ?? 1) - 1;
     if (remaining <= 0) {
       this._pinHolders.delete(key);
@@ -1684,11 +2040,13 @@ export class Globe {
   ): void {
     const key = seg === null ? `${tile.z}/${tile.x}/${tile.y}` : `${tile.z}/${tile.x}/${tile.y}#${seg.id}`;
     const entry = this._terrainPrimitives.get(key);
-    const geometryKey = this._terrainGeometryKey(tile, null, undefined, seg?.id, coverage?.signature);
     // 已有 drape 记录的条目才算多纹理条目（旧路径建的条目无 drape → 走 create/rebuild 换掉）
     const prior = entry !== undefined && entry.drape !== undefined ? entry.drape : undefined;
-    if (!resolve && entry !== undefined && prior !== undefined && entry.geometryKey === geometryKey) return;
+    // T2 keep 路径：按几何键的输入分量比较（不拼字符串）；分量全同 ⇒ 几何键必相同。
+    const geometryInputs = this._terrainGeometryInputs(tile, null, undefined, seg?.id, coverage?.signature);
+    if (!resolve && entry !== undefined && prior !== undefined && this._terrainGeometryMatches(entry, geometryInputs)) return;
 
+    const geometryKey = this._terrainGeometryKey(tile, null, undefined, seg?.id, coverage?.signature);
     const resolution = this._resolveTerrainDrape(layer, tile, camera, prior, rect);
     // keep / rebind 的最终判定以**每个槽位的纹理对象身份**为准（sig 串只是快速路径）：
     // TileTextureCache.put 对已存在的 key 是替换（旧纹理排队销毁、新纹理入缓存），此时
@@ -1711,8 +2069,10 @@ export class Globe {
     const rebuilt = this._createTerrainPrimitive(
       tile, mesh, slot0.texture, null, geometryKey, undefined, slot0.key, seg ?? undefined, true, coverage);
     if (rebuilt === null) return; // 三角形全被非有限位置守卫跳过：保留原条目（无则由平面影像壳垫底）
+    rebuilt.geometryInputs = geometryInputs;
     this._applyDrape(rebuilt, this._createDrapeBinding(resolution), layer);
     this._terrainPrimitives.set(key, rebuilt); // atomic swap: the new entry draws from this frame
+    this._terrainPrimitivesRev++;
     if (entry !== undefined) this._destroyTilePrimitive(entry); // old leaves the draw set; GPU buffers die on the retire queue
   }
 
@@ -1845,6 +2205,7 @@ export class Globe {
     entry.pinKey = slot0.key;
     entry.pinCache = layer.textureCache;
     this._pinEntryKeys(entry, layer.textureCache);
+    this._terrainPrimitivesRev++; // 槽位变了：ready 集可能变（抑制签名缓存依据）
   }
 
   /** 把 drape 记录挂到（新建的）条目上并 pin 全部槽位键。 */
@@ -1891,6 +2252,52 @@ export class Globe {
       layout: (this._terrainPipelines as TerrainPipelines).drapeBindGroupLayout,
       entries,
     });
+  }
+
+  /**
+   * 记录一个地形条目的几何键输入分量（与 {@link _terrainGeometryKey} 的入参一一对应）。
+   * keep 路径用 {@link _terrainGeometryMatches} 按分量比较，避免每帧拼几何键字符串。
+   */
+  private _terrainGeometryInputs(
+    tile: TerrainRenderTile,
+    textureLevels: number | null,
+    refMerc: { z: number; x: number; y: number } | undefined,
+    segId: string | undefined,
+    coverageSignature: string | undefined,
+  ): TerrainGeometryInputs {
+    return {
+      tileZ: tile.z,
+      tileX: tile.x,
+      tileY: tile.y,
+      ancestorLevels: tile.ancestorLevels,
+      stitchSignature: tile.stitchSignature,
+      textureLevels,
+      refMerc: refMerc === undefined ? undefined : { z: refMerc.z, x: refMerc.x, y: refMerc.y },
+      segId,
+      coverageSignature,
+    };
+  }
+
+  /** 条目记录的几何输入分量是否与本次完全相同（⇒ {@link _terrainGeometryKey} 必然相同）。 */
+  private _terrainGeometryMatches(entry: TilePrimitiveEntry, inputs: TerrainGeometryInputs): boolean {
+    const stored = entry.geometryInputs;
+    if (stored === undefined) return false;
+    if (
+      stored.tileZ !== inputs.tileZ ||
+      stored.tileX !== inputs.tileX ||
+      stored.tileY !== inputs.tileY ||
+      stored.ancestorLevels !== inputs.ancestorLevels ||
+      stored.stitchSignature !== inputs.stitchSignature ||
+      stored.textureLevels !== inputs.textureLevels ||
+      stored.segId !== inputs.segId ||
+      stored.coverageSignature !== inputs.coverageSignature
+    ) {
+      return false;
+    }
+    const a = stored.refMerc;
+    const b = inputs.refMerc;
+    if (a === undefined || b === undefined) return a === b;
+    return a.z === b.z && a.x === b.x && a.y === b.y;
   }
 
   /**
@@ -2305,6 +2712,9 @@ export class Globe {
     if (this._imagerySkipKeys.size === 0 && this._imagerySkipSig === '') return;
     this._imagerySkipKeys.clear();
     this._imagerySkipSig = '';
+    // 重置签名后强制下一次地形同步重算（版本缓存依据一并作废）。
+    this._imagerySkipTerrainRev = -1;
+    this._imagerySkipImageryRev = -1;
   }
 
   /** Destroy all terrain primitives (used when no provider is attached). */
@@ -2320,6 +2730,8 @@ export class Globe {
       this._destroyTilePrimitive(entry);
     }
     this._terrainPrimitives.clear();
+    this._terrainPrimitivesRev++;
+    this._terrainSyncSnapshot = null;
   }
 
   /** Lazily created shared tile sampler (driven by the active layer). */
@@ -2403,7 +2815,84 @@ export class Globe {
     }
     this._tilePrimitives.clear();
     this._imageryDrawOrder = null;
+    this._tilePrimitivesRev++;
+    this._tileSyncSnapshot = null;
     this._clearPolarFills();
+  }
+
+  /**
+   * 释放全部 GPU 资源、保留 CPU 状态（`layers` 与 `_terrainLayer` 对象、provider、几何 / 网格
+   * 缓存以外的配置、`_imageryShellScale`、`_sseScale`、旧版底图重放回调），供 `device.lost`
+   * 原地恢复（`Scene.recover()`）后重跑 {@link initialize}。
+   *
+   * 与 {@link destroy} 的差异：不销毁 `layers` 与 `_terrainLayer`（只释放各影像层的 GPU 纹理并
+   * 作废选层状态）；停帧后无在途 submit，图元 / 纹理直接销毁（不经过
+   * `_destroyTilePrimitive` 的「换哨兵纹理 + 延迟退役」——那会按当前 `context.device`（恢复时
+   * 已是新设备）重建 bind group 并依赖旧管线布局，且共享纹理本就随 `layers.disposeGpu()` 释放）。
+   */
+  disposeGpu(): void {
+    // 影像瓦片图元 + 极地填充：直接销毁（纹理是共享的，destroy 幂等）
+    for (const entry of this._tilePrimitives.values()) entry.primitive.destroy();
+    this._tilePrimitives.clear();
+    this._imageryDrawOrder = null;
+    this._tilePrimitivesRev++;
+    this._tileSyncSnapshot = null;
+    for (const which of ['north', 'south'] as const) {
+      const entries = this._polarFills[which];
+      if (entries === null) continue;
+      for (const entry of entries) entry.primitive.destroy();
+      this._polarFills[which] = null;
+    }
+    this._polarFillColumns = -1;
+
+    // 地形图元：直接销毁（含多纹理披覆的参数 UBO）
+    this._resetImagerySuppression();
+    this._terrainDrawOrder = null;
+    for (const entry of this._terrainPrimitives.values()) {
+      entry.primitive.destroy();
+      entry.drape?.params.destroy();
+    }
+    this._terrainPrimitives.clear();
+    this._terrainPrimitivesRev++;
+    this._terrainSyncSnapshot = null;
+    this._terrainOrderSeen = null;
+
+    // 已退役（延迟销毁）图元：停帧后立即销毁
+    for (const item of this._retiredPrimitives) {
+      item.primitive.destroy();
+      item.drapeBuffer?.destroy();
+    }
+    this._retiredPrimitives.length = 0;
+    this._pinHolders.clear();
+    this._pinHoldersDirty = true;
+
+    this._drapeRequests.clear();
+    // 披覆「整帧跳过」判据作废：恢复后首帧必须重新解析每块地形的 drape 槽位
+    this._drapeImageryLayer = null;
+    this._drapeTerrainLayer = null;
+    this._drapeRenderVersion = -1;
+    this._drapeCacheGeneration = -1;
+    this._drapePendingSwitches = 0;
+    this._terrainGeometryCache.clear();
+    this._geometryCache.clear();
+    this._coverageCache = null;
+
+    this._terrainFallbackTexture?.destroy();
+    this._terrainFallbackTexture = null;
+    this._detachTexture?.destroy();
+    this._detachTexture = null;
+    this._iceTexture?.destroy();
+    this._iceTexture = null;
+    this._tileSampler = null;
+    this._opaquePipeline = null;
+    this._terrainPipelines = null;
+    this._primitive?.destroy();
+    this._primitive = null;
+    this._imageryTexture?.destroy();
+    this._imageryTexture = null;
+
+    // 影像层 / 合成层：只释放 GPU 纹理与选层状态（层对象、provider、配置保留）
+    this.layers.disposeGpu();
   }
 
   destroy(): void {
@@ -2418,6 +2907,9 @@ export class Globe {
     this._retiredPrimitives.length = 0;
     this._drapeRequests.clear();
     this._terrainGeometryCache.clear();
+    this._terrainSyncSnapshot = null;
+    this._tileSyncSnapshot = null;
+    this._coverageCache = null;
     if (this._terrainLayer !== null) {
       this._terrainLayer.destroy();
       this._terrainLayer = null;
@@ -2432,6 +2924,7 @@ export class Globe {
     this.layers.destroy();
     this._primitive?.destroy();
     this._imageryTexture?.destroy();
+    this._legacyImageryReplay = null;
   }
 }
 
@@ -2445,6 +2938,11 @@ interface TilePrimitiveEntry {
    * stitch-signature changes that require a rebuild).
    */
   geometryKey?: string;
+  /**
+   * Terrain only（T2）：`geometryKey` 的输入分量快照——keep 路径按分量比较，避免每帧
+   * 重拼几何键字符串（分量全同 ⇒ `geometryKey` 必然相同）。
+   */
+  geometryInputs?: TerrainGeometryInputs;
   /**
    * Imagery cache key of the texture this entry binds (own tile key, or the
    * ancestor the fallback chain resolved to). Terrain entries pin it at
@@ -2470,6 +2968,60 @@ interface TilePrimitiveEntry {
    * 地形管线（组 2 多纹理采样）；`texture` / `pinKey` 对应槽 0。
    */
   drape?: TerrainDrapeBinding;
+}
+
+/** @internal {@link Globe._terrainGeometryKey} 的输入分量（T2 keep 路径比较用）。 */
+interface TerrainGeometryInputs {
+  tileZ: number;
+  tileX: number;
+  tileY: number;
+  ancestorLevels: number;
+  stitchSignature: string;
+  textureLevels: number | null;
+  refMerc: { z: number; x: number; y: number } | undefined;
+  segId: string | undefined;
+  coverageSignature: string | undefined;
+}
+
+/** @internal `Globe._syncTilePrimitives` 稳态快路径快照（T2）。 */
+interface TileSyncSnapshot {
+  layer: ImageryLayer;
+  cache: TileTextureCache;
+  cacheGeneration: number;
+  /** 选中瓦片坐标（每块 3 个整数：level, x, y；与 `selectedTiles` 同序）。 */
+  selectedCoords: Int32Array;
+  /** `_tilePrimitives` 的键迭代序（与 `mapEntries` 对齐）。 */
+  mapKeys: string[];
+  /** 与 `mapKeys` 对齐的条目对象（要求 Map 里逐项仍是同一对象）。 */
+  mapEntries: TilePrimitiveEntry[];
+}
+
+/** @internal `Globe._syncTerrainPrimitives` 稳态快路径快照（T2）。 */
+interface TerrainSyncSnapshot {
+  terrainLayer: TerrainLayer;
+  layer: ImageryLayer | null;
+  pipelines: TerrainPipelines | null;
+  scheme: TerrainTilingScheme;
+  cache: TileTextureCache | null;
+  cacheGeneration: number;
+  meshGeneration: number;
+  renderSetVersion: number;
+  tilePrimitivesRev: number;
+  /** 多纹理路径的相机 / 阈值指纹（单纹理路径不读，但同样记录）。 */
+  camX: number;
+  camY: number;
+  camZ: number;
+  fovy: number;
+  viewportHeight: number;
+  threshold: number;
+  tileCount: number;
+  /** 每块 renderTile 4 个整数：z, x, y, ancestorLevels。 */
+  tileCoords: Int32Array;
+  tileStitchSig: string[];
+  tileStitched: Array<Float32Array | null>;
+  /** 期望的 `_terrainPrimitives` 内容（键 → 条目对象逐项同一）。 */
+  entryKeys: string[];
+  entries: TilePrimitiveEntry[];
 }
 
 /** @internal 多纹理披覆的一个槽位：所绑纹理 + 它在绑定层级网格里的位置。 */

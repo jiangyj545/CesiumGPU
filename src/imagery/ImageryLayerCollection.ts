@@ -151,6 +151,16 @@ export class ImageryLayerCollection {
     return this._layers[Symbol.iterator]();
   }
 
+  /**
+   * 释放全部成员层与合成层的 GPU 资源、但保留层对象 / provider / 配置（`device.lost` 原地恢复用，
+   * 见 {@link ImageryLayer.disposeGpu}）。合成层随后在下次 {@link renderLayer} 访问时按当前可见集
+   * 惰性重建；成员层不置 `_destroyed`，恢复后从 provider 重新拉取瓦片。
+   */
+  disposeGpu(): void {
+    for (const layer of this._layers) layer.disposeGpu();
+    this._destroyComposite();
+  }
+
   /** Destroy every layer (GPU textures). */
   destroy(): void {
     this.removeAll();

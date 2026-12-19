@@ -7,10 +7,60 @@
  * 专业版：所有数字来自 Node 端 stats.mjs 的分位统计；`n/a` 表示该项无样本（如 GPU 计时
  * 回退到 rAF 时 `metrics.gpu = null`）。
  */
-import { BUDGET_METRICS } from './schema.mjs';
+import { BUDGET_METRICS, resolveMetricValue } from './schema.mjs';
 
 const fmt = (v, digits = 3) => (typeof v === 'number' && Number.isFinite(v) ? v.toFixed(digits) : 'n/a');
+const fmtSigned = (v, digits = 3) => (typeof v === 'number' && Number.isFinite(v) ? `${v > 0 ? '+' : ''}${v.toFixed(digits)}` : 'n/a');
+const fmtPct = (v) => (typeof v === 'number' && Number.isFinite(v) ? `${v > 0 ? '+' : ''}${v.toFixed(1)}%` : 'n/a');
 const esc = (s) => String(s ?? '').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+const strOrNull = (v) => (typeof v === 'string' && v.length > 0 ? v : null);
+const finiteOrNull = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+
+/** `--compare` 输出对比的关键指标（与预算判定指标 + p95 参考）。 */
+export const COMPARE_METRICS = Object.freeze([
+  'gpu.medianMs', 'gpu.p95Ms', 'cpu.medianMs', 'cpu.p95Ms', 'frame.medianMs', 'load.ms',
+]);
+
+/** 单项指标 delta（当前 − 上次）；任一侧缺失 / 非有限 → delta 与 deltaPct 为 null（不编造）。 */
+export function metricDelta(prev, curr) {
+  const p = finiteOrNull(prev);
+  const c = finiteOrNull(curr);
+  if (p === null || c === null) return { prev: p, current: c, delta: null, deltaPct: null };
+  const delta = c - p;
+  return { prev: p, current: c, delta, deltaPct: p !== 0 ? (delta / p) * 100 : null };
+}
+
+/**
+ * 组装 `result.compare`（当前 run 与上次 result.json 的逐场景关键指标 delta；仅信息展示）。
+ * 上次缺该场景 / 缺指标 → prev 为 null、delta 为 null；场景按当前顺序输出。
+ * @param {object[]} currentScenes 本次 result.scenes
+ * @param {object|null} prevResult 上次 result.json（可为空对象 / 缺 scenes）
+ * @param {{ file?: string|null }} [opts]
+ */
+export function buildCompareSummary(currentScenes, prevResult, { file = null } = {}) {
+  const prevScenes = prevResult && Array.isArray(prevResult.scenes) ? prevResult.scenes : [];
+  const prevByName = new Map();
+  for (const s of prevScenes) {
+    if (s && typeof s.name === 'string' && !prevByName.has(s.name)) prevByName.set(s.name, s);
+  }
+  const rows = [];
+  for (const s of Array.isArray(currentScenes) ? currentScenes : []) {
+    if (!s || typeof s.name !== 'string') continue;
+    const prev = prevByName.get(s.name) ?? null;
+    const metrics = {};
+    for (const metric of COMPARE_METRICS) {
+      metrics[metric] = metricDelta(prev ? resolveMetricValue(prev, metric) : null, resolveMetricValue(s, metric));
+    }
+    rows.push({ scene: s.name, prevFound: prev !== null, metrics });
+  }
+  return {
+    file: strOrNull(file),
+    prevRunId: strOrNull(prevResult && prevResult.runId),
+    prevStartedAt: strOrNull(prevResult && prevResult.startedAt),
+    prevGitCommit: prevResult && prevResult.git ? strOrNull(prevResult.git.commit) : null,
+    rows,
+  };
+}
 
 function rangeText(values) {
   if (!Array.isArray(values) || values.length === 0) return '';
@@ -105,6 +155,41 @@ function renderScene(scene) {
   return lines.join('\n');
 }
 
+function renderCompare(cmp) {
+  const lines = [];
+  lines.push('## 与上次对比（--compare）');
+  lines.push('');
+  if (!cmp || typeof cmp !== 'object') return lines;
+  if (cmp.error) {
+    lines.push(`- 上次结果读取失败（忽略，仅信息展示）：${esc(cmp.error)}${cmp.file ? `（\`${esc(cmp.file)}\`）` : ''}`);
+    lines.push('');
+    return lines;
+  }
+  const prevBits = [];
+  if (cmp.prevRunId) prevBits.push(`runId ${cmp.prevRunId}`);
+  if (cmp.prevGitCommit) prevBits.push(`git ${cmp.prevGitCommit}`);
+  if (cmp.prevStartedAt) prevBits.push(`startedAt ${cmp.prevStartedAt}`);
+  lines.push(`- prev: \`${esc(cmp.file ?? 'n/a')}\`${prevBits.length ? `（${esc(prevBits.join('，'))}）` : ''}`);
+  lines.push('- 仅信息展示，不参与预算判定与退出码；Δ = 当前 − 上次，Δ% 相对上次（上次缺失 / 为 0 → n/a）。');
+  lines.push('');
+  const rows = Array.isArray(cmp.rows) ? cmp.rows : [];
+  if (rows.length === 0) {
+    lines.push('_无可对比场景_');
+    lines.push('');
+    return lines;
+  }
+  lines.push('| scene | metric | prev | current | Δ | Δ% |');
+  lines.push('|---|---|---:|---:|---:|---:|');
+  for (const row of rows) {
+    for (const metric of COMPARE_METRICS) {
+      const m = row && row.metrics && row.metrics[metric] ? row.metrics[metric] : {};
+      lines.push(`| ${esc(row.scene)} | ${metric} | ${fmt(m.prev)} | ${fmt(m.current)} | ${fmtSigned(m.delta)} | ${fmtPct(m.deltaPct)} |`);
+    }
+  }
+  lines.push('');
+  return lines;
+}
+
 /**
  * 渲染整份报告。含：元信息、环境表、汇总、逐场景表 + 预算裁决表、口径注记。
  * @param {object} result validateResult 通过的 result.json 对象
@@ -152,6 +237,7 @@ export function renderReport(result) {
   lines.push('');
   if (scenes.length === 0) lines.push('_无场景结果_');
   for (const s of scenes) lines.push(renderScene(s));
+  if (r.compare && typeof r.compare === 'object') lines.push(...renderCompare(r.compare));
   lines.push('## 口径注记');
   lines.push('');
   lines.push('- **主指标 = `gpu.medianMs` / `cpu.medianMs`**（及各自 p95）；`frame` 只是页面 rAF 间隔参考（Chrome 已加 `--disable-frame-rate-limit --disable-gpu-vsync`，无头下仍可能被合成器节拍卡住而饱和，不作回归主指标）。');

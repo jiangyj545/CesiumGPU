@@ -3,6 +3,7 @@
 > 本文只陈述**本次实测**的数字与口径；方法、术语、局限清单见[性能基准方法学](./README.md)。
 > 复现：`npm run bench`（全量）、`npm run bench:check`（预算门禁）、`npm run bench:compare`（CesiumJS 同机对比）。
 > 原始数据：`.omc/tmp/bench/<runId>/result.json`、`.omc/tmp/bench-cesium-runs/<runId>/compare.json`（gitignored，不入库）。
+> 第三波的稳态快路径复测与 3DGS 环绕变体见增补篇：[bench-2026-12-19-blackwell-w3.md](./bench-2026-12-19-blackwell-w3.md)。
 
 ## 1. 环境
 

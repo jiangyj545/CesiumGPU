@@ -154,7 +154,11 @@ export class ImageryLayer {
   }
 
   private readonly _cache: TileTextureCache;
-  private readonly _mipmapGenerator = new MipmapGenerator();
+  /**
+   * 栅格 → 纹理 mip 链生成器（内部按 device 缓存 blit 管线 / 采样器）。`disposeGpu()` 时整体换新，
+   * 丢掉旧 device 的缓存条目（否则旧 GPUDevice 及其管线被 Map 的强引用留住）。
+   */
+  private _mipmapGenerator = new MipmapGenerator();
   private readonly _maximumScreenSpaceError: number;
   /**
    * 全局 SSE 缩放系数（自动画质用）：选层比较阈值 = `_maximumScreenSpaceError × _sseScale`。
@@ -212,6 +216,73 @@ export class ImageryLayer {
   /** Frustum planes (a, b, c, d) × 6, normalised, refreshed per update. */
   private readonly _frustumPlanes = new Float32Array(24);
 
+  // ── 稳态快路径守卫（P1）与逐帧复用缓冲（P2，2026-12-19）──────────────────
+  //
+  // 快路径（`update` 开头）：相机/配置指纹、纹理缓存代数、状态版本号、失败冷却表
+  // 都不变时，选层结果、保护集、请求发射全部可以证明是空操作——整段跳过（连字符串
+  // 都不拼）。守卫任何一项不成立都回落到与旧实现逐位等价的慢路径。守卫完整性
+  // 红-proof 与保护集对拍见 tests/imagery/imageryLayerFastPath.spec.ts。
+
+  /** 指纹：上一帧的 viewProjectionMatrix（16×f32，列主序）。 */
+  private readonly _fpViewProj = new Float32Array(16);
+  /**
+   * 指纹：上一帧的相机位置（x/y/z，f64）。选层用 f64 相机位置算距离/地平线，
+   * f32 的 viewProjection 盖不住它的末位差异，所以单独取 f64 快照。
+   */
+  private readonly _fpCamPos = new Float64Array(3);
+  /** 指纹：上一帧的视口高度（SSE 的像素高度项）。 */
+  private _fpViewportHeight = Number.NaN;
+  /** 指纹：上一帧的纵向半视场角正切（`Camera.tanHalfFovXY(...).y`，SSE 的 fov 项）。 */
+  private _fpTanHalfFovY = Number.NaN;
+  /** 指纹：上一帧的全局 SSE 系数（`setSseScale`，缩放细分比较阈值）。 */
+  private _fpSseScale = Number.NaN;
+  /** 指纹：上一帧的构造期细分阈值（只读字段，纳入指纹是防未来改为可变字段的护栏）。 */
+  private _fpMaxSse = Number.NaN;
+  /** 指纹：上一帧的层级上限（只读字段，同上）。 */
+  private _fpMaximumLevel = Number.NaN;
+  /** 指纹：上一帧的 provider 引用。 */
+  private _fpProvider: ImageryProvider | null = null;
+  /** 指纹：上一帧的 provider.tileSize 取值（provider 内部可变时也能察觉）。 */
+  private _fpProviderTileSize = Number.NaN;
+  /** 指纹：上一帧的 provider.maximumLevel 取值（同上）。 */
+  private _fpProviderMaxLevel = Number.NaN;
+
+  /**
+   * 状态版本号：会被选层 / 请求 / 上传路径读取的异步状态（`_inflight`、
+   * `_uploadQueueKeys`、`_failed`、`_placeholderTiles`、`_noDataBeyond`、
+   * `_drapeRequests`）在**任何位置**发生增删改就 +1（含 `requestTile` 的异步回调、
+   * 隐藏层预热路径、销毁清表）。单调递增——两次 update 之间值不变即「状态逐位未变」。
+   */
+  private _stateVersion = 0;
+  /** 选层相关状态版本号（`_placeholderTiles` / `_noDataBeyond`）：变了才重选层与保护集。 */
+  private _noDataVersion = 0;
+  /** 慢路径上次结束时观察到的 `_stateVersion`（初始 -1：首帧必走慢路径）。 */
+  private _stateSeen = -1;
+  /** 慢路径上次结束时观察到的纹理缓存代数（`TileTextureCache.generation`；初始 -1）。 */
+  private _generationSeen = -1;
+  /** 慢路径上次结束时观察到的 `_noDataVersion`（初始 -1）。 */
+  private _noDataSeen = -1;
+
+  /** 相机方向 scratch（`_selectTiles` 复用，避免每帧 `new Cartesian3()`）。 */
+  private readonly _camDir = new Cartesian3();
+  /** `_selectTiles` 的显式栈（P2：数组原地复用，`length = 0` 重填）。 */
+  private readonly _stack: TileKey[] = [];
+  /** 四叉树根块（按 rootLevel 缓存：`TileKey` 不可变，坐标确定）。 */
+  private _roots: TileKey[] | null = null;
+  /** `_roots` 对应的 rootLevel。 */
+  private _rootsLevel = -1;
+  /** `tile.children()` 结果按 key 缓存（P2：子块坐标由父块确定，与重算逐位等价）。 */
+  private readonly _children = new Map<string, TileKey[]>();
+  /** `_launchRequests` 的请求队列与去重集（P2：实例字段原地复用）。 */
+  private readonly _requestQueue: SelectedTile[] = [];
+  private readonly _requestSeen = new Set<string>();
+  /**
+   * 保护集缓存（P1：保护域 = selected ∪ 各自到 `ROOT_LEVEL` 的祖先链，只依赖
+   * `_selected`）。选层重算时原地重填；选层不变的帧沿用同一 Set 实例且不再调用
+   * `TileTextureCache.protectRenderSet`（缓存里的 `_renderProtected` 仍是同一份键集）。
+   */
+  private readonly _protectionKeys = new Set<string>();
+
   private _sampler: GPUSampler | null = null;
   private _destroyed = false;
 
@@ -229,6 +300,14 @@ export class ImageryLayer {
   /**
    * One frame of work: reselect tiles, launch bounded requests, upload at
    * most `uploadsPerFrame` textures.
+   *
+   * 稳态快路径（P1，2026-12-19）：相机/配置指纹、纹理缓存代数
+   * （`TileTextureCache.generation`）、异步状态版本号（`_stateVersion`）都没变、
+   * 且失败冷却表为空时，选层 / 渲染集保护 / 请求发射全部可以证明是空操作——
+   * 整段跳过（零分配），只保留逐帧必做的 `onFrameEnd` 与 `_flushUploads`。
+   * 守卫任何一项不成立（相机 / 视口 / SSE 系数 / provider 变化、纹理进出缓存、
+   * 请求 / 占位 / 披覆 / 失败状态变化）都回落慢路径：重选层与重发射请求与旧
+   * 实现逐位等价。隐藏层不走快路径（`!show` 分支原样保留）。
    */
   update(device: GPUDevice, camera: Camera, viewportHeight: number): void {
     // Drain the deferred texture-destroy queue first: entries have now been
@@ -249,14 +328,79 @@ export class ImageryLayer {
       return;
     }
 
-    this._selectTiles(camera, viewportHeight);
+    // ── 稳态快路径守卫 ────────────────────────────────────────────────────
+    // 选层输出只依赖指纹 + `_noDataBeyond`（占位停细分集）；请求发射还依赖缓存
+    // 驻留（generation）与在途 / 排队 / 占位 / 失败 / 披覆状态（`_stateVersion`）。
+    // 失败冷却表非空时不能跳：30 s 重试窗口是时间相关的，过期与重试必须由慢路径
+    // 的 `_isFailed` 惰性判定驱动（见 `_purgeExpiredFailed`）。
+    const fingerprintChanged = this._fingerprintChanged(camera, viewportHeight);
+    const generationChanged = this._cache.generation !== this._generationSeen;
+    const stateChanged = this._stateVersion !== this._stateSeen;
+    if (!fingerprintChanged && !generationChanged && !stateChanged && this._failed.size === 0) {
+      // 可证明无操作：`_selected` / `_protectionKeys` / 请求发射全部沿用上帧结果。
+      // 排队中的位图仍按上传预算推进（上传进缓存会 bump generation，下一帧自动转慢路径）。
+      this._flushUploads(device);
+      return;
+    }
+
+    // ── 慢路径（与旧实现逐位等价）─────────────────────────────────────────
+    // 失败冷却表簿记：清出已过期的条目（语义透明——过期条目在任何检查里都表现为
+    // 「未失败」，见 `_isFailed`；同时让冷却全部结束后的稳态能重新命中快路径）。
+    if (this._failed.size > 0) this._purgeExpiredFailed();
+
+    const noDataChanged = this._noDataVersion !== this._noDataSeen;
+    if (fingerprintChanged || noDataChanged) {
+      this._selectTiles(camera, viewportHeight);
+
+      // Render-set eviction guard (2026-10-22 flicker fix): a wide view can
+      // select more tiles than the texture-cache capacity — without protection
+      // every incoming texture evicts a SELECTED tile, whose primitive is then
+      // dropped (or terrain draping falls back to the 1×1 placeholder) until
+      // refetch lands: an endless evict→refetch→rebuild flicker loop.
+      //
+      // 2026-10-23 (fourth flicker case): the guard must ALSO cover each
+      // selected tile's ancestor chain — terrain draping binds coarse tiles at
+      // the terrain tile's own level, which drops out of `selected` once the
+      // camera zooms past it. On texture pressure those sources were evicted
+      // continuously (~0.5 evictions/frame measured) and the draping primitive
+      // flashed the 1×1 placeholder through every refetch window. Selected
+      // tiles + their chains are budget-exempt; capacity still bounds prefetch.
+      //
+      // P1：保护集只依赖 `_selected`，选层重算时原地重填；选层不变的帧
+      // （仅缓存代数 / 请求状态在变）缓存里的 `_renderProtected` 仍是同一份
+      // 键集，跳过这次整表替换（语义不变，省掉每帧 ~1 万次 Set 写）。
+      this._rebuildProtectionKeys();
+      this._cache.protectRenderSet(this._protectionKeys);
+      this._noDataSeen = this._noDataVersion;
+    }
+
     this._launchRequests();
     this._flushUploads(device);
+
+    this._stateSeen = this._stateVersion;
+    this._generationSeen = this._cache.generation;
   }
 
   /** The tiles selected by the last {@link update} (unsorted, culled set). */
   get selectedTiles(): readonly TileKey[] {
     return this._selected.map(entry => entry.tile);
+  }
+
+  /**
+   * Zero-allocation comparison: whether the selected tiles match the flat
+   * coordinate array `coords` (3 numbers per tile: level, x, y; same order as
+   * {@link selectedTiles}). Used by Globe's per-frame steady-state guard so it
+   * does not allocate a mapped array every frame.
+   */
+  selectedTilesMatch(coords: ArrayLike<number>): boolean {
+    const sel = this._selected;
+    if (sel.length * 3 !== coords.length) return false;
+    for (let i = 0; i < sel.length; i++) {
+      const tile = sel[i].tile;
+      const o = i * 3;
+      if (tile.level !== coords[o] || tile.x !== coords[o + 1] || tile.y !== coords[o + 2]) return false;
+    }
+    return true;
   }
 
   /**
@@ -271,22 +415,25 @@ export class ImageryLayer {
     // `has()` first so the per-frame polling of not-yet-loaded tiles does
     // not pollute the cache hit/miss statistics; `get()` on a hit refreshes
     // LRU recency (keeping selected tiles resident).
-    if (this._cache.has(tile.key)) {
-      const own = this._cache.get(tile.key);
+    const ownKey = tile.key;
+    if (this._cache.has(ownKey)) {
+      const own = this._cache.get(ownKey);
       if (own) return { texture: own, ancestorLevels: 0 };
     }
 
-    let ancestor = tile.parent();
-    let levels   = 1;
-    // Fallback may walk to the quadtree root: prefetching keeps the chain
-    // resident, and a far ancestor (however blurry) beats the base globe.
-    while (ancestor !== null && levels <= Math.max(MAX_FALLBACK_LEVELS, tile.level - ImageryLayer.ROOT_LEVEL)) {
-      if (this._cache.has(ancestor.key)) {
-        const texture = this._cache.get(ancestor.key);
+    // P2：祖先链游走改用坐标算术拼父键（`"{level}/{x}/{y}"`，父块
+    // `(level-1, x>>1, y>>1)`，与 `TileKey.parent()` 逐位一致），不分配 `TileKey`
+    // 对象；步数上限与旧实现同式（`MAX_FALLBACK_LEVELS` 与到 `ROOT_LEVEL` 的级差取大）。
+    const maxLevels = Math.max(MAX_FALLBACK_LEVELS, tile.level - ImageryLayer.ROOT_LEVEL);
+    let level = tile.level - 1;
+    let x = tile.x >> 1;
+    let y = tile.y >> 1;
+    for (let levels = 1; level >= 0 && levels <= maxLevels; levels++, level--, x >>= 1, y >>= 1) {
+      const ancestorKey = `${level}/${x}/${y}`;
+      if (this._cache.has(ancestorKey)) {
+        const texture = this._cache.get(ancestorKey);
         if (texture) return { texture, ancestorLevels: levels };
       }
-      ancestor = ancestor.parent();
-      levels++;
     }
     return null;
   }
@@ -330,6 +477,8 @@ export class ImageryLayer {
         this._drapeRequests.set(item.tile.key, { tile: item.tile, priority: item.priority });
       }
     }
+    // 整批替换 = 请求状态变化：下一帧必须走慢路径让 `_launchRequests` 看到新清单
+    this._stateVersion++;
   }
 
   /** Shared clamp-to-edge trilinear sampler for this layer's tile textures. */
@@ -365,9 +514,207 @@ export class ImageryLayer {
     this._noDataBeyond.clear();
     this._volumes.clear();
     this._drapeRequests.clear();
+    // 清表 = 状态变化（销毁后 update 提前返回；版本号 + 清复用缓冲是卫生护栏）
+    this._stateVersion++;
+    this._noDataVersion++;
+    this._children.clear();
+    this._stack.length = 0;
+    this._requestQueue.length = 0;
+    this._requestSeen.clear();
+    this._protectionKeys.clear();
+  }
+
+  /**
+   * 释放本层全部 GPU 资源与失效状态、但保留 CPU 配置与 provider（`device.lost` 原地恢复用，
+   * 见 `Scene.recover()`）：销毁纹理缓存（含延迟销毁队列）、关闭并清空待上传位图队列、
+   * 清空选层 / 在途请求 / 披覆请求 / 采样器，并让指纹与缓存代数失效——恢复后首次 `update`
+   * 必走慢路径重新选层、从 provider 重新拉取瓦片。
+   *
+   * 不置 `_destroyed`：本层对象在恢复后继续工作。CPU 派生的缓存（`_volumes` / `_roots` /
+   * `_children`）与 provider 数据事实（`_placeholderTiles` / `_noDataBeyond` / `_failed`）
+   * 保留。
+   */
+  disposeGpu(): void {
+    if (this._destroyed) return;
+    this._cache.clear();
+    for (const item of this._uploadQueue) {
+      if ('close' in item.bitmap) item.bitmap.close();
+    }
+    this._uploadQueue.length = 0;
+    this._uploadQueueKeys.clear();
+    this._selected = [];
+    this._inflight.clear();
+    this._drapeRequests.clear();
+    this._protectionKeys.clear();
+    this._sampler = null;
+    this._mipmapGenerator = new MipmapGenerator();
+    // 指纹失效（provider 恒非 null → 下次 update 必判定为变化）：`_selected` 已清空，必须重选
+    // 层，不能靠「指纹未变」沿用快路径 / 慢路径的选层未变早退。
+    this._fpProvider = null;
+    this._stateVersion++;
+    this._noDataVersion++;
+    this._stateSeen = -1;
+    this._generationSeen = -1;
+    this._noDataSeen = -1;
   }
 
   // ── Private ────────────────────────────────────────────────────────────────
+
+  /**
+   * 相机 / 配置指纹比对（P1 守卫）：与上一帧保存的指纹逐项比较，有任一差异即把
+   * 新值写回指纹并返回 true（慢路径重选层）。`viewProjectionMatrix` / 相机位置 /
+   * 纵向半视场角决定视锥裁剪、地平线裁剪与 SSE；`viewportHeight` / `sseScale` /
+   * 细分阈值 / 层级上限 / provider（引用 + `tileSize` 与 `maximumLevel` 标量快照）
+   * 决定细分与请求元数据。NaN 与任何值不等（含自身）→ 首帧或异常输入必走慢路径。
+   */
+  private _fingerprintChanged(camera: Camera, viewportHeight: number): boolean {
+    const m = camera.viewProjectionMatrix.values;
+    const fp = this._fpViewProj;
+    let changed = false;
+    for (let i = 0; i < 16; i++) {
+      if (fp[i] !== m[i]) {
+        changed = true;
+        break;
+      }
+    }
+    if (changed) fp.set(m);
+
+    const p = camera.position;
+    const fpPos = this._fpCamPos;
+    if (fpPos[0] !== p.x || fpPos[1] !== p.y || fpPos[2] !== p.z) {
+      changed = true;
+      fpPos[0] = p.x;
+      fpPos[1] = p.y;
+      fpPos[2] = p.z;
+    }
+
+    const tanHalfFovY = Camera.tanHalfFovXY(camera.frustum.fov, camera.frustum.aspectRatio).y;
+    if (tanHalfFovY !== this._fpTanHalfFovY) {
+      changed = true;
+      this._fpTanHalfFovY = tanHalfFovY;
+    }
+
+    if (viewportHeight !== this._fpViewportHeight) {
+      changed = true;
+      this._fpViewportHeight = viewportHeight;
+    }
+
+    if (this._sseScale !== this._fpSseScale) {
+      changed = true;
+      this._fpSseScale = this._sseScale;
+    }
+
+    if (this._maximumScreenSpaceError !== this._fpMaxSse) {
+      changed = true;
+      this._fpMaxSse = this._maximumScreenSpaceError;
+    }
+
+    if (this._maximumLevel !== this._fpMaximumLevel) {
+      changed = true;
+      this._fpMaximumLevel = this._maximumLevel;
+    }
+
+    if (this.provider !== this._fpProvider) {
+      changed = true;
+      this._fpProvider = this.provider;
+    }
+
+    if (this.provider.tileSize !== this._fpProviderTileSize) {
+      changed = true;
+      this._fpProviderTileSize = this.provider.tileSize;
+    }
+
+    if (this.provider.maximumLevel !== this._fpProviderMaxLevel) {
+      changed = true;
+      this._fpProviderMaxLevel = this.provider.maximumLevel;
+    }
+
+    return changed;
+  }
+
+  /**
+   * 清出 `_failed` 里已过 `FAILED_TILE_RETRY_MS` 冷却窗口的条目（慢路径开头调）。
+   * 语义透明：过期条目在任何检查里都表现为「未失败」——`_isFailed` 命中过期会删掉
+   * 并返回 false，`completeness.failed` 也只数窗口内的（`stats.failedTiles` 仍是整张
+   * 表大小，只是清表时机提前到下一帧慢路径）。作用有二：未再被选中的过期条目不会
+   * 永久残留在表里；冷却全部结束后稳态能重新命中快路径（守卫要求 `_failed.size === 0`）。
+   */
+  private _purgeExpiredFailed(): void {
+    const nowMs = performance.now();
+    for (const [key, failedAt] of this._failed) {
+      if (nowMs - failedAt > FAILED_TILE_RETRY_MS) {
+        // 迭代中删除当前条目对 JS Map 是安全的（规范保证）
+        this._failed.delete(key);
+        this._stateVersion++;
+      }
+    }
+  }
+
+  /** 四叉树根块（按 rootLevel 缓存；`TileKey` 不可变，与逐帧 `new` 逐位等价）。 */
+  private _rootsFor(rootLevel: number): readonly TileKey[] {
+    if (this._roots !== null && this._rootsLevel === rootLevel) return this._roots;
+    const roots: TileKey[] = [];
+    const rootCount = 2 ** rootLevel;
+    for (let y = 0; y < rootCount; y++) {
+      for (let x = 0; x < rootCount; x++) {
+        roots.push(new TileKey(rootLevel, x, y));
+      }
+    }
+    this._roots = roots;
+    this._rootsLevel = rootLevel;
+    return roots;
+  }
+
+  /**
+   * `tile.children()` 的按 key 缓存（P2）：子块坐标由父块确定，缓存与重算逐位
+   * 等价；条目上限沿用 `MAX_VOLUMES`，超限整表清空（与 `_getVolume` 同策略）。
+   */
+  private _childrenOf(tile: TileKey): readonly TileKey[] {
+    const cached = this._children.get(tile.key);
+    if (cached !== undefined) return cached;
+    const kids = tile.children();
+    if (this._children.size > MAX_VOLUMES) this._children.clear();
+    this._children.set(tile.key, kids);
+    return kids;
+  }
+
+  /**
+   * 重填保护集缓存 `_protectionKeys`：每个选中瓦片自身 + 一直到 `ROOT_LEVEL`
+   * （含）的祖先链——与公开静态 {@link ImageryLayer.renderProtectionKeys} 逐键
+   * 等价（单测对拍）。这里用坐标算术拼父键（`"{level}/{x}/{y}"`，父块
+   * `(level-1, x>>1, y>>1)`，与 `TileKey.parent()` 逐位一致），不分配 `TileKey`，
+   * 并复用同一个 Set 实例（选层不变的帧零分配）。
+   */
+  private _rebuildProtectionKeys(): void {
+    const keys = this._protectionKeys;
+    keys.clear();
+    for (const entry of this._selected) {
+      const tile = entry.tile;
+      keys.add(tile.key);
+      let level = tile.level - 1;
+      let x = tile.x >> 1;
+      let y = tile.y >> 1;
+      for (; level >= ImageryLayer.ROOT_LEVEL; level--, x >>= 1, y >>= 1) {
+        keys.add(`${level}/${x}/${y}`);
+      }
+    }
+  }
+
+  /**
+   * 选中瓦片的祖先链（到 `ROOT_LEVEL` 含）是否全部已驻留（P2 早退）：
+   * `_launchRequests` 的祖先预取循环只在「未缓存且可请求」的祖先入队，全部缓存时
+   * 逐级 `has()` 后什么也不做——先用坐标算术拼父键确认「全部缓存」，是则整段跳过
+   * （不分配 `TileKey`）；否则走原循环。
+   */
+  private _ancestorsAllCached(tile: TileKey): boolean {
+    let level = tile.level - 1;
+    let x = tile.x >> 1;
+    let y = tile.y >> 1;
+    for (; level >= ImageryLayer.ROOT_LEVEL; level--, x >>= 1, y >>= 1) {
+      if (!this._cache.has(`${level}/${x}/${y}`)) return false;
+    }
+    return true;
+  }
 
   /**
    * Quadtree selection with view-frustum and horizon culling, iterative
@@ -381,7 +728,7 @@ export class ImageryLayer {
   private _selectTiles(camera: Camera, viewportHeight: number): void {
     const planes  = this._extractFrustumPlanes(camera.viewProjectionMatrix.values);
     const camPos  = camera.position;
-    const camDir  = Cartesian3.normalize(camPos, new Cartesian3());
+    const camDir  = Cartesian3.normalize(camPos, this._camDir);
     const camDist = Cartesian3.magnitude(camPos);
 
     // Horizon cone: surface points P stay visible while
@@ -405,15 +752,14 @@ export class ImageryLayer {
     // 纵向半视场角（Cesium 规则：frustum.fov 作用于宽高较大边，宽屏下是横向角）
     const tanHalfFov = Camera.tanHalfFovXY(camera.frustum.fov, camera.frustum.aspectRatio).y;
 
-    const selected: SelectedTile[] = [];
-    const stack: TileKey[] = [];
+    // P2 复用：`_selected` 原地清空重填（外部只经 `selectedTiles` 拷贝读）；
+    // 显式栈与根块数组同样复用 / 缓存（`TileKey` 不可变，坐标确定）。
+    const selected = this._selected;
+    selected.length = 0;
+    const stack = this._stack;
+    stack.length = 0;
 
-    const rootCount = 2 ** rootLevel;
-    for (let y = 0; y < rootCount; y++) {
-      for (let x = 0; x < rootCount; x++) {
-        stack.push(new TileKey(rootLevel, x, y));
-      }
-    }
+    for (const root of this._rootsFor(rootLevel)) stack.push(root);
 
     while (stack.length > 0) {
       const tile   = stack.pop() as TileKey;
@@ -463,28 +809,15 @@ export class ImageryLayer {
         selected.length < MAX_SELECTED_TILES &&
         !this._noDataBeyond.has(tile.key)
       ) {
-        for (const child of tile.children()) stack.push(child);
+        for (const child of this._childrenOf(tile)) stack.push(child);
       } else {
         selected.push({ tile, distance });
       }
     }
 
-    this._selected = selected;
-
-    // Render-set eviction guard (2026-10-22 flicker fix): a wide view can
-    // select more tiles than the texture-cache capacity — without protection
-    // every incoming texture evicts a SELECTED tile, whose primitive is then
-    // dropped (or terrain draping falls back to the 1×1 placeholder) until
-    // refetch lands: an endless evict→refetch→rebuild flicker loop.
-    //
-    // 2026-10-23 (fourth flicker case): the guard must ALSO cover each
-    // selected tile's ancestor chain — terrain draping binds coarse tiles at
-    // the terrain tile's own level, which drops out of `selected` once the
-    // camera zooms past it. On texture pressure those sources were evicted
-    // continuously (~0.5 evictions/frame measured) and the draping primitive
-    // flashed the 1×1 placeholder through every refetch window. Selected
-    // tiles + their chains are budget-exempt; capacity still bounds prefetch.
-    this._cache.protectRenderSet(ImageryLayer.renderProtectionKeys(selected.map(entry => entry.tile)));
+    // 渲染集逐出保护（2026-10-22 / 2026-10-23 两案）已上移到 `update()` 的慢路径：
+    // 保护集缓存 `_protectionKeys` 原地重填后交由 `TileTextureCache.protectRenderSet`，
+    // 选层不变的帧整段跳过（见 update 慢路径注释）。
   }
 
   /**
@@ -498,10 +831,14 @@ export class ImageryLayer {
    * base globe bleeds through while a leaf loads.
    */
   private _launchRequests(): void {
-    const queue: SelectedTile[] = [];
-    const seen = new Set<string>();
+    // P2 复用：队列与去重集是实例字段，原地清空重填（旧条目只被本帧引用）
+    const queue = this._requestQueue;
+    queue.length = 0;
+    const seen = this._requestSeen;
+    seen.clear();
     for (const entry of this._selected) {
-      const key = entry.tile.key;
+      const tile = entry.tile;
+      const key = tile.key;
       // 排队待上传的位图也算「在途」：见 _uploadQueueKeys
       if (this._cache.has(key) || this._inflight.has(key) || this._uploadQueueKeys.has(key)) continue;
       if (this._isFailed(key) || this._placeholderTiles.has(key)) continue;
@@ -512,7 +849,9 @@ export class ImageryLayer {
       // levels are pinned in the cache and every descendant can fall back to
       // them, so a missing ancestor is a hole while a missing leaf is merely
       // blur. Few and small, one-time cost (parent-first, as CesiumJS does).
-      let ancestor = entry.tile.parent();
+      // P2 早退：祖先链全部已驻留时整段跳过（见 `_ancestorsAllCached`）
+      if (this._ancestorsAllCached(tile)) continue;
+      let ancestor = tile.parent();
       while (ancestor !== null && ancestor.level >= ImageryLayer.ROOT_LEVEL) {
         const aKey = ancestor.key;
         if (!this._cache.has(aKey) && !this._inflight.has(aKey) && !this._uploadQueueKeys.has(aKey)
@@ -531,6 +870,7 @@ export class ImageryLayer {
     for (const [drapeKey, item] of this._drapeRequests) {
       if (this._cache.has(drapeKey) || this._placeholderTiles.has(drapeKey)) {
         this._drapeRequests.delete(drapeKey);
+        this._stateVersion++; // 剔除终态条目 = 请求状态变化
         continue;
       }
       if (this._uploadQueueKeys.has(drapeKey)) continue; // 位图排队待上传：先不重复请求，留着以防上传被丢弃
@@ -546,9 +886,11 @@ export class ImageryLayer {
       const key  = item.tile.key;
       const tile = item.tile;
       this._inflight.add(key);
+      this._stateVersion++;
 
       void this.provider.requestTile(tile).then(bitmap => {
         this._inflight.delete(key);
+        this._stateVersion++;
         // 占位图哨兵不是位图（没有 close）：必须先于下面的 destroy 分支判断——
         // 那里对结果做 `'close' in`，对 Symbol 会抛 TypeError。
         if (bitmap === PLACEHOLDER_TILE) {
@@ -568,20 +910,24 @@ export class ImageryLayer {
         if (dropped) {
           // 被丢弃的位图不会再上传：从去重集移走，让这块瓦片可以被重新请求
           this._uploadQueueKeys.delete(dropped.key);
+          this._stateVersion++;
           if ('close' in dropped.bitmap) dropped.bitmap.close();
         }
       }
           }
           this._uploadQueue.push({ key, bitmap, distance: item.distance });
           this._uploadQueueKeys.add(key);
+          this._stateVersion++;
         } else {
           // Record the failure with a timestamp — rate-limited / transient
           // errors must become retryable (a 429 is not "tile does not exist").
           this._failed.set(key, performance.now());
+          this._stateVersion++;
         }
       }).catch((error: unknown) => {
         this._inflight.delete(key);
         this._failed.set(key, performance.now());
+        this._stateVersion++;
         console.warn(`ImageryLayer: request for tile ${key} failed`, error);
       });
     }
@@ -642,6 +988,9 @@ export class ImageryLayer {
     this._placeholderTiles.add(key);
     const parent = tile.parent();
     if (parent !== null) this._noDataBeyond.add(parent.key);
+    // 占位账本变化：影响选层（父块停止细分）与请求去重 → 两条版本号都推进
+    this._noDataVersion++;
+    this._stateVersion++;
   }
 
   /**
@@ -654,41 +1003,43 @@ export class ImageryLayer {
    */
   private _warmRootTiles(): void {
     const rootLevel = Math.min(ImageryLayer.ROOT_LEVEL, this._maximumLevel, this.provider.maximumLevel);
-    const n = 2 ** rootLevel;
-    for (let y = 0; y < n; y++) {
-      for (let x = 0; x < n; x++) {
-        const tile = new TileKey(rootLevel, x, y);
-        const key = tile.key;
-        if (this._cache.has(key) || this._inflight.has(key) || this._uploadQueueKeys.has(key)
-            || this._isFailed(key) || this._placeholderTiles.has(key)) continue;
-        if (this._inflight.size >= this._maxConcurrentRequests) return;
-        this._inflight.add(key);
-        void this.provider.requestTile(tile).then(bitmap => {
-          this._inflight.delete(key);
-          // 与可见路径同款：哨兵先于 destroy 分支判断（见 _launchRequests）。
-          // 隐藏层每帧都走这里，占位瓦片不记账就会被无限重请求。
-          if (bitmap === PLACEHOLDER_TILE) {
-            if (!this._destroyed) this._recordPlaceholder(key, tile);
-            return;
-          }
-          if (this._destroyed) {
-            if (bitmap && 'close' in bitmap) bitmap.close();
-            return;
-          }
-          if (bitmap !== null) {
-            this._uploadQueue.push({ key, bitmap, distance: 0 });
-            this._uploadQueueKeys.add(key);
-          } else {
-            this._failed.set(key, performance.now());
-          }
-        }).catch((error: unknown) => {
-          // Same bookkeeping as the visible-path fetch failure (no silent
-          // swallow): record for TTL retry and log once.
-          this._inflight.delete(key);
+    // P2：根块 TileKey 不可变，按 rootLevel 缓存复用（原为每帧 2^rootLevel 次 new）
+    for (const tile of this._rootsFor(rootLevel)) {
+      const key = tile.key;
+      if (this._cache.has(key) || this._inflight.has(key) || this._uploadQueueKeys.has(key)
+          || this._isFailed(key) || this._placeholderTiles.has(key)) continue;
+      if (this._inflight.size >= this._maxConcurrentRequests) return;
+      this._inflight.add(key);
+      this._stateVersion++;
+      void this.provider.requestTile(tile).then(bitmap => {
+        this._inflight.delete(key);
+        this._stateVersion++;
+        // 与可见路径同款：哨兵先于 destroy 分支判断（见 _launchRequests）。
+        // 隐藏层每帧都走这里，占位瓦片不记账就会被无限重请求。
+        if (bitmap === PLACEHOLDER_TILE) {
+          if (!this._destroyed) this._recordPlaceholder(key, tile);
+          return;
+        }
+        if (this._destroyed) {
+          if (bitmap && 'close' in bitmap) bitmap.close();
+          return;
+        }
+        if (bitmap !== null) {
+          this._uploadQueue.push({ key, bitmap, distance: 0 });
+          this._uploadQueueKeys.add(key);
+          this._stateVersion++;
+        } else {
           this._failed.set(key, performance.now());
-          console.warn(`ImageryLayer: warm-up request for tile ${key} failed`, error);
-        });
-      }
+          this._stateVersion++;
+        }
+      }).catch((error: unknown) => {
+        // Same bookkeeping as the visible-path fetch failure (no silent
+        // swallow): record for TTL retry and log once.
+        this._inflight.delete(key);
+        this._failed.set(key, performance.now());
+        this._stateVersion++;
+        console.warn(`ImageryLayer: warm-up request for tile ${key} failed`, error);
+      });
     }
   }
 
@@ -702,6 +1053,7 @@ export class ImageryLayer {
       const item   = this._uploadQueue.shift() as UploadItem;
       // 出队即退出去重集：整张黑 → 不上传的路径仍可被重新请求（与去重前行为一致）
       this._uploadQueueKeys.delete(item.key);
+      this._stateVersion++; // 去重集变化 = 请求状态变化（快路径下帧须重跑发射）
       // 顶行"深蓝黑填充数据"治理：整张黑 → null（不建纹理、不进缓存，
       // resolveTexture 的祖先回退链自动生效）；部分黑 → 裁剪重绘画布。
       const source = this._prepareTopRowTile(item.key, item.bitmap);
@@ -789,7 +1141,7 @@ export class ImageryLayer {
       [rect.south, rect.west],
       [rect.south, rect.east],
     ];
-    const scratch = new Cartesian3();
+    const scratch = _scratchCorner;
     for (const [lat, lon] of corners) {
       const d = Cartesian3.distance(center, surfacePosition(lat, lon, scratch));
       if (d > radius) radius = d;
@@ -1013,6 +1365,8 @@ const MAX_SELECTED_TILES = 512;
 const _scratchEcefM = new Cartesian3();
 /** Scratch cartographic result for `_selectTiles` (height normalised). */
 const _scratchCarto = new Cartographic();
+/** Scratch corner point for `_getVolume`（同步调用，无重入）。 */
+const _scratchCorner = new Cartesian3();
 
 /** Cap on the CPU bounding-volume cache. */
 const MAX_VOLUMES = 8192;

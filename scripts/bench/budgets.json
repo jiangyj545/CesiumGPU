@@ -26,10 +26,10 @@
           "max": 0.22
         },
         "cpu.medianMs": {
-          "max": 0.51
+          "max": 0.5
         },
         "load.ms": {
-          "max": 2507.25
+          "max": 2634.26
         }
       },
       "regression": {
@@ -43,7 +43,7 @@
         },
         "cpu.medianMs": {
           "pct": 25,
-          "minAbsMs": 0.05
+          "minAbsMs": 0.15
         },
         "load.ms": {
           "pct": 35,
@@ -67,7 +67,7 @@
           "max": 1.01
         },
         "load.ms": {
-          "max": 9745.75
+          "max": 9482.5
         }
       },
       "regression": {
@@ -81,7 +81,7 @@
         },
         "cpu.medianMs": {
           "pct": 25,
-          "minAbsMs": 0.05
+          "minAbsMs": 0.15
         },
         "load.ms": {
           "pct": 35,
@@ -94,18 +94,21 @@
       }
     },
     "points-1m": {
+      "minValidSamples": {
+        "gpu": 50
+      },
       "limits": {
         "gpu.medianMs": {
-          "max": 3.03
+          "max": 3.51
         },
         "gpu.p95Ms": {
-          "max": 9.31
+          "max": 9.08
         },
         "cpu.medianMs": {
           "max": 0.51
         },
         "load.ms": {
-          "max": 2383.75
+          "max": 2599.01
         }
       },
       "regression": {
@@ -119,7 +122,7 @@
         },
         "cpu.medianMs": {
           "pct": 25,
-          "minAbsMs": 0.05
+          "minAbsMs": 0.15
         },
         "load.ms": {
           "pct": 35,
@@ -134,16 +137,16 @@
     "splats-1m": {
       "limits": {
         "gpu.medianMs": {
-          "max": 1.66
+          "max": 0.74
         },
         "gpu.p95Ms": {
-          "max": 5.25
+          "max": 1.73
         },
         "cpu.medianMs": {
-          "max": 0.51
+          "max": 0.5
         },
         "load.ms": {
-          "max": 3005
+          "max": 3792.75
         }
       },
       "regression": {
@@ -157,7 +160,7 @@
         },
         "cpu.medianMs": {
           "pct": 25,
-          "minAbsMs": 0.05
+          "minAbsMs": 0.15
         },
         "load.ms": {
           "pct": 35,
@@ -172,16 +175,16 @@
     "splats-1m:fullOrbit": {
       "limits": {
         "gpu.medianMs": {
-          "max": 1.66
+          "max": 1.65
         },
         "gpu.p95Ms": {
-          "max": 5.25
+          "max": 5.63
         },
         "cpu.medianMs": {
-          "max": 0.51
+          "max": 0.5
         },
         "load.ms": {
-          "max": 1068
+          "max": 1325
         }
       },
       "regression": {
@@ -195,7 +198,83 @@
         },
         "cpu.medianMs": {
           "pct": 25,
-          "minAbsMs": 0.05
+          "minAbsMs": 0.15
+        },
+        "load.ms": {
+          "pct": 35,
+          "minAbsMs": 150
+        }
+      },
+      "probes": {
+        "nonBgRatioMin": 0.05,
+        "varianceMin": 100
+      }
+    },
+    "splats-1m:lodOrbit": {
+      "limits": {
+        "gpu.medianMs": {
+          "max": 1.57
+        },
+        "gpu.p95Ms": {
+          "max": 7.21
+        },
+        "cpu.medianMs": {
+          "max": 0.51
+        },
+        "load.ms": {
+          "max": 1732.75
+        }
+      },
+      "regression": {
+        "gpu.medianMs": {
+          "pct": 20,
+          "minAbsMs": 0.02
+        },
+        "gpu.p95Ms": {
+          "pct": 30,
+          "minAbsMs": 0.02
+        },
+        "cpu.medianMs": {
+          "pct": 25,
+          "minAbsMs": 0.15
+        },
+        "load.ms": {
+          "pct": 35,
+          "minAbsMs": 150
+        }
+      },
+      "probes": {
+        "nonBgRatioMin": 0.05,
+        "varianceMin": 100
+      }
+    },
+    "splats-1m:budget200kOrbit": {
+      "limits": {
+        "gpu.medianMs": {
+          "max": 0.49
+        },
+        "gpu.p95Ms": {
+          "max": 0.57
+        },
+        "cpu.medianMs": {
+          "max": 0.51
+        },
+        "load.ms": {
+          "max": 2117.5
+        }
+      },
+      "regression": {
+        "gpu.medianMs": {
+          "pct": 20,
+          "minAbsMs": 0.02
+        },
+        "gpu.p95Ms": {
+          "pct": 30,
+          "minAbsMs": 0.02
+        },
+        "cpu.medianMs": {
+          "pct": 25,
+          "minAbsMs": 0.15
         },
         "load.ms": {
           "pct": 35,
@@ -214,13 +293,51 @@
           "max": 0.84
         },
         "gpu.p95Ms": {
-          "max": 0.9
+          "max": 1.33
         },
         "cpu.medianMs": {
-          "max": 12.5
+          "max": 7.5
         },
         "load.ms": {
-          "max": 9296.25
+          "max": 9986.25
+        }
+      },
+      "regression": {
+        "gpu.medianMs": {
+          "pct": 20,
+          "minAbsMs": 0.02
+        },
+        "gpu.p95Ms": {
+          "pct": 30,
+          "minAbsMs": 0.02
+        },
+        "cpu.medianMs": {
+          "pct": 40,
+          "minAbsMs": 0.5
+        },
+        "load.ms": {
+          "pct": 35,
+          "minAbsMs": 150
+        }
+      },
+      "probes": {
+        "nonBgRatioMin": 0.05,
+        "varianceMin": 100
+      }
+    },
+    "splats-1m:lod": {
+      "limits": {
+        "gpu.medianMs": {
+          "max": 0.73
+        },
+        "gpu.p95Ms": {
+          "max": 2.13
+        },
+        "cpu.medianMs": {
+          "max": 0.5
+        },
+        "load.ms": {
+          "max": 1701.51
         }
       },
       "regression": {
@@ -234,7 +351,45 @@
         },
         "cpu.medianMs": {
           "pct": 25,
-          "minAbsMs": 0.05
+          "minAbsMs": 0.15
+        },
+        "load.ms": {
+          "pct": 35,
+          "minAbsMs": 150
+        }
+      },
+      "probes": {
+        "nonBgRatioMin": 0.05,
+        "varianceMin": 100
+      }
+    },
+    "splats-1m:budget200k": {
+      "limits": {
+        "gpu.medianMs": {
+          "max": 0.26
+        },
+        "gpu.p95Ms": {
+          "max": 0.29
+        },
+        "cpu.medianMs": {
+          "max": 0.5
+        },
+        "load.ms": {
+          "max": 1543.5
+        }
+      },
+      "regression": {
+        "gpu.medianMs": {
+          "pct": 20,
+          "minAbsMs": 0.02
+        },
+        "gpu.p95Ms": {
+          "pct": 30,
+          "minAbsMs": 0.02
+        },
+        "cpu.medianMs": {
+          "pct": 25,
+          "minAbsMs": 0.15
         },
         "load.ms": {
           "pct": 35,
@@ -250,6 +405,6 @@
   "calibrated": {
     "date": "2026-12-19",
     "fingerprint": "nvidia-blackwell-chrome158-1280x720",
-    "note": "limits.max = ceil(实测中位 ×（gpu 3 / cpu 5 / load 2.5），0.01)；仅参考机指纹匹配（referenceMachine）时生效；相对回归为主判据"
+    "note": "limits.max = ceil(本轮基线中位 ×（gpu 3 / cpu 5 / load 2.5），0.01)；仅参考机指纹匹配（referenceMachine）时生效；相对回归为主判据。基线由两次 --write-baseline --repeat 3 合并：runId 20261219-075350（city-tiles / points-1m / terrain-imagery）+ runId 20261219-080043（gltf-model + 6 个 splats 变体；重写该 7 行以压低离散度）。10 个场景均有独立 budgets 条目（第三波补 splats-1m:lod / splats-1m:budget200k，不再回退到 splats-1m（full））。cpu.medianMs 回归护栏 minAbsMs=0.15：页面计时量化步长 0.1 ms，单步抖动（0.1↔0.2）放行，两个步长（0.1→0.3 / 0.2→0.4）判回归；terrain-imagery 为 pct 40 / minAbsMs 0.5（跨轮 1.2–1.9 ms，回退到优化前 2.5 ms 仍拦）。环绕变体 load.ms 回归护栏 35% / 150 ms（最终基线下 6 轮实测最大 +7.4% / +18.9%）。points-1m.minValidSamples.gpu=50（实测 gpu 样本 67–81）。spread 护栏叠加披露：基线 repeat 离散度 >25% 的指标——splats-1m:full gpu.p95Ms 131.9%、splats-1m:lod gpu.p95Ms 56.4%、terrain-imagery gpu.p95Ms 38.0%、splats-1m:fullOrbit gpu.p95Ms 29.3%、splats-1m:budget200kOrbit load.ms 31.5%——其相对回归失败降级为 warning，仅由 2.5–3× 绝对上限兜底。定稿门禁：runId 20261219-130955（10/10 PASS、0 warnings）。"
   }
 }

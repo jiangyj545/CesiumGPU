@@ -5,7 +5,7 @@ describe('bench/lib/args', () => {
   it('缺省值：不运行/不检查/不写基线，全部可选项关闭', () => {
     expect(parseArgs([])).toEqual({
       scene: null, list: false, json: false, out: null, repeat: null, warmup: null, frames: null,
-      check: false, writeBaseline: false, force: false, requireBaseline: false,
+      compare: null, check: false, writeBaseline: false, force: false, requireBaseline: false,
       updateFixtures: false, keep: false, help: false,
     });
   });
@@ -19,6 +19,9 @@ describe('bench/lib/args', () => {
     expect(parseArgs(['--repeat=3']).repeat).toBe(3);
     expect(parseArgs(['--repeat', '3']).repeat).toBe(3);
     expect(parseArgs(['--out', 'x/y']).out).toBe('x/y');
+    expect(parseArgs(['--compare', 'prev/result.json']).compare).toBe('prev/result.json');
+    expect(parseArgs(['--compare=prev/result.json']).compare).toBe('prev/result.json');
+    expect(parseArgs(['--compare', '  prev/r.json  ']).compare).toBe('prev/r.json');
   });
 
   it('布尔开关', () => {
@@ -50,11 +53,15 @@ describe('bench/lib/args', () => {
     expect(() => parseArgs(['positional'])).toThrow(UsageError);
     expect(() => parseArgs(['--json=false'])).toThrow(UsageError);
     expect(() => parseArgs(['--out'])).toThrow(UsageError);
+    expect(() => parseArgs(['--compare'])).toThrow(UsageError);
+    expect(() => parseArgs(['--compare', '   '])).toThrow(UsageError);
+    expect(() => parseArgs(['--compare='])).toThrow(UsageError);
   });
 
   it('帮助文本包含用法与退出码口径', () => {
     expect(HELP_TEXT).toContain('--check');
     expect(HELP_TEXT).toContain('--write-baseline');
+    expect(HELP_TEXT).toContain('--compare');
     expect(HELP_TEXT).toContain('退出码');
   });
 });

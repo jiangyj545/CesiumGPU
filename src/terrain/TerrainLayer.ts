@@ -206,6 +206,50 @@ export class TerrainLayer {
 
   private _destroyed = false;
 
+  // ── 稳态快路径状态（2026-12-19，第三波 C T1）──────────────────────────────
+  /**
+   * 网格缓存代数（只增）：{@link _putMesh} 入库（含其触发的逐出）与高度修改器引起的
+   * 几何变更（{@link refreshHeightModifier} 有瓦片变化时）+1。稳态快路径守卫字段——
+   * 代数不变 ⇒ 缓存条目集合与几何都没动，选层 / 渲染集 / 缝合的输入逐位不变。
+   */
+  private _meshGen = 0;
+  /** 失败表代数（只增）：`_failed` 任意写入 / 删除（含 {@link _isFailed} 惰性过期删除）+1。 */
+  private _failedGen = 0;
+  /** 上一次全量 update 末尾是否满足稳态可跳过条件（见 {@link _recordSteady}）。 */
+  private _steadyReady = false;
+  /**
+   * 稳态下仍处于失败退避窗的候选瓦片的最早过期时刻（ms；Infinity = 无）。守卫到达该
+   * 时刻即放行慢路径，保证 TTL 到期当帧与原路径同帧重试。
+   */
+  private _steadyFailedExpiry = Infinity;
+  /** 上一次全量 update 的输入指纹（相机矩阵 / 位置 / 视场 / 视口 / 系数 / provider / 代际）。 */
+  private readonly _fpMatrix = new Float32Array(16);
+  private _fpValid = false;
+  private _fpPosX = NaN;
+  private _fpPosY = NaN;
+  private _fpPosZ = NaN;
+  private _fpFov = NaN;
+  private _fpAspect = NaN;
+  private _fpViewportHeight = -1;
+  private _fpSseScale = NaN;
+  private _fpProvider: TerrainProvider | null = null;
+  private _fpProviderMaxLevel = NaN;
+  private _fpProviderSamples = NaN;
+  private _fpScheme = '';
+  private _fpCoverageFn: ((z: number, x: number, y: number) => boolean) | null = null;
+  private _fpMeshGen = -1;
+  private _fpFailedGen = -1;
+  /** 上一次缝合计算是否留下未决候选签名（缝合滞回计数需逐帧推进 → 不可跳过）。 */
+  private _stitchPending = false;
+  /**
+   * 上一次渲染集构建里是否有候选瓦片尚未成为成员（进入侧滞回计数须逐帧推进 → 不可跳过）。
+   * 不用 `_enterFrames.size`：那张表只在瓦片成为成员时删除，会残留早已不是候选的旧计数。
+   */
+  private _candidatePending = false;
+  /** 选层优先队列 / 相机方向 scratch（P2：稳态外也不再每帧新建，见 {@link _selectTiles}）。 */
+  private readonly _selectQueue = new SelectQueue();
+  private readonly _camDir = new Cartesian3();
+
   constructor(options: TerrainLayerOptions) {
     this.provider                 = options.provider;
     this._maximumScreenSpaceError = options.maximumScreenSpaceError ?? DEFAULT_MAXIMUM_SSE;
@@ -261,6 +305,14 @@ export class TerrainLayer {
   /** P2-5：已缓存网格数（按需渲染指纹——地形瓦片到达即变化）。 */
   get meshCount(): number {
     return this._meshes.size;
+  }
+
+  /**
+   * 网格几何代际（只增）：缓存网格新增 / 替换 / 逐出、或高度修改器改变了几何时 +1。
+   * 供 Globe 的地形同步快路径判断「网格输入是否可能与上一帧不同」（见 `_meshGen`）。
+   */
+  get meshGeneration(): number {
+    return this._meshGen;
   }
 
   /** 全局 SSE 缩放系数（自动画质用）。只放大细分阈值：> 1 选更粗；1 = 构造期阈值（缺省）。 */
@@ -336,10 +388,146 @@ export class TerrainLayer {
     if (this._destroyed) return;
     // 先把上一批排队的修改器通知发掉（按上一帧的渲染集重算缝合并通知，Globe 在本帧
     // 同步里重建这批图元）；队列为空时是一次 Map.size 判断，不影响原路径。
+    const hadPending = this._pendingNotify.size > 0;
     this._drainPendingNotify();
+    // 排过修改器通知 = 本帧刚改过缝合位置并通知过 Globe：强制走一次全量路径（与原行为一致）。
+    if (hadPending) this._steadyReady = false;
+    if (this._canSkipUpdate(camera, viewportHeight)) return;
     this._selectTiles(camera, viewportHeight);
     this._launchRequests();
     this._buildRenderSet();
+    this._recordSteady(camera, viewportHeight);
+  }
+
+  /**
+   * 稳态快路径守卫（2026-12-19，第三波 C T1）：上一次全量 update 结束时记下的全部输入
+   * 是否与本次逐位相同、且当时已处于「重算结果必然不变」的状态；成立时 {@link update}
+   * 直接返回（跳过选层 / 发射 / 渲染集构建），`_selected` / `_renderTiles` / 缝合缓存
+   * 原样沿用——几何输入逐位不变 ⇒ 输出逐位不变。任何一项不成立都退回原全量路径
+   * （零行为回归）。
+   *
+   * 守卫字段清单（任一变化都不得跳过）：
+   * - 相机：`viewProjectionMatrix` 16×f32、`position` xyz、`frustum.fov`、`frustum.aspectRatio`；
+   * - 视口高、全局 SSE 系数（`sseScale`）；`maximumScreenSpaceError` / `maximumLevel` /
+   *   `rootLevel` / `maxSelectedTiles` 构造期只读，不参与指纹；
+   * - provider 引用、切片方案、`maximumLevel`、`tileSampleCount`（缺省按 TERRAIN_TILE_SIZE）、
+   *   `isTileInCoverage` 函数引用；
+   * - 缓存 / 失败表代际（`_meshGen` / `_failedGen`）、无在途请求、无待发修改器通知；
+   * - 滞回静默：`_candidatePending` 为假（本帧每个候选都已是成员）、全部成员
+   *   `missingFrames === 0`、缝合滞回无未决候选（`_stitchPending`）；
+   * - 请求静默：全部选中瓦片自有网格已缓存、其全部 z≤PINNED_COARSE_LEVEL 祖先已缓存或
+   *   处于失败退避窗内（后者按 `_steadyFailedExpiry` 在到期帧放行慢路径，与原路径同帧
+   *   重试）；provider 未处于限流冷却（冷却期发射轮整体跳过，保守走慢路径不做 `_failed`
+   *   惰性清理）；
+   * - 覆盖剪枝随 provider 覆盖元数据异步就绪而变（无版本号）：逐块复核当前选中瓦片仍
+   *   全部在覆盖内——覆盖区间按层级嵌套（见 LocalQuantizedMeshProvider 注释），任何会
+   *   改变选择的剪枝必先剪到某个当前选中瓦片。
+   */
+  private _canSkipUpdate(camera: Camera, viewportHeight: number): boolean {
+    if (!this._steadyReady || !this._fpValid) return false;
+    if (this._meshGen !== this._fpMeshGen || this._failedGen !== this._fpFailedGen) return false;
+    if (this._inflight.size !== 0 || this._pendingNotify.size !== 0) return false;
+    if (this._sseScale !== this._fpSseScale) return false;
+    if (viewportHeight !== this._fpViewportHeight) return false;
+    const provider = this.provider;
+    if (
+      provider !== this._fpProvider ||
+      provider.maximumLevel !== this._fpProviderMaxLevel ||
+      provider.tilingScheme !== this._fpScheme ||
+      (provider.tileSampleCount ?? TERRAIN_TILE_SIZE) !== this._fpProviderSamples ||
+      (provider.isTileInCoverage ?? null) !== this._fpCoverageFn
+    ) {
+      return false;
+    }
+    const camPos = camera.position;
+    if (camPos.x !== this._fpPosX || camPos.y !== this._fpPosY || camPos.z !== this._fpPosZ) return false;
+    const frustum = camera.frustum;
+    if (frustum.fov !== this._fpFov || frustum.aspectRatio !== this._fpAspect) return false;
+    const matrix = camera.viewProjectionMatrix.values;
+    for (let i = 0; i < 16; i++) {
+      if (matrix[i] !== this._fpMatrix[i]) return false;
+    }
+    const coverage = provider.isTileInCoverage;
+    if (coverage !== undefined) {
+      for (let i = 0; i < this._selected.length; i++) {
+        const t = this._selected[i];
+        if (coverage.call(provider, t.z, t.x, t.y) === false) return false;
+      }
+    }
+    if (this._steadyFailedExpiry !== Infinity && performance.now() >= this._steadyFailedExpiry) return false;
+    return true;
+  }
+
+  /**
+   * 全量 update 末尾：记录本次输入指纹，并计算「下一帧可跳过」的稳态结论
+   * （见 {@link _canSkipUpdate}）。条件不满足时 `_steadyReady = false`（下一帧照常全量）。
+   */
+  private _recordSteady(camera: Camera, viewportHeight: number): void {
+    const matrix = camera.viewProjectionMatrix.values;
+    for (let i = 0; i < 16; i++) this._fpMatrix[i] = matrix[i];
+    const camPos = camera.position;
+    this._fpPosX = camPos.x;
+    this._fpPosY = camPos.y;
+    this._fpPosZ = camPos.z;
+    this._fpFov = camera.frustum.fov;
+    this._fpAspect = camera.frustum.aspectRatio;
+    this._fpViewportHeight = viewportHeight;
+    this._fpSseScale = this._sseScale;
+    const provider = this.provider;
+    this._fpProvider = provider;
+    this._fpProviderMaxLevel = provider.maximumLevel;
+    this._fpProviderSamples = provider.tileSampleCount ?? TERRAIN_TILE_SIZE;
+    this._fpScheme = provider.tilingScheme;
+    this._fpCoverageFn = provider.isTileInCoverage ?? null;
+    this._fpValid = true;
+
+    let steady = this._inflight.size === 0 &&
+      this._pendingNotify.size === 0 &&
+      !this._candidatePending &&
+      !this._stitchPending &&
+      provider.isRateLimited?.() !== true;
+    if (steady) {
+      for (const member of this._membership.values()) {
+        if (member.missingFrames !== 0) {
+          steady = false;
+          break;
+        }
+      }
+    }
+    let failedExpiry = Infinity;
+    if (steady) {
+      // 选中瓦片须全部自有网格已缓存（否则细节轮要请求）；其 z≤PINNED_COARSE_LEVEL 祖先
+      // 链须全部已缓存或处于失败退避窗内（否则粗层轮会请求 / 到期重试）。
+      for (let i = 0; i < this._selected.length; i++) {
+        const s = this._selected[i];
+        if (!this._meshes.has(s.key)) {
+          steady = false;
+          break;
+        }
+        let z = s.z;
+        let x = s.x;
+        let y = s.y;
+        while (z > 0) {
+          z -= 1;
+          x >>= 1;
+          y >>= 1;
+          if (z > PINNED_COARSE_LEVEL) continue;
+          const key = `${z}/${x}/${y}`;
+          if (this._meshes.has(key)) continue;
+          if (!this._isFailed(key)) {
+            steady = false;
+            break;
+          }
+          const expiry = this._failed.get(key);
+          if (expiry !== undefined && expiry < failedExpiry) failedExpiry = expiry;
+        }
+        if (!steady) break;
+      }
+    }
+    this._fpMeshGen = this._meshGen;
+    this._fpFailedGen = this._failedGen;
+    this._steadyReady = steady;
+    this._steadyFailedExpiry = failedExpiry;
   }
 
   /**
@@ -434,13 +622,13 @@ export class TerrainLayer {
    * 逐字节等于从未挂过。入参是非 `null` 的非函数抛 `TypeError`（挂载前校验，
    * 不动任何缓存）。与当前修改器是同一个引用时为无操作（纯函数 ⇒ 结果已一致）。
    */
-  setHeightModifier(modifier: TerrainHeightModifier | null): void {
+  setHeightModifier(modifier: TerrainHeightModifier | null): number {
     if (modifier !== null && typeof modifier !== 'function') {
       throw new TypeError('TerrainLayer.setHeightModifier: modifier 必须是函数或 null');
     }
-    if (modifier === this._heightModifier) return;
+    if (modifier === this._heightModifier) return 0;
     this._heightModifier = modifier;
-    this.refreshHeightModifier();
+    return this.refreshHeightModifier();
   }
 
   /**
@@ -495,6 +683,8 @@ export class TerrainLayer {
       );
     }
     if (changed.size === 0) return 0;
+    // 几何变化：推网格代际（稳态守卫 / Globe 同步快路径据此失效）。
+    this._meshGen++;
 
     const ordered = [...changed];
     const syncLimit = TerrainLayer.MODIFIER_NOTIFY_SYNC_LIMIT;
@@ -584,6 +774,8 @@ export class TerrainLayer {
     this._renderTiles = [];
     this._renderEntries.length = 0;
     this._pendingNotify.clear();
+    this._steadyReady = false;
+    this._steadyFailedExpiry = Infinity;
     // 清空 = 渲染集成员变了：版本号同样 +1（贴地轮询据此重贴地，此时采样
     // 退回 sampleHeight 的 0）。范围记全球：任何实体都可能受影响。
     this._renderSetVersion++;
@@ -638,7 +830,7 @@ export class TerrainLayer {
           // 5s：瞬态源在 provider 恢复后应尽快重发（第三案教训：瞬态失败被
           // 长窗标死=切视角地形消失）；覆盖源只是每 5s 一次廉价内存复查同
           // false，零 HTTP 代价。
-          this._failed.set(key, terrainFailedExpiry(TERRAIN_FAILED_RETRY_MS));
+          this._markFailed(key);
           missing.push(key);
           return;
         }
@@ -646,11 +838,11 @@ export class TerrainLayer {
           const mesh = await this.provider.requestTileGeometry(tile.z, tile.x, tile.y);
           if (this._destroyed) return;
           if (mesh !== null) {
-            this._failed.delete(key); // 案十一：成功落地清账
+            this._clearFailed(key); // 案十一：成功落地清账
             this._putMesh(tile.z, tile.x, tile.y, mesh);
           } else {
             // 第十二案：TTL 写入含 ±25% 抖动（过期时刻语义），provider 声明无数据，与渲染调度同语义
-            this._failed.set(key, terrainFailedExpiry(TERRAIN_FAILED_RETRY_MS));
+            this._markFailed(key);
             missing.push(key);
           }
         } catch (error) {
@@ -754,7 +946,8 @@ export class TerrainLayer {
   private _selectTiles(camera: Camera, viewportHeight: number): void {
     const planes  = this._extractFrustumPlanes(camera.viewProjectionMatrix.values);
     const camPos  = camera.position;
-    const camDir  = Cartesian3.normalize(camPos, new Cartesian3());
+    // P2 复用：相机方向与优先队列不再每帧新建（reset 后与原「每帧新队列」语义一致）。
+    const camDir  = Cartesian3.normalize(camPos, this._camDir);
     const camDist = Cartesian3.magnitude(camPos);
 
     // Horizon cone: surface points P stay visible while
@@ -768,7 +961,8 @@ export class TerrainLayer {
     const tanHalfFov = Camera.tanHalfFovXY(camera.frustum.fov, camera.frustum.aspectRatio).y;
 
     const selected: SelectedTerrainTile[] = [];
-    const queue = new SelectQueue();
+    const queue = this._selectQueue;
+    queue.reset();
     // 细分预算计数器（每帧重置）：PQ 下祖先块 SSE 恒大于深层块（同位置
     // 祖先 = 2× 子块），出队顺序天然「粗层先」，`selected.length` 门控会
     // 失效（选中事件都在细分阶段之后）——名额必须直接计细分操作：误差最大
@@ -945,7 +1139,7 @@ export class TerrainLayer {
         // 有两种来源——覆盖过滤（永久拒绝）与 provider 瞬态失败窗（5s 恢复）；
         // 层侧 TTL 保持 5s，让瞬态源恢复后尽快重发（第三案教训），覆盖源只是
         // 每 5s 廉价内存复查同 false，零 HTTP 代价。
-        this._failed.set(key, terrainFailedExpiry(TERRAIN_FAILED_RETRY_MS));
+        this._markFailed(key);
         continue;
       }
 
@@ -959,22 +1153,33 @@ export class TerrainLayer {
         this._inflight.delete(key);
         if (this._destroyed) return;
         if (mesh !== null) {
-          this._failed.delete(key); // 案十一：重试成功即清账
+          this._clearFailed(key); // 案十一：重试成功即清账
           this._putMesh(entry.z, entry.x, entry.y, mesh);
         } else {
           // Provider has no data here (or provider-side failure window);
           // ancestor fallback renders instead — retry after the TTL window.
           // 第十二案：TTL 写入含 ±25% 抖动（过期时刻语义），打散重试相位。
-          this._failed.set(key, terrainFailedExpiry(TERRAIN_FAILED_RETRY_MS));
+          this._markFailed(key);
           this._requestedKeys.delete(key);
         }
       }).catch((error: unknown) => {
         this._inflight.delete(key);
-        this._failed.set(key, terrainFailedExpiry(TERRAIN_FAILED_RETRY_MS));
+        this._markFailed(key);
         this._requestedKeys.delete(key);
         console.warn(`TerrainLayer: request for tile ${key} failed`, error);
       });
     }
+  }
+
+  /** 记一条失败退避（写入含抖动的过期时刻）并推失败表代数（稳态守卫用）。 */
+  private _markFailed(key: string): void {
+    this._failed.set(key, terrainFailedExpiry(TERRAIN_FAILED_RETRY_MS));
+    this._failedGen++;
+  }
+
+  /** 清失败记录（成功落地 / 惰性过期删除）并推失败表代数。 */
+  private _clearFailed(key: string): void {
+    if (this._failed.delete(key)) this._failedGen++;
   }
 
   /**
@@ -986,7 +1191,7 @@ export class TerrainLayer {
     const expiry = this._failed.get(key);
     if (expiry === undefined) return false;
     if (performance.now() > expiry) {
-      this._failed.delete(key);
+      this._clearFailed(key);
       return false;
     }
     return true;
@@ -1047,6 +1252,7 @@ export class TerrainLayer {
     //     豁免泄漏）。冷启动（渲染集为空）直接全量接受，避免开局空地形。
     const candidateKeys = new Set<string>();
     for (const tile of candidates) candidateKeys.add(renderTileKey(tile.z, tile.x, tile.y));
+    this._candidatePending = false;
 
     // 渲染集版本号 / 变化范围用：下方滞回会就地增删 `_membership`（并就地改写
     // 留任成员的 tile），先快照本帧生效前的成员（键 → 渲染瓦片），末尾与新集合
@@ -1087,6 +1293,7 @@ export class TerrainLayer {
         this._enterFrames.delete(key);
       } else {
         this._enterFrames.set(key, frames);
+        this._candidatePending = true; // 本帧有候选尚未成为成员（进入侧滞回计数须逐帧推进）
       }
     }
 
@@ -1167,6 +1374,7 @@ export class TerrainLayer {
    */
   private _stitchRenderSet(renderTiles: TerrainRenderTile[]): void {
     const rendered = new Map<string, TerrainRenderTile>();
+    this._stitchPending = false;
     for (const tile of renderTiles) {
       rendered.set(renderTileKey(tile.z, tile.x, tile.y), tile);
     }
@@ -1199,6 +1407,7 @@ export class TerrainLayer {
       // primitive is not rebuilt. The gate state is per tile, so one
       // flapping tile never holds back its neighbours.
       const step = stitchHysteresisStep(state, signature);
+      if (step.state.pendingFrames > 0) this._stitchPending = true;
       const positions = step.recompute
         ? this._stitchTile(self, west, east, south, north)
         : (cached === undefined ? null : cached.positions);
@@ -1501,6 +1710,8 @@ export class TerrainLayer {
       skirtPartners: null,
     };
     this._meshes.set(key, entry);
+    // 缓存网格集合 / 几何变了：推网格代际（稳态守卫 / Globe 同步快路径据此失效）。
+    this._meshGen++;
     // 已挂高度修改器：入库即套用，Globe 首次拿到的就是修改后的几何。未挂时不进
     // 此分支——入库路径（mesh 即 provider 对象、onTileReady 收到同一个对象）与未
     // 接入修改器时逐字节一致。同 key 的旧缝合缓存条目（瓦片曾被逐出又回来）按旧
@@ -2021,6 +2232,12 @@ interface SelectQueueEntry {
 class SelectQueue {
   private _a: SelectQueueEntry[] = [];
   private _seq = 0;
+
+  /** 复用前清空（堆数组长度归零、插入序号归零——与每帧新队列的平局顺序逐位一致）。 */
+  reset(): void {
+    this._a.length = 0;
+    this._seq = 0;
+  }
 
   get size(): number {
     return this._a.length;

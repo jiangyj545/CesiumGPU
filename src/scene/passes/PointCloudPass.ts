@@ -24,14 +24,14 @@
  *   该批几何误差的屏幕空间像素数 `baseResolution × viewportHeight × proj[1][1] /
  *   (2 × dist)` 并夹在 [minPx, maxPx]（同 SSE 公式，见 `PointCloudBatch`）。
  *
- * 分层：本文件属于 `scene` 层；只依赖 `renderer`（Frustum / Context / CameraUniforms 的
+ * 分层：本文件属于 `scene` 层；只依赖 `renderer`（Context / CameraUniforms 的
  * 布局约定）、`math`、`effect` 的 `TargetFormatAware` 与同层文件，不 import `tileset`。
+ * 视锥平面抽取内联复刻 `renderer/Frustum.ts` 的算式（逐步一致，见 `_extractFrustumPlanes`），
+ * 以便用复用缓冲代替每帧新建 Frustum / 平面数组 / Cartesian3。
  */
 
 import type { Context } from '../../renderer/Context';
 import type { Camera } from '../Camera';
-import { Frustum } from '../../renderer/Frustum';
-import { Cartesian3 } from '../../math/Cartesian3';
 import type { GBufferPass } from './GBufferPass';
 import type { IPass } from './IPass';
 import type { TargetFormatAware } from '../../effect/EffectManager';
@@ -53,6 +53,12 @@ const QUAD_VERTEX_COUNT = 6;
 const INSTANCE_BYTES = 16;
 /** 动态参数缓冲的最小批次数容量。 */
 const MIN_BATCH_CAPACITY = 16;
+/**
+ * 视锥 6 平面的矩阵行 / 符号（Gribb-Hartmann，顺序 left/right/bottom/top/near/far）。
+ * 与 `renderer/Frustum.ts` 的 `_extract` 完全同序；模块级常量避免每帧分配。
+ */
+const FRUSTUM_ROWS: readonly number[] = [0, 0, 1, 1, 2, 2];
+const FRUSTUM_SIGNS: readonly number[] = [1, -1, 1, -1, 1, -1];
 
 /** 6 个 quad 顶点的角点 (x, y) ∈ {−1, 1}²：两个三角形 (0,1,2) 与 (3,4,5)。 */
 const QUAD_CORNERS: ReadonlyArray<readonly [number, number]> = [
@@ -208,8 +214,22 @@ export class PointCloudPass implements IPass, TargetFormatAware {
   private _shaderModule: GPUShaderModule | null = null;
   /** 管线按 `${format}:${linear ? 1 : 0}` 缓存（目标格式 / 线性开关变化自动换键）。 */
   private readonly _pipelines = new Map<string, GPURenderPipeline>();
+  /** 最近一次使用的管线键分量（命中缓存时不再拼 key 字符串 / 查 Map）。 */
+  private _pipelineFormat: GPUTextureFormat | null = null;
+  private _pipelineLinear = false;
+  private _pipeline: GPURenderPipeline | null = null;
   /** 每批参数 CPU 打包缓冲（复用；按需扩容）。 */
   private _paramsPack: Float32Array<ArrayBuffer> | null = null;
+  /** 每批参数写视图（同一批次数跨帧复用，避免每帧 subarray 分配；缓冲重建时失效）。 */
+  private _paramsView: Float32Array<ArrayBuffer> | null = null;
+  private _paramsViewBatchCount = -1;
+  /** 视锥 6 平面复用缓冲（24 floats；每次 `_visibleBatches` 重写）。 */
+  private readonly _frustumPlanes = new Float32Array(24);
+  /**
+   * 可见批次复用数组（每次 `_visibleBatches` 先清空再填充）。
+   * 调用方（`execute` / `debugStats`）只能当次调用内使用，不得跨帧持有引用。
+   */
+  private readonly _visibleScratch: PointCloudBatch[] = [];
   /** 每帧参数 CPU 打包缓冲（64 字节足够：仅 16 B flags）。 */
   private readonly _framePack: Float32Array<ArrayBuffer> =
     new Float32Array(new ArrayBuffer(POINT_CLOUD_FRAME_PARAMS_BYTES));
@@ -296,7 +316,7 @@ export class PointCloudPass implements IPass, TargetFormatAware {
     this._context.writeBuffer(
       this._batchParamsBuffer as GPUBuffer,
       0,
-      pack.subarray(0, Math.ceil((visible.length * POINT_CLOUD_PARAMS_STRIDE) / 4)),
+      this._paramsViewFor(visible.length),
     );
 
     // 每帧参数：线性目标标志
@@ -346,32 +366,104 @@ export class PointCloudPass implements IPass, TargetFormatAware {
     this._batchBindGroup = null;
     this._shaderModule = null;
     this._paramsPack = null;
+    this._paramsView = null;
+    this._paramsViewBatchCount = -1;
     this._batchCapacity = 0;
     this._pipelines.clear();
+    this._pipelineFormat = null;
+    this._pipelineLinear = false;
+    this._pipeline = null;
   }
 
   // ── Private ────────────────────────────────────────────────────────────────
 
-  /** 可见批次：show 且有点，且在相机视锥内（无相机时不剔除）。 */
+  /**
+   * 可见批次：show 且有点，且在相机视锥内（无相机时不剔除）。
+   *
+   * 结果写入复用数组 `_visibleScratch`（不分配数组 / Frustum / Cartesian3）；
+   * 下次调用会清空重写，调用方只能在当次调用内消费（`execute` / `debugStats` 均即刻用完）。
+   */
   private _visibleBatches(): PointCloudBatch[] {
+    const out = this._visibleScratch;
+    out.length = 0;
     const batches = this._collection.list;
-    if (batches.length === 0) return [];
+    if (batches.length === 0) return out;
     const camera = this._camera;
     if (!camera) {
-      return batches.filter((b) => b.show && b.pointCount > 0);
+      for (const batch of batches) {
+        if (batch.show && batch.pointCount > 0) out.push(batch);
+      }
+      return out;
     }
-    const frustum = Frustum.fromViewProjection(camera.viewProjectionMatrix);
-    const out: PointCloudBatch[] = [];
+    this._extractFrustumPlanes(camera.viewProjectionMatrix.values);
     for (const batch of batches) {
       if (!batch.show || batch.pointCount === 0) continue;
-      if (frustum.intersectsSphere(
-        new Cartesian3(batch.center.x, batch.center.y, batch.center.z),
-        batch.radius,
-      )) {
+      if (this._sphereIntersectsFrustum(batch.center.x, batch.center.y, batch.center.z, batch.radius)) {
         out.push(batch);
       }
     }
     return out;
+  }
+
+  /**
+   * 从 viewProj 矩阵（列主序）抽取 6 平面到 `_frustumPlanes`。
+   * 与 `renderer/Frustum.ts` 的 `_extract` 逐式一致（同样的行 / 符号顺序、`Math.sqrt`
+   * 归一化与 `len > 1e-12` 分支），保证剔除判定逐位不变；只是省掉每帧新建对象。
+   */
+  private _extractFrustumPlanes(values: Float32Array): void {
+    const planes = this._frustumPlanes;
+    for (let p = 0; p < 6; p++) {
+      const k = FRUSTUM_ROWS[p];
+      const sign = FRUSTUM_SIGNS[p];
+      const o = p * 4;
+      const a = values[3] + sign * values[k];
+      const b = values[7] + sign * values[4 + k];
+      const c = values[11] + sign * values[8 + k];
+      const d = values[15] + sign * values[12 + k];
+      const len = Math.sqrt(a * a + b * b + c * c);
+      if (len > 1e-12) {
+        planes[o] = a / len;
+        planes[o + 1] = b / len;
+        planes[o + 2] = c / len;
+        planes[o + 3] = d / len;
+      } else {
+        planes[o] = a;
+        planes[o + 1] = b;
+        planes[o + 2] = c;
+        planes[o + 3] = d;
+      }
+    }
+  }
+
+  /**
+   * 保守球体视锥测试（逐式复刻 `Frustum.intersectsSphere`）：
+   * 任一平面 `n·center + d < -radius` 判为锥外；对边界相等的输入结果与参考实现完全一致。
+   */
+  private _sphereIntersectsFrustum(x: number, y: number, z: number, radius: number): boolean {
+    const planes = this._frustumPlanes;
+    for (let i = 0; i < 6; i++) {
+      const o = i * 4;
+      const distance =
+        planes[o] * x +
+        planes[o + 1] * y +
+        planes[o + 2] * z +
+        planes[o + 3];
+      if (distance < -radius) return false;
+    }
+    return true;
+  }
+
+  /**
+   * 取本批次数对应的参数写视图（缓存复用）：批次数不变时返回同一 subarray，
+   * 变化时重建。`_ensureResources` 重建 `_paramsPack` 时已同步清空缓存。
+   */
+  private _paramsViewFor(batchCount: number): Float32Array<ArrayBuffer> {
+    if (this._paramsView === null || this._paramsViewBatchCount !== batchCount) {
+      const pack = this._paramsPack as Float32Array<ArrayBuffer>;
+      this._paramsView = pack.subarray(0, Math.ceil((batchCount * POINT_CLOUD_PARAMS_STRIDE) / 4));
+      this._paramsViewBatchCount = batchCount;
+    }
+    return this._paramsView;
   }
 
   /** 线性输出：线性域目标（浮点 RT / *-srgb）+ 下游做色调映射（同 BackgroundPass 判据）。 */
@@ -460,14 +552,28 @@ export class PointCloudPass implements IPass, TargetFormatAware {
         }],
       });
       this._paramsPack = new Float32Array(new ArrayBuffer(capacity * POINT_CLOUD_PARAMS_STRIDE));
+      // 打包缓冲换了新对象：旧的 subarray 视图指向旧缓冲，必须失效
+      this._paramsView = null;
+      this._paramsViewBatchCount = -1;
     }
   }
 
   /** 绘制管线按 `${format}:${linear ? 1 : 0}` 缓存：深度只读不写、普通 alpha 混合、不剔除。 */
   private _getPipeline(): GPURenderPipeline {
-    const key = `${this._outputFormat}:${this._linearOutput() ? 1 : 0}`;
+    const format = this._outputFormat;
+    const linear = this._linearOutput();
+    const last = this._pipeline;
+    if (last !== null && this._pipelineFormat === format && this._pipelineLinear === linear) {
+      return last;
+    }
+    const key = `${format}:${linear ? 1 : 0}`;
     const cached = this._pipelines.get(key);
-    if (cached) return cached;
+    if (cached) {
+      this._pipeline = cached;
+      this._pipelineFormat = format;
+      this._pipelineLinear = linear;
+      return cached;
+    }
     const device = this._context.device;
     const module = this._shaderModule;
     if (!module || !this._cameraBGL || !this._batchBGL || !this._frameBGL) {
@@ -513,6 +619,9 @@ export class PointCloudPass implements IPass, TargetFormatAware {
       depthStencil: { format: 'depth32float', depthWriteEnabled: false, depthCompare: 'less-equal' },
     });
     this._pipelines.set(key, pipeline);
+    this._pipeline = pipeline;
+    this._pipelineFormat = format;
+    this._pipelineLinear = linear;
     return pipeline;
   }
 }

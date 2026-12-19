@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { aggregateRepeats, buildEnv, evaluateSceneBudget, summarizeCheck } from '../../scripts/bench/lib/schema.mjs';
-import { renderReport } from '../../scripts/bench/lib/report.mjs';
+import { COMPARE_METRICS, buildCompareSummary, metricDelta, renderReport } from '../../scripts/bench/lib/report.mjs';
 
 const CLEAN = { chromeExited: true, chromeProcessesRemaining: 0, processScanSkipped: false, killErrors: [], viteExited: true, profileRemoved: true };
 const FP = 'nvidia-blackwell-chrome158-1280x720';
@@ -85,5 +85,63 @@ describe('bench/lib/report', () => {
     expect(md).toContain('_无场景结果_');
     expect(md).toContain('environment-unavailable:找不到 Chrome');
     expect(md).toContain('| adapter | n/a（无 WebGPU adapter 信息） |');
+  });
+});
+
+describe('bench/lib/report：--compare 趋势表（仅信息展示）', () => {
+  it('metricDelta：Δ = 当前 − 上次，Δ% 相对上次；缺值 / 上次为 0 → null', () => {
+    expect(metricDelta(1, 1.25)).toEqual({ prev: 1, current: 1.25, delta: 0.25, deltaPct: 25 });
+    expect(metricDelta(2, 1.5)).toEqual({ prev: 2, current: 1.5, delta: -0.5, deltaPct: -25 });
+    expect(metricDelta(null, 1)).toEqual({ prev: null, current: 1, delta: null, deltaPct: null });
+    expect(metricDelta(1, undefined)).toEqual({ prev: 1, current: null, delta: null, deltaPct: null });
+    expect(metricDelta(Number.NaN, 1)).toEqual({ prev: null, current: 1, delta: null, deltaPct: null });
+    expect(metricDelta(0, 5)).toEqual({ prev: 0, current: 5, delta: 5, deltaPct: null });
+  });
+
+  it('buildCompareSummary：逐场景关键指标 delta；上次缺场景 / 缺指标容错为 null', () => {
+    const cur = makeResult({ detailsOver: { gpuMs: [5, 5, 6, 5, 5], load: { ms: 1250, readyCriterion: 'drawn>0 && whenReady' } } });
+    const prev = makeResult({ detailsOver: { gpuMs: [4, 4, 4, 4, 4], load: { ms: 1000, readyCriterion: 'drawn>0 && whenReady' } } });
+    prev.runId = '20261217-120000';
+    prev.scenes.push({ ...prev.scenes[0], name: 'extra-scene' });
+    const cmp = buildCompareSummary(cur.scenes, prev, { file: 'prev/result.json' });
+    expect(cmp.file).toBe('prev/result.json');
+    expect(cmp.prevRunId).toBe('20261217-120000');
+    expect(cmp.prevGitCommit).toBe('136ca3a');
+    expect(cmp.rows.map((r) => r.scene)).toEqual(['city-tiles']);
+    const row = cmp.rows[0];
+    expect(row.prevFound).toBe(true);
+    expect(row.metrics['gpu.medianMs']).toEqual({ prev: 4, current: 5, delta: 1, deltaPct: 25 });
+    expect(row.metrics['gpu.p95Ms']).toEqual({ prev: 4, current: 6, delta: 2, deltaPct: 50 });
+    expect(row.metrics['load.ms'].prev).toBe(1000);
+    expect(row.metrics['load.ms'].current).toBe(1250);
+    expect(row.metrics['load.ms'].delta).toBe(250);
+    expect(row.metrics['load.ms'].deltaPct).toBeCloseTo(25, 6);
+    // 当前场景不在上次结果 → prev / delta 全 null（不编造）
+    const missing = buildCompareSummary(cur.scenes, { runId: 'old', scenes: [] }, { file: 'x.json' });
+    expect(missing.rows[0].prevFound).toBe(false);
+    expect(missing.rows[0].metrics['gpu.medianMs']).toEqual({ prev: null, current: 5, delta: null, deltaPct: null });
+    // prevResult 缺 scenes / 为 null 不抛
+    expect(buildCompareSummary(cur.scenes, null).rows).toHaveLength(1);
+    expect(buildCompareSummary(cur.scenes, {}).rows[0].prevFound).toBe(false);
+    expect(COMPARE_METRICS).toEqual(expect.arrayContaining(['gpu.medianMs', 'gpu.p95Ms', 'cpu.medianMs', 'cpu.p95Ms', 'frame.medianMs', 'load.ms']));
+  });
+
+  it('renderReport：带 compare 时输出 delta 表（不参与退出码/预算）；无 compare 不输出；读失败只留说明', () => {
+    expect(renderReport(makeResult())).not.toContain('## 与上次对比（--compare）');
+    const cur = makeResult();
+    const prev = makeResult();
+    prev.scenes[0].metrics.gpu.medianMs = 4;
+    cur.compare = buildCompareSummary(cur.scenes, prev, { file: 'prev/result.json' });
+    const md = renderReport(cur);
+    expect(md).toContain('## 与上次对比（--compare）');
+    expect(md).toContain('prev: `prev/result.json`（runId 20261218-153000，git 136ca3a');
+    expect(md).toContain('| scene | metric | prev | current | Δ | Δ% |');
+    expect(md).toContain('| city-tiles | gpu.medianMs | 4.000 | 5.000 | +1.000 | +25.0% |');
+    expect(md).toContain('不参与预算判定与退出码');
+    const bad = makeResult();
+    bad.compare = { file: 'nope.json', error: 'file not found: nope.json' };
+    const mdBad = renderReport(bad);
+    expect(mdBad).toContain('## 与上次对比（--compare）');
+    expect(mdBad).toContain('上次结果读取失败（忽略，仅信息展示）：file not found: nope.json');
   });
 });

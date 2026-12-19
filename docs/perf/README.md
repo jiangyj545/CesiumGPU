@@ -215,3 +215,23 @@ npm run bench:compare -- --fixtures-dir .omc/tmp/bench/fixtures
 - 离线跳过时 `compare.json` 写 `skipped: true` 与 `skipReason: cesium-cache-missing`，`compare.md` 顶部有跳过说明。
 - 单元测试：`npx vitest run tests/bench/compareCesium.spec.ts`（纯逻辑：integrity 解析校验、聚合与对比表生成、跳过判定、静态挂载路径穿越拒绝、相机推导、页面契约静态检查；不联网、不开浏览器）。
 
+## 9. 引擎自测基准补充：splats-1m 变体、`--compare` 与门槛覆写
+
+引擎自测基准（`npm run bench` / `npm run bench:check`）的详细用法见
+[scripts/bench/README.md](../../scripts/bench/README.md)，自托管 GPU runner 的配置与标定见
+[runner-setup.md](runner-setup.md)。本节只记录口径要点：
+
+- **`splats-1m` 六个变体**：`full`（SplatModel 全量 1M，静止）、`fullOrbit`（同全量 + 轨道相机 heading 每帧 +0.5°）、
+  `lod`（SplatLayer 仅剔除）、`budget200k`（SplatLayer 预算 200k）、`lodOrbit`（SplatLayer 仅剔除 + 轨道相机）、
+  `budget200kOrbit`（SplatLayer 预算 200k + 轨道相机）；展开后的场景名 / `budgetKey` 为 `splats-1m:<variant>`。
+- **orbit 口径才是量 LOD 收益的正确口径**：`SplatPass` 对静止相机走 static-camera 捷径，跳过逐帧投影/排序，
+  静止的 `lod` 与 `full` 耗时几乎一样；只有 `lodOrbit` / `budget200kOrbit` 与 `fullOrbit` 三者同用运动相机，
+  才能直接比较「全量 → 仅 LOD 剔除 → 200k 预算」的帧时差。
+- **`--compare <prev.json>`**：`result.json` 里带上本次与上次逐场景关键指标（`gpu.medianMs` / `gpu.p95Ms` /
+  `cpu.medianMs` / `cpu.p95Ms` / `frame.medianMs` / `load.ms`）的 Δ 与 Δ%，`report.md` 末尾输出对比表；
+  **仅信息展示**，不参与预算判定与退出码，上次文件缺失 / 非法只记警告。
+- **`minValidSamples` 按指标覆写**：`budgets.json` 中可写 `{ "gpu": 50 }` 这类对象，只放宽指定指标，未写的沿用
+  `defaults` / 统一值（默认 60）；数值写法等价于三指标统一。`points-1m.minValidSamples.gpu = 50` 是帧计时 stride
+  改动落地前的保守暂定值（实测 `points-1m` 的 GPU 有效样本 67–80）；`splats-1m:lodOrbit` / `splats-1m:budget200kOrbit`
+  的 `limits` 已按真机实测标定（见 `budgets.json` 的 `calibrated.note`）。
+

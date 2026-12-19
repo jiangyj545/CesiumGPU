@@ -683,6 +683,36 @@ export function validateSceneRegistry(scenes, budgets = null, { requireBudget = 
 
 // ── 预算判定（设计稿 §4）────────────────────────────────────────────────────
 
+/** minValidSamples 缺省统一值（数值形式即旧行为）。 */
+export const DEFAULT_MIN_VALID_SAMPLES = 60;
+const SAMPLE_METRICS = Object.freeze(['gpu', 'cpu', 'frame']);
+
+/**
+ * 按指标解析有效样本门槛（schemaVersion 1 兼容扩展）：
+ * - `minValidSamples: 60`（数值）→ 三个指标统一用该值；
+ * - `minValidSamples: { gpu?, cpu?, frame? }`（对象）→ 按指标覆写，未写的指标沿用统一值。
+ * 合并顺序：硬缺省 60 → `budgets.defaults.minValidSamples` → 场景段 `bcfg.minValidSamples`
+ *（场景对象按指标覆盖，场景数值覆盖全部指标）。非法 / 缺失 / 非有限值忽略（回落下一层）。
+ * @returns {{ gpu: number, cpu: number, frame: number }}
+ */
+export function resolveMinValidSamples(bcfg = {}, defaults = {}) {
+  const base = { gpu: DEFAULT_MIN_VALID_SAMPLES, cpu: DEFAULT_MIN_VALID_SAMPLES, frame: DEFAULT_MIN_VALID_SAMPLES };
+  const applyLayer = (cfg) => {
+    if (cfg === null || cfg === undefined) return;
+    if (typeof cfg === 'number' && Number.isFinite(cfg) && cfg >= 0) {
+      for (const m of SAMPLE_METRICS) base[m] = cfg;
+    } else if (isObj(cfg)) {
+      for (const m of SAMPLE_METRICS) {
+        const v = finiteOrNull(cfg[m]);
+        if (v !== null && v >= 0) base[m] = v;
+      }
+    }
+  };
+  applyLayer(isObj(defaults) ? defaults.minValidSamples : undefined);
+  applyLayer(isObj(bcfg) ? bcfg.minValidSamples : undefined);
+  return base;
+}
+
 /**
  * 单场景预算裁决。返回 `{ budget, warnings }`（纯函数，不改 scene）。
  * 硬失败（任何机器）：场景 error / pageErrors / cdpErrors / 探针不达标 / cleanup 不净 /
@@ -740,7 +770,7 @@ export function evaluateSceneBudget(scene, {
     : [scene.budgetKey, scene.name]).filter((k) => typeof k === 'string' && k.length > 0);
   const matchedKey = candidates.find((k) => isObj(sceneTable[k])) ?? null;
   const bcfg = matchedKey ? sceneTable[matchedKey] : {};
-  const minValidSamples = finiteOrNull(bcfg.minValidSamples) ?? finiteOrNull(defaults.minValidSamples) ?? 60;
+  const minValid = resolveMinValidSamples(bcfg, defaults);
   const probeCfg = { ...(isObj(defaults.probes) ? defaults.probes : {}), ...(isObj(bcfg.probes) ? bcfg.probes : {}) };
   const maxSpread = finiteOrNull(defaults.maxBaselineSpreadPct) ?? 25;
   const checks = [];
@@ -811,19 +841,21 @@ export function evaluateSceneBudget(scene, {
     });
   } else {
     const n = finiteOrNull(gpu.samples) ?? 0;
+    const min = minValid.gpu;
     checks.push({
-      metric: 'samples.gpu', kind: 'hard', value: n, limitMin: minValidSamples,
-      verdict: n >= minValidSamples ? 'pass' : 'fail',
-      ...(n >= minValidSamples ? {} : { reason: `${n} < ${minValidSamples}` }),
+      metric: 'samples.gpu', kind: 'hard', value: n, limitMin: min,
+      verdict: n >= min ? 'pass' : 'fail',
+      ...(n >= min ? {} : { reason: `${n} < ${min}` }),
     });
   }
   for (const key of ['cpu', 'frame']) {
     const obj = isObj(scene.metrics?.[key]) ? scene.metrics[key] : {};
     const n = finiteOrNull(obj.samples) ?? 0;
+    const min = minValid[key];
     checks.push({
-      metric: `samples.${key}`, kind: 'hard', value: n, limitMin: minValidSamples,
-      verdict: n >= minValidSamples ? 'pass' : 'fail',
-      ...(n >= minValidSamples ? {} : { reason: n === 0 ? 'no-samples' : `${n} < ${minValidSamples}` }),
+      metric: `samples.${key}`, kind: 'hard', value: n, limitMin: min,
+      verdict: n >= min ? 'pass' : 'fail',
+      ...(n >= min ? {} : { reason: n === 0 ? 'no-samples' : `${n} < ${min}` }),
     });
   }
 

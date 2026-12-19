@@ -10,13 +10,15 @@
 <script type="module">
 /*
  * bench page: splats-1m (S4).
- * One page, four modes (same deterministic scene/view target covering the whole 300x300 m field):
- *   full       - SplatModel full 1M splats (LOD off), static camera (SplatPass static shortcut active)
- *   fullOrbit  - SplatModel full 1M, camera orbits the view target with heading +0.5 deg/frame
- *                (every frame changes heading+position, so SplatPass's static-camera fingerprint
- *                never matches and the per-frame projection/sort compute path actually runs)
- *   lod        - SplatLayer runtime tiling, maxVisibleSplats=Infinity (cull only)
- *   budget200k - SplatLayer runtime tiling, maxVisibleSplats=200000 (budget drop)
+ * One page, six modes (same deterministic scene/view target covering the whole 300x300 m field):
+ *   full             - SplatModel full 1M splats (LOD off), static camera (SplatPass static shortcut active)
+ *   fullOrbit        - SplatModel full 1M, camera orbits the view target with heading +0.5 deg/frame
+ *                      (every frame changes heading+position, so SplatPass's static-camera fingerprint
+ *                      never matches and the per-frame projection/sort compute path actually runs)
+ *   lod              - SplatLayer runtime tiling, maxVisibleSplats=Infinity (cull only)
+ *   budget200k       - SplatLayer runtime tiling, maxVisibleSplats=200000 (budget drop)
+ *   lodOrbit         - SplatLayer (cull only) + same orbit as fullOrbit (moving-camera LOD cost)
+ *   budget200kOrbit  - SplatLayer (maxVisibleSplats=200000) + same orbit as fullOrbit
  * Protocol: window.__bench = { gpuSupported, timingSource, ready, sample, done } (__BENCH alias);
  *           window.__setMode(mode) -> Promise<{ mode, loadMs, visibleSplats, passStats }>.
  * LOD feature detect: typeof engine.SplatLayer?.fromDataAsync === 'function'.
@@ -48,6 +50,9 @@ const BUDGET_SPLATS = 200000;
 // target at the same ground distance (height / tan(|pitch|)), so the center probe still looks at
 // the same target regardless of how far the orbit has progressed (static full probe target).
 const ORBIT_STEP_DEG = 0.5;
+const ORBIT_MODES = new Set(['fullOrbit', 'lodOrbit', 'budget200kOrbit']);
+const MODEL_MODES = new Set(['full', 'fullOrbit']);
+const BUDGET_MODES = new Set(['budget200k', 'budget200kOrbit']);
 const ORBIT_RADIUS_M = CAM.height / Math.tan((Math.abs(CAM.pitchDeg) * Math.PI) / 180);
 const METERS_PER_DEG_LAT = 111194.9;
 
@@ -153,7 +158,7 @@ async function boot() {
   // the orbit circle around the view target; any camera change breaks SplatPass's static-camera
   // fingerprint (viewRotProjMatrix / position), so projection+sort re-runs each frame.
   viewer.preRender = () => {
-    if (activeMode !== 'fullOrbit') return;
+    if (!ORBIT_MODES.has(activeMode)) return;
     orbitHeadingDeg = (orbitHeadingDeg + ORBIT_STEP_DEG) % 360;
     orbitCamera(orbitHeadingDeg);
   };
@@ -239,7 +244,7 @@ async function waitStableVisible(timeoutMs) {
 
 async function setMode(mode) {
   const t0 = performance.now();
-  if (mode !== 'full' && mode !== 'fullOrbit' && !bench.lodSupported) {
+  if (!MODEL_MODES.has(mode) && !bench.lodSupported) {
     throw new Error('splats: SplatLayer not available for mode ' + mode);
   }
   destroyActive();
@@ -248,7 +253,7 @@ async function setMode(mode) {
   orbitHeadingDeg = CAM.headingDeg;
   setBaseCamera();
   await new Promise((resolve) => requestAnimationFrame(resolve));
-  if (mode === 'full' || mode === 'fullOrbit') {
+  if (MODEL_MODES.has(mode)) {
     activeModel = await engineRef.SplatModel.fromUrlAsync({
       url: FIXTURE,
       scene: scene,
@@ -264,7 +269,7 @@ async function setMode(mode) {
       scale: 1 / engineRef.Camera.EARTH_SCALE,
       axis: 'y-up',
       tileTarget: TILE_TARGET,
-      maxVisibleSplats: mode === 'budget200k' ? BUDGET_SPLATS : Infinity,
+      maxVisibleSplats: BUDGET_MODES.has(mode) ? BUDGET_SPLATS : Infinity,
     });
   }
   activeMode = mode;
@@ -460,7 +465,7 @@ function collectWorkload() {
   return {
     scene: 'splats-1m',
     mode: activeMode,
-    orbitStepDeg: activeMode === 'fullOrbit' ? ORBIT_STEP_DEG : null,
+    orbitStepDeg: ORBIT_MODES.has(activeMode) ? ORBIT_STEP_DEG : null,
     splats: splatCount,
     visibleSplats: ps ? ps.visibleSplats : currentVisible(),
     visibleModels: ps ? ps.visibleModels : null,

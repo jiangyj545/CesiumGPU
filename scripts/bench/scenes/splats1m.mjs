@@ -1,16 +1,19 @@
 /**
  * splats1m.mjs - S4 `splats-1m`: 1M synthetic gaussians (PLY, deterministic) on one camera setup.
- * One page session measures up to four variants (details.variants -> rows splats-1m:full /
- * :fullOrbit / :lod / :budget200k):
- *   full       - SplatModel full 1M (LOD off), static camera (static shortcut active)
- *   fullOrbit  - SplatModel full 1M, camera orbits the view target with heading +0.5 deg/frame
- *                (design S4 orbit variant: breaks SplatPass static-camera shortcut -> per-frame
- *                 projection/sort actually runs; independent of SplatLayer/LOD availability)
- *   lod        - SplatLayer.fromDataAsync, maxVisibleSplats=Infinity (cull only)
- *   budget200k - SplatLayer.fromDataAsync, maxVisibleSplats=200000
+ * One page session measures up to six variants (details.variants -> rows splats-1m:full /
+ * :fullOrbit / :lod / :budget200k / :lodOrbit / :budget200kOrbit):
+ *   full             - SplatModel full 1M (LOD off), static camera (static shortcut active)
+ *   fullOrbit        - SplatModel full 1M, camera orbits the view target with heading +0.5 deg/frame
+ *                      (design S4 orbit variant: breaks SplatPass static-camera shortcut -> per-frame
+ *                       projection/sort actually runs; independent of SplatLayer/LOD availability)
+ *   lod              - SplatLayer.fromDataAsync, maxVisibleSplats=Infinity (cull only)
+ *   budget200k       - SplatLayer.fromDataAsync, maxVisibleSplats=200000
+ *   lodOrbit         - SplatLayer (cull only) + same orbit as fullOrbit: moving-camera LOD cost is
+ *                      the correct comparison against fullOrbit (static lod vs full is ~identical)
+ *   budget200kOrbit  - SplatLayer (maxVisibleSplats=200000) + same orbit as fullOrbit
  * LOD feature-detect: page checks typeof engine.SplatLayer?.fromDataAsync === 'function'.
  * Missing SplatLayer -> details.lod = { supported:false } and only `full` (+ `fullOrbit`) are measured; scene does not fail.
- * Budget probe: budget200k visibleSplats must be > 0 and <= budget + tileTarget (first crossing tile kept).
+ * Budget probe: budget200k / budget200kOrbit visibleSplats must be > 0 and <= budget + tileTarget (first crossing tile kept).
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -24,7 +27,11 @@ const FIXTURE_BASE = path.dirname(FIXTURES_DIR); // <REPO>/.omc/tmp/bench
 const PAGE = path.join(HERE, '..', 'pages', 'splats-1m.html');
 const PAGE_URL = '/splats-1m.html';
 const EXPECTED = { count: DEFAULTS.splatCount, budget200k: 200000, tileTarget: 65536 };
-const MODES = ['full', 'fullOrbit', 'lod', 'budget200k'];
+const ORBIT_MODES = new Set(['fullOrbit', 'lodOrbit', 'budget200kOrbit']);
+const MODEL_MODES = new Set(['full', 'fullOrbit']);
+const BUDGET_MODES = new Set(['budget200k', 'budget200kOrbit']);
+const LAYER_MODES = ['lod', 'budget200k', 'lodOrbit', 'budget200kOrbit'];
+const MODES = ['full', 'fullOrbit', 'lod', 'budget200k', 'lodOrbit', 'budget200kOrbit'];
 // 站点原点（模型中心）固定；机位对准 tile-0007（南侧外围环块，count 93,798，含 (60,90) 处密集团块）：
 // budget 200k 时引擎按「投影面积/高斯数」评分该块排第一、必被选中；正对场地中心时选中的是外侧两块、
 // 中心探针全空（.omc/tmp/bench-smoke/sim-tiles.mjs 模拟）。lat/lon 由原点 + ENU 偏移 (east 60, north -136.8) 算出。
@@ -107,13 +114,13 @@ function checkVariant(mode, sample, thresholds) {
   if (pageErrors.length > 0) return `${mode}: page errors ${pageErrors.length}: ${pageErrors[0]}`;
   const wl = sample.workload || {};
   const vis = wl.visibleSplats;
-  if ((mode === 'full' || mode === 'fullOrbit') && wl.splats !== EXPECTED.count) {
+  if (MODEL_MODES.has(mode) && wl.splats !== EXPECTED.count) {
     return `${mode}: splats=${JSON.stringify(wl.splats)} (expected ${EXPECTED.count})`;
   }
   if (!(typeof vis === 'number' && vis > 0)) return `${mode}: visibleSplats=${JSON.stringify(vis)} (expected > 0)`;
-  if (mode === 'budget200k') {
+  if (BUDGET_MODES.has(mode)) {
     const cap = EXPECTED.budget200k + EXPECTED.tileTarget;
-    if (vis > cap) return `budget200k: visibleSplats=${vis} > budget+tileTarget=${cap}`;
+    if (vis > cap) return `${mode}: visibleSplats=${vis} > budget+tileTarget=${cap}`;
   }
   if (typeof probe.nonBgRatio === 'number' && probe.nonBgRatio < thresholds.nonBgRatioMin) {
     return `${mode}: probe nonBgRatio ${probe.nonBgRatio} < ${thresholds.nonBgRatioMin}`;
@@ -194,7 +201,7 @@ export default {
       }
       if (meta.lodSupported) {
         await bringToFront(session, ctx.log);
-        for (const mode of ['lod', 'budget200k']) {
+        for (const mode of LAYER_MODES) {
           try {
             const sw = await withTimeout(session.evaluate(`window.__setMode(${JSON.stringify(mode)})`), 300000, 'setMode ' + mode);
             const s = await withTimeout(session.evaluate('window.__bench.sample()'), 400000, 'splats sample(' + mode + ')');
@@ -230,9 +237,8 @@ function finishSplats(ctx, out, { fixture, thresholds }) {
     const loadMs = mode === 'full' ? readyInfo.loadMs : (modes[mode] && modes[mode].loadMs);
     const criterion = mode === 'full'
       ? ((readyInfo.readyInfo && readyInfo.readyInfo.criterion) || 'SplatModel full ready + visibleSplats>0 for 10 frames')
-      : (mode === 'fullOrbit'
-        ? 'mode-switch: destroy + rebuild SplatModel + orbit heading +0.5 deg/frame + visibleSplats>0 for 10 frames'
-        : 'mode-switch: destroy + rebuild + visibleSplats>0 for 10 frames');
+      : `mode-switch: destroy + rebuild ${MODEL_MODES.has(mode) ? 'SplatModel' : 'SplatLayer'}` +
+        `${ORBIT_MODES.has(mode) ? ' + orbit heading +0.5 deg/frame' : ''} + visibleSplats>0 for 10 frames`;
     const vd = assembleVariantDetails(sample, {
       timingSource: meta.timingSource || sample.gpuSource || 'raf-fallback',
       loadMs, readyCriterion: criterion, cdpErrors: cdpErrors,
@@ -263,6 +269,12 @@ function finishSplats(ctx, out, { fixture, thresholds }) {
         budget200k: samples.budget200k
           ? { measured: true, budget: EXPECTED.budget200k, tileTarget: EXPECTED.tileTarget, loadMs: modes.budget200k && modes.budget200k.loadMs, visibleSplats: modes.budget200k && modes.budget200k.visibleSplats, passStats: modes.budget200k && modes.budget200k.passStats }
           : { measured: false, reason: modeErrors.budget200k || lodReason || 'not measured' },
+        lodOrbit: samples.lodOrbit
+          ? { measured: true, loadMs: modes.lodOrbit && modes.lodOrbit.loadMs, visibleSplats: modes.lodOrbit && modes.lodOrbit.visibleSplats, passStats: modes.lodOrbit && modes.lodOrbit.passStats }
+          : { measured: false, reason: modeErrors.lodOrbit || lodReason || 'not measured' },
+        budget200kOrbit: samples.budget200kOrbit
+          ? { measured: true, budget: EXPECTED.budget200k, tileTarget: EXPECTED.tileTarget, loadMs: modes.budget200kOrbit && modes.budget200kOrbit.loadMs, visibleSplats: modes.budget200kOrbit && modes.budget200kOrbit.visibleSplats, passStats: modes.budget200kOrbit && modes.budget200kOrbit.passStats }
+          : { measured: false, reason: modeErrors.budget200kOrbit || lodReason || 'not measured' },
       },
     },
     fixture: {

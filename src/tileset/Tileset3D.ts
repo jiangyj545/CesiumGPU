@@ -38,6 +38,12 @@
  *   未就绪期间该节点按叶子渲染（有内容则画、无内容回退祖先）；子树请求失败计入
  *   failed 并进入与内容相同的 30 s 重试窗口（`_failed`）。
  *
+ * ── 稳态快路径（性能，2026-12-19）────────────────────────────────────────
+ * `update` 开头先查守卫（`_tryFastPath`）：相机/视口/SSE 系数指纹不变、状态代数未变、
+ * 无在途请求/子树、无待压平重算、无墓碑待销毁、无到期失败条目时，整段调度跳过
+ * （输出可证明与上一帧逐位相同）；任一不成立退回原完整路径。帧号 `_frame` 仍每帧递增。
+ * 非稳态帧内选择栈 / 选中数组 / 请求队列 / 渲染集集合均复用字段，避免每帧分配。
+ *
  * ── TODO ──────────────────────────────────────────────────────────────
  * - 地平线剔除未实现（地形/影像层的锥测依赖瓦片贴地假设；3DTiles 内容
  *   可离地，直接套用会误剔高空瓦片）。当前只有视锥 + MAX_SELECTED 兜底。
@@ -84,6 +90,11 @@ const MAX_SELECTED_TILES = 256;
 const ANCESTOR_PRIORITY = 1e6;
 /** 压平重算每帧时间预算（毫秒）；超出部分留到后续 update 分片处理。 */
 const FLATTEN_FRAME_BUDGET_MS = 6;
+/**
+ * 稳态快路径的失败重试安全余量（毫秒）：失败条目距过期不足该值时保守走完整路径，
+ * 避免「守卫检查时刻」与「完整路径内部 `performance.now()`」之间的边界差一帧。
+ */
+const FAST_PATH_RETRY_GUARD_MS = 1000;
 
 export interface Tileset3DOptions {
   /** tileset.json URL（相对页面基址解析）。 */
@@ -172,6 +183,18 @@ interface SelectedTile {
   distance: number;
 }
 
+/** 待发起请求队列项（每帧重建；仅在该帧确有新请求时分配）。 */
+interface QueueItem {
+  node: TileNode;
+  content: TileContent;
+  distance: number;
+}
+
+/** 请求队列排序：距离近者优先（模块级函数，避免每帧新建闭包）。 */
+function compareQueueItem(a: QueueItem, b: QueueItem): number {
+  return a.distance - b.distance;
+}
+
 export class Tileset3D {
   private readonly _url: string;
   private readonly _scene: Scene;
@@ -202,10 +225,58 @@ export class Tileset3D {
   private _destroyed = false;
 
   private _frame = 0;
-  private _selected: SelectedTile[] = [];
+  /** 选中结果复用数组（长度 = stats.selected；每次完整选择重写）。 */
+  private readonly _selected: SelectedTile[] = [];
+  /** SelectedTile 对象池（避免每帧每选中瓦片分配；只持有树内节点引用）。 */
+  private readonly _selectedPool: SelectedTile[] = [];
+  private _selectedPoolUsed = 0;
+  /** 选择遍历栈复用数组。 */
+  private readonly _stack: TileNode[] = [];
+  /** 请求队列复用数组 + 去重集合（每次完整 update clear 后重填；队列项仅确有新请求时分配）。 */
+  private readonly _requestQueue: QueueItem[] = [];
+  private readonly _requestSeen = new Set<string>();
+  /** 渲染集阶段复用集合（每帧 clear 后重填，不留跨帧引用）。 */
+  private readonly _selectedSet = new Set<TileNode>();
+  private readonly _selectedAncestors = new Set<TileNode>();
+  private readonly _fallbackVisible = new Set<TileNode>();
+  private readonly _drawnNodes = new Set<TileNode>();
+  /** 缓存条目显隐回调（字段箭头函数，避免每帧闭包分配；依赖上方四个复用集合）。 */
+  private readonly _applyEntryVisibility = (entry: TileCacheEntry): void => {
+    const node = entry.tile;
+    const visible =
+      this._selectedSet.has(node) ||
+      (node.refine === 'ADD' && this._selectedAncestors.has(node)) ||
+      this._fallbackVisible.has(node);
+
+    for (const primitive of entry.primitives) primitive.show = visible;
+    // 点云批次：显隐与同瓦片 Primitive 同步（同一渲染集判定）
+    const batches = entry.pointBatches;
+    if (batches) {
+      for (const batch of batches) batch.show = visible;
+    }
+    if (visible) this._drawnNodes.add(node);
+  };
   private _drawn = 0;
   /** 视锥 6 平面复用缓冲（24 floats）。 */
   private readonly _frustumPlanes = new Float32Array(24);
+
+  // ── 稳态快路径（指纹 + 状态代数 + 静默守卫；不成立时走完整路径）────────────
+  /** 影响选择/请求/渲染集输出的状态代数（内容/子树落定、外部 setter 时 ++）。 */
+  private _stateGen = 0;
+  /** 最近一次完整 update 末尾记录的状态代数；-1 = 尚无记录（首次必走完整路径）。 */
+  private _fastStateGen = -1;
+  /** 最近一次完整 update 的 viewProjectionMatrix（f32 逐位比较）。 */
+  private readonly _fastViewProj = new Float32Array(16);
+  /** 最近一次完整 update 的相机位置（f64 数值比较；NaN 永不相等 → 自然永不命中）。 */
+  private _fastCamX = Number.NaN;
+  private _fastCamY = Number.NaN;
+  private _fastCamZ = Number.NaN;
+  /** 最近一次完整 update 的纵向视场角。 */
+  private _fastFovy = Number.NaN;
+  /** 最近一次完整 update 的视口高度。 */
+  private _fastViewportHeight = Number.NaN;
+  /** 最近一次完整 update 的 SSE 缩放系数。 */
+  private _fastSseScale = Number.NaN;
 
   // ── 顶点处理 / 压平 / 单体高亮 ─────────────────────────────────────────
   private _vertexProcessor: TilesetVertexProcessor | null;
@@ -261,7 +332,10 @@ export class Tileset3D {
    */
   setSseScale(v: number): void {
     const s = validateSseScale(v); // 非有限或 ≤ 0 → RangeError
-    if (s !== this._sseScale) this._sseScale = s;
+    if (s !== this._sseScale) {
+      this._sseScale = s;
+      this._stateGen++;
+    }
   }
 
   /** 压平统计：已施加压平的驻留瓦片数（clear 后归零）。 */
@@ -293,6 +367,7 @@ export class Tileset3D {
    */
   setVertexProcessor(fn: TilesetVertexProcessor | null): void {
     this._vertexProcessor = fn;
+    this._stateGen++;
     this._queueAllResidentForRecompute();
     this._requestRenderIfNeeded();
   }
@@ -306,6 +381,7 @@ export class Tileset3D {
     for (const r of regions) this._flatten.addRegion(r);
     // 只有存在「激活」区域才真正重算；全部 enabled:false 等价于清除。
     this._flattenActive = regions.some((r) => r.enabled !== false);
+    this._stateGen++;
     this._queueAllResidentForRecompute();
     this._requestRenderIfNeeded();
   }
@@ -314,6 +390,7 @@ export class Tileset3D {
   clearFlattenRegions(): void {
     this._flatten.clear();
     this._flattenActive = false;
+    this._stateGen++;
     this._queueAllResidentForRecompute();
     this._requestRenderIfNeeded();
   }
@@ -380,11 +457,20 @@ export class Tileset3D {
     };
   }
 
-  /** 每帧调度入口（Viewer.preRender 中调用）。ready 前调用是安全的 no-op。 */
+  /**
+   * 每帧调度入口（Viewer.preRender 中调用）。ready 前调用是安全的 no-op。
+   *
+   * 稳态快路径（见 `_tryFastPath`）：当相机/视口/SSE 系数指纹、状态代数均未变、
+   * 无在途请求/子树、无待压平重算、无墓碑待销毁、无到期失败条目时，选择 → 请求 →
+   * 渲染集 → 压平重算的输出可证明与上一帧逐位相同，整段跳过（`_frame` 仍递增以保持
+   * LRU 帧号语义）。任一守卫不成立时走完整路径，行为与历史完全一致。
+   */
   update(camera: Camera, viewportHeight: number = 1080): void {
     if (this._destroyed || this._root === null) return;
 
     this._frame++;
+    if (this._tryFastPath(camera, viewportHeight)) return;
+
     // 两段式销毁第 2 段：上一帧驱逐的条目此刻才真正 remove/destroy
     this._flushDestroyed();
 
@@ -392,6 +478,90 @@ export class Tileset3D {
     this._launchRequests();
     this._buildRenderSet();
     this._pumpFlattenRecompute();
+    this._recordFastPathSnapshot(camera, viewportHeight);
+  }
+
+  // ── 稳态快路径守卫 ───────────────────────────────────────────────────────
+
+  /**
+   * 稳态守卫：所有影响选择/请求/渲染集输出的输入均未变化且系统静默时返回 true。
+   *
+   * 逐因子等价性（任一不满足都会退回完整路径，完整路径即原实现）：
+   * - `_stateGen === _fastStateGen`：内容落定 / 子树展开 / 外部 setter 都会 ++，
+   *   且首次 update 前 `_fastStateGen = -1` 强制完整路径；
+   * - `_inflight.size === 0` / `_subtreeInflight.size === 0`：请求完成后的状态变化必伴随
+   *   `_stateGen++`，且 `_inflight.size` 在 finally 前恒 > 0，不会漏（即使监听器在同步
+   *   回调里重入 update，也因 size !== 0 走完整路径）；
+   * - `_flattenPending.size === 0`：有待压平重算的瓦片必须跑 `_pumpFlattenRecompute`；
+   * - `_cache.pendingDestroy === 0`：墓碑条目必须跑 `_flushDestroyed`；
+   * - `_hasRetryDue()`：失败表有到期/临近到期条目时必须走完整路径重试（惰性过期语义）；
+   * - `_cameraFingerprintMatches()`：viewProj 16×f32、相机位置 x/y/z（f64 数值比较，不降
+   *   精度）、fovy、viewportHeight、sseScale 任一变化都不命中（NaN 永不相等 → 安全回落）。
+   *
+   * 命中时跳过 `_flushDestroyed/_selectTiles/_launchRequests/_buildRenderSet/_pumpFlattenRecompute`：
+   * 这些步骤在输入逐位相同且静默时均为恒等操作（不写状态、不产生请求、不触发回调），
+   * 上一帧的 `_selected`/渲染集/显隐即为正确结果；`_frame++` 已在调用方完成。
+   */
+  private _tryFastPath(camera: Camera, viewportHeight: number): boolean {
+    if (this._fastStateGen !== this._stateGen) return false;
+    if (this._inflight.size !== 0) return false;
+    if (this._subtreeInflight.size !== 0) return false;
+    if (this._flattenPending.size !== 0) return false;
+    if (this._cache.pendingDestroy !== 0) return false;
+    if (this._hasRetryDue()) return false;
+    return this._cameraFingerprintMatches(camera, viewportHeight);
+  }
+
+  /**
+   * 失败表里是否有「已过重试窗口」或「距过期不足 FAST_PATH_RETRY_GUARD_MS」的条目。
+   * 已过期条目顺手删除（与 `_isFailed` 的惰性删除结果一致，不增 `_failedTotal`）并返回
+   * true 走完整路径重试；临近到期的也返回 true，避免守卫与 `_launchRequests` 内
+   * `performance.now()` 读数之间的边界差一帧。
+   */
+  private _hasRetryDue(): boolean {
+    if (this._failed.size === 0) return false;
+    const now = performance.now();
+    let due = false;
+    for (const [key, failedAt] of this._failed) {
+      const age = now - failedAt;
+      if (age > FAILED_RETRY_MS) {
+        this._failed.delete(key);
+        due = true;
+      } else if (age > FAILED_RETRY_MS - FAST_PATH_RETRY_GUARD_MS) {
+        due = true;
+      }
+    }
+    return due;
+  }
+
+  /** 相机/视口/SSE 系数指纹比较（逐位；任一位不同或出现 NaN 都不命中）。 */
+  private _cameraFingerprintMatches(camera: Camera, viewportHeight: number): boolean {
+    if (this._fastViewportHeight !== viewportHeight) return false;
+    if (this._fastSseScale !== this._sseScale) return false;
+    if (this._fastFovy !== camera.frustum.fovy) return false;
+    const pos = camera.position;
+    if (this._fastCamX !== pos.x || this._fastCamY !== pos.y || this._fastCamZ !== pos.z) return false;
+    const vp = camera.viewProjectionMatrix.values;
+    const prev = this._fastViewProj;
+    for (let i = 0; i < 16; i++) {
+      if (prev[i] !== vp[i]) return false;
+    }
+    return true;
+  }
+
+  /** 完整 update 末尾记录快照（与 `_selectTiles` 读取的相机输入一致）。 */
+  private _recordFastPathSnapshot(camera: Camera, viewportHeight: number): void {
+    const vp = camera.viewProjectionMatrix.values;
+    const dst = this._fastViewProj;
+    for (let i = 0; i < 16; i++) dst[i] = vp[i];
+    const pos = camera.position;
+    this._fastCamX = pos.x;
+    this._fastCamY = pos.y;
+    this._fastCamZ = pos.z;
+    this._fastFovy = camera.frustum.fovy;
+    this._fastViewportHeight = viewportHeight;
+    this._fastSseScale = this._sseScale;
+    this._fastStateGen = this._stateGen;
   }
 
   /** 销毁：卸载全部 Primitive/纹理，清空调度状态；在途请求完成后自弃。 */
@@ -409,7 +579,18 @@ export class Tileset3D {
     this._inflight.clear();
     this._subtreeInflight.clear();
     this._failed.clear();
-    this._selected = [];
+    this._selected.length = 0;
+    this._selectedPool.length = 0;
+    this._selectedPoolUsed = 0;
+    this._stack.length = 0;
+    this._requestQueue.length = 0;
+    this._requestSeen.clear();
+    this._selectedSet.clear();
+    this._selectedAncestors.clear();
+    this._fallbackVisible.clear();
+    this._drawnNodes.clear();
+    this._fastStateGen = -1;
+    this._stateGen++;
     this._drawn = 0;
   }
 
@@ -424,6 +605,7 @@ export class Tileset3D {
     const rootNode = parseTileset(json, finalUrl, { urlDecorator: this._urlDecorator });
     if (this._destroyed) return;
     this._root = rootNode;
+    this._stateGen++;
   }
 
   // ── 1. 选择 ───────────────────────────────────────────────────────────────
@@ -437,8 +619,12 @@ export class Tileset3D {
     // （dot(P, camDir) 对地心锥）会误剔高空瓦片；待引入每 tile 离地
     // 高度估计后再启用。当前仅视锥 + MAX_SELECTED 上限兜底。
 
-    const selected: SelectedTile[] = [];
-    const stack: TileNode[] = [this._root as TileNode];
+    const selected = this._selected;
+    selected.length = 0;
+    this._selectedPoolUsed = 0;
+    const stack = this._stack;
+    stack.length = 0;
+    stack.push(this._root as TileNode);
 
     while (stack.length > 0) {
       const node = stack.pop() as TileNode;
@@ -489,48 +675,71 @@ export class Tileset3D {
       if (refine) {
         for (const child of node.children) stack.push(child);
         // 子树尚未就绪（children 还没合成）：本帧按叶子渲染，就绪后下一次选择自动细分
-        if (node.children.length === 0) selected.push({ node, distance });
+        if (node.children.length === 0) this._pushSelected(node, distance);
       } else {
-        selected.push({ node, distance });
+        this._pushSelected(node, distance);
       }
     }
+  }
 
-    this._selected = selected;
+  /**
+   * 向复用选中数组压入节点：优先复用池内对象（避免每帧每选中瓦片 new 对象），
+   * 仅当本帧选中数超过历史峰值时新建。池对象只被 `_selected` / 池持有，无外部引用。
+   */
+  private _pushSelected(node: TileNode, distance: number): void {
+    const used = this._selectedPoolUsed;
+    let item: SelectedTile;
+    if (used < this._selectedPool.length) {
+      item = this._selectedPool[used];
+      item.node = node;
+      item.distance = distance;
+    } else {
+      item = { node, distance };
+      this._selectedPool.push(item);
+    }
+    this._selectedPoolUsed = used + 1;
+    this._selected.push(item);
   }
 
   // ── 2. 请求 ───────────────────────────────────────────────────────────────
 
   private _launchRequests(): void {
     // 入队：选中的叶子 + 沿途祖先（有内容才需要加载；多内容逐条入队）
-    interface QueueItem { node: TileNode; content: TileContent; distance: number; }
-    const queue: QueueItem[] = [];
-    const seen = new Set<string>();
-
-    const enqueue = (node: TileNode, distance: number): void => {
-      for (const content of node.contents) {
-        const key = content.resolvedUrl;
-        if (seen.has(key)) continue;
-        if (this._cache.has(key) || this._inflight.has(key) || this._isFailed(key)) continue;
-        seen.add(key);
-        queue.push({ node, content, distance });
-      }
-    };
+    // 复用队列数组与去重集合（每帧 clear 后重填；仅实际入队的 content 才新建 QueueItem）。
+    const queue = this._requestQueue;
+    const seen = this._requestSeen;
+    queue.length = 0;
+    seen.clear();
 
     for (const item of this._selected) {
-      enqueue(item.node, item.distance);
+      this._enqueueContentRequests(item.node, item.distance);
       // 祖先链预取（回退保证）：排前（ANCESTOR_PRIORITY 注释）
       let ancestor = item.node.parent;
       while (ancestor !== null) {
-        enqueue(ancestor, Math.max(0, item.distance - ANCESTOR_PRIORITY));
+        this._enqueueContentRequests(ancestor, Math.max(0, item.distance - ANCESTOR_PRIORITY));
         ancestor = ancestor.parent;
       }
     }
 
-    queue.sort((a, b) => a.distance - b.distance);
+    queue.sort(compareQueueItem);
 
     for (const item of queue) {
       if (this._inflight.size >= this._requestConcurrency) break;
       this._startRequest(item.node, item.content);
+    }
+    queue.length = 0;
+  }
+
+  /** 把节点 contents 中「未驻留 / 不在途 / 未在失败窗口」的 content 入队（同帧按 key 去重）。 */
+  private _enqueueContentRequests(node: TileNode, distance: number): void {
+    const seen = this._requestSeen;
+    const queue = this._requestQueue;
+    for (const content of node.contents) {
+      const key = content.resolvedUrl;
+      if (seen.has(key)) continue;
+      if (this._cache.has(key) || this._inflight.has(key) || this._isFailed(key)) continue;
+      seen.add(key);
+      queue.push({ node, content, distance });
     }
   }
 
@@ -616,6 +825,8 @@ export class Tileset3D {
       })
       .finally(() => {
         this._inflight.delete(key);
+        // 状态落定（入缓存/注册/失败/移除在途）：让稳态快路径失效一次
+        this._stateGen++;
       });
   }
 
@@ -646,6 +857,8 @@ export class Tileset3D {
       })
       .finally(() => {
         this._subtreeInflight.delete(url);
+        // 子树展开/失败落定：让稳态快路径失效一次
+        this._stateGen++;
       });
   }
 
@@ -673,11 +886,16 @@ export class Tileset3D {
   // ── 3. 渲染集（REPLACE/ADD 状态机）───────────────────────────────────────
 
   private _buildRenderSet(): void {
-    const selectedSet = new Set<TileNode>();
+    const selectedSet = this._selectedSet;
     // 选中节点的祖先链：ADD 常驻的判定域
-    const ancestorsOfSelected = new Set<TileNode>();
+    const ancestorsOfSelected = this._selectedAncestors;
     // 需要回退渲染的祖先：从「选中但未就绪」的节点向上，最近 loaded 祖先
-    const fallbackVisible = new Set<TileNode>();
+    const fallbackVisible = this._fallbackVisible;
+    const drawnNodes = this._drawnNodes;
+    selectedSet.clear();
+    ancestorsOfSelected.clear();
+    fallbackVisible.clear();
+    drawnNodes.clear();
 
     for (const { node } of this._selected) {
       selectedSet.add(node);
@@ -694,24 +912,10 @@ export class Tileset3D {
       }
     }
 
-    let drawn = 0;
-    const drawnNodes = new Set<TileNode>();
-    this._cache.forEach((entry) => {
-      const node = entry.tile;
-      const visible =
-        selectedSet.has(node) ||
-        (node.refine === 'ADD' && ancestorsOfSelected.has(node)) ||
-        fallbackVisible.has(node);
-
-      for (const primitive of entry.primitives) primitive.show = visible;
-      // 点云批次：显隐与同瓦片 Primitive 同步（同一渲染集判定）
-      for (const batch of entry.pointBatches ?? []) batch.show = visible;
-      if (visible) drawnNodes.add(node);
-    });
+    this._cache.forEach(this._applyEntryVisibility);
 
     // 按瓦片计数（多内容瓦片的多条缓存条目只算 1 个可见瓦片；单内容与旧统计一致）
-    drawn = drawnNodes.size;
-    this._drawn = drawn;
+    this._drawn = drawnNodes.size;
   }
 
   private _isNodeLoaded(node: TileNode): boolean {
