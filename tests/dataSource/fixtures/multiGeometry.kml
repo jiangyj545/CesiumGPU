@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+  <Document>
+    <name>Multi KML</name>
+    <Placemark id="multi">
+      <name>Combo</name>
+      <MultiGeometry>
+        <Point><coordinates>116.39,39.9,50</coordinates></Point>
+        <LineString><coordinates>116.39,39.9,0 116.40,39.9,0</coordinates></LineString>
+        <Polygon><outerBoundaryIs><LinearRing><coordinates>116.39,39.9,0 116.40,39.9,0 116.40,39.91,0</coordinates></LinearRing></outerBoundaryIs></Polygon>
+        <MultiGeometry><Point><coordinates>116.41,39.91,0</coordinates></Point></MultiGeometry>
+      </MultiGeometry>
+    </Placemark>
+  </Document>
+</kml>

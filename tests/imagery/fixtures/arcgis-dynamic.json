@@ -1,0 +1,8 @@
+{
+  "currentVersion": 10.91,
+  "serviceDescription": "Fixture ArcGIS dynamic MapServer",
+  "mapName": "FixtureDynamic",
+  "singleFusedMapCache": false,
+  "spatialReference": { "wkid": 3857 },
+  "capabilities": "Map,Query,Data"
+}

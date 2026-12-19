@@ -4,13 +4,18 @@ import { PolygonGeometry } from '../geometry/PolygonGeometry';
 import type { PolygonGeometryOptions } from '../geometry/PolygonGeometry';
 import { PolylineGeometry } from '../geometry/PolylineGeometry';
 import { GeometryPipeline, type InterleavedGeometryBuffers } from '../geometry/GeometryPipeline';
+import { WallGeometry } from '../geometry/WallGeometry';
+import { CorridorGeometry } from '../geometry/CorridorGeometry';
+import { RectangleGeometry } from '../geometry/RectangleGeometry';
+import { BoxGeometry } from '../geometry/BoxGeometry';
+import { EntityEllipsoidGeometry } from '../geometry/EntityEllipsoidGeometry';
 import { Color } from '../math/Color';
 import { Cartesian3 } from '../math/Cartesian3';
 import { Cartographic } from '../math/Cartographic';
+import type { JulianDate } from '../math/JulianDate';
 import { isNearGround } from './groundDepthBias';
 import type {
   Entity,
-  PolygonGraphics,
   PolylineGraphics,
 } from '../dataSource/Entity';
 import { EntityCollection } from '../dataSource/EntityCollection';
@@ -89,6 +94,58 @@ type ClampGeometryOptions = Pick<
   PolygonGeometryOptions,
   'heightReference' | 'sampleHeight' | 'maxEdgeLength'
 >;
+
+/**
+ * 图形级贴地字段的宽松结构类型：`PolylineGraphics` / `PolygonGraphics` /
+ * `WallGraphics`（W3）都满足，`_clampOptions` / `_clampSampler` 据此解析采样器。
+ */
+type ClampableGraphics = Pick<
+  PolylineGraphics,
+  'heightReference' | 'sampleHeight' | 'maxEdgeLength'
+>;
+
+/**
+ * 对一组归一化 ECEF 位置逐个采样地形高程（度 → 米），采样点公式与
+ * {@link terrainSignature} 同式。`sample` 抛出的异常原样上抛。
+ */
+function sampleTerrainHeights(
+  positions: readonly Cartesian3[],
+  sample: TerrainSampler
+): number[] {
+  const e2 = 1.0 - Measure.POLAR_RATIO * Measure.POLAR_RATIO;
+  return positions.map((p) => {
+    const magnitude = Cartesian3.magnitude(p);
+    if (!(Number.isFinite(magnitude) && magnitude >= 1e-15)) return 0;
+    const lonDeg = (Math.atan2(p.y, p.x) * 180) / Math.PI;
+    const latDeg = (Math.atan2(p.z / (1.0 - e2), Math.hypot(p.x, p.y)) * 180) / Math.PI;
+    const height = sample(lonDeg, latDeg);
+    return Number.isFinite(height) ? height : 0;
+  });
+}
+
+/**
+ * 贴地墙的高度改写：把绝对高度（数或等长数组）改成「地形 + 给定偏移」；未给出
+ * 的一侧取地形表面本身。长度不匹配 / 非有限值 → 抛错（由调用方按不可贴地处理）。
+ */
+function offsetHeightsForTerrain(
+  heights: number | number[] | undefined,
+  terrainHeights: readonly number[],
+  name: string
+): number[] {
+  const count = terrainHeights.length;
+  if (heights === undefined) return terrainHeights.slice();
+  if (typeof heights === 'number') {
+    if (!Number.isFinite(heights)) throw new Error(`wall.${name} must be a finite number`);
+    return terrainHeights.map((t) => t + heights);
+  }
+  if (!Array.isArray(heights) || heights.length !== count) {
+    throw new Error(`wall.${name}.length must match wall.positions.length (${count})`);
+  }
+  return heights.map((h, i) => {
+    if (typeof h !== 'number' || !Number.isFinite(h)) throw new Error(`wall.${name}[${i}] must be a finite number`);
+    return terrainHeights[i] + h;
+  });
+}
 
 /** 贴地实体的地形轮询间隔（秒）：每个实体最多每 500 ms 重采一次探针。 */
 const CLAMP_POLL_INTERVAL_SEC = 0.5;
@@ -416,6 +473,20 @@ interface EntityPrimitives {
   clampLastPoll: number;
   /** 采样回调抛异常时是否已警告过（每个实体只警告一次）。 */
   clampWarned: boolean;
+  /**
+   * W3 静态图元（wall / corridor / rectangle）：`_buildInto` 建出，逐帧按
+   * `show` + `availability` 门控（同 polygon）。
+   */
+  staticPrimitives: Primitive[];
+  /**
+   * W3 局部坐标图元（ellipsoid / box）：几何以实体位置为原点，`_buildInto` 建出，
+   * 位姿（`composeEntityFrameMatrix(position, orientation)`）逐帧刷新。
+   */
+  framePrimitives: Primitive[];
+  /** 局部坐标图元上次下发的位姿键（`x,y,z|qx,qy,qz,qw`）；null = 尚未下发（下一帧必下发）。 */
+  framePoseKey: string | null;
+  /** 已警告过的坏图元类型（每个实体每种只警告一次，见 `_safeBuild`）。 */
+  warnedKinds: Set<string>;
 }
 
 /**
@@ -491,6 +562,14 @@ export class EntityVisualizer {
   private _changed = true;
   /** Last CSS→device pixel ratio pushed into screen-space ribbon primitives. */
   private _lastScreenDpr = -1;
+  /**
+   * 最近一次 {@link update} 收到的场景时间（W3 时间通路；`undefined` = 场景未绑定
+   * `Scene.clock`）。`_rebuild` / `_buildInto` 经 `definitionChanged` 触发时没有时间
+   * 参数，新建图元的显隐按它求值（availability），与逐帧门控一致。
+   */
+  private _time: JulianDate | undefined = undefined;
+  /** 已因 `rectangle.extrudedHeight` 警告过的实体（每个实体一次）。 */
+  private _extrudedHeightWarned = new WeakSet<Entity>();
 
 
   /** Consume（读并清零）「上次 update 后场景内容有变」标记（P2-5 脏源）。 */
@@ -541,10 +620,16 @@ export class EntityVisualizer {
    * orientation / polyline.positions), advance model transforms and path
    * trail buffers. `Scene.render` calls this once per frame with the frame
    * time in seconds.
+   *
+   * @param nowSec - Frame time in seconds (path trail / terrain clamp polling).
+   * @param time   - Scene clock time when `Scene.clock` is bound (W3). Passed
+   *   as the second argument to every `resolveProperty` call; omitted/undefined
+   *   keeps the pre-W3 contract (Properties receive `undefined`).
    */
-  update(nowSec: number): void {
+  update(nowSec: number, time?: JulianDate): void {
     // 脏标记不在此清零：由 consumeChange() 消费时清零，保证 update 窗口外
     //（definitionChanged → _rebuild / collectionChanged）的变更不被吞掉。
+    this._time = time;
 
     // Screen-space polyline width: CSS→device pixel factor (canvas resize /
     // display moves). Pushed into ribbon primitives only when it changed.
@@ -558,7 +643,7 @@ export class EntityVisualizer {
     }
 
     for (const [entity, entry] of this._visuals) {
-      const raw = resolveProperty(entity.position);
+      const raw = resolveProperty(entity.position, time);
       // P2-5：带动态 Property 的实体视为持续变化（OverlayPass 的
       // point/label 每帧消费解析值，无 visualizer 侧突变点可捕）。
       if (
@@ -580,7 +665,7 @@ export class EntityVisualizer {
         : undefined;
 
       // Dynamic polyline positions → rebuild geometry when the sample changes.
-      const positions = resolveProperty(entity.polyline?.positions);
+      const positions = resolveProperty(entity.polyline?.positions, time);
       if (positions && positions !== entry.lastPolylinePositions) {
         if (isProperty(entity.polyline?.positions)) {
           entry.lastPolylinePositions = positions;
@@ -597,17 +682,22 @@ export class EntityVisualizer {
       // 走下方的显隐 / 距离门控。
       this._pollTerrainClamp(entity, entry, nowSec);
 
-      this._updateModel(entity, entry, position, nowSec);
-      this._updatePath(entity, entry, position, nowSec);
-      this._updateCylinder(entity, entry, position);
-      this._updateFlowArrow(entity, entry);
+      this._updateModel(entity, entry, position, nowSec, time);
+      this._updatePath(entity, entry, position, nowSec, time);
+      this._updateCylinder(entity, entry, position, time);
+      this._updateFlowArrow(entity, entry, time);
+      this._updateFramePrimitives(entity, entry, position, time);
+
+      // 统一可见性门控（W3）：entity.show + availability（无区间 / 无时钟时与旧
+      // `entity.show !== false` 恒等）。
+      const entityVisible = this._entityVisible(entity, time);
 
       // P2-4：polyline disableDepthTestDistance（穿深）+ distanceDisplayCondition
       //（窗外 prim.show=false）——同款相机距离轮询。
-      const polylineDdc = resolveProperty(entity.polyline?.distanceDisplayCondition);
+      const polylineDdc = resolveProperty(entity.polyline?.distanceDisplayCondition, time);
       const disableDepth = entity.polyline?.disableDepthTestDistance;
       // 实体总开关（CesiumJS Entity.show 默认 true）与 DDC 合成门控
-      const polylineShow = entity.show !== false;
+      const polylineShow = entityVisible;
       // 距离锚点：有实体 position 用它（原行为）；折线实体通常只有
       // polyline.positions（GeoJSON LineString、航线等）而没有 position，此时
       // 取折线第一个位置——整条折线按该点到相机的距离判定，属近似（长线远端
@@ -635,10 +725,14 @@ export class EntityVisualizer {
       // 实体总开关对 polygon 图元逐帧生效（与 polyline / path / cylinder 同款
       // 门控）：_buildInto 只在建/重建时产出图元，show 的变化在这里同步到
       // prim.show，不依赖 Entity.show setter 触发的 _rebuild。polygon 无
-      // distanceDisplayCondition，仅受 entity.show 门控（不依赖 position）。
-      const polygonShow = entity.show !== false;
+      // distanceDisplayCondition，仅受 entity.show / availability 门控（不依赖 position）。
+      const polygonShow = entityVisible;
       for (const prim of entry.polygonPrimitives) {
         if (prim.show !== polygonShow) { prim.show = polygonShow; this._changed = true; }
+      }
+      // W3 静态图元（wall / corridor / rectangle）：同一门控。
+      for (const prim of entry.staticPrimitives) {
+        if (prim.show !== entityVisible) { prim.show = entityVisible; this._changed = true; }
       }
     }
   }
@@ -685,6 +779,10 @@ export class EntityVisualizer {
       clampWarned: false,
       polylinePrimitives: [],
       polygonPrimitives: [],
+      staticPrimitives: [],
+      framePrimitives: [],
+      framePoseKey: null,
+      warnedKinds: new Set<string>(),
       flowArrow: null,
       flowArrowVersion: -1,
       flowArrowSignature: '',
@@ -694,7 +792,7 @@ export class EntityVisualizer {
     this._buildInto(
       entity, entry, primitives, entry.polylinePrimitives, entry.polygonPrimitives
     );
-    entry.lastPolylinePositions = resolveProperty(entity.polyline?.positions) ?? null;
+    entry.lastPolylinePositions = resolveProperty(entity.polyline?.positions, this._time) ?? null;
   }
 
   /** Destroy an entity's primitives and detach its listener. */
@@ -735,10 +833,21 @@ export class EntityVisualizer {
     entry.primitives.length = 0;
     entry.polylinePrimitives.length = 0;
     entry.polygonPrimitives.length = 0;
+    entry.staticPrimitives.length = 0;
+    entry.framePrimitives.length = 0;
+    entry.framePoseKey = null;
     this._buildInto(
       entity, entry, entry.primitives, entry.polylinePrimitives, entry.polygonPrimitives
     );
     this._changed = true;
+  }
+
+  /**
+   * 统一可见性门控（W3）：`entity.show !== false` 且 `entity.isAvailable(time)`。
+   * 无 availability / 无时钟时与旧的 `entity.show !== false` 逐位等价。
+   */
+  private _entityVisible(entity: Entity, time?: JulianDate): boolean {
+    return entity.show !== false && entity.isAvailable(time);
   }
 
   /**
@@ -759,7 +868,7 @@ export class EntityVisualizer {
   ): void {
     const probes: ClampProbe[] = [];
     const polygon = entity.polygon;
-    const hierarchy = resolveProperty(polygon?.hierarchy);
+    const hierarchy = resolveProperty(polygon?.hierarchy, this._time);
     if (polygon && hierarchy && hierarchy.positions.length >= 3) {
       const clamp = this._clampOptions(polygon);
       const buffers = this._buildGeometry(entity, entry, clamp, (options) =>
@@ -782,18 +891,18 @@ export class EntityVisualizer {
       );
       // 新建即对齐实体总开关（隐藏实体的重建不闪现一帧）；逐帧同步见 update()。
       if (polygonPrimitive) {
-        polygonPrimitive.show = entity.show !== false;
+        polygonPrimitive.show = this._entityVisible(entity, this._time);
         outPolygon.push(polygonPrimitive);
       }
     }
 
-    const positions = resolveProperty(entity.polyline?.positions);
+    const positions = resolveProperty(entity.polyline?.positions, this._time);
     // flow 材质改走 FlowArrowPolyline 特效（Entity.material 契约：不再
     // 走普通 ribbon 图元），此处跳过避免双线渲染。
     const isFlow = entity.polyline?.material?.type === 'flow';
     // FlowArrow 自带管线、不经 Primitive：地表深度偏置不覆盖 flow 线。
     if (positions && positions.length >= 2 && !isFlow) {
-      const width = resolveProperty(entity.polyline?.width) ?? 1;
+      const width = resolveProperty(entity.polyline?.width, this._time) ?? 1;
       // width is in pixels (CesiumJS semantics): centreline ribbon, expanded
       // to a constant on-screen width by the transparent pipeline.
       const clamp = this._clampOptions(entity.polyline);
@@ -814,6 +923,13 @@ export class EntityVisualizer {
       void prim;
     }
 
+    // ── W3: wall / corridor / rectangle (static primitives) ──────────────────
+    if (entity.wall) this._buildWall(entity, entry, probes, out);
+    if (entity.corridor) this._buildCorridor(entity, entry, out);
+    if (entity.rectangle) this._buildRectangle(entity, entry, out);
+    // ── W3: ellipsoid / box (local-frame primitives, pose refreshed per frame) ─
+    this._buildFrameGraphic(entity, entry, out);
+
     // 地形轮询的探针与签名初值；没有贴地图形的实体记 null → 不轮询。
     if (probes.length === 0) {
       entry.clampProbes = null;
@@ -831,12 +947,213 @@ export class EntityVisualizer {
   }
 
   /**
+   * Safely build geometry for a W3 static graphic: a malformed graphic (bad
+   * field types, mismatched height arrays) must not abort the frame. Logs one
+   * warning per entity / graphic kind and returns null.
+   */
+  private _safeBuild(
+    entity: Entity,
+    entry: EntityPrimitives,
+    kind: string,
+    build: () => InterleavedGeometryBuffers,
+  ): InterleavedGeometryBuffers | null {
+    try {
+      return build();
+    } catch (error) {
+      if (!entry.warnedKinds.has(kind)) {
+        entry.warnedKinds.add(kind);
+        console.warn(
+          `[EntityVisualizer] ${kind} geometry could not be built; graphic skipped. entity: ${entity.id}`,
+          error
+        );
+      }
+      return null;
+    }
+  }
+
+  /** Wall graphic (W3): vertical curtain; optional terrain-relative heights when clamping. */
+  private _buildWall(entity: Entity, entry: EntityPrimitives, probes: ClampProbe[], out: Primitive[]): void {
+    const wall = entity.wall;
+    if (!wall || !Array.isArray(wall.positions) || wall.positions.length < 2) return;
+    const wallPositions = wall.positions;
+    const clamp = this._clampOptions(wall);
+    let minimumHeights = wall.minimumHeights;
+    let maximumHeights = wall.maximumHeights;
+    if (clamp.sampleHeight) {
+      try {
+        const terrainHeights = sampleTerrainHeights(wallPositions, clamp.sampleHeight);
+        minimumHeights = offsetHeightsForTerrain(minimumHeights, terrainHeights, 'minimumHeights');
+        maximumHeights = offsetHeightsForTerrain(maximumHeights, terrainHeights, 'maximumHeights');
+        probes.push({ sample: clamp.sampleHeight, rings: [wallPositions], region: 'line' });
+      } catch (error) {
+        // Sampler failed (or heights malformed): fall back to unclamped heights.
+        this._warnClampSampler(entity, entry, error);
+        minimumHeights = wall.minimumHeights;
+        maximumHeights = wall.maximumHeights;
+      }
+    }
+    const buffers = this._safeBuild(entity, entry, 'wall', () =>
+      WallGeometry.createGeometry({
+        positions: wallPositions,
+        ...(minimumHeights !== undefined ? { minimumHeights } : {}),
+        ...(maximumHeights !== undefined ? { maximumHeights } : {}),
+        ...(wall.closed !== undefined ? { closed: wall.closed } : {}),
+      })
+    );
+    if (!buffers) return;
+    const color = wall.color ?? wall.material ?? Color.CYAN;
+    const prim = this._addPrimitive(buffers, color, out, undefined, undefined, undefined, false);
+    if (prim) {
+      prim.show = this._entityVisible(entity, this._time);
+      entry.staticPrimitives.push(prim);
+    }
+  }
+
+  /** Corridor graphic (W3): flat ribbon of constant width centred on the positions. */
+  private _buildCorridor(entity: Entity, entry: EntityPrimitives, out: Primitive[]): void {
+    const corridor = entity.corridor;
+    if (!corridor || !Array.isArray(corridor.positions) || corridor.positions.length < 2) return;
+    const corridorPositions = corridor.positions;
+    const width = typeof corridor.width === 'number' ? corridor.width : 0;
+    const height = typeof corridor.height === 'number' ? corridor.height : undefined;
+    const buffers = this._safeBuild(entity, entry, 'corridor', () =>
+      CorridorGeometry.createGeometry({
+        positions: corridorPositions,
+        width,
+        ...(height !== undefined ? { height } : {}),
+        ...(corridor.cornerType !== undefined ? { cornerType: corridor.cornerType } : {}),
+      })
+    );
+    if (!buffers) return;
+    const color = corridor.color ?? corridor.material ?? Color.CYAN;
+    const prim = this._addPrimitive(
+      buffers, color, out, undefined, undefined, undefined, geometryHugsGround(buffers.vertices)
+    );
+    if (prim) {
+      prim.show = this._entityVisible(entity, this._time);
+      entry.staticPrimitives.push(prim);
+    }
+  }
+
+  /** Rectangle graphic (W3): lat/lon patch in degrees + height in metres. */
+  private _buildRectangle(entity: Entity, entry: EntityPrimitives, out: Primitive[]): void {
+    const rectangle = entity.rectangle;
+    if (!rectangle) return;
+    if (rectangle.extrudedHeight !== undefined && !this._extrudedHeightWarned.has(entity)) {
+      this._extrudedHeightWarned.add(entity);
+      console.warn(
+        `[EntityVisualizer] rectangle.extrudedHeight is not supported in W3 and will be ignored. entity: ${entity.id}`
+      );
+    }
+    const coords = rectangle.coordinates;
+    if (
+      !coords ||
+      !Number.isFinite(coords.west) || !Number.isFinite(coords.south) ||
+      !Number.isFinite(coords.east) || !Number.isFinite(coords.north)
+    ) {
+      return;
+    }
+    const height = typeof rectangle.height === 'number' && Number.isFinite(rectangle.height) ? rectangle.height : 0;
+    const buffers = this._safeBuild(entity, entry, 'rectangle', () => {
+      // Aim for ≤ 0.04° cells: measured max chord sag ≈0.93 m at 1°×1° (25×25
+      // cells, incl. f32 vertex snapping), safely below the 1.5 m ground depth
+      // bias. Old 1°-per-subdivision gave ≈242 m and let the globe punch through
+      // the middle of the rectangle. Cap 256 → ≤0.04° cells hold for spans up to
+      // 10.24°; larger rectangles degrade (e.g. 90° → ≈1.4°/cell) — same order as
+      // PolygonGeometry's 50 km max-edge default.
+      const RECTANGLE_TARGET_CELL_DEG = 0.04;
+      const span = Math.max(Math.abs(coords.east - coords.west), Math.abs(coords.north - coords.south));
+      const subdivisions = Math.max(1, Math.min(256, Math.ceil(span / RECTANGLE_TARGET_CELL_DEG)));
+      return RectangleGeometry.fromDegrees(coords.west, coords.south, coords.east, coords.north, {
+        subdivisions,
+        height: height / Camera.EARTH_SCALE,
+      });
+    });
+    if (!buffers) return;
+    const color = rectangle.color ?? rectangle.material ?? Color.CYAN;
+    const prim = this._addPrimitive(
+      buffers, color, out, undefined, undefined, undefined, geometryHugsGround(buffers.vertices)
+    );
+    if (prim) {
+      prim.show = this._entityVisible(entity, this._time);
+      entry.staticPrimitives.push(prim);
+    }
+  }
+
+  /**
+   * Ellipsoid / box graphic (W3): geometry is generated in the entity local
+   * frame (origin at the entity position, local +Z = up); the primitive's
+   * model matrix is refreshed per frame by {@link _updateFramePrimitives}.
+   */
+  private _buildFrameGraphic(entity: Entity, entry: EntityPrimitives, out: Primitive[]): void {
+    const ellipsoid = entity.ellipsoid;
+    const box = entity.box;
+    let buffers: InterleavedGeometryBuffers | null = null;
+    let color: Color = Color.CYAN;
+    if (ellipsoid && ellipsoid.radii) {
+      const radii = ellipsoid.radii;
+      color = ellipsoid.color ?? ellipsoid.material ?? Color.CYAN;
+      buffers = this._safeBuild(entity, entry, 'ellipsoid', () =>
+        EntityEllipsoidGeometry.createGeometry({ radii })
+      );
+    } else if (box && box.dimensions) {
+      const dimensions = box.dimensions;
+      color = box.color ?? box.material ?? Color.CYAN;
+      buffers = this._safeBuild(entity, entry, 'box', () =>
+        BoxGeometry.createGeometry({ dimensions })
+      );
+    }
+    if (!buffers) return;
+    const prim = this._addPrimitive(buffers, color, out, undefined, undefined, undefined, false);
+    if (prim) {
+      prim.show = this._entityVisible(entity, this._time);
+      entry.framePrimitives.push(prim);
+      entry.framePoseKey = null; // new primitive starts at identity → pose push due
+    }
+  }
+
+  /**
+   * Per-frame pose + visibility for ellipsoid / box primitives: world matrix
+   * `ENU(position) × orientation` (pure frame — dimensions are baked into the
+   * vertices) is recomputed only when the resolved pose actually changed.
+   */
+  private _updateFramePrimitives(
+    entity: Entity,
+    entry: EntityPrimitives,
+    position: Cartesian3 | undefined,
+    time?: JulianDate
+  ): void {
+    if (entry.framePrimitives.length === 0) return;
+    const visible = this._entityVisible(entity, time);
+    if (!position) {
+      entry.framePoseKey = null;
+      for (const prim of entry.framePrimitives) {
+        if (prim.show) { prim.show = false; this._changed = true; }
+      }
+      return;
+    }
+    const orientation = resolveProperty(entity.orientation, time);
+    const poseKey = orientation
+      ? `${position.x},${position.y},${position.z}|${orientation.x},${orientation.y},${orientation.z},${orientation.w}`
+      : `${position.x},${position.y},${position.z}|`;
+    if (entry.framePoseKey !== poseKey) {
+      const matrix = composeEntityFrameMatrix(position, orientation);
+      for (const prim of entry.framePrimitives) prim.modelMatrix = matrix;
+      entry.framePoseKey = poseKey;
+      this._changed = true;
+    }
+    for (const prim of entry.framePrimitives) {
+      if (prim.show !== visible) { prim.show = visible; this._changed = true; }
+    }
+  }
+
+  /**
    * 图形级贴地选项 → 几何工厂选项子集：只写出已定义的字段。`heightReference`
    * 原样透传；采样器见 {@link _clampSampler}（仅 `'clampToGround'` 模式给出，
    * `'none'` 下采样器无意义、不传）；`maxEdgeLength` 不写则不传（用几何类默认值）。
    */
   private _clampOptions(
-    graphics: PolylineGraphics | PolygonGraphics | undefined,
+    graphics: ClampableGraphics | undefined,
   ): ClampGeometryOptions {
     const sample = this._clampSampler(graphics);
     return {
@@ -853,7 +1170,7 @@ export class EntityVisualizer {
    * 「没有采样器等同 none」的既有行为一致，不抛错。
    */
   private _clampSampler(
-    graphics: PolylineGraphics | PolygonGraphics | undefined,
+    graphics: ClampableGraphics | undefined,
   ): TerrainSampler | undefined {
     if (!graphics || graphics.heightReference !== 'clampToGround') return undefined;
     const sample = graphics.sampleHeight ?? this._host.sampleTerrainHeight;
@@ -1034,7 +1351,8 @@ export class EntityVisualizer {
     entity: Entity,
     entry: EntityPrimitives,
     position: Cartesian3 | undefined,
-    _nowSec: number
+    _nowSec: number,
+    time?: JulianDate
   ): void {
     const model = entity.model;
     if (!model) {
@@ -1094,7 +1412,7 @@ export class EntityVisualizer {
       return;
     }
 
-    const orientation = resolveProperty(entity.orientation);
+    const orientation = resolveProperty(entity.orientation, time);
     const frustum = this._host.camera.frustum;
     const distanceMetres =
       Cartesian3.distance(this._host.camera.position, position) * 6378137.0;
@@ -1109,7 +1427,7 @@ export class EntityVisualizer {
     );
     entry.model.modelMatrix = composeEntityModelMatrix(position, orientation, scale);
     entry.model.applyModelMatrix();
-    entry.model.show = entity.show;
+    entry.model.show = this._entityVisible(entity, time);
     this._changed = true;
   }
 
@@ -1121,7 +1439,8 @@ export class EntityVisualizer {
     entity: Entity,
     entry: EntityPrimitives,
     position: Cartesian3 | undefined,
-    nowSec: number
+    nowSec: number,
+    time?: JulianDate
   ): void {
     const path = entity.path;
     if (!path || !position) {
@@ -1180,11 +1499,11 @@ export class EntityVisualizer {
 
     // P2-4 打回：path distanceDisplayCondition —— 窗外 prim.show=false。
     // 放在重建之后：新构建的 prim 同帧即被门控（首帧窗外即隐藏）。
-    const pathDdc = resolveProperty(entity.path?.distanceDisplayCondition);
-    // 实体总开关 entity.show（CesiumJS 默认 true）与 DDC 合成门控
+    const pathDdc = resolveProperty(entity.path?.distanceDisplayCondition, time);
+    // 实体总开关 entity.show / availability（CesiumJS 默认 true）与 DDC 合成门控
     if (entry.pathPrimitive) {
       const dist = Cartesian3.distance(this._host.camera.position, position) * 6378137.0;
-      const visible = entity.show !== false && (!pathDdc || pathDdc.isVisible(dist));
+      const visible = this._entityVisible(entity, time) && (!pathDdc || pathDdc.isVisible(dist));
       if (entry.pathPrimitive.show !== visible) this._changed = true;
       entry.pathPrimitive.show = visible;
     }
@@ -1197,7 +1516,7 @@ export class EntityVisualizer {
    * 重建），重建（version 变化）置 P2-5 脏标记。材质参数 / 线宽按内容签名
    * 比较，变化即销毁旧实例重建（FlowArrowPolyline 只在构造时读材质）。
    */
-  private _updateFlowArrow(entity: Entity, entry: EntityPrimitives): void {
+  private _updateFlowArrow(entity: Entity, entry: EntityPrimitives, time?: JulianDate): void {
     const material = entity.polyline?.material;
     if (material?.type !== 'flow' || !this._host.effects) {
       if (entry.flowArrow) {
@@ -1211,7 +1530,7 @@ export class EntityVisualizer {
       return;
     }
 
-    const width = resolveProperty(entity.polyline?.width) ?? 6;
+    const width = resolveProperty(entity.polyline?.width, time) ?? 6;
     const signature = flowArrowSignature(material, width);
     if (entry.flowArrow && entry.flowArrowSignature !== signature) {
       // 仍是 flow 材质但参数 / 线宽变了：旧实例不重建新参数就不生效。
@@ -1233,9 +1552,9 @@ export class EntityVisualizer {
       this._changed = true;
     }
 
-    const positions = resolveProperty(entity.polyline?.positions);
+    const positions = resolveProperty(entity.polyline?.positions, time);
     if (positions) entry.flowArrow.setPositions(positions);
-    entry.flowArrow.show = entity.show;
+    entry.flowArrow.show = this._entityVisible(entity, time);
     if (entry.flowArrow.version !== entry.flowArrowVersion) {
       entry.flowArrowVersion = entry.flowArrow.version;
       this._changed = true; // 几何重建（动态 positions）→ 按需渲染脏源
@@ -1250,7 +1569,8 @@ export class EntityVisualizer {
   private _updateCylinder(
     entity: Entity,
     entry: EntityPrimitives,
-    position: Cartesian3 | undefined
+    position: Cartesian3 | undefined,
+    time?: JulianDate
   ): void {
     const cylinder = entity.cylinder;
     if (!cylinder || !position) {
@@ -1264,9 +1584,9 @@ export class EntityVisualizer {
       return;
     }
 
-    const length = resolveProperty(cylinder.length) ?? 0;
-    const topRadius = resolveProperty(cylinder.topRadius) ?? 0;
-    const bottomRadius = resolveProperty(cylinder.bottomRadius) ?? 0;
+    const length = resolveProperty(cylinder.length, time) ?? 0;
+    const topRadius = resolveProperty(cylinder.topRadius, time) ?? 0;
+    const bottomRadius = resolveProperty(cylinder.bottomRadius, time) ?? 0;
     if (!Number.isFinite(length) || length <= 0) {
       // 长度 ≤ 0 / 非有限：柱体不可见，已有图元移除并清签名（否则旧柱体留在
       // 场景里）；清了签名，长度改回原值时才会重建。
@@ -1305,7 +1625,7 @@ export class EntityVisualizer {
     }
 
     // Transform follows position / orientation every frame (cheap, no rebuild).
-    const orientation = resolveProperty(entity.orientation);
+    const orientation = resolveProperty(entity.orientation, time);
     const orientKey = orientation
       ? `${orientation.x},${orientation.y},${orientation.z},${orientation.w}`
       : '';
@@ -1321,11 +1641,11 @@ export class EntityVisualizer {
     }
 
     // P2-4 打回：cylinder distanceDisplayCondition —— 窗外 prim.show=false。
-    const cylinderDdc = resolveProperty(entity.cylinder?.distanceDisplayCondition);
-    // 实体总开关 entity.show（CesiumJS 默认 true）与 DDC 合成门控
+    const cylinderDdc = resolveProperty(entity.cylinder?.distanceDisplayCondition, time);
+    // 实体总开关 entity.show / availability（CesiumJS 默认 true）与 DDC 合成门控
     if (entry.cylinderPrimitive) {
       const dist = Cartesian3.distance(this._host.camera.position, position) * 6378137.0;
-      const visible = entity.show !== false && (!cylinderDdc || cylinderDdc.isVisible(dist));
+      const visible = this._entityVisible(entity, time) && (!cylinderDdc || cylinderDdc.isVisible(dist));
       if (entry.cylinderPrimitive.show !== visible) this._changed = true;
       entry.cylinderPrimitive.show = visible;
     }

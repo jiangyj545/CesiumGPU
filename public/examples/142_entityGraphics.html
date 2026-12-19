@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 142：Entity 六图元与时间动画 - CesiumGPU</title>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:320px;max-width:400px;
+      padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);
+      font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 6px;color:#9fd0ff}
+    .cg-panel .hint{font-size:12px;line-height:1.5;color:#8fa8c8;margin:0 0 8px}
+    .cg-panel button{margin:2px 4px 2px 0;padding:4px 12px;font-size:12px;cursor:pointer;
+      background:rgba(40,80,140,.55);color:#d8e8ff;border:1px solid rgba(120,180,255,.35);border-radius:5px}
+    .cg-panel button.active{background:rgba(30,140,90,.85);border-color:#4ade80}
+    .cg-panel label{display:flex;align-items:center;gap:8px;margin:5px 0;font-size:12px;color:#9db8d8}
+    .cg-panel input[type=range]{flex:1}
+    .cg-panel #info{font:12px/1.6 Consolas,Menlo,monospace;color:#b5e3a8;white-space:pre-wrap;
+      background:rgba(0,0,0,.25);border-radius:6px;padding:6px 8px;margin-top:8px}
+    .cg-hud{position:absolute;right:12px;bottom:12px;z-index:9000;padding:6px 10px;border-radius:6px;
+      background:rgba(10,18,30,.82);color:#8ecafc;font:12px/1.5 Consolas,Menlo,monospace}
+  </style>
+</head>
+<body>
+  <div id="cesiumContainer"></div>
+  <div class="cg-panel">
+    <h1>142 · Entity 六图元与时间动画</h1>
+    <p class="hint">
+      六图元：<b>wall</b>（橙，双面）、<b>corridor</b>（蓝，WBOIT）、<b>rectangle</b>（绿，半透明）、
+      <b>ellipsoid</b>（红，三轴半径）、<b>box</b>（黄）、<b>billboard</b>（屏幕空间图标）。
+      青色球沿 <code>SampledProperty</code> 轨道飞行（lagrange 2 阶）；紫盒只在
+      <code>availability</code> 区间 [30 s, 75 s) 内显示；时间来自 <code>viewer.scene.clock = viewer.clock</code>。
+      全离线（无底图，程序化纹理）。
+    </p>
+    <div>
+      <button id="btnPlay" class="active">暂停时间</button>
+      <button id="btnReset">重置时间</button>
+    </div>
+    <label>倍速 <input id="speed" type="range" min="1" max="30" step="1" value="10"><b id="speedVal">10×</b></label>
+    <div id="info">初始化…</div>
+  </div>
+  <div class="cg-hud" id="hud">entity --</div>
+  <script src="./js/demo-utils.js"></script>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+    // W3 新时间类（T12 导出进 src/index.ts 前直接按模块引用）
+    import { SampledProperty, PropertyPackers } from '/src/dataSource/SampledProperty.ts';
+    import { TimeInterval } from '/src/dataSource/TimeInterval.ts';
+    import { TimeIntervalCollection } from '/src/dataSource/TimeIntervalCollection.ts';
+
+    /** 站点（上海附近）：所有图元都放在它周围的局部经纬度偏移上。 */
+    const SITE = { lon: 121.50, lat: 31.23 };
+    /** 初始视角 [经度, 纬度, 高度 m]：站点正上方 16 km 俯视。 */
+    const VIEW = [SITE.lon, SITE.lat, 16_000];
+    /** 归一化 ECEF 位置（保留真实高度，米）。 */
+    const P = (dLon, dLat, hMetres) =>
+      engine.Cartesian3.fromDegreesNormalized(SITE.lon + dLon, SITE.lat + dLat, hMetres);
+
+    /** 画一个 64×64 的定位针图标 → data URI（离线，不依赖图片网络资源）。 */
+    function makePinDataUri() {
+      const c = document.createElement('canvas');
+      c.width = 64; c.height = 64;
+      const g = c.getContext('2d');
+      g.beginPath();
+      g.arc(32, 24, 18, 0, Math.PI * 2);
+      g.fillStyle = '#ffd166';
+      g.fill();
+      g.lineWidth = 3;
+      g.strokeStyle = '#1b263b';
+      g.stroke();
+      g.beginPath();
+      g.moveTo(24, 38); g.lineTo(32, 60); g.lineTo(40, 38);
+      g.closePath();
+      g.fillStyle = '#ffd166';
+      g.fill();
+      g.stroke();
+      g.beginPath();
+      g.arc(32, 24, 7, 0, Math.PI * 2);
+      g.fillStyle = '#e63946';
+      g.fill();
+      return c.toDataURL('image/png');
+    }
+
+    async function demo(viewer, engine) {
+      const info = document.getElementById('info');
+      const hud = document.getElementById('hud');
+
+      // ── 绑定场景时钟（W3 时间通路）：只有显式绑定后实体属性才按 JulianDate 求值 ──
+      const t0 = engine.JulianDate.fromIso8601('2026-01-01T00:00:00Z');
+      const clock = viewer.clock;
+      clock.currentTime = t0;
+      clock.multiplier = 10;
+      clock.shouldAnimate = true;
+      viewer.scene.clock = clock;
+
+      // ── ① wall：沿一条线的竖直幕墙（缺省双面可见，米制高度）──────────────
+      viewer.scene.entities.add({
+        id: 'wall',
+        name: '墙（wall）',
+        wall: {
+          positions: [P(-0.030, 0.010, 0), P(-0.020, 0.012, 0), P(-0.010, 0.011, 0), P(-0.002, 0.008, 0)],
+          minimumHeights: 50,
+          maximumHeights: 700,
+          color: new engine.Color(1.0, 0.55, 0.15, 1.0),
+        },
+      });
+
+      // ── ② corridor：定宽带（米），半透明 → WBOIT ─────────────────────────
+      viewer.scene.entities.add({
+        id: 'corridor',
+        name: '走廊（corridor）',
+        corridor: {
+          positions: [P(-0.035, -0.012, 0), P(-0.010, -0.018, 0), P(0.015, -0.008, 0), P(0.032, -0.018, 0)],
+          width: 420,
+          height: 150,
+          color: new engine.Color(0.25, 0.6, 1.0, 0.85),
+        },
+      });
+
+      // ── ③ rectangle：度坐标矩形（米制高度），半透明 ──────────────────────
+      viewer.scene.entities.add({
+        id: 'rectangle',
+        name: '矩形（rectangle）',
+        rectangle: {
+          coordinates: {
+            west: SITE.lon + 0.004,
+            south: SITE.lat + 0.002,
+            east: SITE.lon + 0.028,
+            north: SITE.lat + 0.020,
+          },
+          height: 100,
+          color: new engine.Color(0.2, 0.85, 0.45, 0.55),
+        },
+      });
+
+      // ── ④ ellipsoid：三轴半径（米），中心置于地面以上 900 m（底高 100 m）──
+      viewer.scene.entities.add({
+        id: 'ellipsoid',
+        name: '椭球（ellipsoid）',
+        position: P(-0.026, -0.002, 900),
+        ellipsoid: {
+          radii: new engine.Cartesian3(1500, 1000, 800),
+          color: new engine.Color(0.9, 0.25, 0.3, 1.0),
+        },
+      });
+
+      // ── ⑤ box：三轴全尺寸（米），中心 500 m（底高 100 m）──────────────────
+      viewer.scene.entities.add({
+        id: 'box',
+        name: '盒子（box）',
+        position: P(0.030, -0.014, 500),
+        box: {
+          dimensions: new engine.Cartesian3(1200, 900, 800),
+          color: new engine.Color(0.95, 0.82, 0.2, 1.0),
+        },
+      });
+
+      // ── ⑥ billboard：屏幕空间图标（canvas → data URI，异步加载入纹理缓存）──
+      viewer.scene.entities.add({
+        id: 'billboard',
+        name: '图标（billboard）',
+        position: P(0.0, -0.004, 600),
+        billboard: {
+          image: makePinDataUri(),
+          scale: 1.0,
+          verticalOrigin: engine.VerticalOrigin.BOTTOM,
+          pixelOffset: new engine.Cartesian2(0, -6),
+        },
+      });
+
+      // ── SampledProperty 轨道：每 4 s 一个样本（0..120 s），lagrange 2 阶 ────
+      const orbit = new SampledProperty(PropertyPackers.cartesian3);
+      orbit.setInterpolationOptions({ interpolationAlgorithm: 'lagrange', interpolationDegree: 2 });
+      const ORBIT_PERIOD_S = 120;
+      for (let s = 0; s <= ORBIT_PERIOD_S; s += 4) {
+        const a = (s / ORBIT_PERIOD_S) * Math.PI * 2;
+        const dLon = 0.02 * Math.cos(a);
+        const dLat = 0.02 * Math.sin(a);
+        const h = 9500 + 1800 * Math.sin(a * 2);
+        orbit.addSample(t0.addSeconds(s), P(dLon, dLat, h));
+      }
+      const satellite = viewer.scene.entities.add({
+        id: 'satellite',
+        name: '卫星（SampledProperty 位置 + CallbackProperty 标注）',
+        position: orbit,
+        ellipsoid: {
+          radii: new engine.Cartesian3(1100, 1100, 1100),
+          color: new engine.Color(0.2, 0.9, 0.95, 1.0),
+        },
+        label: {
+          // label.text 也是 Property：绑定时钟后回调收到 JulianDate
+          text: new engine.CallbackProperty((time) =>
+            time instanceof engine.JulianDate
+              ? '卫星 @ ' + time.secondsDifference(t0).toFixed(1) + ' s'
+              : '卫星（未绑时钟）'
+          ),
+          fillColor: new engine.Color(0.75, 1.0, 1.0, 1.0),
+          pixelOffset: new engine.Cartesian2(0, 16),
+          verticalOrigin: engine.VerticalOrigin.TOP,
+        },
+      });
+
+      // ── availability：只在 [t0+30 s, t0+75 s) 内显示（左闭右开）────────────
+      const availabilityWindow = new TimeIntervalCollection();
+      availabilityWindow.addInterval(TimeInterval.fromIso8601(
+        t0.addSeconds(30).toIso8601() + '/' + t0.addSeconds(75).toIso8601()
+      ));
+      viewer.scene.entities.add({
+        id: 'timedBox',
+        name: '定时盒（availability 30–75 s）',
+        position: P(-0.006, 0.030, 450),
+        box: {
+          dimensions: new engine.Cartesian3(1100, 1100, 800),
+          color: new engine.Color(0.75, 0.35, 1.0, 1.0),
+        },
+        availability: availabilityWindow,
+      });
+
+      // ── 控件 ───────────────────────────────────────────────────────────
+      const btnPlay = document.getElementById('btnPlay');
+      const btnReset = document.getElementById('btnReset');
+      const speedEl = document.getElementById('speed');
+      const speedVal = document.getElementById('speedVal');
+
+      const syncPlayButton = () => {
+        btnPlay.textContent = clock.shouldAnimate ? '暂停时间' : '开始时间';
+        btnPlay.classList.toggle('active', clock.shouldAnimate);
+      };
+      btnPlay.addEventListener('click', () => {
+        clock.toggle();
+        syncPlayButton();
+      });
+      btnReset.addEventListener('click', () => {
+        clock.currentTime = t0;
+      });
+      speedEl.addEventListener('input', () => {
+        clock.multiplier = Number(speedEl.value);
+        speedVal.textContent = Number(speedEl.value) + '×';
+      });
+      syncPlayButton();
+
+      viewer.preRender = () => {
+        const t = clock.currentTime;
+        const elapsed = t.secondsDifference(t0);
+        const timedShown = t.secondsDifference(t0.addSeconds(30)) >= 0 && t.secondsDifference(t0.addSeconds(75)) < 0;
+        const sampleClamped = elapsed > ORBIT_PERIOD_S;
+        info.textContent =
+          `时钟: ${t.toIso8601()}\n` +
+          `经过: ${elapsed.toFixed(1)} s  ×${clock.multiplier}  ${clock.shouldAnimate ? '运行中' : '已暂停'}\n` +
+          `定时盒(30–75 s): ${timedShown ? '显示' : '隐藏'}\n` +
+          `卫星轨道样本: 0–${ORBIT_PERIOD_S} s${sampleClamped ? '（已到端点，位置钳制）' : ''}`;
+        hud.textContent = `entities=${viewer.scene.entities.length}  t=${elapsed.toFixed(1)}s`;
+      };
+    }
+
+    DemoUtils.startup({
+      engine,
+      title: '142 · Entity 六图元与时间动画',
+      view: VIEW,
+      imagery: 'none',
+    })
+      .then(({ viewer }) => demo(viewer, engine))
+      .then(() => { window.__DEMO_OK = true; return DemoUtils.showCode(demo); })
+      .catch(e => DemoUtils.showError?.(e?.message || String(e)) ?? console.error(e));
+  </script>
+</body>
+</html>

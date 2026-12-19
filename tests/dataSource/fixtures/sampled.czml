@@ -1,0 +1,65 @@
+[
+  {
+    "id": "document",
+    "name": "Sampled CZML",
+    "version": "1.0"
+  },
+  {
+    "id": "mover",
+    "name": "Mover",
+    "availability": "2026-01-01T00:00:00Z/2026-01-01T00:01:00Z",
+    "position": {
+      "epoch": "2026-01-01T00:00:00Z",
+      "cartographicDegrees": [
+        0,
+        0,
+        0,
+        0,
+        10,
+        1,
+        0,
+        20
+      ]
+    },
+    "point": {
+      "pixelSize": 6
+    }
+  },
+  {
+    "id": "ecef",
+    "position": {
+      "epoch": "2026-01-01T00:00:00Z",
+      "cartesian": [
+        0,
+        0,
+        0,
+        0,
+        2,
+        6378137,
+        0,
+        0
+      ],
+      "interpolationAlgorithm": "HERMITE"
+    }
+  },
+  {
+    "id": "spinner",
+    "orientation": {
+      "epoch": "2026-01-01T00:00:00Z",
+      "unitQuaternion": [
+        0,
+        0,
+        0,
+        0,
+        1,
+        10,
+        0,
+        0,
+        1,
+        0
+      ],
+      "interpolationAlgorithm": "LAGRANGE",
+      "interpolationDegree": 2
+    }
+  }
+]

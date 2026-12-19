@@ -1,0 +1,44 @@
+[
+  {
+    "id": "document",
+    "name": "Simple CZML",
+    "version": "1.0",
+    "clock": {
+      "interval": "2026-01-01T00:00:00Z/2026-01-01T00:10:00Z",
+      "currentTime": "2026-01-01T00:00:00Z",
+      "multiplier": 10,
+      "step": 1
+    }
+  },
+  {
+    "id": "point-1",
+    "name": "Point A",
+    "position": { "cartographicDegrees": [116.39, 39.9, 100] },
+    "point": { "color": { "rgba": [255, 0, 0, 255] }, "pixelSize": 10 },
+    "label": { "text": "A" }
+  },
+  {
+    "id": "point-1",
+    "description": "same id merges onto the first packet",
+    "position": { "cartographicDegrees": [116.4, 39.91, 120] }
+  },
+  {
+    "id": "line-1",
+    "name": "Line",
+    "polyline": {
+      "positions": { "cartographicDegrees": [116.39, 39.9, 0, 116.4, 39.91, 0, 116.41, 39.92, 0] },
+      "width": 3,
+      "material": { "solidColor": { "color": { "rgba": [0, 255, 0, 255] } } }
+    }
+  },
+  {
+    "id": "poly-1",
+    "name": "Poly",
+    "availability": "2026-01-01T00:00:00Z/2026-01-01T00:05:00Z",
+    "polygon": {
+      "positions": { "cartographicDegrees": [116.39, 39.9, 0, 116.41, 39.9, 0, 116.41, 39.92, 0] },
+      "height": 0,
+      "material": { "solidColor": { "color": { "rgba": [0, 0, 255, 128] } } }
+    }
+  }
+]

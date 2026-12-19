@@ -12,6 +12,8 @@ import type {
   VerticalOrigin,
 } from './BillboardStyle';
 import type { FlowArrowPolylineMaterial } from '../effect/FlowArrowMath';
+import type { JulianDate } from '../math/JulianDate';
+import { TimeIntervalCollection } from './TimeIntervalCollection';
 /**
  * Point graphics. `pixelSize` is expressed in screen pixels; the render
  * layer (T2.2) converts it to world units.
@@ -207,6 +209,140 @@ export interface CylinderGraphics {
   distanceDisplayCondition?: PropertyOrValue<DistanceDisplayCondition>;
 }
 
+/** Vertex height mode for the wall graphics (see {@link WallGraphics.heightReference}). */
+export type WallHeightReference = 'none' | 'clampToGround';
+
+/**
+ * Wall graphics (W3): a vertical curtain spanning `minimumHeights` ..
+ * `maximumHeights` along `positions`. All heights are in **metres** above the
+ * WGS84 ellipsoid; `positions` are normalised ECEF like every Entity position.
+ *
+ * - `minimumHeights` / `maximumHeights` — a single number or one entry per
+ *   position. Omitted sides fall back to each position's own geodetic height.
+ * - `heightReference: 'clampToGround'` — heights become **terrain-relative**:
+ *   the sampled terrain height at every position is added to the given
+ *   heights (omitted sides start at the terrain surface). Falls back to
+ *   `'none'` when no terrain sampler is available.
+ * - `closed: true` — connect the last position back to the first.
+ * - `doubleSided` — walls render from both sides via duplicated reversed
+ *   faces (default true).
+ * - `color` / `material` (alias) — tint (default `Color.CYAN`).
+ *
+ * Static graphics: changing fields requires reassigning `entity.wall`
+ * (dynamic height Properties are deferred to W4).
+ */
+export interface WallGraphics {
+  positions?: Cartesian3[];
+  minimumHeights?: number | number[];
+  maximumHeights?: number | number[];
+  color?: Color;
+  /** Alias of `color` (Cesium material colour parity). */
+  material?: Color;
+  closed?: boolean;
+  /** `'none'` (default, heights absolute) or `'clampToGround'` (heights relative to terrain). */
+  heightReference?: WallHeightReference;
+  /** Terrain height sampler `(lonDeg, latDeg) => metres`; defaults to the scene terrain when clamping. */
+  sampleHeight?: (lon: number, lat: number) => number;
+}
+
+/** Corridor graphics (W3): a ribbon of constant `width` (metres) centred on `positions`. */
+export interface CorridorGraphics {
+  /** Centre line in normalised ECEF. */
+  positions?: Cartesian3[];
+  /** Full width in metres (> 0). */
+  width?: number;
+  /** Surface height in metres above the WGS84 ellipsoid; omitted = each position's own height. */
+  height?: number;
+  color?: Color;
+  /** Alias of `color`. */
+  material?: Color;
+  /** Corner join style; W3 implements `'miter'` only. */
+  cornerType?: 'miter';
+}
+
+/** Geographic rectangle coordinates in **degrees** (west < east, south < north). */
+export interface RectangleCoordinates {
+  west: number;
+  south: number;
+  east: number;
+  north: number;
+}
+
+/**
+ * Rectangle graphics (W3): a lat/lon patch. `coordinates` are in **degrees**
+ * (unlike Cesium's radians `Rectangle`); `height` is in metres above the
+ * ellipsoid. `extrudedHeight` is accepted for Cesium compatibility but
+ * **ignored** (a one-time warning is logged).
+ */
+export interface RectangleGraphics {
+  coordinates?: RectangleCoordinates;
+  /** Height above the WGS84 ellipsoid in metres (default 0). */
+  height?: number;
+  /** Extruded side walls — not supported in W3 (ignored with a warning). */
+  extrudedHeight?: number;
+  color?: Color;
+  /** Alias of `color`. */
+  material?: Color;
+}
+
+/**
+ * Ellipsoid graphics (W3): a triaxial ellipsoid centred on the entity
+ * position, oriented by the entity `orientation` (local X/Y/Z = east/north/up
+ * under the identity orientation).
+ */
+export interface EllipsoidGraphics {
+  /** Semi-axes in metres along the local X / Y / Z axes. */
+  radii?: Cartesian3;
+  color?: Color;
+  /** Alias of `color`. */
+  material?: Color;
+}
+
+/**
+ * Box graphics (W3): an axis-aligned box centred on the entity position,
+ * oriented by the entity `orientation` (local X/Y/Z = east/north/up under
+ * the identity orientation).
+ */
+export interface BoxGraphics {
+  /** Full extents along the local X / Y / Z axes in metres. */
+  dimensions?: Cartesian3;
+  color?: Color;
+  /** Alias of `color`. */
+  material?: Color;
+}
+
+/**
+ * Billboard graphics (W3): a screen-space image anchored at the entity
+ * position, drawn by `OverlayPass` at a constant pixel size.
+ *
+ * `image` is a URL or data URI; the texture is fetched lazily and cached per
+ * URL. `width` / `height` (pixels) override the image's native dimensions
+ * before `scale` is applied; `color` tints the image (default white).
+ */
+export interface BillboardGraphics {
+  /** Image URL or data URI. */
+  image?: string;
+  /** Uniform scale applied to the image size (default 1). */
+  scale?: number;
+  /** Quad width in pixels before `scale`; defaults to the image's native width. */
+  width?: number;
+  /** Quad height in pixels before `scale`; defaults to the image's native height. */
+  height?: number;
+  /** Tint colour multiplied into the image (default white). */
+  color?: Color;
+  /** Per-billboard visibility switch (default true). */
+  show?: boolean;
+  /** Billboard anchoring against the projected position (default CENTER/CENTER). */
+  horizontalOrigin?: HorizontalOrigin;
+  verticalOrigin?: VerticalOrigin;
+  /** Per-pixel offset added on top of the anchor offset (Cesium pixelOffset). */
+  pixelOffset?: PropertyOrValue<Cartesian2>;
+  /** Visibility window in metres (skip rendering outside near..far). */
+  distanceDisplayCondition?: DistanceDisplayCondition;
+  /** Ignore depth occlusion within this camera distance (metres; Infinity = always). */
+  disableDepthTestDistance?: number;
+}
+
 /** Constructor options for {@link Entity}. */
 export interface EntityOptions {
   id?: string;
@@ -225,6 +361,20 @@ export interface EntityOptions {
   model?: ModelGraphics;
   path?: PathGraphics;
   cylinder?: CylinderGraphics;
+  wall?: WallGraphics;
+  corridor?: CorridorGraphics;
+  rectangle?: RectangleGraphics;
+  ellipsoid?: EllipsoidGraphics;
+  box?: BoxGraphics;
+  billboard?: BillboardGraphics;
+  /**
+   * Time intervals during which the entity is shown (Cesium `Entity.availability`).
+   * An empty / missing collection means "always available". Only evaluated
+   * when a time is supplied (`entity.isAvailable(time)` returns true without one).
+   */
+  availability?: TimeIntervalCollection;
+  /** Free-form attribute bag (CZML / KML properties); not rendered. */
+  properties?: Record<string, unknown>;
 }
 
 /**
@@ -275,6 +425,14 @@ export class Entity {
   private _model: ModelGraphics | undefined;
   private _path: PathGraphics | undefined;
   private _cylinder: CylinderGraphics | undefined;
+  private _wall: WallGraphics | undefined;
+  private _corridor: CorridorGraphics | undefined;
+  private _rectangle: RectangleGraphics | undefined;
+  private _ellipsoid: EllipsoidGraphics | undefined;
+  private _box: BoxGraphics | undefined;
+  private _billboard: BillboardGraphics | undefined;
+  private _availability: TimeIntervalCollection | undefined;
+  private _properties: Record<string, unknown> | undefined;
   constructor(options: EntityOptions = {}) {
     this.id = options.id ?? createUuid();
     this._name = options.name;
@@ -290,6 +448,14 @@ export class Entity {
     this._model = options.model;
     this._path = options.path;
     this._cylinder = options.cylinder;
+    this._wall = options.wall;
+    this._corridor = options.corridor;
+    this._rectangle = options.rectangle;
+    this._ellipsoid = options.ellipsoid;
+    this._box = options.box;
+    this._billboard = options.billboard;
+    this._availability = options.availability;
+    this._properties = options.properties;
   }
 
   /** A human readable name (may be undefined). */
@@ -443,6 +609,110 @@ export class Entity {
     if (this._cylinder === value) return;
     this._cylinder = value;
     this.definitionChanged.raiseEvent(this, 'cylinder');
+  }
+
+  get wall(): WallGraphics | undefined {
+    return this._wall;
+  }
+
+  set wall(value: WallGraphics | undefined) {
+    if (this._wall === value) return;
+    this._wall = value;
+    this.definitionChanged.raiseEvent(this, 'wall');
+  }
+
+  get corridor(): CorridorGraphics | undefined {
+    return this._corridor;
+  }
+
+  set corridor(value: CorridorGraphics | undefined) {
+    if (this._corridor === value) return;
+    this._corridor = value;
+    this.definitionChanged.raiseEvent(this, 'corridor');
+  }
+
+  get rectangle(): RectangleGraphics | undefined {
+    return this._rectangle;
+  }
+
+  set rectangle(value: RectangleGraphics | undefined) {
+    if (this._rectangle === value) return;
+    this._rectangle = value;
+    this.definitionChanged.raiseEvent(this, 'rectangle');
+  }
+
+  get ellipsoid(): EllipsoidGraphics | undefined {
+    return this._ellipsoid;
+  }
+
+  set ellipsoid(value: EllipsoidGraphics | undefined) {
+    if (this._ellipsoid === value) return;
+    this._ellipsoid = value;
+    this.definitionChanged.raiseEvent(this, 'ellipsoid');
+  }
+
+  get box(): BoxGraphics | undefined {
+    return this._box;
+  }
+
+  set box(value: BoxGraphics | undefined) {
+    if (this._box === value) return;
+    this._box = value;
+    this.definitionChanged.raiseEvent(this, 'box');
+  }
+
+  get billboard(): BillboardGraphics | undefined {
+    return this._billboard;
+  }
+
+  set billboard(value: BillboardGraphics | undefined) {
+    if (this._billboard === value) return;
+    this._billboard = value;
+    this.definitionChanged.raiseEvent(this, 'billboard');
+  }
+
+  /**
+   * Time intervals during which the entity is available. Empty / undefined
+   * means "always available". See {@link Entity.isAvailable}.
+   */
+  get availability(): TimeIntervalCollection | undefined {
+    return this._availability;
+  }
+
+  set availability(value: TimeIntervalCollection | undefined) {
+    if (this._availability === value) return;
+    this._availability = value;
+    this.definitionChanged.raiseEvent(this, 'availability');
+  }
+
+  /**
+   * Free-form attribute bag (CZML / KML properties). Not interpreted by the
+   * render layer.
+   */
+  get properties(): Record<string, unknown> | undefined {
+    return this._properties;
+  }
+
+  set properties(value: Record<string, unknown> | undefined) {
+    if (this._properties === value) return;
+    this._properties = value;
+    this.definitionChanged.raiseEvent(this, 'properties');
+  }
+
+  /**
+   * Whether the entity is available at `time` (Cesium `Entity.isAvailable`).
+   *
+   * - No `availability`, or an empty collection → always `true`.
+   * - Availability set but `time` omitted → `true` ("no time to judge by"):
+   *   static evaluation without a bound clock shows the entity.
+   * - Otherwise → `availability.contains(time)` (left-closed, right-open by
+   *   default — see {@link TimeInterval}).
+   */
+  isAvailable(time?: JulianDate): boolean {
+    const availability = this._availability;
+    if (!availability || availability.isEmpty()) return true;
+    if (!time) return true;
+    return availability.contains(time);
   }
 }
 

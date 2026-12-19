@@ -454,3 +454,162 @@ viewer.scene.entities.add(new Entity({
 - **形状**：渐亮尾 + 三角头（常数与 hexapod FLOW_ARROW_SHADER 同值）。
 - **深度遮挡**：特效采样 GBuffer 场景深度（`sceneDepthView`），被地形/地球遮住的片元丢弃——与 CesiumJS 折线的遮挡观感一致。
 - **渲染**：EntityVisualizer 检测 `material.type === 'flow'`，改挂 `FlowArrowPolyline` IPass（EffectManager）；动态 positions 引用变化即重建几何（version 计数 → P2-5 按需渲染脏源）。特效挂载期间 requestRenderMode 自动持续渲染。
+
+## 10. 六种实体图元：wall / corridor / rectangle / ellipsoid / box / billboard（W3）
+
+六种图元都挂在 Entity 上；属性变更需**重赋整个 graphics 对象**（`entity.wall = { ... }`）触发 `definitionChanged` 重建。`wall` / `corridor` / `rectangle` 的高度是**米**（WGS84 椭球高），`ellipsoid` / `box` 的三轴尺寸也是米；`positions` / `position` 仍是归一化 ECEF。
+
+| 字段 | 图形 | 关键参数（长度米 / 矩形度） | 渲染路径 |
+|---|---|---|---|
+| `wall` | 竖直幕墙 | `positions`、`minimumHeights` / `maximumHeights`（标量或逐点数组）、`closed`（末点连首点）、`heightReference: 'none' \| 'clampToGround'`、`sampleHeight` | 不透明 → G-Buffer；半透明 → WBOIT；缺省双面可见 |
+| `corridor` | 定宽带 | `positions`、`width`（全宽，> 0）、`height`、`cornerType`（仅 `'miter'`） | 同上 |
+| `rectangle` | 经纬矩形 | `coordinates: { west, south, east, north }`（**度**）、`height`、`extrudedHeight`（接受但忽略，告警一次） | 同上 |
+| `ellipsoid` | 三轴椭球 | `radii: Cartesian3`（局部 X/Y/Z 半轴）、`color` / `material` | 同上；中心 = `position`，朝向 = `orientation`（identity 时局部 X/Y/Z = 东/北/天） |
+| `box` | 三轴盒 | `dimensions: Cartesian3`（全尺寸）、`color` / `material` | 同上；朝向同 ellipsoid |
+| `billboard` | 屏幕空间图标 | `image`（URL / data URI，按 URL 懒加载缓存）、`scale`、`width` / `height`（覆盖原生尺寸再乘 scale）、`color` 着色、`show`、锚点 / `pixelOffset` / `distanceDisplayCondition` / `disableDepthTestDistance` | Overlay Pass（恒定像素尺寸） |
+
+```typescript
+import { Color, Cartesian2, Cartesian3, VerticalOrigin } from './src/index';
+
+const P = (lon: number, lat: number, hMetres: number) =>
+  Cartesian3.fromDegreesNormalized(lon, lat, hMetres); // 归一化 ECEF（保留米制高度）
+
+viewer.scene.entities.add({
+  id: 'wall',
+  wall: {
+    positions: [P(116.38, 39.91, 0), P(116.40, 39.915, 0), P(116.42, 39.91, 0)],
+    minimumHeights: 50,          // 标量（逐点共用）或与 positions 等长的数组
+    maximumHeights: 700,
+    color: new Color(1.0, 0.55, 0.15, 1.0),
+  },
+});
+viewer.scene.entities.add({
+  id: 'corridor',
+  corridor: { positions: route, width: 420, height: 150, color: new Color(0.25, 0.6, 1.0, 0.85) },
+});
+viewer.scene.entities.add({
+  id: 'rectangle',
+  rectangle: { coordinates: { west: 116.39, south: 39.90, east: 116.42, north: 39.92 }, height: 100, color: Color.GREEN },
+});
+viewer.scene.entities.add({
+  id: 'ellipsoid',
+  position: P(116.40, 39.90, 900),
+  ellipsoid: { radii: new Cartesian3(1500, 1000, 800), color: Color.RED },
+});
+viewer.scene.entities.add({
+  id: 'box',
+  position: P(116.43, 39.90, 500),
+  box: { dimensions: new Cartesian3(1200, 900, 800), color: Color.YELLOW },
+});
+viewer.scene.entities.add({
+  id: 'billboard',
+  position: P(116.41, 39.905, 600),
+  billboard: {
+    image: dataUriOrUrl, scale: 1.0,
+    verticalOrigin: VerticalOrigin.BOTTOM, pixelOffset: new Cartesian2(0, -6),
+  },
+});
+```
+
+**要点与限制**：
+- `wall` 缺省双面可见（复制反转面）；`heightReference: 'clampToGround'` 时高度改为**相对地形**（逐点叠采样地形高，缺省从地表起），无地形采样器时回退 `'none'`。
+- `corridor` 只实现 `'miter'` 拐角；`rectangle.extrudedHeight` 不支持（忽略并告警一次）；`rectangle` 按 ≤0.04° 网格细分（1°×1° → 25×25 格，格中点弦高 ≈0.9 m，小于 1.5 m 地表深度偏置；细分上限 64）。
+- 六图元为**静态 graphics**（动态高度 Property 留待 W4）；`billboard.pixelOffset` 可接 Property。
+- 底层几何类（`WallGeometry` / `CorridorGeometry` / `BoxGeometry` / `EntityEllipsoidGeometry`）可直接构造 `Primitive`；示例页 [142_entityGraphics](http://localhost:3000/examples/142_entityGraphics.html)。
+
+## 11. 时间体系：Clock / TimeInterval / SampledProperty / availability（W3）
+
+时间通路是**显式开启**的：`Scene.clock` 缺省 `null`（零行为变化），赋值 `viewer.scene.clock = viewer.clock` 后，`Scene.render` 每帧把 `clock.currentTime` 交给 `EntityVisualizer.update(nowSec, time)` 与 `OverlayPass.setTime(time)`，`SampledProperty` / `CallbackProperty` / `entity.availability` 才按 `JulianDate` 求值。
+
+| 类型 | 职责 | 关键 API |
+|---|---|---|
+| `Clock` | 模拟时钟（`ViewerOptions.clock` / `viewer.clock`） | `currentTime`（`JulianDate`）、`multiplier`、`shouldAnimate`、`tick()`、`start()` / `stop()` / `toggle()` |
+| `JulianDate` | 时间值 | `fromIso8601` / `now` / `toIso8601` / `addSeconds` / `secondsDifference` / `compare` |
+| `TimeInterval` | 半开区间 `[start, stop)`（缺省左闭右开） | `contains(time)`、`clone()`、`isEmpty`、`TimeInterval.fromIso8601('start/stop', data?)` |
+| `TimeIntervalCollection` | 有序不重叠区间集合 | `addInterval`（重叠抛错）、`removeInterval`、`removeAll`、`contains`、`findIntervalContainingDate`、`changed` |
+| `SampledProperty` | 带时间戳的采样值（位置 / 朝向 / 颜色 / 数值） | `addSample(time, value)`、`getValue(time?)`、`setInterpolationOptions(...)` |
+| `ConstantProperty` | 固定值包装（`isConstant: true`） | `value` / `setValue` 替换时触发 `definitionChanged` |
+| `entity.availability` | 实体可见时间窗 | `entity.isAvailable(time?)`（无 availability 或空集恒 `true`） |
+
+```typescript
+import { JulianDate, SampledProperty, PropertyPackers, TimeInterval, TimeIntervalCollection } from './src/index';
+
+// 1) 启用时间通路：绑定 viewer.clock 后实体属性与 availability 按 clock.currentTime 求值
+const t0 = JulianDate.fromIso8601('2026-01-01T00:00:00Z');
+const clock = viewer.clock;           // 缺省 shouldAnimate=false（tick 但不推进）
+clock.currentTime = t0;
+clock.multiplier = 10;
+clock.shouldAnimate = true;
+viewer.scene.clock = clock;           // 关键一行：未绑定时所有 Property 保持 W3 前口径
+
+// 2) SampledProperty：按时间采样的位置（缺省 linear；可切 lagrange / hermite）
+const orbit = new SampledProperty(PropertyPackers.cartesian3);
+orbit.setInterpolationOptions({ interpolationAlgorithm: 'lagrange', interpolationDegree: 2 });
+for (let s = 0; s <= 120; s += 4) orbit.addSample(t0.addSeconds(s), samplePosition(s));
+viewer.scene.entities.add({ id: 'satellite', position: orbit, point: { pixelSize: 10 } });
+
+// 3) availability：只在 [t0+30 s, t0+75 s) 显示（左闭右开）
+const window = new TimeIntervalCollection();
+window.addInterval(TimeInterval.fromIso8601(
+  t0.addSeconds(30).toIso8601() + '/' + t0.addSeconds(75).toIso8601()
+));
+viewer.scene.entities.add({ id: 'timed', position: P, box: { dimensions }, availability: window });
+```
+
+**要点与限制**：
+- **零缺省影响**：`viewer.clock` 缺省 `shouldAnimate: false`（`Viewer` 每帧 `tick()` 但不推进），`Scene.clock` 缺省 `null`；未绑定 `Scene.clock` 时 `CallbackProperty` 收到 `undefined`、实体不按时间隐藏，画面逐位不变。
+- **SampledProperty 语义**：`PropertyPackers` 提供 `number` / `cartesian2` / `cartesian3` / `quaternion` / `color`（也可传自定义 `PropertyPacker`）；重复时间的 `addSample` 替换旧样本；插值 `'linear'`（缺省）/ `'lagrange'`（最近 `degree + 1` 个样本，`degree` 缺省 2）/ `'hermite'`（有限差分切线的三次 Hermite，忽略 `degree`）；**超出样本范围钳制到最近端点样本**（与 CesiumJS 返回 undefined 不同）；`getValue()` 无参返回首样本，`getValue(number)` 按相对首样本的秒数解释；逐帧时间变化不触发 `definitionChanged`（消费方每帧轮询 `getValue`）。**quaternion 输出恒归一化**（线性 / Lagrange / Hermite 结果都会重新单位化，零模退化为恒等四元数并告警一次，避免 `Matrix4.fromQuaternion` 假设单位四元数导致的缩放）。
+- **区间规则**：`TimeInterval` 缺省左闭右开（`isStartIncluded: true` / `isStopIncluded: false`）；`TimeIntervalCollection.addInterval` 遇到重叠直接抛错，集合始终按 start 排序。
+- **availability 门控**：无 `availability` 或空集合 `isAvailable` 恒 `true`；`EntityVisualizer` 逐帧按 `scene.clock.currentTime` 门控 `show`（未给时间时恒可见）。
+- 示例页 [142_entityGraphics](http://localhost:3000/examples/142_entityGraphics.html)（SampledProperty 轨道 + availability 时间窗 + 倍速控制）。
+
+## 12. CZML / KML 数据源（W3）
+
+两个数据源形状对齐 `GeoJsonDataSource`（`load` / `loadString`），产出 `entities`（`EntityCollection`）与 `warnings: string[]`——文档化子集之外的成员**跳过并记入 warnings，绝不静默丢弃**。解析器零 DOM 依赖（基于 `parseXml`，node 可测）。
+
+```typescript
+import { CzmlDataSource, KmlDataSource } from './src/index';
+
+// CZML：URL、已解析 packet 数组（load 接受两者），或 JSON 文本（loadString 同步、不 fetch）
+const czml = await CzmlDataSource.load('/data/mission.czml');   // 或 CzmlDataSource.load(packets)
+// const czml = CzmlDataSource.loadString(czmlJsonText);
+
+// KML：URL，或 '<' 开头的内联 XML 文本；loadString 同步
+const kml = await KmlDataSource.load('/data/sites.kml');
+// const kml = KmlDataSource.loadString(kmlXmlText);
+
+// 实体入场景（EntityVisualizer 监听 scene.entities；同 id 不能重复 add）
+for (const e of czml.entities.values) viewer.scene.entities.add(e);
+for (const e of kml.entities.values) viewer.scene.entities.add(e);
+
+// 文档时钟不会自动绑定：显式把 CzmlDataSourceClock 抄给 viewer.clock 并接入 scene.clock
+viewer.scene.clock = viewer.clock;
+if (czml.clock?.current) viewer.clock.currentTime = czml.clock.current.clone();
+if (typeof czml.clock?.multiplier === 'number') viewer.clock.multiplier = czml.clock.multiplier;
+viewer.clock.shouldAnimate = true;
+
+// 不支持的成员逐条记录在 warnings
+console.log(czml.warnings, kml.warnings);
+```
+
+### CzmlDataSource 支持的子集
+
+- **packet 合并**：同 `id` 的后续 packet 覆盖前者的顶层键；`document` packet 的 `name` 与 `clock`（`interval` / `currentTime` / `multiplier` / `step`）写入 `czml.clock`（`CzmlDataSourceClock`：原始串 + 解析后的 `start` / `stop` / `current` `JulianDate`）。
+- **position**：常量 `cartographicDegrees` / `cartographic` / `cartesian`，或采样（`epoch` + `[t, ...]` 元组）→ `SampledProperty`（`interpolationAlgorithm` / `interpolationDegree` 透传；**省略 `epoch` 的采样按 CZML 默认 epoch `2000-01-01T12:00:00Z` 解析并记 warning**）；**orientation**：常量或采样 `unitQuaternion`（插值输出重新归一化）。
+- **availability**：`'start/stop'` ISO 8601 字符串（或数组）→ `TimeIntervalCollection`（左闭右开）；单条格式错误或与已有区间重叠的条目**跳过并记入 warnings**，不影响其余条目与整份文档加载。
+- **graphics**：`point`、`billboard`、`label`、`polyline`（常量 `cartographicDegrees` 位置；仅 `solidColor` 材质）、`polygon`（`positions` / `holes` / `height`）、`model`（`gltf` URI / `scale` / `minimumPixelSize`）、`cylinder`、`path`。`verticalOrigin` 按 Cesium 枚举（CENTER=0 / BOTTOM=1 / BASELINE=2 / TOP=3）显式映射到引擎枚举（BASELINE=0 / BOTTOM=1 / CENTER=2 / TOP=3）；`horizontalOrigin` 两边顺序一致（LEFT=0 / CENTER=1 / RIGHT=2）；非法值告警并忽略。
+- **颜色**：`{ rgba: [r,g,b,a] }`（0–255）、`{ rgbaf: [...] }`（0–1）、原始数组、CSS hex / `rgb()` 字符串；常量 `show`、`properties`、`description`。
+- **高度保留**：与 GeoJSON 不同，地理坐标按 `1 + height / EARTH_SCALE` 归一化；`cartesian`（ECEF 米）除以 `EARTH_SCALE`。
+- 纯函数入口：`czmlToEntities(packets, entities, clock?)` 返回 `{ name?, clock?, warnings }`（`CzmlParseResult`）。
+
+### KmlDataSource 支持的子集
+
+- Document / Folder / Placemark（`name`、`description`）；几何：Point、LineString、LinearRing（折线）、Polygon（内外环）、MultiGeometry（拆成 `id#n` 实体）。
+- 样式：`Style` / `StyleMap`（`normal`）/ `styleUrl "#id"` + 内联 `Style` 覆盖（LineStyle / PolyStyle / IconStyle 的 `Icon/href` → billboard / LabelStyle）；KML 颜色 `aabbggrr`。
+- `TimeStamp/when` 与 `TimeSpan/begin|end` → `availability`；`ExtendedData/Data` → `entity.properties`；`altitudeMode`：`clampToGround`（缺省，贴地）与 `absolute`。
+- 纯函数入口：`parseKml(xml)` → `KmlModel`（`{ name?, placemarks, warnings }`）；`kmlToEntities(model, entities)` → `string[]`（警告）。
+
+**已知限制**（均记入 `warnings`）：
+- CZML 不支持：`reference` 属性、采样 `show`、采样 `polyline.positions`、`extrudedHeight`、image / grid / stripe 材质、`ellipse`、流式 packet 更新。
+- KML 不支持：`gx:Track`、GroundOverlay、NetworkLink、Region/Lod、PhotoOverlay、`Model`、`Schema`/`SchemaData`；`relativeToGround` 按 `absolute` 处理并告警；`PolyStyle` 的 outline / `fill=0` 不生效（面仍填充）；`LabelStyle` scale ≠ 1 忽略并告警。
+- 时钟与 availability：文档时钟与 `availability` 只在 `viewer.scene.clock` 绑定后才生效（见第 11 节）；示例页 [141_czmlKml](http://localhost:3000/examples/141_czmlKml.html)。

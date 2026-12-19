@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+  <Document>
+    <name>Styled KML</name>
+    <Style id="shared">
+      <LineStyle><color>ff0000ff</color><width>4</width></LineStyle>
+      <PolyStyle><color>8000ff00</color></PolyStyle>
+      <IconStyle><color>ffffffff</color><scale>1.5</scale><Icon><href>https://example.com/pin.png</href></Icon></IconStyle>
+      <LabelStyle><color>ff00ffff</color></LabelStyle>
+    </Style>
+    <Style id="override"><LineStyle><color>ffff0000</color><width>2</width></LineStyle></Style>
+    <StyleMap id="map1">
+      <Pair><key>normal</key><styleUrl>#shared</styleUrl></Pair>
+      <Pair><key>highlight</key><styleUrl>#override</styleUrl></Pair>
+    </StyleMap>
+    <Placemark id="p1">
+      <name>Inherited</name>
+      <styleUrl>#map1</styleUrl>
+      <Point><coordinates>116.39,39.9,0</coordinates></Point>
+    </Placemark>
+    <Placemark id="p2">
+      <name>Inlined</name>
+      <styleUrl>#shared</styleUrl>
+      <Style><LineStyle><color>ffff0000</color></LineStyle></Style>
+      <LineString><coordinates>116.39,39.9,0 116.40,39.91,0</coordinates></LineString>
+    </Placemark>
+    <Placemark id="p3">
+      <name>Poly</name>
+      <styleUrl>#shared</styleUrl>
+      <TimeSpan><begin>2026-01-01T00:00:00Z</begin><end>2026-01-01T01:00:00Z</end></TimeSpan>
+      <Polygon>
+        <outerBoundaryIs><LinearRing><coordinates>116.39,39.9,0 116.41,39.9,0 116.41,39.92,0 116.39,39.92,0 116.39,39.9,0</coordinates></LinearRing></outerBoundaryIs>
+        <innerBoundaryIs><LinearRing><coordinates>116.395,39.905,0 116.398,39.905,0 116.398,39.908,0 116.395,39.905,0</coordinates></LinearRing></innerBoundaryIs>
+      </Polygon>
+    </Placemark>
+  </Document>
+</kml>

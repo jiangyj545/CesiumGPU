@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 141：CZML / KML 数据源 - CesiumGPU</title>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:300px;max-width:400px;
+      padding:12px 14px;background:rgba(10,18,30,.82);border:1px solid rgba(120,180,255,.25);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 12px rgba(0,0,0,.45);}
+    .cg-panel h1{font-size:15px;color:#8ecafc;margin-bottom:4px;font-weight:600;}
+    .cg-panel .desc{font-size:12px;line-height:1.6;color:#9db4d0;margin-bottom:8px;}
+    .cg-panel #controls{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;}
+    .cg-panel #controls button{padding:5px 12px;font-size:12px;cursor:pointer;color:#cfe4ff;
+      background:rgba(40,80,140,.55);border:1px solid rgba(120,180,255,.35);border-radius:5px;}
+    .cg-panel #controls button:hover{background:rgba(60,110,180,.75);}
+    .cg-panel #result{font:12px/1.7 Consolas,Monaco,monospace;color:#b5e3a8;
+      white-space:pre-wrap;max-height:200px;overflow:auto;}
+  </style>
+</head>
+<body>
+  <div id="cesiumContainer"></div>
+  <div class="cg-panel">
+    <h1>141 CZML / KML 数据源</h1>
+    <p class="desc">离线内联数据演示 CzmlDataSource 与 KmlDataSource（文档化子集）：
+      CZML 文档时钟 + 点/线/面 + 采样动画 + availability；KML 样式继承 +
+      点/线/面/标签 + MultiGeometry 拆分。不依赖网络，直接可开。</p>
+    <div id="controls"></div>
+    <div id="result">初始化中…</div>
+  </div>
+  <script src="./js/demo-utils.js"></script>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+    import { CzmlDataSource } from '/src/dataSource/CzmlDataSource.ts';
+    import { KmlDataSource } from '/src/dataSource/KmlDataSource.ts';
+    const CZML_PACKETS = [
+      {
+        id: 'document', name: '141 示例 CZML', version: '1.0',
+        clock: {
+          interval: '2026-01-01T00:00:00Z/2026-01-01T00:02:00Z',
+          currentTime: '2026-01-01T00:00:00Z',
+          multiplier: 10,
+        },
+      },
+      {
+        id: 'demo-point', name: 'CZML 点位',
+        position: { cartographicDegrees: [116.39, 39.9, 500] },
+        point: { color: { rgba: [255, 220, 0, 255] }, pixelSize: 12 },
+        label: { text: 'CZML 点位', font: '14px sans-serif', fillColor: { rgba: [255, 255, 255, 255] } },
+      },
+      {
+        id: 'demo-line', name: 'CZML 线',
+        polyline: {
+          positions: { cartographicDegrees: [116.38, 39.88, 0, 116.42, 39.88, 0, 116.42, 39.9, 0] },
+          width: 4,
+          material: { solidColor: { color: { rgba: [80, 200, 255, 255] } } },
+        },
+      },
+      {
+        id: 'demo-poly', name: 'CZML 面',
+        availability: '2026-01-01T00:00:00Z/2026-01-01T00:02:00Z',
+        polygon: {
+          positions: { cartographicDegrees: [116.38, 39.91, 0, 116.4, 39.91, 0, 116.4, 39.93, 0, 116.38, 39.93, 0] },
+          material: { solidColor: { color: { rgba: [120, 255, 120, 140] } } },
+        },
+      },
+      {
+        id: 'demo-mover', name: '动画点',
+        availability: '2026-01-01T00:00:00Z/2026-01-01T00:02:00Z',
+        position: {
+          epoch: '2026-01-01T00:00:00Z',
+          interpolationAlgorithm: 'LINEAR',
+          cartographicDegrees: [0, 116.385, 39.86, 300, 60, 116.405, 39.865, 600, 120, 116.425, 39.86, 300],
+        },
+        point: { color: { rgba: [255, 120, 255, 255] }, pixelSize: 14 },
+        label: { text: 'Mover', font: '14px sans-serif', fillColor: { rgba: [255, 220, 255, 255] } },
+      },
+    ];
+    const KML_TEXT = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<kml xmlns="http://www.opengis.net/kml/2.2">',
+      '<Document>',
+      '<name>141 示例 KML</name>',
+      '<Style id="lineRed"><LineStyle><color>ff0000ff</color><width>4</width></LineStyle></Style>',
+      '<Style id="polyGreen"><PolyStyle><color>8000ff00</color></PolyStyle></Style>',
+      '<Style id="labelWhite"><LabelStyle><color>ffffffff</color></LabelStyle></Style>',
+      '<Placemark id="kml-point"><name>KML 标签点</name><styleUrl>#labelWhite</styleUrl>',
+      '<Point><coordinates>116.45,39.9,0</coordinates></Point></Placemark>',
+      '<Placemark id="kml-line"><name>KML 线</name><styleUrl>#lineRed</styleUrl>',
+      '<LineString><coordinates>116.44,39.88,0 116.48,39.88,0 116.48,39.9,0</coordinates></LineString></Placemark>',
+      '<Placemark id="kml-poly"><name>KML 面</name><styleUrl>#polyGreen</styleUrl>',
+      '<TimeSpan><begin>2026-01-01T00:00:00Z</begin><end>2026-01-01T00:02:00Z</end></TimeSpan>',
+      '<Polygon><outerBoundaryIs><LinearRing><coordinates>116.44,39.91,0 116.48,39.91,0 116.48,39.93,0 116.44,39.93,0 116.44,39.91,0</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark>',
+      '<Placemark id="kml-multi"><name>KML Multi</name>',
+      '<MultiGeometry><Point><coordinates>116.46,39.94,0</coordinates></Point><Point><coordinates>116.47,39.94,0</coordinates></Point></MultiGeometry>',
+      '</Placemark>',
+      '</Document>',
+      '</kml>',
+    ].join('\n');
+    async function demo(viewer, engine) {
+      const scene = viewer.scene;
+      const resultEl = document.getElementById('result');
+      const controlsEl = document.getElementById('controls');
+
+      // 1) 离线加载：CZML 传已解析 packet 数组；KML 传内联 XML 字符串
+      const czml = await CzmlDataSource.load(CZML_PACKETS);
+      const kml = await KmlDataSource.loadString(KML_TEXT);
+
+      // 2) 实体入场景（EntityVisualizer 监听 scene.entities）
+      for (const e of czml.entities.values) scene.entities.add(e);
+      for (const e of kml.entities.values) scene.entities.add(e);
+
+      // 3) 文档时钟：显式绑定 scene.clock 后 SampledProperty / availability 才按时间求值
+      scene.clock = viewer.clock;
+      if (czml.clock?.current) viewer.clock.currentTime = czml.clock.current.clone();
+      if (typeof czml.clock?.multiplier === 'number') viewer.clock.multiplier = czml.clock.multiplier;
+      viewer.clock.shouldAnimate = true;
+      const startT = czml.clock?.start ?? null;
+      const stopT = czml.clock?.stop ?? null;
+      const warnings = [...czml.warnings, ...kml.warnings];
+      function render() {
+        const t = viewer.clock.currentTime.toIso8601();
+        const lines = [
+          `CZML: ${czml.name} · ${czml.entities.length} 实体 · 警告 ${czml.warnings.length} 条`,
+          `KML : ${kml.name} · ${kml.entities.length} 实体 · 警告 ${kml.warnings.length} 条`,
+          `场景实体总数: ${scene.entities.length}`,
+          `时钟: ${t} ×${viewer.clock.multiplier} ${viewer.clock.shouldAnimate ? '▶' : '⏸'}`,
+        ];
+        for (const w of warnings) lines.push(`警告: ${w}`);
+        resultEl.textContent = lines.join('\n');
+      }
+      const makeBtn = (label, onClick) => {
+        const b = document.createElement('button');
+        b.textContent = label;
+        b.addEventListener('click', onClick);
+        controlsEl.appendChild(b);
+        return b;
+      };
+      // 飞到示例区域（北京上空）
+      makeBtn('飞到示例区域', () => {
+        viewer.camera.flyTo({
+          destination: { lon: 116.42, lat: 39.9, height: 7200 },
+          orientation: { heading: 0, pitch: -0.7 },
+          duration: 1.5,
+        });
+      });
+      // 播放 / 暂停文档时钟
+      const playBtn = makeBtn('暂停', () => {
+        viewer.clock.toggle();
+        playBtn.textContent = viewer.clock.shouldAnimate ? '暂停' : '播放';
+        render();
+      });
+      // 倍速切换
+      for (const m of [1, 10, 60]) {
+        makeBtn(`${m}×`, () => { viewer.clock.multiplier = m; render(); });
+      }
+      // 在文档时钟区间内循环播放（availability 为 [start, stop) 左闭右开）
+      setInterval(() => {
+        if (startT && stopT && engine.JulianDate.compare(viewer.clock.currentTime, stopT) > 0) {
+          viewer.clock.currentTime = startT.clone();
+        }
+        render();
+      }, 200);
+      render();
+    }
+
+    // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return）────────
+    (async () => {
+      let viewer;
+      window.viewer = null; // debug hook for QA probes
+      try {
+        ({ viewer } = await DemoUtils.startup({
+          engine,
+          view: [116.42, 39.9, 7200],
+          imagery: 'tianditu',
+          title: '141 · CZML / KML 数据源',
+        }));
+      } catch (err) {
+        window.__DEMO_OK = false;
+        return; // 错误面板已由 DemoUtils 显示（无 WebGPU 环境属正常降级）
+      }
+      try {
+        window.viewer = viewer;
+        await demo(viewer, engine);
+        DemoUtils.showCode(demo, '141 · CZML / KML 数据源 · 核心代码');
+        window.__DEMO_OK = true;
+      } catch (err) {
+        window.__DEMO_OK = false;
+        DemoUtils.showError('示例逻辑执行失败', err);
+      }
+    })();
+  </script>
+</body>
+</html>

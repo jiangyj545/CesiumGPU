@@ -12,7 +12,10 @@
  *    `TileNode.contents`（`content` = 首个内容，兼容旧代码/旧测试）；
  * ④ 隐式瓦片（implicit tiling）：`TileNode.implicit` 元数据 + `expandImplicitSubtree`
  *    把一棵已解码子树展开成 `children` / `contents`；`loadSubtree` 取数并解码子树
- *    （支持二进制 `subt` / JSON 与外部 buffer）。
+ *    （支持二进制 `subt` / JSON 与外部 buffer）；
+ * ⑤ 只读元数据（3D Tiles 1.1 核心 metadata / 1.0 `3DTILES_metadata` 扩展）：tileset 级
+ *    `root.tilesetMetadata`、tile 级 `TileNode.metadata`、content 级 `TileContent.metadata`
+ *    （解析见 `TilesetMetadata.ts`；不参与渲染/调度，结构错误只 warn 不阻断加载）。
  *
  * ── transform 归一化推导（为什么左乘 S、子级为何只右乘）────────────────
  *
@@ -53,6 +56,12 @@ import {
   subtreeNodeCount,
 } from './ImplicitTiling';
 import { type Subtree, decodeSubtree } from './SubtreeDecoder';
+import {
+  type TileMetadataEntity,
+  type TilesetMetadataResult,
+  readInlineMetadataEntity,
+  readTilesetMetadata,
+} from './TilesetMetadata';
 
 /** WGS84 赤道半径（米）——1 引擎单位 = 6378137 米（同 Camera.EARTH_SCALE）。 */
 export const TILESET_EARTH_SCALE = 6378137.0;
@@ -67,12 +76,15 @@ export type TileContentKind = 'b3dm' | 'glb' | 'pnts' | 'i3dm' | 'cmpt' | 'unkno
  * tileset 级支持扩展白名单（`extensionsRequired` 门禁依据）：
  * - `3DTILES_implicit_tiling`：隐式瓦片（1.1 起为核心字段 `implicitTiling`）；
  * - `3DTILES_multiple_contents`：1.0 多内容扩展（`content.extensions` 里的 `contents[]`）；
- * - `3DTILES_content_gltf`：1.1 直接以 glTF 为瓦片内容（`.glb` / `data:` 内嵌）。
+ * - `3DTILES_content_gltf`：1.1 直接以 glTF 为瓦片内容（`.glb` / `data:` 内嵌）；
+ * - `3DTILES_metadata`：1.0 metadata 扩展（1.1 起提升为核心 `schema` / `metadata`）。
+ *   本引擎只读解析内联 JSON 值（不渲染、不参与样式），放行 required 门禁以免合法 tileset 被拒。
  */
 const SUPPORTED_TILESET_EXTENSIONS: readonly string[] = [
   '3DTILES_implicit_tiling',
   '3DTILES_multiple_contents',
   '3DTILES_content_gltf',
+  '3DTILES_metadata',
 ];
 
 /** 单棵子树展开出的节点数上限（防病态 subtreeLevels 一次性合成百万节点）。 */
@@ -84,6 +96,8 @@ export interface TileContent {
   /** 相对 tileset.json 解析、再经 urlDecorator 加工后的最终请求 URL。 */
   resolvedUrl: string;
   kind: TileContentKind;
+  /** 内容级元数据实体（1.1 `content.metadata` / 1.0 扩展 `content.extensions['3DTILES_metadata']`）；只读。 */
+  metadata?: TileMetadataEntity;
 }
 
 /**
@@ -140,6 +154,10 @@ export interface TileNode {
   depth: number;
   /** 隐式瓦片元数据（仅隐式瓦片树的节点带）。 */
   implicit?: ImplicitTileInfo;
+  /** 瓦片级元数据实体（1.1 `tile.metadata` / 1.0 扩展 `tile.extensions['3DTILES_metadata']`）；只读。 */
+  metadata?: TileMetadataEntity;
+  /** tileset 级元数据（schema / tileset 实体 / 内联属性表）；仅 `parseTileset` 返回的根节点带。 */
+  tilesetMetadata?: TilesetMetadataResult;
 }
 
 /** 每请求 URL 加工钩子（Google Tiles 的 key 注入等）。返回最终 URL。 */
@@ -163,6 +181,8 @@ interface RawBoundingVolume {
 interface RawContent {
   uri?: string;
   extensions?: Record<string, unknown>;
+  /** 3D Tiles 1.1 核心 content 级 metadata 实体（只读）。 */
+  metadata?: unknown;
 }
 
 interface RawImplicitTiling {
@@ -184,6 +204,8 @@ interface RawTile {
   implicitTiling?: RawImplicitTiling;
   /** 瓦片级扩展（1.0 的 `3DTILES_implicit_tiling`、`3DTILES_multiple_contents` 等）。 */
   extensions?: Record<string, unknown>;
+  /** 3D Tiles 1.1 核心 tile 级 metadata 实体（只读）。 */
+  metadata?: unknown;
 }
 
 interface RawTileset {
@@ -324,7 +346,12 @@ export function parseTileset(
   if (!root) throw new Error('TilesetContentLoader: tileset.json 缺少 root 节点');
 
   const rootTransform = readTransform(root.transform);
-  return buildNode(root, rootTransform, null, 0, 'REPLACE', baseUrl, options);
+  const rootNode = buildNode(root, rootTransform, null, 0, 'REPLACE', baseUrl, options);
+  // tileset 级只读元数据（schema / tileset 实体 / 内联属性表）：挂在根节点上；结构错误降级为 warn
+  const tilesetMetadata = readTilesetMetadata(json);
+  rootNode.tilesetMetadata = tilesetMetadata;
+  for (const warning of tilesetMetadata.warnings) console.warn(warning);
+  return rootNode;
 }
 
 /** 16 元列主序 → Matrix4；缺省单位阵。 */
@@ -374,6 +401,9 @@ function buildNode(
     parent: null,
     depth,
   };
+  // 瓦片级只读元数据（1.1 核心 `metadata` 优先，回退 1.0 扩展）；结构非法只 warn，不阻断树加载
+  const tileMetadata = readInlineMetadataEntity(raw, 'TilesetContentLoader: tile');
+  if (tileMetadata) node.metadata = tileMetadata;
 
   if (implicitRaw) {
     node.implicit = resolveImplicit(implicitRaw, raw, node, baseUrl, options);
@@ -457,6 +487,8 @@ function resolveContent(
 ): TileContent | null {
   if (!raw || typeof raw.uri !== 'string' || raw.uri.length === 0) return null;
   const uri = raw.uri;
+  // 内容级只读元数据（1.1 核心 `content.metadata` 优先，回退 1.0 扩展）；结构非法只 warn
+  const metadata = readInlineMetadataEntity(raw, 'TilesetContentLoader: content');
   // 3DTiles 1.1 内嵌 content：uri 为 data: URI（base64 glb 内嵌进
   // tileset.json）。不走 URL 相对解析（无 base 可言）、也不过 urlDecorator
   // （key 注入等对自包含数据无意义）；resolvedUrl 原样持有，取数层
@@ -465,10 +497,10 @@ function resolveContent(
     const comma = uri.indexOf(',');
     const mime = comma > 5 ? uri.slice(5, comma).split(';')[0].toLowerCase() : '';
     const kind: TileContentKind = mime.includes('gltf') || mime === '' ? 'glb' : 'unknown';
-    return { uri, resolvedUrl: uri, kind };
+    return { uri, resolvedUrl: uri, kind, ...(metadata ? { metadata } : {}) };
   }
   const resolvedUrl = resolveAbsoluteUrl(uri, baseUrl, options);
-  return { uri, resolvedUrl, kind: kindFromTileUri(uri) };
+  return { uri, resolvedUrl, kind: kindFromTileUri(uri), ...(metadata ? { metadata } : {}) };
 }
 
 // ── 隐式瓦片（implicit tiling） ──────────────────────────────────────────────

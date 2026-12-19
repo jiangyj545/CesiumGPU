@@ -1,0 +1,21 @@
+{
+  "authenticationResultCode": "ValidCredentials",
+  "brandLogoUri": "https://example.com/brand.png",
+  "copyright": "Fixture Bing Maps",
+  "resourceSets": [
+    {
+      "estimatedTotal": 1,
+      "resources": [
+        {
+          "imageHeight": 256,
+          "imageWidth": 256,
+          "imageUrl": "https://{s}.tiles.example.com/tiles/a{quadkey}.jpeg?g=1&mkt={culture}",
+          "imageUrlSubdomains": ["t0", "t1", "t2", "t3"],
+          "zoomMax": 21
+        }
+      ]
+    }
+  ],
+  "statusCode": 200,
+  "statusDescription": "OK"
+}

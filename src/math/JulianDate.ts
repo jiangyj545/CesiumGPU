@@ -1,8 +1,34 @@
 /**
+ * Days from 1970-01-01 to the given proleptic-Gregorian civil date (Howard
+ * Hinnant's `days_from_civil`). Exact for every year (no month rollover edge
+ * cases like the textbook Meeus formula in January / February).
+ */
+function daysFromCivil(year: number, month: number, day: number): number {
+  const y   = month <= 2 ? year - 1 : year;
+  const era = Math.floor(y / 400);
+  const yoe = y - era * 400;                                           // [0, 399]
+  const doy = Math.floor((153 * (month + (month > 2 ? -3 : 9)) + 2) / 5) + day - 1; // [0, 365]
+  const doe = yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy; // [0, 146096]
+  return era * 146097 + doe - 719468;
+}
+
+/** JD 2440587.5 = 1970-01-01T00:00:00Z; midnight of a civil date has dayNumber 2440587 + days. */
+const UNIX_EPOCH_DAY_NUMBER = 2440587;
+
+/**
  * JulianDate - A representation of a date and time in the Julian date format,
  * matching Cesium's JulianDate API.
+ *
+ * Convention (Cesium-compatible): the full Julian date is
+ * `dayNumber + secondsOfDay / 86400`, i.e. `dayNumber` is the integer Julian
+ * Day Number at **noon UTC** of the calendar day and `secondsOfDay` counts from
+ * that noon (midnight = 43200). `2026-01-01T00:00:00Z` therefore is
+ * `dayNumber 2461041`, `secondsOfDay 43200`.
  */
 export class JulianDate {
+  /** Seconds per day. */
+  static readonly SECONDS_PER_DAY = 86400;
+
   /** The Julian day number (integer part of the Julian date). */
   readonly dayNumber: number;
   /** The number of seconds elapsed into the day (0..86400). */
@@ -16,33 +42,86 @@ export class JulianDate {
   }
 
   /**
-   * Create a JulianDate from a JavaScript Date (treated as UTC).
+   * Create a JulianDate from a JavaScript Date (treated as UTC), keeping
+   * milliseconds.
+   *
+   * @throws when the Date is invalid (`NaN` time value).
    */
   static fromDate(date: Date): JulianDate {
-    const y   = date.getUTCFullYear();
-    const m   = date.getUTCMonth() + 1; // 1-12
-    const d   = date.getUTCDate();
-    const h   = date.getUTCHours();
-    const min = date.getUTCMinutes();
-    const s   = date.getUTCSeconds();
+    const time = date.getTime();
+    if (!Number.isFinite(time)) {
+      throw new Error('JulianDate.fromDate: invalid Date (NaN time value)');
+    }
+    const secondsOfDay =
+      date.getUTCHours() * 3600 +
+      date.getUTCMinutes() * 60 +
+      date.getUTCSeconds() +
+      date.getUTCMilliseconds() / 1000;
+    // The constructor folds the +12 h noon offset into dayNumber / secondsOfDay.
+    return new JulianDate(
+      daysFromCivil(date.getUTCFullYear(), date.getUTCMonth() + 1, date.getUTCDate()) + UNIX_EPOCH_DAY_NUMBER,
+      secondsOfDay + 43200
+    );
+  }
 
-    // Standard algorithm for Julian Day Number (valid for Gregorian calendar).
-    // Reference: Meeus, "Astronomical Algorithms", 2nd ed., Chapter 7.
-    // The constants 4716, 30.6001, and 1524 arise from the historical alignment
-    // of the Julian calendar epoch and Gregorian reform offsets.
-    const A   = Math.floor(y / 100);          // century number
-    const B   = 2 - A + Math.floor(A / 4);   // Gregorian calendar correction
-    const jdn = Math.floor(365.25 * (y + 4716))   // whole years since Julian epoch
-              + Math.floor(30.6001 * (m + 1))      // whole months (30.6001 avoids rounding)
-              + d + B - 1524;                       // day + correction - epoch offset
+  /**
+   * Create a JulianDate from an ISO 8601 string.
+   *
+   * Accepted forms: `YYYY-MM-DD`, `YYYY-MM-DDThh:mm[:ss[.sss]]`, with `T` or a
+   * space separator, optional fractional seconds (any precision, kept to the
+   * millisecond) and an optional `Z` / `±hh:mm` / `±hhmm` offset. A missing
+   * offset means UTC (Cesium treats a bare wall-clock string as UTC too).
+   *
+   * @throws when the string is not a supported ISO 8601 date or names a
+   *   non-existent calendar day (e.g. `2026-02-30`).
+   */
+  static fromIso8601(iso: string): JulianDate {
+    if (typeof iso !== 'string') {
+      throw new Error('JulianDate.fromIso8601: expected a string');
+    }
+    const text = iso.trim();
+    const match = /^(\d{4})-(\d{2})-(\d{2})(?:[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?)?(Z|z|[+-]\d{2}:?\d{2})?$/.exec(text);
+    if (!match) {
+      throw new Error(`JulianDate.fromIso8601: invalid ISO 8601 date "${iso}"`);
+    }
+    const year   = Number(match[1]);
+    const month  = Number(match[2]);
+    const day    = Number(match[3]);
+    const hour   = match[4] === undefined ? 0 : Number(match[4]);
+    const minute = match[5] === undefined ? 0 : Number(match[5]);
+    const second = match[6] === undefined ? 0 : Number(match[6]);
+    const fraction = match[7] === undefined ? 0 : Number(`0.${match[7]}`);
+    const zone = match[8];
 
-    // Fractional day: Julian dates start at noon, so midnight = 0.5 days after JDN
-    const secondsOfDay = h * 3600 + min * 60 + s;
+    const probe = new Date(Date.UTC(year, month - 1, day));
+    if (
+      probe.getUTCFullYear() !== year ||
+      probe.getUTCMonth() !== month - 1 ||
+      probe.getUTCDate() !== day ||
+      hour > 23 || minute > 59 || second > 60 ||
+      !Number.isFinite(fraction)
+    ) {
+      throw new Error(`JulianDate.fromIso8601: invalid calendar date "${iso}"`);
+    }
 
-    // JDN already corresponds to noon; midnight of that calendar day = JDN - 0.5.
-    // We store the integer day as (JDN - 1) to align dayNumber with midnight,
-    // matching Cesium's convention where secondsOfDay starts at midnight.
-    return new JulianDate(jdn - 1, secondsOfDay + 43200 /* +12 h = noon offset */);
+    let secondsOfDay = hour * 3600 + minute * 60 + second + fraction;
+    if (zone !== undefined && zone !== 'Z' && zone !== 'z') {
+      const sign = zone[0] === '-' ? -1 : 1;
+      const digits = zone.slice(1).replace(':', '');
+      const offsetHours = Number(digits.slice(0, 2));
+      const offsetMinutes = Number(digits.slice(2, 4));
+      if (!Number.isFinite(offsetHours) || !Number.isFinite(offsetMinutes) || offsetHours > 23 || offsetMinutes > 59) {
+        throw new Error(`JulianDate.fromIso8601: invalid UTC offset in "${iso}"`);
+      }
+      // 08:00+08:00 is 00:00Z: subtract the offset to obtain UTC wall time.
+      secondsOfDay -= sign * (offsetHours * 3600 + offsetMinutes * 60);
+    }
+
+    // The constructor normalises the (possibly negative) offset into day carries.
+    return new JulianDate(
+      daysFromCivil(year, month, day) + UNIX_EPOCH_DAY_NUMBER,
+      secondsOfDay + 43200
+    );
   }
 
   /**
@@ -61,36 +140,24 @@ export class JulianDate {
   }
 
   /**
-   * Convert back to a JavaScript Date (UTC).
+   * Convert back to a JavaScript Date (UTC), rounded to the nearest millisecond.
+   * Exact inverse of {@link JulianDate.fromDate} for every millisecond.
    */
   toDate(): Date {
-    // Julian date → Gregorian calendar (Meeus, "Astronomical Algorithms", ch. 7)
-    const jd = this.toJulianDate() + 0.5;
-    const Z  = Math.floor(jd);
-    const F  = jd - Z;
+    // JD 2440587.5 = 1970-01-01T00:00:00Z; dayNumber counts from noon.
+    const daysSinceUnixEpoch = this.dayNumber - 2440587;
+    const unixMs = daysSinceUnixEpoch * 86400000 + Math.round(this.secondsOfDay * 1000) - 43200000;
+    return new Date(unixMs);
+  }
 
-    let A: number;
-    if (Z < 2299161) {
-      A = Z;
-    } else {
-      const alpha = Math.floor((Z - 1867216.25) / 36524.25);
-      A = Z + 1 + alpha - Math.floor(alpha / 4);
-    }
-    const Bv = A + 1524;
-    const C  = Math.floor((Bv - 122.1) / 365.25);
-    const D  = Math.floor(365.25 * C);
-    const E  = Math.floor((Bv - D) / 30.6001);
+  /** ISO 8601 representation `YYYY-MM-DDThh:mm:ss.sssZ` (always UTC, millisecond precision). */
+  toIso8601(): string {
+    return this.toDate().toISOString();
+  }
 
-    const day   = Bv - D - Math.floor(30.6001 * E);
-    const month = E < 14 ? E - 1 : E - 13;
-    const year  = month > 2 ? C - 4716 : C - 4715;
-
-    const totalSec = F * 86400;
-    const hours    = Math.floor(totalSec / 3600);
-    const minutes  = Math.floor((totalSec % 3600) / 60);
-    const seconds  = Math.floor(totalSec % 60);
-
-    return new Date(Date.UTC(year, month - 1, day, hours, minutes, seconds));
+  /** Copy this date. */
+  clone(): JulianDate {
+    return new JulianDate(this.dayNumber, this.secondsOfDay);
   }
 
   /**
@@ -112,6 +179,40 @@ export class JulianDate {
   equals(other: JulianDate): boolean {
     return this.dayNumber === other.dayNumber
         && this.secondsOfDay === other.secondsOfDay;
+  }
+
+  /** True when `left` and `right` denote the same instant (static form, Cesium parity). */
+  static equals(left: JulianDate, right: JulianDate): boolean {
+    return left.equals(right);
+  }
+
+  /** Three-way comparison: −1 when `left < right`, 0 when equal, +1 when `left > right`. */
+  static compare(left: JulianDate, right: JulianDate): number {
+    if (left.dayNumber < right.dayNumber) return -1;
+    if (left.dayNumber > right.dayNumber) return 1;
+    if (left.secondsOfDay < right.secondsOfDay) return -1;
+    if (left.secondsOfDay > right.secondsOfDay) return 1;
+    return 0;
+  }
+
+  /** True when `left` is strictly earlier than `right`. */
+  static lessThan(left: JulianDate, right: JulianDate): boolean {
+    return JulianDate.compare(left, right) < 0;
+  }
+
+  /** True when `left` is earlier than or equal to `right`. */
+  static lessThanOrEquals(left: JulianDate, right: JulianDate): boolean {
+    return JulianDate.compare(left, right) <= 0;
+  }
+
+  /** True when `left` is strictly later than `right`. */
+  static greaterThan(left: JulianDate, right: JulianDate): boolean {
+    return JulianDate.compare(left, right) > 0;
+  }
+
+  /** True when `left` is later than or equal to `right`. */
+  static greaterThanOrEquals(left: JulianDate, right: JulianDate): boolean {
+    return JulianDate.compare(left, right) >= 0;
   }
 }
 

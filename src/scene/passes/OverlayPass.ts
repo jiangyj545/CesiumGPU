@@ -16,6 +16,7 @@ import {
   type TerrainHeightSampler,
 } from '../../dataSource/BillboardStyle';
 import { Cartesian3 } from '../../math/Cartesian3';
+import type { JulianDate } from '../../math/JulianDate';
 import {
   OVERLAY_CAMERA_OFFSETS,
   OVERLAY_CAMERA_UBO_SIZE,
@@ -38,6 +39,27 @@ const LABEL_PAD_Y = 4;
 const LABEL_LIFT_PX = 12;
 /** LRU capacity for baked label textures. */
 const LABEL_CACHE_LIMIT = 128;
+/** Max characters of a billboard URL echoed in warnings / GPU labels. */
+const BILLBOARD_URL_LOG_LIMIT = 80;
+
+/**
+ * Safe URL summary for warnings and debug labels: strips query/hash (signed
+ * tokens stay out of logs), shortens data URIs to their media-type prefix, and
+ * caps the length at 80 characters.
+ */
+function summarizeBillboardUrl(url: string): string {
+  if (/^data:/i.test(url)) {
+    const comma = url.indexOf(',');
+    const prefix = comma >= 0 ? url.slice(0, comma) : url.slice(0, 40);
+    const shortPrefix = prefix.length > 40 ? `${prefix.slice(0, 40)}…` : prefix;
+    return `${shortPrefix},…(data URI, ${url.length} chars)`;
+  }
+  const cut = url.search(/[?#]/);
+  const base = cut >= 0 ? url.slice(0, cut) : url;
+  return base.length > BILLBOARD_URL_LOG_LIMIT
+    ? `${base.slice(0, BILLBOARD_URL_LOG_LIMIT - 3)}...`
+    : base;
+}
 
 /**
  * Frames an evicted label texture stays alive before destroy(), so previous
@@ -62,6 +84,38 @@ interface LabelEntry {
   /** Baked size in pixels (== quad size on screen). */
   width: number;
   height: number;
+}
+
+/** Image sources accepted by `queue.copyExternalImageToTexture` that expose `width`/`height`. */
+export type BillboardImage = ImageBitmap | HTMLCanvasElement | OffscreenCanvas;
+
+/** Loads a billboard image from its URL (`entity.billboard.image`). */
+export type BillboardImageLoader = (url: string) => Promise<BillboardImage>;
+
+/** Optional OverlayPass configuration (6th constructor argument). */
+export interface OverlayPassOptions {
+  /**
+   * Override how billboard images are fetched (default: `fetch` → `blob` →
+   * `createImageBitmap`). Tests inject a stub so no network / DOM is needed.
+   */
+  loadBillboardImage?: BillboardImageLoader;
+}
+
+/** State of one URL-keyed billboard texture in the overlay cache. */
+interface BillboardEntry {
+  state: 'loading' | 'ready' | 'failed';
+  texture: GPUTexture | null;
+  width: number;
+  height: number;
+}
+
+/** Default billboard image loader: fetch → blob → createImageBitmap. */
+async function defaultLoadBillboardImage(url: string): Promise<BillboardImage> {
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`billboard image request failed with HTTP ${response.status}: ${url}`);
+  }
+  return createImageBitmap(await response.blob());
 }
 
 interface DrawSegment {
@@ -95,6 +149,22 @@ export class OverlayPass implements IPass {
   private _terrainSampler: TerrainHeightSampler | null = null;
   private _gbufferPass: GBufferPass;
   private _format: GPUTextureFormat;
+
+  /**
+   * 场景时钟（W3）：`Scene.clock` 绑定后由 `Scene.render` 每帧经 {@link setTime}
+   * 下发；`undefined` = 未绑定 → `resolveProperty` 收到 `undefined`，与引入前逐位一致。
+   */
+  private _time: JulianDate | undefined = undefined;
+
+  /**
+   * 回调：billboard 图片异步加载到位时触发（`Scene` 接到 `scene.requestRender()`，
+   * 按需渲染模式下出一帧）。未设置 = 忽略。
+   */
+  onBillboardLoaded: (() => void) | null = null;
+
+  /** URL → billboard texture cache (lazy fetch; failed URLs stay failed). */
+  private _billboards = new Map<string, BillboardEntry>();
+  private _loadBillboardImage: BillboardImageLoader = defaultLoadBillboardImage;
 
   private _width  = 1;
   private _height = 1;
@@ -153,13 +223,16 @@ export class OverlayPass implements IPass {
     gbufferPass: GBufferPass,
     format: GPUTextureFormat,
     /** Terrain height sampler for entity HeightReference (P2-4); nullable. */
-    terrainSampler?: TerrainHeightSampler | null
+    terrainSampler?: TerrainHeightSampler | null,
+    /** Optional overrides (billboard image loader for tests). */
+    options?: OverlayPassOptions
   ) {
     this._context     = context;
     this._entities    = entities;
     this._gbufferPass = gbufferPass;
     this._format      = format;
     this._terrainSampler = terrainSampler ?? null;
+    if (options?.loadBillboardImage) this._loadBillboardImage = options.loadBillboardImage;
   }
 
   /**
@@ -246,6 +319,19 @@ export class OverlayPass implements IPass {
   }
 
   /**
+   * 下发本帧场景时间（W3 时间通路）：`Scene.render` 在 pass 更新前把 `scene.clock?.currentTime`
+   * 传进来；`null` / `undefined` = 未绑定 → `resolveProperty` 收到 `undefined`（旧契约）。
+   */
+  setTime(time: JulianDate | null | undefined): void {
+    this._time = time ?? undefined;
+  }
+
+  /** Number of quads (points / billboards / labels + outline passes) emitted by the last {@link updateCamera}. */
+  get quadCount(): number {
+    return this._quadCount;
+  }
+
+  /**
    * Per-frame CPU stage: upload camera uniforms, project every visible
    * point/label entity to pixel space and fill the dynamic vertex buffer.
    * Must be called once per frame before {@link execute}.
@@ -288,10 +374,11 @@ export class OverlayPass implements IPass {
     const vp = camera.viewProjectionMatrix.values;
 
     for (const entity of this._entities.values) {
-      if (!entity.show) continue;
+      // 实体总开关 + availability（W3）：无时钟 / 无区间时 isAvailable 恒真，旧行为不变。
+      if (!entity.show || !entity.isAvailable(this._time)) continue;
       // Dynamic position Property (CallbackProperty, ...): sampled per frame,
       // then re-scaled for CLAMP/RELATIVE_TO_GROUND height references (P2-4).
-      const raw = resolveProperty(entity.position);
+      const raw = resolveProperty(entity.position, this._time);
       if (!raw) continue;
       const p = applyHeightReference(raw, entity.heightReference, this._terrainSampler);
 
@@ -325,7 +412,7 @@ export class OverlayPass implements IPass {
           point.verticalOrigin ?? VerticalOrigin.CENTER,
           point.pixelSize,
           point.pixelSize,
-          resolveProperty(point.pixelOffset)
+          resolveProperty(point.pixelOffset, this._time)
         );
         const quadDepth = depthTestDisabled(point.disableDepthTestDistance, distanceMetres)
           ? 0 // depth 属性 0 → 场景深度永不可能更近 → 片元永不裁弃
@@ -345,13 +432,68 @@ export class OverlayPass implements IPass {
         }
       }
 
+      // Image billboard (W3): drawn with the label texture pipeline; the texture
+      // is cached per URL and skipped until its image has loaded.
+      const billboard = entity.billboard;
+      if (
+        billboard &&
+        typeof billboard.image === 'string' &&
+        billboard.image.length > 0 &&
+        billboard.show !== false &&
+        this._quadCount < MAX_QUADS &&
+        (billboard.distanceDisplayCondition?.isVisible(distanceMetres) ?? true)
+      ) {
+        const billboardEntry = this._getOrCreateBillboard(billboard.image);
+        if (billboardEntry && billboardEntry.state === 'ready' && billboardEntry.texture) {
+          const bg = this._getBindGroup(billboardEntry.texture);
+          const scale = typeof billboard.scale === 'number' && Number.isFinite(billboard.scale) && billboard.scale > 0
+            ? billboard.scale
+            : 1;
+          const baseWidth = typeof billboard.width === 'number' && Number.isFinite(billboard.width) && billboard.width > 0
+            ? billboard.width
+            : billboardEntry.width;
+          const baseHeight = typeof billboard.height === 'number' && Number.isFinite(billboard.height) && billboard.height > 0
+            ? billboard.height
+            : billboardEntry.height;
+          const quadWidth = baseWidth * scale;
+          const quadHeight = baseHeight * scale;
+          if (bg && quadWidth > 0 && quadHeight > 0) {
+            const { dx, dy } = billboardScreenOffset(
+              billboard.horizontalOrigin ?? HorizontalOrigin.CENTER,
+              billboard.verticalOrigin ?? VerticalOrigin.CENTER,
+              quadWidth,
+              quadHeight,
+              resolveProperty(billboard.pixelOffset, this._time)
+            );
+            const quadDepth = depthTestDisabled(billboard.disableDepthTestDistance, distanceMetres)
+              ? 0
+              : depth;
+            if (this._appendSizedQuad(
+              px + dx - quadWidth / 2,
+              py + dy - quadHeight / 2,
+              quadWidth,
+              quadHeight,
+              billboard.color ?? Color.WHITE,
+              quadDepth
+            )) {
+              this._segments.push({
+                pipeline: this._pipelineLabel!,
+                bindGroup: bg,
+                firstVertex: (this._quadCount - 1) * VERTICES_PER_QUAD,
+                vertexCount: VERTICES_PER_QUAD,
+              });
+            }
+          }
+        }
+      }
+
       const label = entity.label;
       if (
         label &&
         this._quadCount < MAX_QUADS &&
         (label.distanceDisplayCondition?.isVisible(distanceMetres) ?? true)
       ) {
-        const labelText = resolveProperty(label.text);
+        const labelText = resolveProperty(label.text, this._time);
         if (!labelText) continue;
         const style = label.style ?? LabelStyle.FILL;
         const entry = this._getOrCreateLabel(labelText, style);
@@ -362,7 +504,7 @@ export class OverlayPass implements IPass {
         // pixelOffset）；未指定时保留旧行为（点上方 + LABEL_LIFT_PX），
         // pixelOffset 仍叠加。`[x, y]` 数组写法同样生效（2026-12-07 前被静默忽略：
         // 119 / 122 / 128–131 页的 `pixelOffset: [0, -18]` 之类的偏移此前从未起作用）。
-        const pixelOffset = normalizePixelOffset(resolveProperty(label.pixelOffset));
+        const pixelOffset = normalizePixelOffset(resolveProperty(label.pixelOffset, this._time));
         const explicit =
           label.horizontalOrigin !== undefined || label.verticalOrigin !== undefined;
         const { dx, dy } = explicit
@@ -501,6 +643,8 @@ export class OverlayPass implements IPass {
   destroy(): void {
     for (const entry of this._labelCache.values()) entry.texture.destroy();
     this._labelCache.clear();
+    for (const entry of this._billboards.values()) entry.texture?.destroy();
+    this._billboards.clear();
     for (const r of this._retiredTextures) r.texture.destroy();
     this._retiredTextures = [];
     this._bindGroupCache.clear();
@@ -654,6 +798,88 @@ export class OverlayPass implements IPass {
 
     this._quadCount++;
     return true;
+  }
+
+  /**
+   * Begin (or look up) the billboard texture for `url`. Kicked off lazily on
+   * the first frame the billboard is visible; the entry stays `'loading'`
+   * until the image arrives (frames skip the quad meanwhile) and `'failed'`
+   * when loading fails (logged once, never retried). On success
+   * {@link onBillboardLoaded} is invoked so render-on-demand schedules a frame.
+   */
+  private _getOrCreateBillboard(url: string): BillboardEntry {
+    const existing = this._billboards.get(url);
+    if (existing) {
+      if (existing.state === 'ready') {
+        // LRU touch: re-insert to move to the most-recently-used end.
+        this._billboards.delete(url);
+        this._billboards.set(url, existing);
+      }
+      return existing;
+    }
+    const entry: BillboardEntry = { state: 'loading', texture: null, width: 0, height: 0 };
+    this._billboards.set(url, entry);
+    const loader = this._loadBillboardImage;
+    const closeImage = (image: BillboardImage): void => {
+      const closeable = image as { close?: () => void };
+      if (typeof closeable.close === 'function') closeable.close();
+    };
+    Promise.resolve()
+      .then(() => loader(url))
+      .then((image) => {
+        if (this._billboards.get(url) !== entry) {
+          // Pass destroyed / cache cleared while the image was in flight.
+          closeImage(image);
+          return;
+        }
+        const width = Math.max(1, Math.round(image.width || 1));
+        const height = Math.max(1, Math.round(image.height || 1));
+        const device = this._context.device;
+        const texture = device.createTexture({
+          label: `Overlay.Billboard[${summarizeBillboardUrl(url).slice(0, 24)}]`,
+          size: { width, height },
+          format: 'rgba8unorm',
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+        });
+        device.queue.copyExternalImageToTexture(
+          { source: image },
+          { texture },
+          { width, height }
+        );
+        closeImage(image);
+        entry.texture = texture;
+        entry.width = width;
+        entry.height = height;
+        entry.state = 'ready';
+        this.onBillboardLoaded?.();
+      })
+      .catch((error: unknown) => {
+        if (this._billboards.get(url) !== entry) return;
+        entry.state = 'failed';
+        console.warn(
+          `[OverlayPass] billboard image load failed, quad stays hidden: ${summarizeBillboardUrl(url)}`,
+          error
+        );
+      });
+    // Capacity eviction beyond the label cache limit: the oldest entries that
+    // are not in flight go first (ready entries retire their texture; failed
+    // entries hold no texture). Loading entries stay — their promise writes
+    // back into them.
+    if (this._billboards.size > LABEL_CACHE_LIMIT) {
+      for (const [key, value] of this._billboards) {
+        if (this._billboards.size <= LABEL_CACHE_LIMIT) break;
+        if (key === url || value.state === 'loading') continue;
+        if (value.texture) {
+          this._bindGroupCache.delete(value.texture);
+          this._retiredTextures.push({
+            texture: value.texture,
+            retireAtFrame: this._frameIndex + RETIRE_GRACE_FRAMES,
+          });
+        }
+        this._billboards.delete(key);
+      }
+    }
+    return entry;
   }
 
   /** Bind group for a label (or white) texture, sampling the current G-Buffer depth. */

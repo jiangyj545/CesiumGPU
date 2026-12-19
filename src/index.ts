@@ -1565,3 +1565,56 @@ export type { PbrCullPair, PbrPipelines } from './scene/Primitive';
 export { PBR_PARAMS_UBO_BYTES, injectLinearOutputCore, injectPbrCore } from './shaders/LightingShader';
 export type { InjectPbrOptions, LightingOutputOptions } from './shaders/LightingShader';
 export { GBUFFER_ATTACHMENT_COUNT } from './scene/passes/GBufferPass';
+
+// ── W3 数据源广度（影像 provider / XML / 时间体系 / Entity 六图元 / CZML·KML / metadata / ion）──
+export { buildGetCapabilitiesUrl, parseWmtsCapabilities, resolveWmtsRequest } from './imagery/WmtsCapabilities';
+export type {
+  WmtsResourceUrlInfo, WmtsLayerInfo, WmtsTileMatrixInfo, WmtsTileMatrixSetInfo, WmtsOperationsInfo,
+  WmtsCapabilities, WmtsResolveOptions, WmtsFromUrlOptions, WmtsResolvedRequest,
+} from './imagery/WmtsCapabilities';
+export { fetchTileBitmap } from './imagery/fetchTileBitmap';
+export { TmsImageryProvider, parseTileMapResource, flipTmsY } from './imagery/TmsImageryProvider';
+export type { TmsTileFormat, TmsTileSetLevel, TmsMetadata, TmsImageryProviderOptions, TmsFromUrlOptions } from './imagery/TmsImageryProvider';
+export { ArcGisMapServerImageryProvider, parseArcGisMapServerInfo, arcgisLevelOffset } from './imagery/ArcGisMapServerImageryProvider';
+export type {
+  ArcGisLod, ArcGisTileInfo, ArcGisMapServerInfo, ArcGisMapServerImageryProviderOptions, ArcGisMapServerFromUrlOptions,
+} from './imagery/ArcGisMapServerImageryProvider';
+export { BingMapsImageryProvider, parseBingMetadata, quadkeyFromTile } from './imagery/BingMapsImageryProvider';
+export type { BingMetadata, BingMapsImageryProviderOptions, BingMapsFromApiKeyOptions } from './imagery/BingMapsImageryProvider';
+export { parseXml, XmlElement } from './xml/XmlDocument';
+// 时间体系 + Entity 六图元
+export type {
+  WallGraphics, WallHeightReference, CorridorGraphics, RectangleGraphics, RectangleCoordinates,
+  EllipsoidGraphics, BoxGraphics, BillboardGraphics,
+} from './dataSource/Entity';
+export { TimeInterval } from './dataSource/TimeInterval';
+export type { TimeIntervalOptions } from './dataSource/TimeInterval';
+export { TimeIntervalCollection } from './dataSource/TimeIntervalCollection';
+export { ConstantProperty } from './dataSource/ConstantProperty';
+export {
+  SampledProperty, PropertyPackers, numberPacker, cartesian2Packer, cartesian3Packer, quaternionPacker, colorPacker,
+} from './dataSource/SampledProperty';
+export type { PropertyPacker, InterpolationAlgorithm, InterpolationOptions } from './dataSource/SampledProperty';
+export { WallGeometry } from './geometry/WallGeometry';
+export type { WallGeometryOptions } from './geometry/WallGeometry';
+export { CorridorGeometry } from './geometry/CorridorGeometry';
+export type { CorridorGeometryOptions } from './geometry/CorridorGeometry';
+export { BoxGeometry } from './geometry/BoxGeometry';
+export type { BoxGeometryOptions } from './geometry/BoxGeometry';
+export { EntityEllipsoidGeometry } from './geometry/EntityEllipsoidGeometry';
+export type { EntityEllipsoidGeometryOptions } from './geometry/EntityEllipsoidGeometry';
+// CZML / KML 数据源
+export { CzmlDataSource, czmlToEntities } from './dataSource/CzmlDataSource';
+export type { CzmlDataSourceClock, CzmlLoadOptions, CzmlParseResult } from './dataSource/CzmlDataSource';
+export { KmlDataSource } from './dataSource/KmlDataSource';
+export type { KmlLoadOptions } from './dataSource/KmlDataSource';
+export { parseKml, kmlToEntities } from './dataSource/KmlParser';
+export type { KmlModel, KmlPlacemark, KmlGeometry, KmlStyle, KmlCoordinate, KmlAltitudeMode } from './dataSource/KmlParser';
+// 3D Tiles metadata（只读内联）+ Cesium ion 资源端点
+export { parseMetadataSchema, parseMetadataEntity, parsePropertyTable, readTilesetMetadata, readInlineMetadataEntity } from './tileset/TilesetMetadata';
+export type {
+  MetadataSchema, MetadataClass, MetadataClassProperty, MetadataEnum, MetadataEnumValue, MetadataPropertyType,
+  MetadataComponentType, TileMetadataEntity, MetadataPropertyTable, MetadataPropertyTableValue, TilesetMetadataResult,
+} from './tileset/TilesetMetadata';
+export { IonResource, buildIonEndpointUrl, parseIonEndpoint, ION_DEFAULT_SERVER } from './loader/IonResource';
+export type { IonAssetEndpoint, IonAssetEndpointAttribution, IonResourceFromAssetIdOptions, IonTilesetOptions } from './loader/IonResource';

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<TileMap version="1.0.0" tilemapservice="http://tms.osgeo.org/1.0">
+  <Title>Fixture TMS</Title>
+  <Abstract>最小合规 TMS 1.0.0 TileMapResource（mercator profile）</Abstract>
+  <SRS>EPSG:3857</SRS>
+  <BoundingBox minx="-20037508.342789244" miny="-20037508.342789244" maxx="20037508.342789244" maxy="20037508.342789244"/>
+  <Origin x="-20037508.342789244" y="20037508.342789244"/>
+  <TileFormat width="256" height="256" mime-type="image/png" extension="png"/>
+  <!-- TileSet 故意乱序，验证按 order 升序排序 -->
+  <TileSets profile="mercator">
+    <TileSet href="https://tiles.example.com/tms/mercator/2" units-per-pixel="39135.75848201024" order="2"/>
+    <TileSet href="https://tiles.example.com/tms/mercator/0" units-per-pixel="156543.03392804097" order="0"/>
+    <TileSet href="https://tiles.example.com/tms/mercator/1" units-per-pixel="78271.51696402048" order="1"/>
+  </TileSets>
+</TileMap>

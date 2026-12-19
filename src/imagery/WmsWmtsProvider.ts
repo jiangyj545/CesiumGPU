@@ -17,6 +17,8 @@ import { TileKey } from './TileKey';
 import { ImageryProvider, PLACEHOLDER_TILE } from './ImageryProvider';
 import type { CanvasSurface } from './TopRowBlackFill';
 import { XyzImageryProvider } from './XyzImageryProvider';
+import { buildGetCapabilitiesUrl, parseWmtsCapabilities, resolveWmtsRequest } from './WmtsCapabilities';
+import type { WmtsFromUrlOptions } from './WmtsCapabilities';
 
 // ============================================================
 // 坐标纠偏纯函数（WGS84/GCJ-02/BD-09）
@@ -152,12 +154,13 @@ export function latToMercatorY(lat: number): number {
 // WMS GetMap URL 构造器（纯函数）
 // ============================================================
 
-/** 追加 extraParams（容忍前导 &，追加前补分隔符）。 */
+/** 追加 extraParams（容忍前导 &，按 URL 是否已有 `?` 选择分隔符）。 */
 function appendExtraParams(url: string, extraParams: string | undefined): string {
   if (!extraParams) return url;
-  const trimmed = extraParams.trim();
+  const trimmed = extraParams.trim().replace(/^&+/, '');
   if (trimmed.length === 0) return url;
-  return url + (trimmed.startsWith('&') ? trimmed : '&' + trimmed);
+  const sep = !url.includes('?') ? '?' : url.endsWith('?') || url.endsWith('&') ? '' : '&';
+  return url + sep + trimmed;
 }
 
 /** WMS GetMap URL 参数集。 */
@@ -321,9 +324,11 @@ export interface WmtsTileUrlOptions {
   /** 已编码好的附加 query 串，原样追加（KVP 拼进 query；REST 作 ?query）。 */
   extraParams?: string;
   /**
-   * REST 模式 URL 模板覆写：支持 {z}/{y}/{x}/{ext} 占位符（注意 REST 规范
-   * 路径序是 矩阵集/矩阵/行/列 = tileMatrixSetID/{z}/{y}/{x}）。给定时直接
-   * 按模板替换；不给定按 OGC WMTS REST 规范拼 canonical 路径。
+   * REST 模式 URL 模板覆写：支持 `{x}`/`{y}`/`{ext}` 与矩阵占位符——
+   * `{z}` 替换为层级数字，`{TileMatrix}` 替换为 `tileMatrixLabels[level]`
+   * （能力文档协商出的模板用后者，以支持非数字矩阵标识如 `EPSG:3857:0`）。
+   * （注意 REST 规范路径序是 矩阵集/矩阵/行/列 = tileMatrixSetID/{TileMatrix}/{y}/{x}。）
+   * 给定时直接按模板替换；不给定按 OGC WMTS REST 规范拼 canonical 路径。
    */
   urlTemplate?: string;
   /** 最高层级。缺省 18。 */
@@ -360,11 +365,16 @@ export function buildWmtsTileUrl(tileKey: TileKey, options: WmtsTileUrlOptions):
   const ext = wmtsFormatExtension(options.format);
   if (options.mode === 'rest') {
     if (options.urlTemplate) {
-      const path = options.urlTemplate
-        .replace('{z}', String(tileKey.level))
-        .replace('{y}', String(tileKey.y))
-        .replace('{x}', String(tileKey.x))
-        .replace('{ext}', ext);
+      const path = options.urlTemplate.replace(/\{(z|y|x|ext|TileMatrix)\}/g, (match, name: string) => {
+        switch (name) {
+          case 'z': return String(tileKey.level);
+          case 'TileMatrix': return label;
+          case 'y': return String(tileKey.y);
+          case 'x': return String(tileKey.x);
+          case 'ext': return ext;
+          default: return match;
+        }
+      });
       return appendExtraParams(path, options.extraParams);
     }
     const base = options.baseUrl.endsWith('/') ? options.baseUrl.slice(0, -1) : options.baseUrl;
@@ -390,10 +400,22 @@ export function buildWmtsTileUrl(tileKey: TileKey, options: WmtsTileUrlOptions):
 /** WmtsImageryProvider 构造参数 = WmtsTileUrlOptions 全集。 */
 export type WmtsImageryProviderOptions = WmtsTileUrlOptions;
 
+/** {@link WmtsImageryProvider.fromUrl} 的选项（来自 WmtsCapabilities）。 */
+export type { WmtsFromUrlOptions } from './WmtsCapabilities';
+
+/** 从服务 URL 里取 host 作服务名的兜底（能力文档缺标题时用于错误文案，不带 query）。 */
+function serviceNameFromUrl(url: string): string {
+  const match = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]+)/i.exec(url.trim());
+  return match !== null && match[1].length > 0 ? match[1] : 'WMTS service';
+}
+
 /**
  * WmtsImageryProvider - OGC WMTS GetTile 影像源（ImageryProvider 实现）。
  * KVP 与 RESTful 两种模式；取瓦片管线同 XyzImageryProvider（失败 resolve
  * null 永不 reject，错误告警一次）。
+ *
+ * 需要自动协商（读取 GetCapabilities 文档选层/样式/格式/矩阵集）时用
+ * {@link WmtsImageryProvider.fromUrl}；构造函数保持同步、显式参数。
  */
 export class WmtsImageryProvider implements ImageryProvider {
   readonly url: string;
@@ -409,6 +431,38 @@ export class WmtsImageryProvider implements ImageryProvider {
     this.tileSize = options.tileSize ?? 256;
     this.headers = options.headers;
     this.options = { ...options };
+  }
+
+  /**
+   * 自动协商工厂：fetch GetCapabilities → 解析 → 选层/样式/格式/矩阵集 →
+   * 返回 `ready === true` 的 {@link WmtsImageryProvider}。
+   *
+   * 能力文档缺层（请求的层不存在）、缺有效矩阵集、或仅支持非 Web Mercator 矩阵集时
+   * reject，错误文案带服务名与可选图层列表。协商期告警经 `console.warn` 输出。
+   *
+   * @param url WMTS 服务端点（如 `https://host/wmts`）
+   * @param options 协商覆写（layer / style / format / tileMatrixSet / mode / headers 等）
+   */
+  static async fromUrl(url: string, options: WmtsFromUrlOptions = {}): Promise<WmtsImageryProvider> {
+    const capabilitiesUrl = buildGetCapabilitiesUrl(url);
+    const response = await fetch(capabilitiesUrl, { mode: 'cors', headers: options.headers });
+    if (!response.ok) {
+      throw new Error(`WmtsImageryProvider: GetCapabilities request failed (HTTP ${response.status})`);
+    }
+    const xml = await response.text();
+    const caps = parseWmtsCapabilities(xml);
+    if (caps.serviceTitle.length === 0) caps.serviceTitle = serviceNameFromUrl(url);
+    const { headers, maximumLevel: maxOverride, tileSize, ...resolveOptions } = options;
+    const resolved = resolveWmtsRequest(caps, { ...resolveOptions, baseUrl: url });
+    for (const warning of resolved.warnings) {
+      console.warn(`WmtsImageryProvider: ${warning}`);
+    }
+    return new WmtsImageryProvider({
+      ...resolved.options,
+      maximumLevel: maxOverride ?? resolved.maximumLevel,
+      tileSize: tileSize ?? 256,
+      headers,
+    });
   }
 
   /** 兼容 ImageryProvider 接口：WMTS 无元数据协商，就绪即真。 */

@@ -1,0 +1,21 @@
+{
+  "currentVersion": 10.91,
+  "serviceDescription": "Fixture ArcGIS tiled MapServer",
+  "mapName": "FixtureTiled",
+  "singleFusedMapCache": true,
+  "spatialReference": { "wkid": 102100, "latestWkid": 3857 },
+  "tileInfo": {
+    "rows": 256,
+    "cols": 256,
+    "origin": { "x": -20037508.342787, "y": 20037508.342787 },
+    "spatialReference": { "wkid": 102100, "latestWkid": 3857 },
+    "lods": [
+      { "level": 0, "resolution": 156543.03392804097, "scale": 591657527.591555 },
+      { "level": 1, "resolution": 78271.51696402048, "scale": 295828763.795777 },
+      { "level": 2, "resolution": 39135.75848201024, "scale": 147914381.897889 },
+      { "level": 3, "resolution": 19567.87924100512, "scale": 73957190.948944 },
+      { "level": 4, "resolution": 9783.93962050256, "scale": 36978595.474472 }
+    ]
+  },
+  "capabilities": "Map,Query,Data"
+}

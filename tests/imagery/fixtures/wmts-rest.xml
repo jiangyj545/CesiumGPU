@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Capabilities xmlns="http://www.opengis.net/wmts/1.0" xmlns:ows="http://www.opengis.net/ows/1.1" version="1.0.0">
+  <Service>
+    <Title>Fixture REST WMTS</Title>
+  </Service>
+  <OperationsMetadata>
+    <Operation name="GetCapabilities">
+      <DCP><HTTP><Get href="https://tiles.example.com/wmts?SERVICE=WMTS&amp;REQUEST=GetCapabilities"/></HTTP></DCP>
+    </Operation>
+  </OperationsMetadata>
+  <Contents>
+    <Layer>
+      <Title>Imagery REST</Title>
+      <Identifier>img</Identifier>
+      <Style><Identifier>default</Identifier></Style>
+      <Format>image/jpeg</Format>
+      <Format>image/png</Format>
+      <TileMatrixSetLink><TileMatrixSet>EPSG:3857</TileMatrixSet></TileMatrixSetLink>
+      <ResourceURL format="image/jpeg" resourceType="tile" template="https://tiles.example.com/wmts/1.0.0/img/{Style}/{TileMatrixSet}/{TileMatrix}/{TileRow}/{TileCol}.jpg"/>
+      <ResourceURL format="image/png" resourceType="tile" template="https://tiles.example.com/wmts/1.0.0/img/{Style}/{TileMatrixSet}/{TileMatrix}/{TileRow}/{TileCol}.png"/>
+    </Layer>
+    <Layer>
+      <Title>Dims</Title>
+      <Identifier>dims</Identifier>
+      <Style><Identifier>default</Identifier></Style>
+      <Format>image/png</Format>
+      <TileMatrixSetLink><TileMatrixSet>EPSG:3857</TileMatrixSet></TileMatrixSetLink>
+      <ResourceURL format="image/png" resourceType="tile" template="https://tiles.example.com/wmts/1.0.0/dims/{Style}/{TileMatrixSet}/{TileMatrix}/{TileRow}/{TileCol}.png?time={Time}"/>
+    </Layer>
+    <TileMatrixSet>
+      <Identifier>EPSG:3857</Identifier>
+      <SupportedCRS>urn:ogc:def:crs:EPSG::3857</SupportedCRS>
+      <TileMatrix>
+        <Identifier>0</Identifier>
+        <ScaleDenominator>559082264.0287178</ScaleDenominator>
+        <TopLeftCorner>-20037508.342789244 20037508.342789244</TopLeftCorner>
+        <TileWidth>256</TileWidth><TileHeight>256</TileHeight>
+        <MatrixWidth>1</MatrixWidth><MatrixHeight>1</MatrixHeight>
+      </TileMatrix>
+      <TileMatrix>
+        <Identifier>1</Identifier>
+        <ScaleDenominator>279541132.0143589</ScaleDenominator>
+        <TopLeftCorner>-20037508.342789244 20037508.342789244</TopLeftCorner>
+        <TileWidth>256</TileWidth><TileHeight>256</TileHeight>
+        <MatrixWidth>2</MatrixWidth><MatrixHeight>2</MatrixHeight>
+      </TileMatrix>
+      <TileMatrix>
+        <Identifier>2</Identifier>
+        <ScaleDenominator>139770566.00717945</ScaleDenominator>
+        <TopLeftCorner>-20037508.342789244 20037508.342789244</TopLeftCorner>
+        <TileWidth>256</TileWidth><TileHeight>256</TileHeight>
+        <MatrixWidth>4</MatrixWidth><MatrixHeight>4</MatrixHeight>
+      </TileMatrix>
+    </TileMatrixSet>
+  </Contents>
+</Capabilities>

@@ -129,11 +129,12 @@ export class EllipsoidGeometry {
         const ny = cosPhi * sinTheta;
         const nz = sinPhi;
 
-        // Ellipsoid surface normal direction (normalised for a sphere = same as position on unit sphere)
-        // For a general ellipsoid, the geodetic normal differs from the surface position.
-        const nx2 = nx / (rx * rx);
-        const ny2 = ny / (ry * ry);
-        const nz2 = nz / (rz * rz);
+        // Ellipsoid surface normal direction (normalised for a sphere = same as position on unit sphere).
+        // For an ellipsoid (x/rx)² + (y/ry)² + (z/rz)² = 1 with x = rx·nx etc.,
+        // the surface gradient is ∝ (x/rx², y/ry², z/rz²) = (nx/rx, ny/ry, nz/rz).
+        const nx2 = nx / rx;
+        const ny2 = ny / ry;
+        const nz2 = nz / rz;
         const nLen = Math.sqrt(nx2 * nx2 + ny2 * ny2 + nz2 * nz2);
 
         positions[vi]     = rx * nx;

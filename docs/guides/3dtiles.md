@@ -56,8 +56,8 @@ glTF 侧扩展门禁见第 5 节。
   层偏移展开 child 节点；子树最末层按 `childSubtreeAvailability` 生成子树根占位节点，
   再细分时取下一棵子树。
 - 子树请求失败计入 `stats.failed` 并 30 s 不重发；未就绪期间该节点按叶子渲染。
-- 限制：3D Tiles 1.1 metadata（propertyTables）不解析（W2）；subtree 外链 buffer 不走
-  `urlDecorator`。
+- 限制：3D Tiles 1.1 metadata 不被调度链路消费（W3 起提供独立只读解析器
+  `readTilesetMetadata`，见第 6 节）；subtree 外链 buffer 不走 `urlDecorator`。
 
 ## 4. b3dm 头布局与 RTC_CENTER
 
@@ -96,5 +96,53 @@ world = tileTransform × yUpFix(rotX+90°) × rtcTranslate × nodeMatrix
   ESM，零额外资产）。
 - **sparse accessor**（基底 bufferView 可缺省 = 零填充）、**TRIANGLE_STRIP / TRIANGLE_FAN**
   转三角形列表、`KHR_mesh_quantization` 放行。
-- 仍不支持：动画 / 蒙皮 / 形变目标、`KHR_materials_*`、Draco 点云模式、
-  `3DTILES_draco_point_compression`。
+- 仍不支持：蒙皮 / 形变目标（节点 TRS 动画已支持，见 [PBR 材质与色彩管线](./pbr.md)）、
+  `KHR_materials_*`（仅 `KHR_materials_unlit` 支持）、Draco 点云模式、`3DTILES_draco_point_compression`。
+
+## 6. 元数据只读解析与 Cesium ion 资源入口（W3）
+
+### TilesetMetadata：3D Tiles 1.1 metadata 只读解析
+
+`readTilesetMetadata(tilesetJson)` 从 tileset.json 对象解析 3D Tiles 1.1 核心 metadata 与 1.0 `3DTILES_metadata` 扩展（1.1 优先、回退 1.0），返回只读结构：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `schema` | `MetadataSchema \| null` | `{ id?, name?, version?, description?, classes, enums }`：classes 为属性定义模板，enums 为命名整数枚举 |
+| `metadata` | `TileMetadataEntity \| null` | tileset 级实体（只读视图 `{ classId, properties }`，`properties` 按 JSON 原样保留） |
+| `propertyTables` | `MetadataPropertyTable[]` | JSON 内联属性表（`classId` / `count` / `properties` / `skippedPropertyIds`） |
+| `warnings` | `string[]` | 非致命问题（`schemaUri` 外链 / 二进制属性跳过 / 结构非法） |
+
+```typescript
+import { readTilesetMetadata } from 'cesiumgpu';
+
+const meta = readTilesetMetadata(tilesetJson);   // 永不抛错：结构错误降级为 warnings
+meta.schema?.classes['building'];                // MetadataClass（property 定义表）
+meta.metadata?.classId;                          // 例：'tileset'
+meta.propertyTables[0]?.skippedPropertyIds;      // 因二进制引用被跳过的属性 ID
+```
+
+- **只读约定**：不参与渲染 / 调度 / 样式，错误不阻断 tileset 加载。独立的 `parseMetadataSchema` / `parseMetadataEntity` / `parsePropertyTable` 保留抛错语义；`readInlineMetadataEntity` 读取 tile / content 级 JSON 内联实体（1.1 核心 `metadata` 优先，回退 1.0 扩展）。
+- **已知限制**：`schemaUri` 外链不拉取（只解析内联 schema）；`propertyTables` 只认 JSON 内联 `values`（逐实体数组）与 `value`（全体常量），带 `bufferView` / `arrayOffsets` / `stringOffsets` 的二进制形态跳过（W4）。
+
+### IonResource：Cesium ion 资产端点
+
+`IonResource.fromAssetId(assetId, { accessToken, server?, headers? })` 调 `GET {server}/v1/assets/{id}/endpoint?access_token=…`（默认 `ION_DEFAULT_SERVER = 'https://api.cesium.com/'`）解析端点，产出可直接喂给 `Tileset3D` 的资源：
+
+```typescript
+import { IonResource, Tileset3D } from 'cesiumgpu';
+
+const resource = await IonResource.fromAssetId(12345, {
+  accessToken: token,              // 必填
+  // server / headers 可选
+});
+resource.url;                      // 资产访问 URL（= endpoint.url）
+resource.type;                     // '3DTILES' | 'TERRAIN' | 'IMAGERY'（未知类型原样保留）
+resource.attributions;             // [{ html, showOnScreen }]
+
+const tileset = new Tileset3D({ ...resource.toTilesetOptions(), scene });
+// toTilesetOptions()：endpoint.accessToken 存在 → { url, headers: { Authorization: 'Bearer …' } }；公开资产 → { url }
+```
+
+- **密钥脱敏**：`accessToken` 只用于端点请求 URL；错误文案经 `redactToken` 脱敏（不含密钥）；空 / 空白串在发请求前抛错（`fetch` 零调用）。
+- `buildIonEndpointUrl(server, assetId, accessToken)` 与 `parseIonEndpoint(json)` 为纯函数（node 可测）。
+- 已知限制：端点的 `options` 额外字段不消费；资源只读、无缓存（每次 `fromAssetId` 都请求端点）；T10「Draco 点云压缩」评估结论为**不做**（`draco3dgltf` 解码器只出网格），不在支持范围（见第 5 节）。

@@ -397,3 +397,64 @@ viewer.globe.layers.addImageryProvider(
   `blendSourceOver`（node 可测，`tests/imagery/compositeImagery.spec.ts`）；
   `requestTile` 经 `blendBufferSourceOver` 对整块瓦片**逐像素循环**混合
   （天地图注记丢失缺陷的回归闸门在上述 spec）。
+
+---
+
+## W3 新增：OGC / 商业影像 Provider（WMTS / TMS / ArcGIS / Bing）
+
+四个新 provider + 纯函数解析器，取瓦片统一走 `fetchTileBitmap` 管线（fetch → blob → createImageBitmap；网络错误 / 非 2xx / 解码失败一律 resolve `null` 永不 reject，跳过该瓦片并沿用父瓦片，告警一次且不打印带 token 的 URL）。XML 解析用零依赖的 `parseXml`（`src/xml/XmlDocument.ts`，无 DOM，node 可测）。
+
+| Provider | 服务自述 | 构造入口 | 要点 |
+|---|---|---|---|
+| `WmtsImageryProvider` | GetCapabilities XML | `fromUrl(url, options?)` 自动协商；或 `parseWmtsCapabilities` + `resolveWmtsRequest` 手动两步 | KVP / REST 双模式 |
+| `TmsImageryProvider` | tilemapresource.xml | `fromUrl(url, options?)` | 行号 y 翻转（`flipTmsY`，原点在南） |
+| `ArcGisMapServerImageryProvider` | `MapServer?f=json` | `fromUrl(baseUrl, options?)` | 有 `tileInfo` 走瓦片模式，否则动态 export |
+| `BingMapsImageryProvider` | Imagery Metadata | `fromApiKey(key, options?)` | quadkey 编号；无 key 同步抛错、不发请求 |
+
+### WMTS 自动协商
+
+```typescript
+import { WmtsImageryProvider, parseWmtsCapabilities, resolveWmtsRequest, buildGetCapabilitiesUrl } from '../src/index';
+
+// 一步：fetch GetCapabilities → 选层 / 样式 / 格式 / 矩阵集 → provider
+const wmts = await WmtsImageryProvider.fromUrl('https://host/wmts', {
+  layer: 'img',           // 缺省取文档第一个图层；显式指定但文档没有 → 抛错并列出可选图层
+  format: 'image/png',    // 缺省优先 png > jpeg；不存在的格式告警并回退自动选择
+  // style / tileMatrixSet / mode: 'kvp' | 'rest' / extraParams / headers / maximumLevel / tileSize
+});
+viewer.globe.layers.addImageryProvider(wmts);
+
+// 两步（纯函数，node 可测）：解析能力文档 → 协商 → 同步构造
+const caps = parseWmtsCapabilities(xmlText);   // { serviceTitle, layers, tileMatrixSets, operations, warnings }
+const req = resolveWmtsRequest(caps, { baseUrl: 'https://host/wmts' }); // { options, maximumLevel, warnings }
+const wmts2 = new WmtsImageryProvider({ ...req.options, maximumLevel: req.maximumLevel });
+buildGetCapabilitiesUrl('https://host/wmts');  // → https://host/wmts?SERVICE=WMTS&REQUEST=GetCapabilities&VERSION=1.0.0
+```
+
+协商规则：只接受 Web Mercator 矩阵集（SupportedCRS 含 `3857` / `102100`）且金字塔按 `MatrixWidth = MatrixHeight = 2^level` 倍增；不规则的层级截断，`maximumLevel` 为自 0 级连续合规的最深层。请求模式缺省自动选择：文档有 GetTile KVP 端点走 `kvp`，否则走 `rest`（REST 路径序 矩阵集/矩阵/行/列 = `tileMatrixSetID/{z}/{y}/{x}`）；`urlTemplate` 可覆写 REST 模板。
+
+### TMS / ArcGIS / Bing
+
+```typescript
+import { TmsImageryProvider, ArcGisMapServerImageryProvider, BingMapsImageryProvider } from '../src/index';
+
+// TMS：fromUrl 读 tilemapresource.xml（SRS / TileFormat / TileSets profile）
+const tms = await TmsImageryProvider.fromUrl('https://host/tms/tilemapresource.xml');
+// {z}/{x}/{y} 模板里的 {y} 自动换成 TMS 行号：flipTmsY(level, y) = 2^level - 1 - y
+
+// ArcGIS：fromUrl 读 MapServer?f=json；有 tileInfo → 瓦片模式，否则动态 export
+const arcgis = await ArcGisMapServerImageryProvider.fromUrl('https://server/arcgis/rest/services/World_Imagery/MapServer');
+arcgis.mode;          // 'tile' | 'export'
+arcgis.levelOffset;   // log2(lods[0].resolution / 156543.03392804097)；ArcGIS 级 = TileKey 级 + offset
+arcgis.maximumLevel;
+
+// Bing：先用 key 换元数据（imageUrl 含 {quadkey} / 子域 / zoomMax），再按 quadkey 取瓦片
+const bing = await BingMapsImageryProvider.fromApiKey(apiKey, { imagerySet: 'Aerial', culture: 'zh-CN' });
+```
+
+**已知限制**：
+- WMTS / ArcGIS 仅支持 Web Mercator（EPSG:3857 / ESRI:102100）；显式指定非 Web Mercator 矩阵集或 wkid 不符 → 抛错。
+- TMS：`profile = mercator / global-mercator` 支持；`global-geodetic`（0 级 2 块）与引擎 TileKey 0 级 1 块的口径不同，`fromUrl` 直接抛错说明。
+- ArcGIS 动态 `export` 模式每瓦片由服务端现算一张图，开销大，作无缓存服务的兜底。
+- Bing 无 key 时 `fromApiKey` 同步抛错、一个请求都不发；key 只进元数据请求 URL，不写入 provider 字段、日志与错误文案。
+- 解析器保留抛错语义（`parseTileMapResource` / `parseArcGisMapServerInfo` / `parseBingMetadata`），`resolveWmtsRequest` 对可回退项记 `warnings`；示例页 [140_imageryProviders](http://localhost:3000/examples/140_imageryProviders.html) 用内联夹具离线跑通全部解析与 URL 解析。

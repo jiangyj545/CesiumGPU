@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 140：OGC / 商业影像 Provider - CesiumGPU</title>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;width:440px;max-height:calc(100% - 24px);
+      overflow:auto;padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 6px;color:#9fd0ff}
+    .cg-panel .hint{font-size:12px;line-height:1.5;color:#8fa8c8;margin:0 0 8px}
+    .cg-panel .row{display:flex;gap:6px;margin:6px 0}
+    .cg-panel input{flex:1;padding:4px 8px;font-size:12px;color:#cfe4ff;background:rgba(20,40,70,.6);
+      border:1px solid rgba(120,180,255,.35);border-radius:5px}
+    .cg-panel button{padding:4px 10px;font-size:12px;cursor:pointer;color:#d8e8ff;
+      background:rgba(40,80,140,.55);border:1px solid rgba(120,180,255,.35);border-radius:5px}
+    .cg-panel button:hover{background:rgba(60,110,180,.75)}
+    .cg-panel #out{font:12px/1.55 Consolas,Menlo,monospace;color:#b5e3a8;white-space:pre-wrap;
+      background:rgba(0,0,0,.25);border-radius:6px;padding:6px 8px;margin-top:8px;word-break:break-all}
+    .cg-panel #online{font:12px/1.5 Consolas,Menlo,monospace;color:#ffd28a;white-space:pre-wrap}
+  </style>
+</head>
+<body>
+  <div id="cesiumContainer"></div>
+  <div class="cg-panel">
+    <h1>140 · OGC / 商业影像 Provider</h1>
+    <p class="hint">
+      离线解析内联 XML/JSON 夹具，演示 <b>WMTS 自动协商</b>（KVP 与 REST 模板）、
+      <b>TMS y 翻转</b>、<b>ArcGIS 瓦片 / 动态 export</b> 与 <b>Bing quadkey</b>；
+      Bing 无 key 时同步抛错、不发请求。页面启动不联网。
+    </p>
+    <div id="out">初始化中…</div>
+    <div class="row">
+      <input id="wmtsUrl" type="text" placeholder="可选：在线 WMTS 端点（需联网），如 https://host/wmts" />
+      <button id="loadWmts">在线协商</button>
+    </div>
+    <div id="online"></div>
+  </div>
+  <script src="./js/demo-utils.js"></script>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+    import { parseWmtsCapabilities, resolveWmtsRequest, buildGetCapabilitiesUrl } from '/src/imagery/WmtsCapabilities.ts';
+    import { WmtsImageryProvider } from '/src/imagery/WmsWmtsProvider.ts';
+    import { parseTileMapResource, flipTmsY, TmsImageryProvider } from '/src/imagery/TmsImageryProvider.ts';
+    import { parseArcGisMapServerInfo, ArcGisMapServerImageryProvider } from '/src/imagery/ArcGisMapServerImageryProvider.ts';
+    import { parseBingMetadata, quadkeyFromTile, BingMapsImageryProvider } from '/src/imagery/BingMapsImageryProvider.ts';
+
+    // ── 内联离线夹具（最小合规样例，不进入任何线上服务）────────────────
+    const WMTS_KVP_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<Capabilities xmlns="http://www.opengis.net/wmts/1.0" xmlns:ows="http://www.opengis.net/ows/1.1"
+              xmlns:xlink="http://www.w3.org/1999/xlink" version="1.0.0">
+  <ows:ServiceIdentification><ows:Title>Demo WMTS (offline fixture)</ows:Title></ows:ServiceIdentification>
+  <ows:OperationsMetadata>
+    <ows:Operation name="GetTile"><ows:DCP><ows:HTTP>
+      <ows:Get xlink:href="https://example.com/wmts"/>
+    </ows:HTTP></ows:DCP></ows:Operation>
+  </ows:OperationsMetadata>
+  <Contents>
+    <Layer>
+      <ows:Identifier>img</ows:Identifier>
+      <Style><ows:Identifier>default</ows:Identifier></Style>
+      <Format>image/jpeg</Format><Format>image/png</Format>
+      <TileMatrixSetLink><TileMatrixSet>EPSG:3857</TileMatrixSet></TileMatrixSetLink>
+    </Layer>
+    <TileMatrixSet>
+      <ows:Identifier>EPSG:3857</ows:Identifier>
+      <ows:SupportedCRS>urn:ogc:def:crs:EPSG::3857</ows:SupportedCRS>
+      <TileMatrix><ows:Identifier>EPSG:3857:0</ows:Identifier><ScaleDenominator>559082264.0287178</ScaleDenominator><TileWidth>256</TileWidth><TileHeight>256</TileHeight><MatrixWidth>1</MatrixWidth><MatrixHeight>1</MatrixHeight></TileMatrix>
+      <TileMatrix><ows:Identifier>EPSG:3857:1</ows:Identifier><ScaleDenominator>279541132.0143589</ScaleDenominator><TileWidth>256</TileWidth><TileHeight>256</TileHeight><MatrixWidth>2</MatrixWidth><MatrixHeight>2</MatrixHeight></TileMatrix>
+      <TileMatrix><ows:Identifier>EPSG:3857:2</ows:Identifier><ScaleDenominator>139770566.00717945</ScaleDenominator><TileWidth>256</TileWidth><TileHeight>256</TileHeight><MatrixWidth>4</MatrixWidth><MatrixHeight>4</MatrixHeight></TileMatrix>
+      <TileMatrix><ows:Identifier>EPSG:3857:3</ows:Identifier><ScaleDenominator>69885283.00358972</ScaleDenominator><TileWidth>256</TileWidth><TileHeight>256</TileHeight><MatrixWidth>8</MatrixWidth><MatrixHeight>8</MatrixHeight></TileMatrix>
+      <TileMatrix><ows:Identifier>EPSG:3857:4</ows:Identifier><ScaleDenominator>34942641.50179486</ScaleDenominator><TileWidth>256</TileWidth><TileHeight>256</TileHeight><MatrixWidth>15</MatrixWidth><MatrixHeight>15</MatrixHeight></TileMatrix>
+    </TileMatrixSet>
+  </Contents>
+</Capabilities>`;
+
+    const WMTS_REST_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<Capabilities xmlns="http://www.opengis.net/wmts/1.0" version="1.0.0">
+  <Service><Title>Demo WMTS REST (offline fixture)</Title></Service>
+  <Contents>
+    <Layer>
+      <Identifier>img</Identifier>
+      <Style><Identifier>default</Identifier></Style>
+      <Format>image/png</Format>
+      <TileMatrixSetLink><TileMatrixSet>EPSG:3857</TileMatrixSet></TileMatrixSetLink>
+      <ResourceURL format="image/png" resourceType="tile"
+        template="https://tiles.example.com/wmts/1.0.0/img/{Style}/{TileMatrixSet}/{TileMatrix}/{TileRow}/{TileCol}.png"/>
+    </Layer>
+    <TileMatrixSet>
+      <Identifier>EPSG:3857</Identifier>
+      <SupportedCRS>EPSG:3857</SupportedCRS>
+      <TileMatrix><Identifier>0</Identifier><ScaleDenominator>559082264.0287178</ScaleDenominator><MatrixWidth>1</MatrixWidth><MatrixHeight>1</MatrixHeight></TileMatrix>
+      <TileMatrix><Identifier>1</Identifier><ScaleDenominator>279541132.0143589</ScaleDenominator><MatrixWidth>2</MatrixWidth><MatrixHeight>2</MatrixHeight></TileMatrix>
+      <TileMatrix><Identifier>2</Identifier><ScaleDenominator>139770566.00717945</ScaleDenominator><MatrixWidth>4</MatrixWidth><MatrixHeight>4</MatrixHeight></TileMatrix>
+    </TileMatrixSet>
+  </Contents>
+</Capabilities>`;
+
+    const TMS_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<TileMap version="1.0.0" tilemapservice="http://tms.osgeo.org/1.0">
+  <Title>Demo TMS (offline fixture)</Title>
+  <SRS>EPSG:3857</SRS>
+  <TileFormat width="256" height="256" mime-type="image/png" extension="png"/>
+  <TileSets profile="mercator">
+    <TileSet href="https://tiles.example.com/tms/mercator/0" units-per-pixel="156543.03392804097" order="0"/>
+    <TileSet href="https://tiles.example.com/tms/mercator/1" units-per-pixel="78271.51696402048" order="1"/>
+    <TileSet href="https://tiles.example.com/tms/mercator/2" units-per-pixel="39135.75848201024" order="2"/>
+  </TileSets>
+</TileMap>`;
+
+    const ARCGIS_TILED = {
+      spatialReference: { wkid: 102100, latestWkid: 3857 },
+      tileInfo: {
+        rows: 256, cols: 256,
+        origin: { x: -20037508.342787, y: 20037508.342787 },
+        spatialReference: { wkid: 102100, latestWkid: 3857 },
+        lods: [
+          { level: 0, resolution: 156543.03392804097 },
+          { level: 1, resolution: 78271.51696402048 },
+          { level: 2, resolution: 39135.75848201024 },
+          { level: 3, resolution: 19567.87924100512 }
+        ]
+      }
+    };
+    const ARCGIS_DYNAMIC = { spatialReference: { wkid: 3857 } };
+    const BING_META = {
+      resourceSets: [{
+        resources: [{
+          imageWidth: 256, imageHeight: 256,
+          imageUrl: 'https://{s}.tiles.example.com/tiles/a{quadkey}.jpeg?g=1&mkt={culture}',
+          imageUrlSubdomains: ['t0', 't1', 't2', 't3'],
+          zoomMax: 21
+        }]
+      }]
+    };
+
+    /** 构造离线演示报告（纯本地解析 + resolveUrl，不发任何网络请求）。 */
+    function buildReport() {
+      const lines = [];
+      const sampleKey = new engine.TileKey(2, 3, 1);
+
+      // 1) WMTS KVP 自动协商
+      const kvpCaps = parseWmtsCapabilities(WMTS_KVP_XML);
+      const kvpRes = resolveWmtsRequest(kvpCaps, { baseUrl: 'https://example.com/wmts' });
+      const kvpProvider = new WmtsImageryProvider({
+        ...kvpRes.options,
+        maximumLevel: kvpRes.maximumLevel,
+        tileSize: 256,
+      });
+      lines.push(
+        '【1】WMTS KVP 自动协商（' + kvpCaps.serviceTitle + '）',
+        '  GetCapabilities: ' + buildGetCapabilitiesUrl('https://example.com/wmts'),
+        '  选层=' + kvpRes.options.layer + ' 样式=' + kvpRes.options.style +
+          ' 格式=' + kvpRes.options.format + ' 矩阵集=' + kvpRes.options.tileMatrixSetID,
+        '  maximumLevel=' + kvpProvider.maximumLevel + '（第 4 级 15×15 ≠ 16，已截断）',
+        '  ' + kvpProvider.resolveUrl(sampleKey),
+        '  warnings: ' + (kvpRes.warnings.length ? kvpRes.warnings.join('；') : '(无)')
+      );
+
+      // 2) WMTS REST 模板
+      const restCaps = parseWmtsCapabilities(WMTS_REST_XML);
+      const restRes = resolveWmtsRequest(restCaps, { baseUrl: 'https://tiles.example.com/wmts' });
+      const restProvider = new WmtsImageryProvider({
+        ...restRes.options,
+        maximumLevel: restRes.maximumLevel,
+        tileSize: 256,
+      });
+      lines.push(
+        '',
+        '【2】WMTS REST 模板（无 GetTile 端点 → 自动走 rest）',
+        '  urlTemplate=' + restRes.options.urlTemplate,
+        '  maximumLevel=' + restProvider.maximumLevel,
+        '  ' + restProvider.resolveUrl(sampleKey)
+      );
+
+      // 3) TMS：解析 + y 翻转
+      const tmsMeta = parseTileMapResource(TMS_XML);
+      const tmsProvider = new TmsImageryProvider({
+        url: 'https://tiles.example.com/tms/mercator/{z}/{x}/{y}.png',
+        maximumLevel: tmsMeta.tileSets[tmsMeta.tileSets.length - 1].order,
+        tileSize: tmsMeta.tileFormat.width,
+      });
+      const tmsKey = new engine.TileKey(2, 1, 0);
+      lines.push(
+        '',
+        '【3】TMS（' + tmsMeta.srs + ' / ' + tmsMeta.profile + '，' + tmsMeta.tileSets.length + ' 级）',
+        '  flipTmsY(3, 0) = ' + flipTmsY(3, 0) + '（原点在南）',
+        '  TileKey(2,1,0) → ' + tmsProvider.resolveUrl(tmsKey),
+        '  （在线构造：TmsImageryProvider.fromUrl(".../tilemapresource.xml")）'
+      );
+
+      // 4) ArcGIS 瓦片模式
+      const tileInfo = parseArcGisMapServerInfo(ARCGIS_TILED);
+      const arcgisTiled = new ArcGisMapServerImageryProvider({
+        baseUrl: 'https://example.com/arcgis/rest/services/World_Imagery/MapServer',
+        tileInfo: tileInfo.tileInfo,
+      });
+      lines.push(
+        '',
+        '【4】ArcGIS MapServer 瓦片模式（wkid=' + tileInfo.wkid + '，行 0 在北不翻转）',
+        '  mode=' + arcgisTiled.mode + ' maximumLevel=' + arcgisTiled.maximumLevel +
+          ' levelOffset=' + arcgisTiled.levelOffset,
+        '  ' + arcgisTiled.resolveUrl(new engine.TileKey(2, 1, 3))
+      );
+
+      // 5) ArcGIS 动态 export 模式
+      const dynamicInfo = parseArcGisMapServerInfo(ARCGIS_DYNAMIC);
+      const arcgisExport = new ArcGisMapServerImageryProvider({
+        baseUrl: 'https://example.com/arcgis/rest/services/Dynamic/MapServer',
+        tileInfo: dynamicInfo.tileInfo,
+      });
+      lines.push(
+        '',
+        '【5】ArcGIS MapServer 动态 export 模式（无 tileInfo）',
+        '  mode=' + arcgisExport.mode + ' maximumLevel=' + arcgisExport.maximumLevel,
+        '  ' + arcgisExport.resolveUrl(new engine.TileKey(1, 0, 0))
+      );
+
+      // 6) Bing quadkey + 无 key 抛错
+      const bingMeta = parseBingMetadata(BING_META);
+      const bingProvider = new BingMapsImageryProvider({
+        url: bingMeta.imageUrl,
+        subdomains: bingMeta.subdomains,
+        maximumLevel: bingMeta.maximumLevel,
+        tileSize: bingMeta.tileSize,
+        culture: 'zh-CN',
+      });
+      let noKeyMessage = '(未抛错)';
+      try {
+        BingMapsImageryProvider.fromApiKey('');
+      } catch (err) {
+        noKeyMessage = err && err.message ? err.message : String(err);
+      }
+      lines.push(
+        '',
+        '【6】Bing Maps（需 API key；元数据 imageUrl 含 {quadkey}）',
+        '  quadkey(3,3,5) = ' + quadkeyFromTile(3, 3, 5),
+        '  ' + bingProvider.resolveUrl(new engine.TileKey(3, 3, 5)),
+        '  无 key 构造：' + noKeyMessage + '（未发任何请求）'
+      );
+
+      return lines.join('\n');
+    }
+
+    function demo(viewer) {
+      const out = document.getElementById('out');
+      out.textContent = buildReport();
+      window.__IMAGERY_REPORT = out.textContent;
+
+      // 可选：在线协商真实 WMTS（仅用户点击后联网；失败只显示错误，不影响离线结果）
+      const onlineEl = document.getElementById('online');
+      document.getElementById('loadWmts').addEventListener('click', async () => {
+        const url = document.getElementById('wmtsUrl').value.trim();
+        if (!url) {
+          onlineEl.textContent = '请输入 WMTS 端点 URL';
+          return;
+        }
+        onlineEl.textContent = '请求 GetCapabilities: ' + buildGetCapabilitiesUrl(url) + ' …';
+        try {
+          const provider = await WmtsImageryProvider.fromUrl(url);
+          if (viewer && viewer.globe && viewer.globe.layers) {
+            viewer.globe.layers.addImageryProvider(provider);
+          }
+          onlineEl.textContent =
+            '已加载：maximumLevel=' + provider.maximumLevel +
+            '，示例瓦片 URL：' + provider.resolveUrl(new engine.TileKey(2, 3, 1));
+        } catch (err) {
+          onlineEl.textContent = '协商失败：' + (err && err.message ? err.message : String(err));
+        }
+      });
+    }
+
+    // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return）────────
+    (async () => {
+      let viewer;
+      window.viewer = null; // debug hook for QA probes
+      try {
+        ({ viewer } = await DemoUtils.startup({
+          engine,
+          view: [105, 36, 9_000_000],
+          imagery: 'none', // 离线演示：不加载底图
+          title: '140 · OGC / 商业影像 Provider',
+        }));
+      } catch (err) {
+        window.__DEMO_OK = false;
+        return; // 错误面板已由 DemoUtils 显示（无 WebGPU 环境属正常降级）
+      }
+      try {
+        window.viewer = viewer;
+        demo(viewer);
+        DemoUtils.showCode(demo, '140 · OGC / 商业影像 Provider · 离线解析报告');
+        window.__DEMO_OK = true;
+      } catch (err) {
+        window.__DEMO_OK = false;
+        DemoUtils.showError('示例逻辑执行失败', err);
+      }
+    })();
+  </script>
+</body>
+</html>
