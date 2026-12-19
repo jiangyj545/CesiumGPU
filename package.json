@@ -3,12 +3,12 @@
   "version": "0.1.0",
   "description": "A Cesium-like WebGPU 3D rendering engine",
   "main": "dist-lib/cesiumgpu.umd.js",
-  "module": "dist-lib/cesiumgpu.es.js",
+  "module": "dist-lib/cesiumgpu.es.mjs",
   "types": "dist-lib/types/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist-lib/types/index.d.ts",
-      "import": "./dist-lib/cesiumgpu.es.js",
+      "import": "./dist-lib/cesiumgpu.es.mjs",
       "require": "./dist-lib/cesiumgpu.umd.js"
     },
     "./package.json": "./package.json"

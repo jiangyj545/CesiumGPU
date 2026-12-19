@@ -34,7 +34,8 @@ function wasmLibAssetPlugin(): Plugin {
 
 /**
  * vite.lib.config.ts – P1-G 库构建：
- * entry = src/index.ts，ESM + UMD（global `CesiumGPU`），产物 dist-lib/。
+ * entry = src/index.ts，ESM（`cesiumgpu.es.mjs`，Node 原生 ESM import）+ UMD（`cesiumgpu.umd.js`，
+ * global `CesiumGPU`），产物 dist-lib/。
  * 与应用构建（vite.config.ts → dist/）互不影响；WGSL 内联走共享插件
  * （vite.plugins.ts）。pngjs 在 src 中无引用，不会进 bundle。
  *
@@ -80,7 +81,10 @@ export default defineConfig({
       entry: 'src/index.ts',
       name: 'CesiumGPU',
       formats: ['es', 'umd'],
-      fileName: (format) => `cesiumgpu.${format === 'es' ? 'es' : 'umd'}.js`,
+      // ESM 产物用 `.mjs`：仓库 package.json 没有 `"type": "module"`，`.js` 会被 Node 按 CJS
+      // 解析（旧版 Node 连 `import()` 都失败）；`.mjs` 解锁 Node ≥20 原生 import，
+      // 同时不改动仓库内 `.js` 文件与 UMD 经典脚本的解析语义。UMD 保持 `.js`。
+      fileName: (format) => `cesiumgpu.${format === 'es' ? 'es.mjs' : 'umd.js'}`,
     },
   },
 });

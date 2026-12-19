@@ -12,7 +12,7 @@ import { dirname, resolve } from 'node:path';
 import vm from 'node:vm';
 
 const distLib = resolve(dirname(fileURLToPath(import.meta.url)), '../../dist-lib');
-const built = existsSync(resolve(distLib, 'cesiumgpu.es.js'));
+const built = existsSync(resolve(distLib, 'cesiumgpu.es.mjs'));
 
 const SYMBOLS = [
   'Viewer',
@@ -30,7 +30,7 @@ const SYMBOLS = [
 
 describe.skipIf(!built)('dist-lib 库产物冒烟', () => {
   it('ESM import 拿到全部关键符号', async () => {
-    const mod = (await import(resolve(distLib, 'cesiumgpu.es.js'))) as Record<string, unknown>;
+    const mod = (await import(resolve(distLib, 'cesiumgpu.es.mjs'))) as Record<string, unknown>;
     for (const name of SYMBOLS) {
       expect(mod[name], `ESM 缺符号 ${name}`).toBeDefined();
     }

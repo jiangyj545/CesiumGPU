@@ -1,0 +1,88 @@
+# gitee 主仓 → GitHub 镜像仓定时同步。
+#
+# 生效位置：本文件随代码同步进入 GitHub 镜像仓（jiangyj545/CesiumGPU）后由 GitHub Actions
+# 执行；在 gitee 主仓里它不产生任何动作（Gitee 不运行 GitHub Actions）。
+#
+# 做什么：每日定时（UTC 03:17）或手动触发时，在 GitHub 托管的 ubuntu runner 上
+#   1. 无需凭据 `git clone --mirror` gitee 公开主仓（要求 gitee 仓保持 public）；
+#   2. `git push --mirror` 到本镜像仓，使用仓库自带的临时 `GITHUB_TOKEN`
+#      （`permissions: contents: write` 已在 workflow 级显式声明，无需自建 PAT/secret）；
+#      token 不拼进 remote URL，而是经 `git -c http.extraHeader="AUTHORIZATION: basic ..."` 传递
+#      （避免出现在进程参数 / 错误日志里的 URL 中，也可安全重试）；
+#   3. 推送失败最多重试 2 次（共 3 次尝试，退避 10s / 20s）。
+#
+# ── Owner bootstrap（首次启用步骤，凭据与仓权限由 owner 配置，不在仓库写 token）──
+#   1. 先保证 gitee 主仓为公开仓，且本地已完成首次手动同步（运行 `node scripts/sync-github.mjs`
+#      把 main + tags 推到 GitHub）；本 workflow 文件随该次推送进入镜像仓后才会出现在
+#      GitHub Actions 列表中。若此前已在 GitHub 仓手动建过仓库，直接用上面的脚本推送即可。
+#   2. GitHub 仓 Settings → Actions → General：确认 Actions 允许运行（默认启用）；
+#      本 workflow 已在顶层声明 `permissions: contents: write`，若组织策略禁用了
+#      workflow 写权限，需 owner 在仓库设置中放行。
+#   3. 手动验证一次：GitHub 仓 Actions → “Mirror Sync” → Run workflow，确认日志显示
+#      push 成功、镜像 main 与 gitee main 一致（`git ls-remote` 对比提交号）。
+#   4. 之后每日自动同步；定时任务只同步分支与 tag（`--mirror` 为强镜像语义：GitHub 侧
+#      独有提交/分支会被 gitee 状态覆盖或删除，因此不要直接向 GitHub 镜像仓提交）。
+#   5. 若 gitee 仓改为私有：需 owner 在 GitHub 仓 Settings → Secrets 配置 gitee 账号与
+#      令牌（如 `GITEE_USERNAME` / `GITEE_TOKEN`），并在下方 clone URL 中带上凭据；
+#      仓库默认不假设存在这些秘密。
+#
+# 说明：GitHub 托管的 public 仓 `GITHUB_TOKEN` 无法触发其他 workflow 的 push 事件链：
+# 本 workflow 用 `GITHUB_TOKEN` 推送后，镜像仓里由 `push` 触发的 workflow（如 pages.yml）
+# **不会**被自动触发，需在 Actions 里手动 Run workflow: Pages（详见 docs/releasing.md 第 5 步）。
+# 本 workflow 自身只做 refs 同步，不依赖 push 事件；镜像仓 CI（ci.yml）仍可由手动
+# workflow_dispatch 或 PR 触发。
+
+name: Mirror Sync (gitee -> GitHub)
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mirror-sync
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Clone gitee mirror and push to GitHub
+        env:
+          GITEE_URL: https://gitee.com/jiangyunjie/cesium-gpu.git
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          echo "Cloning $GITEE_URL ..."
+          git clone --mirror "$GITEE_URL" "$tmp/mirror.git"
+          cd "$tmp/mirror.git"
+          # GitHub 拒绝更新隐藏的 refs/pull/*；若 gitee 侧以后暴露 PR refs，先剔除以免整次推送失败。
+          if git for-each-ref --format='%(refname)' 'refs/pull/*' | grep -q .; then
+            echo "Dropping gitee pull refs (GitHub rejects updates to hidden refs/pull/*)."
+            git for-each-ref --format='delete %(refname)' 'refs/pull/*' | git update-ref --stdin
+          fi
+          # 凭据经 http.extraHeader 传递（不拼进 URL，避免 token 出现在 URL / 日志中）。
+          # GitHub HTTPS 接受 basic x-access-token:<token>；ubuntu runner 的 base64 用 tr 去换行。
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          target="https://github.com/${TARGET_REPO}.git"
+          for attempt in 1 2 3; do
+            echo "Push attempt ${attempt}/3 ..."
+            if git -c http.extraHeader="AUTHORIZATION: basic ${auth}" push --mirror "$target"; then
+              echo "Mirror sync succeeded on attempt ${attempt}."
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              delay=$((attempt * 10))
+              echo "Push failed; retrying in ${delay}s ..." >&2
+              sleep "$delay"
+            fi
+          done
+          echo "Mirror sync failed after 3 attempts." >&2
+          exit 1

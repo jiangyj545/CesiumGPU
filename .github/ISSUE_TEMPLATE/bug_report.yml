@@ -1,0 +1,83 @@
+name: Bug 报告
+description: 报告 CesiumGPU 渲染、数据源、交互或文档的问题
+labels: ['bug']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请先检索已有 issue 避免重复；渲染/数据源类问题建议附上示例页编号与浏览器控制台输出。
+  - type: input
+    id: version
+    attributes:
+      label: 版本 / 提交
+      description: 使用的 CesiumGPU 版本号或提交哈希（main 分支请给提交号）
+      placeholder: 例如 v0.1.0 或 main@<提交哈希>
+    validations:
+      required: true
+  - type: dropdown
+    id: browser
+    attributes:
+      label: 浏览器
+      description: CesiumGPU 是纯 WebGPU 引擎，无 WebGL2 回退（浏览器支持见 README）
+      options:
+        - Chrome / Edge 113+
+        - Firefox 141+
+        - Safari 26+
+        - 其他（请在「补充信息」中说明）
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU / 显卡与驱动
+      description: 可在浏览器 chrome://gpu 或类似页面查看适配器信息
+      placeholder: 例如 NVIDIA GeForce RTX 4090 / 驱动版本
+    validations:
+      required: false
+  - type: dropdown
+    id: area
+    attributes:
+      label: 问题领域
+      options:
+        - 渲染 / 着色 / 后处理
+        - 影像 / 地形
+        - 3D Tiles / 模型 / 点云
+        - 3D 高斯泼溅
+        - 实体 / 数据源 / 交互 / 量测
+        - 构建 / 打包 / 文档 / 示例页
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 请给出尽可能最小、可重复的步骤（示例页编号 + 操作路径）
+      placeholder: |
+        1. 运行 npm run dev 并打开 /examples/...
+        2. 操作 ...
+        3. 观察到 ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望行为与实际行为
+      description: 分别描述期望结果与实际结果
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 控制台错误 / 截图 / 录屏
+      description: 浏览器控制台报错、页面错误面板文本、截图或录屏链接
+      render: shell
+    validations:
+      required: false
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充信息
+      description: 是否稳定复现（偶发 / 必现）、最近引入问题的提交（如有）、其他环境信息
+    validations:
+      required: false

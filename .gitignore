@@ -40,6 +40,9 @@ __pycache__/
 # Generated docs
 docs/api/
 
+# Static docs site output (scripts/build-docs-site.mjs)
+.docs-site/
+
 # Debug artifacts (root level screenshots)
 /*.png
 /*.jpg

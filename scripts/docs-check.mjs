@@ -15,6 +15,8 @@
  *   import-symbol  ts/js 代码块里（可跨行、去注释后）import { X } from 'cesiumgpu' 的 X 不在导出基线；
  *                  基线文件缺失 → 记入 errors（退出码 2），不静默跳过
  *   repo-path      正文 / 代码块里 src|public|scripts|docs|tests/… 的仓库路径（白名单扩展名）不存在
+ *   empty-doc      文档为空（0 字节或仅空白）——命中即返回，后续检查不再对垃圾内容运行
+ *   nul-bytes      文档含 NUL 字节（0x00，疑似损坏或非 UTF-8）——命中即返回（2026-12-19 迁移指南被清零事故的守卫）
  *   internal       检查目标不存在 / 基线缺失等内部异常 → stderr + 退出码 2
  *
  * 基线 / 脚本事实按「脚本所在仓库根」解析，与 cwd 无关；链接按「md 所在目录」解析；
@@ -238,6 +240,22 @@ export function scanFile(file, ctx, issues) {
   const lines = text.split(/\r?\n/);
   const fences = fenceMap(lines);
   const add = (line, kind, message) => issues.push({ file: rel, line, kind, message });
+
+  // ── 检查 0：文档完整性（空文档 / NUL 字节）──────────────────────────────────
+  // 2026-12-19 事故：迁移指南被写盘事故清零成 14469 个 NUL，旧检查器因全文无可匹配
+  // 文本而静默通过（假绿）。空文档或含 0x00 的 md 一律判问题并直接返回——后面的
+  // 链接/导入检查对垃圾内容没有意义。
+  if (text.trim().length === 0) {
+    add(1, 'empty-doc', '文档为空（0 字节或仅空白）');
+    return;
+  }
+  const nulAt = text.indexOf('\u0000');
+  if (nulAt >= 0) {
+    const line = text.slice(0, nulAt).split('\n').length;
+    const nulCount = text.split('\u0000').length - 1;
+    add(line, 'nul-bytes', `文档含 ${nulCount} 个 NUL 字节（0x00）——疑似文件损坏或非 UTF-8 编码`);
+    return;
+  }
 
   // ── 检查 1+2：相对链接 / 图片 / 锚点（跳过围栏代码块；行内代码不是链接）──
   for (let i = 0; i < lines.length; i++) {

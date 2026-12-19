@@ -1,5 +1,7 @@
 # CesiumGPU
 
+[English](README.en.md) | 简体中文
+
 一款仿 Cesium API 的 **WebGPU** 三维地球渲染引擎。
 
 ## 功能矩阵
@@ -76,12 +78,14 @@ viewer.scene.entities.add(new Entity({
 ## 示例
 
 `npm run dev` 后访问 **<http://localhost:3000/examples/>**：影像、相机飞行、GeoJSON、几何、绘制量测等可运行页面。
+交互式编辑与运行示例代码的轻量沙盘见 **<http://localhost:3000/examples/playground.html>**（仅 dev server 可用，依赖 `/src/index.ts`）。
 
 ## 文档
 
 | 文档 | 说明 |
 |---|---|
-| [指南（guides）](docs/guides/README.md) | 15 篇主题指南：快速开始 / 影像 / 实体 / 交互 / 量测 / 相机 / 特效 / 架构 / 地形 / 3DTiles / TAA / 阴影 / 3D 高斯泼溅 / 场景就绪信号 / PBR 材质 |
+| [指南（guides）](docs/guides/README.md) | 16 篇主题指南：快速开始 / 影像 / 实体 / 交互 / 量测 / 相机 / 特效 / 架构 / 地形 / 3DTiles / TAA / 阴影 / 3D 高斯泼溅 / 场景就绪信号 / PBR 材质 / 从 CesiumJS 迁移 |
+| [从 CesiumJS 迁移](docs/guides/migration-from-cesium.md) | 同名 API、改名对照、缺失能力、坐标与生命周期差异（第 16 篇指南） |
 | [API 参考（api）](docs/api/index.html) | TypeDoc 生成，`npm run docs:api` |
 | [设计决策（decisions）](docs/decisions/) | ADR：瓦片纹理池、GPU 拾取回读、compute 粒子 |
 

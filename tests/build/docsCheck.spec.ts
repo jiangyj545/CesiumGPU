@@ -152,17 +152,29 @@ describe('反例自检（检查器不是空转）', () => {
     expect(res.ok).toBe(true);
   });
 
-  it('反例目录计数与 kind 干净（12 个文档 13 条）', () => {
+  it('反例目录计数与 kind 干净（14 个文档 15 条）', () => {
     const res = runCheck([FIX_DIR], REPO);
-    expect(res.files).toBe(12);
-    expect(res.counts.total).toBe(13);
+    expect(res.files).toBe(14);
+    expect(res.counts.total).toBe(15);
     expect(res.counts.byKind).toEqual({
       'broken-link': 4,
       'broken-anchor': 2,
       'npm-script': 2,
       'import-symbol': 3,
       'repo-path': 2,
+      'empty-doc': 1,
+      'nul-bytes': 1,
     });
+  });
+
+  it('文档完整性：空文档与 NUL 字节各报一条并直接返回（2026-12-19 迁移指南被清零事故的守卫）', () => {
+    const empty = issuesOf(runCheck([fixFile('empty-doc.md')], REPO), 'empty-doc.md');
+    expect(empty.map((i) => i.kind)).toEqual(['empty-doc']);
+    expect(empty[0].line).toBe(1);
+    const nul = issuesOf(runCheck([fixFile('nul-doc.md')], REPO), 'nul-doc.md');
+    expect(nul.map((i) => i.kind)).toEqual(['nul-bytes']);
+    expect(nul[0].line).toBeGreaterThanOrEqual(1);
+    expect(nul[0].message).toMatch(/NUL 字节/);
   });
 });
 

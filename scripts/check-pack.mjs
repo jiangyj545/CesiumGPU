@@ -6,7 +6,7 @@
  * 解析 tarball 文件列表并断言（2026-12-18 实测 npm 11：files 的 map negation 条目
  * 排除生效，322 文件 0 个 .map）：同时校验必含文件与 sourcemap 确实被排除。
  *   必含  package.json / README.md / LICENSE / NOTICE / CREDITS.md
- *         dist-lib/cesiumgpu.es.js、dist-lib/cesiumgpu.umd.js、dist-lib/types/index.d.ts
+ *         dist-lib/cesiumgpu.es.mjs、dist-lib/cesiumgpu.umd.js、dist-lib/types/index.d.ts
  *         dist-lib/assets/ 下 ≥1 个 .wasm（draco 解码器）与 ≥1 个 *worker*.js
  *   必不含  public/ src/ tests/ scripts/ docs/ .github/ .omc/ 开头的路径，以及任何 .map
  *
@@ -72,7 +72,7 @@ if (!files) {
 process.stdout.write(`npm pack --dry-run：${entry.filename ?? '(?)'}，${files.length} 个文件，unpacked ${((entry.unpackedSize ?? 0) / 1024 / 1024).toFixed(2)} MB\n`);
 
 // ── 必含 ─────────────────────────────────────────────────────────────────────
-for (const need of ['package.json', 'README.md', 'LICENSE', 'NOTICE', 'CREDITS.md', 'dist-lib/cesiumgpu.es.js', 'dist-lib/cesiumgpu.umd.js', 'dist-lib/types/index.d.ts']) {
+for (const need of ['package.json', 'README.md', 'LICENSE', 'NOTICE', 'CREDITS.md', 'dist-lib/cesiumgpu.es.mjs', 'dist-lib/cesiumgpu.umd.js', 'dist-lib/types/index.d.ts']) {
   check(files.includes(need), `必含 ${need}`);
 }
 check(files.some((p) => /^dist-lib\/assets\/.+\.wasm$/.test(p)), '必含 dist-lib/assets/ 下 ≥1 个 .wasm（draco 解码器随包分发）');

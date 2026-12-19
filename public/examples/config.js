@@ -21,6 +21,7 @@ window.EXAMPLES_CONFIG = {
         { name: '卷帘对比', fileName: '60_contrastRoller.html' },
         { name: '双球对比', fileName: '61_contrastGlobe.html' },
         { name: '鹰眼图', fileName: '62_eagleEyeMap.html' },
+        { name: 'OGC / 商业影像 Provider（WMTS 自动协商 / TMS / ArcGIS / Bing）', fileName: '140_imageryProviders.html' },
       ],
     },
     {
@@ -47,6 +48,7 @@ window.EXAMPLES_CONFIG = {
         { name: 'SHP 矢量加载', fileName: '22_loadShp.html' },
         { name: '点聚合 PointCluster', fileName: '23_pointCluster.html' },
         { name: '大数据聚合', fileName: '24_clusterLargeData.html' },
+        { name: 'CZML / KML 数据源（CzmlDataSource / KmlDataSource）', fileName: '141_czmlKml.html' },
       ],
     },
     {
@@ -63,6 +65,7 @@ window.EXAMPLES_CONFIG = {
         { name: '雷达探测', fileName: '33_probing.html' },
         { name: '几何顶点编辑', fileName: '34_geometryEdit.html' },
         { name: '城市建筑白模', fileName: '89_cityBuildings.html' },
+        { name: 'Entity 六图元（墙/走廊/矩形/椭球/盒/广告牌）与时间动画', fileName: '142_entityGraphics.html' },
       ],
     },
     {
@@ -108,6 +111,8 @@ window.EXAMPLES_CONFIG = {
         { name: 'Widgets 扩展：罗盘/比例尺/卷帘/鹰眼/导览录制', fileName: '118_widgetsExt.html' },
         { name: '地球自转：地固视角 / 惯性保持', fileName: '131_earthRotation.html' },
         { name: 'WebGPU 能力检测', fileName: 'webgpu-support.html' },
+        { name: '设备丢失恢复（viewer.recover）', fileName: 'device-lost.html' },
+        { name: 'Playground（在线改代码运行示例，dev server）', fileName: 'playground.html' },
       ],
     },
     {
@@ -213,6 +218,7 @@ window.EXAMPLES_CONFIG = {
         { name: 'OSGB 倾斜摄影直读（合成样本）', fileName: '114_osgbLoader.html' },
         { name: '3D 高斯泼溅（Radix 管线移植）', fileName: '136_gaussianSplatting.html' },
         { name: 'PBR 材质与色彩管线（GGX + IBL + 线性 HDR）', fileName: '138_pbrMaterials.html' },
+        { name: 'glTF 节点 TRS 动画（父子层级 + LINEAR/STEP/CUBICSPLINE 关键帧）', fileName: '139_gltfAnimation.html' },
       ],
     },
   ],

@@ -1624,3 +1624,6 @@ export type {
   ParsedGltfNode, ParsedGltfAnimation, ParsedGltfAnimationChannel, ParsedGltfAnimationSampler,
   GltfAnimationPath, GltfAnimationInterpolation,
 } from './loader/GltfLoader';
+
+// device.lost 原地恢复（W3）：Viewer.recover() / Scene.recover() 的恢复报告类型
+export type { RecoverReport, RecoverResult } from './scene/Scene';

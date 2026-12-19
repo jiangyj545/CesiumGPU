@@ -2,13 +2,15 @@
 /**
  * smoke-lib-consumer.mjs — dist-lib 打包产物「消费者视角」冒烟。
  *
- * 判定项（8 项，前两项是前置门）：
+ * 判定项（9 项，前两项是前置门）：
  *   build                   build:lib 成功（--no-build 跳过并恒真）
- *   artifacts               dist-lib 含 es/umd/types/worker chunk
+ *   artifacts               dist-lib 含 es(.mjs)/umd/types/worker chunk
  *   umdEmptySandbox         vm 空上下文加载 UMD 不抛错且挂上 CesiumGPU
  *   selfTest                反向自检：注入 TextDecoder 的 UMD 拷贝必须在空沙箱失败
  *   types                   消费者 .ts 以 tsc --strict 编译 dist-lib/types/index.d.ts
- *   esmBrowser              ESM 页（vite /@fs/ import dist-lib/cesiumgpu.es.js）：
+ *   esmNode                 Node 原生 `import()` dist-lib/cesiumgpu.es.mjs：11 个关键符号存在、
+ *                           Viewer 是函数（验证 `.mjs` 命名与模块顶层无 DOM 硬依赖）
+ *   esmBrowser              ESM 页（vite /@fs/ import dist-lib/cesiumgpu.es.mjs）：
  *                           navigator.gpu / Viewer 是函数 / new Viewer + initialize /
  *                           ≥1 帧 / destroy 无异常 / 页面无未捕获错误
  *   umdBrowser              UMD 页（<script> → window.CesiumGPU）同上
@@ -46,7 +48,7 @@ import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import vm from 'node:vm';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const IS_WIN = process.platform === 'win32';
@@ -60,7 +62,7 @@ const TMP = (() => {
   return fs.mkdtempSync(path.join(RESULT_DIR, `run-${process.pid}-`));
 })();
 const DIST = path.join(REPO, 'dist-lib');
-const ES_FILE = path.join(DIST, 'cesiumgpu.es.js');
+const ES_FILE = path.join(DIST, 'cesiumgpu.es.mjs');
 const UMD_FILE = path.join(DIST, 'cesiumgpu.umd.js');
 const TYPES_FILE = path.join(DIST, 'types', 'index.d.ts');
 const RESULT_FILE = path.join(RESULT_DIR, 'result.json');
@@ -473,6 +475,45 @@ function checkTypes() {
   return { ok: res.status === 0, status: res.status, output: output.slice(-3000) };
 }
 
+/** Node 原生 ESM 消费：直接 `import()` dist-lib/cesiumgpu.es.mjs（不依赖打包器）。
+ *  `.mjs` 扩展名让 Node ≥20 按原生 ESM 解析（仓库 package.json 无 `type` 字段，`.js` 会被按
+ *  CJS 处理）；断言 11 个关键符号与 `typeof Viewer === 'function'`，同时验证模块顶层无
+ *  DOM 硬依赖（在无 DOM 的 Node 进程里也能完成导入）。 */
+const ESM_SYMBOLS = [
+  'Viewer',
+  'Cartesian3',
+  'SceneTransforms',
+  'CallbackProperty',
+  'HeadingPitchRange',
+  'HeadingPitchRoll',
+  'Cesium3DTileFeature',
+  'CylinderGeometry',
+  'PathHistory',
+  'EntityTracker',
+  'Transforms',
+];
+
+async function checkEsmNode() {
+  const out = {
+    file: path.relative(REPO, ES_FILE).replace(/\\/g, '/'),
+    ok: false,
+    missing: [],
+    viewerType: null,
+    exportCount: null,
+    error: null,
+  };
+  try {
+    const mod = await import(pathToFileURL(ES_FILE).href);
+    out.exportCount = Object.keys(mod).length;
+    out.missing = ESM_SYMBOLS.filter((name) => mod[name] === undefined);
+    out.viewerType = typeof mod.Viewer;
+    out.ok = out.missing.length === 0 && out.viewerType === 'function';
+  } catch (e) {
+    out.error = String((e && (e.stack || e.message)) || e);
+  }
+  return out;
+}
+
 // ── 临时消费者工程（页面侧探针）────────────────────────────────────────────
 
 const ERROR_HOOK = `<script>
@@ -653,7 +694,7 @@ async function runBrowser(env, result, project) {
 
 // ── 主流程 ──────────────────────────────────────────────────────────────────
 
-const CHECK_KEYS = ['build', 'artifacts', 'umdEmptySandbox', 'selfTest', 'types',
+const CHECK_KEYS = ['build', 'artifacts', 'umdEmptySandbox', 'selfTest', 'types', 'esmNode',
   'esmBrowser', 'umdBrowser', 'browserNoCdpExceptions'];
 
 async function main() {
@@ -746,6 +787,10 @@ async function main() {
     const types = checkTypes();
     result.details.types = types;
     result.checks.types = types.ok === true;
+
+    const esmNode = await checkEsmNode();
+    result.details.esmNode = esmNode;
+    result.checks.esmNode = esmNode.ok === true;
 
     const project = writeConsumerProject();
     await runBrowser(env, result, project);

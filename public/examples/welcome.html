@@ -157,12 +157,35 @@
           <td>GLB/glTF 解析与渲染，ENU 参考架摆放（Y-up → Z-up）</td>
           <td class="ref">/models/cone4-red.glb（主页演示）</td>
         </tr>
+        <tr>
+          <td class="mod">模型动画</td>
+          <td>glTF 节点 TRS 动画（playAnimation / 暂停 / 循环 / 手动步进，页面内纯 JS 生成 GLB 离线可跑）</td>
+          <td class="ref"><a href="./139_gltfAnimation.html" target="_blank">139_gltfAnimation</a></td>
+        </tr>
+        <tr>
+          <td class="mod">影像 Provider</td>
+          <td>OGC / 商业影像源：WMTS 自动协商（KVP / REST）、TMS y 翻转、ArcGIS 瓦片 / 动态 export、Bing quadkey</td>
+          <td class="ref"><a href="./140_imageryProviders.html" target="_blank">140_imageryProviders</a></td>
+        </tr>
+        <tr>
+          <td class="mod">数据类型</td>
+          <td>CZML / KML 数据源：文档时钟 + 采样动画 + availability；KML 样式继承 + MultiGeometry 拆分</td>
+          <td class="ref"><a href="./141_czmlKml.html" target="_blank">141_czmlKml</a></td>
+        </tr>
+        <tr>
+          <td class="mod">实体图元与时间</td>
+          <td>Entity 六图元（wall / corridor / rectangle / ellipsoid / box / billboard）+ SampledProperty 轨道 + availability 时间窗</td>
+          <td class="ref"><a href="./142_entityGraphics.html" target="_blank">142_entityGraphics</a></td>
+        </tr>
       </tbody>
     </table>
 
     <p class="tips" style="margin-top: 18px">
       <b>提示</b>：所有示例需要支持 WebGPU 的浏览器（Chrome / Edge 113+）。尚在编写中的示例点击后会
       显示"示例编写中"占位，代码会随后续任务（T4.2）逐个补齐。
+    </p>
+    <p class="tips">
+      <b>在线演练</b>：<a href="./playground.html" target="_blank">playground.html</a> — 在线改代码即时运行（仅 dev server 提供，静态部署不含）。
     </p>
 
     <footer>CesiumGPU — WebGPU 3D Earth Engine · Examples Portal</footer>

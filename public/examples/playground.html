@@ -1,0 +1,426 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CesiumGPU Playground</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: #05080d; color: #d8e0e8; }
+    body {
+      font: 13px/1.55 system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      display: flex;
+    }
+
+    button {
+      font: 12.5px/1.4 system-ui, sans-serif;
+      color: #cde; background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.22);
+      border-radius: 5px; padding: 5px 12px; cursor: pointer;
+    }
+    button:hover { background: rgba(92, 207, 255, 0.16); border-color: rgba(92, 207, 255, 0.45); color: #fff; }
+    button.primary {
+      color: #05121c; background: #5cd8ff; border-color: #5cd8ff; font-weight: 600;
+    }
+    button.primary:hover { background: #8ee6ff; color: #05121c; }
+    a { color: #5cd8ff; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    /* ── 左侧：示例列表 ─────────────────────────────────────── */
+    #sidebar {
+      width: 268px; flex-shrink: 0; height: 100%;
+      display: flex; flex-direction: column;
+      background: #070b12;
+      border-right: 1px solid rgba(92, 207, 255, 0.18);
+    }
+    .brand {
+      padding: 14px 14px 10px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .brand b { font-size: 16px; letter-spacing: 0.5px; color: #fff; }
+    .brand b .accent { color: #5cd8ff; }
+    .brand .sub { color: #667; font-size: 11px; letter-spacing: 1px; margin-top: 2px; }
+    #filter {
+      margin: 10px 12px; padding: 7px 10px;
+      color: #d8e0e8; background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.16); border-radius: 6px;
+      font: 12.5px/1.4 system-ui, sans-serif; outline: none;
+    }
+    #filter:focus { border-color: rgba(92, 207, 255, 0.55); }
+    #list { flex: 1; overflow-y: auto; padding: 0 0 16px; }
+    #list::-webkit-scrollbar { width: 8px; }
+    #list::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.12); border-radius: 4px; }
+    .cat-title {
+      padding: 10px 14px 4px;
+      color: #8ee6ff; font-size: 12px; font-weight: 600; letter-spacing: 1px;
+    }
+    .ex-item {
+      display: block; width: 100%; text-align: left;
+      padding: 6px 14px; cursor: pointer;
+      color: #a9b8c6; font-size: 12.5px;
+      background: transparent; border: 0; border-left: 2px solid transparent;
+      border-radius: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .ex-item:hover { background: rgba(92, 207, 255, 0.07); color: #e8f4fc; }
+    .ex-item.active { background: rgba(92, 207, 255, 0.12); border-left-color: #5cd8ff; color: #fff; }
+    .ex-empty { color: #667; font-size: 12px; padding: 12px 14px; }
+    .side-foot {
+      padding: 9px 12px; border-top: 1px solid rgba(255, 255, 255, 0.08);
+      color: #667; font-size: 11px; line-height: 1.5;
+    }
+    .side-foot b { color: #9ecfef; font-weight: 600; }
+
+    /* ── 右侧：工具条 + 编辑器 + 运行区 ─────────────────────── */
+    main { flex: 1; min-width: 0; height: 100%; display: flex; flex-direction: column; }
+    #toolbar {
+      display: flex; align-items: center; gap: 8px;
+      padding: 8px 12px;
+      background: #070b12; border-bottom: 1px solid rgba(92, 207, 255, 0.18);
+      flex-wrap: wrap;
+    }
+    #sourceLabel { color: #8ee6ff; font-size: 12px; margin-left: 4px; }
+    #status { color: #7a8a99; font-size: 12px; margin-left: auto; }
+    #workspace { flex: 1; min-height: 0; display: flex; }
+    #editorWrap { flex: 0 0 46%; min-width: 0; display: flex; flex-direction: column; border-right: 1px solid rgba(92, 207, 255, 0.18); }
+    .pane-head {
+      display: flex; align-items: center; gap: 8px;
+      padding: 5px 10px; font-size: 11.5px; color: #667;
+      background: #070b12; border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .pane-head .grow { flex: 1; }
+    #editor {
+      flex: 1; width: 100%; resize: none; border: 0; outline: none;
+      padding: 12px 14px;
+      background: #080c12; color: #d8e0e8;
+      font: 12.5px/1.65 Consolas, Monaco, "Courier New", monospace;
+      tab-size: 2; white-space: pre; overflow: auto;
+    }
+    #rightPane { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+    #errorPanel {
+      max-height: 32%; overflow: auto;
+      background: rgba(40, 12, 14, 0.92); border-bottom: 1px solid rgba(229, 72, 77, 0.45);
+    }
+    #errorPanel.hidden { display: none; }
+    #errorPanel .pane-head { background: rgba(60, 16, 20, 0.9); color: #ffb3b8; border-bottom-color: rgba(229, 72, 77, 0.35); }
+    #errBody {
+      padding: 8px 12px; margin: 0;
+      color: #ffc9cc; font: 12px/1.6 Consolas, Monaco, monospace;
+      white-space: pre-wrap; word-break: break-word;
+    }
+    #runWrap { flex: 1; min-height: 0; position: relative; background: #05080d; }
+    #runner { width: 100%; height: 100%; border: 0; display: block; background: #05080d; }
+  </style>
+</head>
+<body>
+  <aside id="sidebar">
+    <div class="brand">
+      <b>Cesium<span class="accent">GPU</span> <span class="accent">Playground</span></b>
+      <div class="sub">EDIT · RUN · INSPECT</div>
+    </div>
+    <input id="filter" type="search" placeholder="过滤示例（名称 / 分类）…" autocomplete="off" />
+    <nav id="list" aria-label="示例列表"></nav>
+    <div class="side-foot">
+      <b>仅 dev server 可用</b>：运行区通过 <code>/src/index.ts</code> 加载引擎，静态托管不工作。
+      需要支持 WebGPU 的浏览器（Chrome / Edge 113+）。
+    </div>
+  </aside>
+
+  <main>
+    <header id="toolbar">
+      <button id="btnRun" class="primary" title="Ctrl+Enter">▶ 运行</button>
+      <button id="btnReset" title="恢复为当前示例源码">重置</button>
+      <span id="sourceLabel">内置模板</span>
+      <a href="./index.html" target="_blank" rel="noopener">示例门户</a>
+      <a href="./welcome.html" target="_blank" rel="noopener">欢迎页</a>
+      <span id="status">就绪</span>
+    </header>
+    <div id="workspace">
+      <section id="editorWrap">
+        <div class="pane-head">
+          <span>模块代码（<code>&lt;script type="module"&gt;</code>，Tab = 2 空格，Ctrl+Enter 运行）</span>
+          <span class="grow"></span>
+          <span id="charCount"></span>
+        </div>
+        <textarea id="editor" spellcheck="false" wrap="off" aria-label="代码编辑器"></textarea>
+      </section>
+      <section id="rightPane">
+        <div id="errorPanel" class="hidden">
+          <div class="pane-head">
+            <span id="errTitle">错误面板</span>
+            <span class="grow"></span>
+            <button id="btnClearErr">清空</button>
+          </div>
+          <pre id="errBody"></pre>
+        </div>
+        <div id="runWrap">
+          <iframe id="runner" title="Playground 运行区" sandbox="allow-scripts allow-same-origin"></iframe>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <script src="./config.js"></script>
+  <script>
+    (function () {
+      'use strict';
+
+      // ── 元素引用 ───────────────────────────────────────────
+      var editor = document.getElementById('editor');
+      var runner = document.getElementById('runner');
+      var listEl = document.getElementById('list');
+      var filterEl = document.getElementById('filter');
+      var statusEl = document.getElementById('status');
+      var sourceLabelEl = document.getElementById('sourceLabel');
+      var charCountEl = document.getElementById('charCount');
+      var errorPanel = document.getElementById('errorPanel');
+      var errBody = document.getElementById('errBody');
+      var errTitle = document.getElementById('errTitle');
+
+      // ── 内置模板（无示例可加载时的回退） ───────────────────
+      var DEFAULT_TEMPLATE = [
+        "import * as CesiumGPU from '/src/index.ts';",
+        '',
+        '// 最小可运行示例：创建 Viewer、初始化 WebGPU、定位相机、生成程序化底图',
+        "const viewer = new CesiumGPU.Viewer('cesiumContainer');",
+        'await viewer.initialize();',
+        '',
+        'viewer.camera.setView({',
+        '  destination: { lon: 116.4, lat: 39.9, height: 2_000_000 },',
+        '});',
+        'viewer.globe.generateProceduralTexture();',
+        '',
+        '// 运行区里 DemoUtils 可用（./js/demo-utils.js）；Ctrl+Enter 重新运行',
+        '',
+      ].join('\n');
+
+      // ── 状态 ───────────────────────────────────────────────
+      var state = {
+        currentFile: null,     // 当前示例 fileName（内置模板时为 null）
+        currentName: '内置模板',
+        currentTemplate: DEFAULT_TEMPLATE,
+        errorCount: 0,
+      };
+
+      // ── 左侧列表：config.js 分类树 + 子串过滤 ─────────────
+      function allCategories() {
+        var cfg = window.EXAMPLES_CONFIG;
+        return (cfg && Array.isArray(cfg.categories)) ? cfg.categories : [];
+      }
+
+      function renderList(keyword) {
+        var kw = String(keyword || '').trim().toLowerCase();
+        var cats = allCategories();
+        listEl.innerHTML = '';
+        var shown = 0;
+        for (var ci = 0; ci < cats.length; ci++) {
+          var cat = cats[ci];
+          var items = (cat.items || []).filter(function (it) {
+            if (!kw) return true;
+            return String(it.name || '').toLowerCase().indexOf(kw) >= 0
+              || String(cat.name || '').toLowerCase().indexOf(kw) >= 0;
+          });
+          if (items.length === 0) continue;
+          var title = document.createElement('div');
+          title.className = 'cat-title';
+          title.textContent = cat.name + '（' + items.length + '）';
+          listEl.appendChild(title);
+          for (var ii = 0; ii < items.length; ii++) {
+            (function (it) {
+              var btn = document.createElement('button');
+              btn.type = 'button';
+              btn.className = 'ex-item' + (it.fileName === state.currentFile ? ' active' : '');
+              btn.title = it.name + ' — ' + it.fileName;
+              btn.textContent = it.name;
+              btn.addEventListener('click', function () { selectExample(it.fileName, it.name); });
+              listEl.appendChild(btn);
+              shown += 1;
+            })(items[ii]);
+          }
+        }
+        if (shown === 0) {
+          var empty = document.createElement('div');
+          empty.className = 'ex-empty';
+          empty.textContent = allCategories().length
+            ? '没有匹配「' + keyword + '」的示例'
+            : '未读到 ./config.js（示例清单不可用），可直接编辑内置模板运行';
+          listEl.appendChild(empty);
+        }
+      }
+
+      // ── 读取示例页并抽取 <script type="module"> 正文 ──────
+      function loadTemplate(fileName) {
+        return fetch('./' + fileName, { cache: 'no-store' }).then(function (res) {
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          return res.text();
+        }).then(function (html) {
+          var m = /<script\b[^>]*type\s*=\s*["']module["'][^>]*>([\s\S]*?)<\/script>/i.exec(html);
+          if (!m || !m[1].trim()) throw new Error('页面里未找到 <script type="module"> 正文');
+          // 去掉首尾空行，保留缩进
+          return m[1].replace(/^\s*\n/, '').replace(/\s+$/, '');
+        });
+      }
+
+      function setSourceLabel() {
+        sourceLabelEl.textContent = state.currentFile
+          ? state.currentName + '（' + state.currentFile + '）'
+          : '内置模板';
+      }
+
+      function updateCharCount() {
+        charCountEl.textContent = editor.value.length + ' 字符';
+      }
+
+      function selectExample(fileName, name) {
+        statusEl.textContent = '加载示例源码…';
+        loadTemplate(fileName).then(function (code) {
+          state.currentFile = fileName;
+          state.currentName = name || fileName;
+          state.currentTemplate = code;
+          editor.value = code;
+          setSourceLabel();
+          updateCharCount();
+          renderList(filterEl.value);
+          try {
+            window.history.replaceState(null, '', '?example=' + encodeURIComponent(fileName));
+          } catch (e) { /* file:// 或受限环境：忽略地址栏同步 */ }
+          run();
+        }).catch(function (err) {
+          // 回退内置模板（不阻断编辑）
+          state.currentFile = null;
+          state.currentName = '内置模板';
+          state.currentTemplate = DEFAULT_TEMPLATE;
+          editor.value = DEFAULT_TEMPLATE;
+          setSourceLabel();
+          updateCharCount();
+          renderList(filterEl.value);
+          statusEl.textContent = '示例源码加载失败，已回退内置模板';
+          appendError('template', '加载 ' + fileName + ' 失败：' + (err && err.message ? err.message : String(err)), '');
+        });
+      }
+
+      // ── 错误面板 ───────────────────────────────────────────
+      function clearErrors() {
+        state.errorCount = 0;
+        errBody.textContent = '';
+        errorPanel.classList.add('hidden');
+      }
+
+      function appendError(kind, message, stack) {
+        state.errorCount += 1;
+        errorPanel.classList.remove('hidden');
+        errTitle.textContent = '错误面板（' + state.errorCount + '）';
+        var block = '[' + kind + '] ' + message + (stack ? '\n' + stack : '') + '\n\n';
+        errBody.textContent += block;
+        errBody.scrollTop = errBody.scrollHeight;
+      }
+
+      // ── 组装 iframe srcdoc 并运行 ─────────────────────────
+      function escapeClosingScript(code) {
+        // 防止用户代码里的结束脚本标签提前闭合内嵌脚本
+        return String(code).replace(/<\/(script)/gi, '<\\/$1');
+      }
+
+      function buildDoc(code) {
+        var harness = '<script>(function () {' +
+          'function send(kind, message, stack) {' +
+          '  try { parent.postMessage({ __playground: true, kind: kind, message: String(message), stack: stack ? String(stack) : "" }, "*"); } catch (e) {}' +
+          '}' +
+          'window.addEventListener("error", function (e) {' +
+          '  send("error", e.message || (e.error && e.error.message) || "Script error", e.error && e.error.stack);' +
+          '});' +
+          'window.addEventListener("unhandledrejection", function (e) {' +
+          '  var r = e.reason;' +
+          '  send("unhandledrejection", (r && (r.stack || r.message)) || String(r), r && r.stack);' +
+          '});' +
+          'send("ready", "iframe ready", "");' +
+          '})();<\/script>';
+        return '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8" />' +
+          '<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#05080d;color:#d8e0e8;' +
+          'font:13px/1.5 system-ui,sans-serif}#cesiumContainer{width:100vw;height:100vh}</style></head>' +
+          '<body><div id="cesiumContainer"></div>' +
+          '<script src="./js/demo-utils.js"><\/script>' +
+          '<script src="./data/demo-data.js"><\/script>' +
+          harness +
+          '<script type="module">\n' + escapeClosingScript(code) + '\n<\/script>' +
+          '</body></html>';
+      }
+
+      function run() {
+        clearErrors();
+        statusEl.textContent = '运行中…';
+        errTitle.textContent = '错误面板';
+        // 先清空再写入，确保同一源码重复运行也会重新执行
+        runner.srcdoc = buildDoc(editor.value);
+      }
+
+      // ── iframe → 父页 消息 ────────────────────────────────
+      window.addEventListener('message', function (ev) {
+        if (ev.source !== runner.contentWindow) return;
+        var d = ev.data;
+        if (!d || d.__playground !== true) return;
+        if (d.kind === 'ready') {
+          statusEl.textContent = '已运行';
+          return;
+        }
+        statusEl.textContent = '运行出现错误（见错误面板）';
+        appendError(d.kind, d.message, d.stack);
+      });
+
+      // ── 编辑器交互：Tab / Ctrl+Enter ───────────────────────
+      editor.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Tab') {
+          ev.preventDefault();
+          var s = editor.selectionStart;
+          var e = editor.selectionEnd;
+          editor.value = editor.value.slice(0, s) + '  ' + editor.value.slice(e);
+          editor.selectionStart = editor.selectionEnd = s + 2;
+          updateCharCount();
+        } else if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
+          ev.preventDefault();
+          run();
+        }
+      });
+      editor.addEventListener('input', updateCharCount);
+
+      document.getElementById('btnRun').addEventListener('click', run);
+      document.getElementById('btnReset').addEventListener('click', function () {
+        editor.value = state.currentTemplate;
+        updateCharCount();
+        run();
+      });
+      document.getElementById('btnClearErr').addEventListener('click', clearErrors);
+      filterEl.addEventListener('input', function () { renderList(filterEl.value); });
+
+      // ── 启动：URL ?example= 预选，否则内置模板 ────────────
+      editor.value = DEFAULT_TEMPLATE;
+      updateCharCount();
+      setSourceLabel();
+      renderList('');
+      run();
+
+      (function initFromUrl() {
+        var params = new URLSearchParams(window.location.search);
+        var want = params.get('example');
+        if (!want) return;
+        var cats = allCategories();
+        for (var ci = 0; ci < cats.length; ci++) {
+          var items = cats[ci].items || [];
+          for (var ii = 0; ii < items.length; ii++) {
+            if (items[ii].fileName === want) {
+              selectExample(items[ii].fileName, items[ii].name);
+              return;
+            }
+          }
+        }
+        // 不在 config.js 清单里：仍允许直接按文件名加载（限定简单文件名）
+        if (/^[A-Za-z0-9_.-]+\.html$/.test(want)) {
+          selectExample(want, want);
+        }
+      })();
+
+      // 文档页就绪探针（与 welcome.html 同约定）
+      window.__DEMO_OK = true;
+    })();
+  </script>
+</body>
+</html>

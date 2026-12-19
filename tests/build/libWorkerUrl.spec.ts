@@ -18,7 +18,7 @@ import {
 } from '../../src/sensors/workerUrl';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
-const ESM_PATH = resolve(REPO, 'dist-lib', 'cesiumgpu.es.js');
+const ESM_PATH = resolve(REPO, 'dist-lib', 'cesiumgpu.es.mjs');
 const UMD_PATH = resolve(REPO, 'dist-lib', 'cesiumgpu.umd.js');
 
 /**
@@ -50,7 +50,7 @@ describe('resolveWorkerUrl 纯函数分支', () => {
   });
 
   it('ESM：以 import.meta.url 所在目录为基准解析相对地址', () => {
-    const env = { moduleUrl: 'https://host/maps/app/cesiumgpu.es.js' };
+    const env = { moduleUrl: 'https://host/maps/app/cesiumgpu.es.mjs' };
     expect(resolveWorkerUrl(REL, null, env)).toBe('https://host/maps/app/assets/sensorEncode.worker-AbCd1234.js');
   });
 
@@ -99,7 +99,7 @@ describe('configureSensorWorkerUrl 覆盖入口', () => {
     const rel = './assets/sensorEncode.worker-AbCd1234.js';
     expect(resolveWorkerUrl(rel, getSensorWorkerUrlOverride())).toBe('https://cdn.example/sensorEncode.worker.js');
     expect(resolveWorkerUrl(rel)).toBe('https://cdn.example/sensorEncode.worker.js');
-    const env = { moduleUrl: 'https://host/maps/app/cesiumgpu.es.js' };
+    const env = { moduleUrl: 'https://host/maps/app/cesiumgpu.es.mjs' };
     expect(resolveWorkerUrl(rel, null, env)).toBe('https://host/maps/app/assets/sensorEncode.worker-AbCd1234.js');
   });
 

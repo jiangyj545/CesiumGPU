@@ -1,0 +1,52 @@
+name: 功能请求
+description: 建议新增能力、API 兼容项或改进现有行为
+labels: ['enhancement']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢建议！请先检索已有 issue，并确认需求与 CesiumGPU 的定位（仿 Cesium API 的 WebGPU 三维地球引擎，纯 WebGPU、无 WebGL2 回退）一致。
+  - type: dropdown
+    id: area
+    attributes:
+      label: 需求领域
+      options:
+        - 渲染 / 着色 / 后处理 / 画质
+        - 影像 / 地形
+        - 3D Tiles / 模型 / 点云
+        - 3D 高斯泼溅
+        - 实体 / 数据源 / 交互 / 量测
+        - CesiumJS API 兼容性
+        - 性能 / 基准测试
+        - 构建 / 打包 / 文档 / 示例页
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景与要解决的问题
+      description: 你在做什么、现在卡在哪里、现有能力为什么不够
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的方案或 API
+      description: 期望的行为、接口形态（可参考 CesiumJS 对应 API）或视觉效果
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 已尝试的替代方案
+      description: 是否有临时绕过方式、其他引擎的做法或相关参考
+    validations:
+      required: false
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充信息
+      description: 示例数据、截图、性能指标或其他上下文
+    validations:
+      required: false

@@ -43,7 +43,15 @@ node scripts/gate.mjs
 - 提交信息风格：`feat|fix|chore|docs|refactor|test(scope): 摘要`（对齐现有 git 历史）。
 - PR 请按 [PR 模板](.github/pull_request_template.md) 填写：变更类型、公共 API 与 SemVer、架构演进证据、生命周期与资源契约、验证方式。
 - 视觉 / 交互类改动附改动前后截图或录屏；性能类改动附数据；不接受「已修复」式口头结论。
-- 推送流程：主仓在 gitee（`origin`），GitHub 是镜像；请先推 gitee `main`，再同步推送镜像，避免镜像漂移。
+- 推送流程：主仓在 gitee（remote `gitee`），GitHub（remote `origin`）是镜像；请先推 gitee `main`，再运行镜像同步脚本（见下节），避免镜像漂移。
+
+## 发布节奏与镜像同步
+
+- **版本号**：遵循语义化版本（SemVer）；当前 `0.x` 属预发布系列，不承诺跨 minor 的 API 兼容。公共导出变更以 `scripts/api-surface/baseline.json` 为准，需在 PR 中列出并记入 `CHANGELOG.md`。
+- **变更记录**：`CHANGELOG.md` 维护 `Unreleased` 段，发布时由维护者定格为带日期的版本段（`[0.1.0]` 起）。
+- **发布时机**：里程碑合入、`node scripts/gate.mjs` 全绿后，由维护者按 [docs/releasing.md](docs/releasing.md) 执行：`npm run build:lib`、`node scripts/check-pack.mjs`、`npm run smoke:lib`（需 Node ≥ 22）→ 定格 CHANGELOG → 打 tag `vX.Y.Z` 并推 gitee → `npm publish`（owner 账号 / 2FA）。
+- **镜像同步**：在 gitee `main` 提交完成后，由维护者运行 `node scripts/sync-github.mjs`（可先加 `--dry-run` 预览）把 `main` 与 tags 推到 GitHub 镜像；脚本校验工作树干净与 `HEAD === gitee/main`，凭据走本机 git 配置、不入库。
+- **问题反馈**：缺陷与功能请求请使用仓库的 Issue 模板（[.github/ISSUE_TEMPLATE/](.github/ISSUE_TEMPLATE/)），附版本/提交、浏览器、GPU 与复现步骤。
 
 ## 许可证
 

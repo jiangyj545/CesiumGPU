@@ -2,8 +2,8 @@
   "schemaVersion": 1,
   "entry": "src/index.ts",
   "tsVersion": "5.9.3",
-  "generatedAt": "2026-12-18T17:50:47.288Z",
-  "exportCount": 1702,
+  "generatedAt": "2026-12-19T05:58:29.932Z",
+  "exportCount": 1819,
   "exports": [
     {
       "name": "ALL_PLOT_TYPES",
@@ -146,6 +146,48 @@
       "fingerprint": "5af6914de850cbe2"
     },
     {
+      "name": "ArcGisLod",
+      "kind": "interface",
+      "file": "src/imagery/ArcGisMapServerImageryProvider.ts",
+      "line": 40,
+      "fingerprint": "707b0962121d0ad0"
+    },
+    {
+      "name": "ArcGisMapServerFromUrlOptions",
+      "kind": "interface",
+      "file": "src/imagery/ArcGisMapServerImageryProvider.ts",
+      "line": 257,
+      "fingerprint": "f40234cd6c1276f3"
+    },
+    {
+      "name": "ArcGisMapServerImageryProvider",
+      "kind": "class",
+      "file": "src/imagery/ArcGisMapServerImageryProvider.ts",
+      "line": 279,
+      "fingerprint": "f085dec02a169a36"
+    },
+    {
+      "name": "ArcGisMapServerImageryProviderOptions",
+      "kind": "interface",
+      "file": "src/imagery/ArcGisMapServerImageryProvider.ts",
+      "line": 241,
+      "fingerprint": "2a14ce710331ba0c"
+    },
+    {
+      "name": "ArcGisMapServerInfo",
+      "kind": "interface",
+      "file": "src/imagery/ArcGisMapServerImageryProvider.ts",
+      "line": 62,
+      "fingerprint": "3817270e269c374e"
+    },
+    {
+      "name": "ArcGisTileInfo",
+      "kind": "interface",
+      "file": "src/imagery/ArcGisMapServerImageryProvider.ts",
+      "line": 48,
+      "fingerprint": "82061912985bd37c"
+    },
+    {
       "name": "AscentState",
       "kind": "interface",
       "file": "src/analysis/RocketTrajectory.ts",
@@ -164,14 +206,14 @@
       "kind": "class",
       "file": "src/effect/AtmosphereSky.ts",
       "line": 112,
-      "fingerprint": "5f431c59d1b20c4c"
+      "fingerprint": "bb50186abc99a1a3"
     },
     {
       "name": "AtmosphereSkyOptions",
       "kind": "interface",
       "file": "src/effect/AtmosphereSky.ts",
       "line": 78,
-      "fingerprint": "08fec15705f3a4c1"
+      "fingerprint": "ea919fa23ecee8dd"
     },
     {
       "name": "AtmosphereState",
@@ -290,7 +332,7 @@
       "kind": "type",
       "file": "src/analysis/EarthRotationDemo.ts",
       "line": 52,
-      "fingerprint": "f68516881bfbf3ef"
+      "fingerprint": "2ed81356bfbb3b60"
     },
     {
       "name": "B3dmHeader",
@@ -444,7 +486,7 @@
       "kind": "const",
       "file": "src/analysis/MachineryScenarios.ts",
       "line": 610,
-      "fingerprint": "6e01005506d80cce"
+      "fingerprint": "6506267b6b6050f9"
     },
     {
       "name": "BUCKET_RADIUS",
@@ -458,7 +500,7 @@
       "kind": "class",
       "file": "src/scene/passes/BackgroundPass.ts",
       "line": 127,
-      "fingerprint": "2dcd52202771e979"
+      "fingerprint": "d2bc3a4ce9771c2b"
     },
     {
       "name": "BakeOutputs",
@@ -482,6 +524,41 @@
       "fingerprint": "30fc06d95002a258"
     },
     {
+      "name": "BillboardGraphics",
+      "kind": "interface",
+      "file": "src/dataSource/Entity.ts",
+      "line": 322,
+      "fingerprint": "e857d5cbc1acfc8d"
+    },
+    {
+      "name": "BingMapsFromApiKeyOptions",
+      "kind": "interface",
+      "file": "src/imagery/BingMapsImageryProvider.ts",
+      "line": 164,
+      "fingerprint": "f3b310d8b3ec201c"
+    },
+    {
+      "name": "BingMapsImageryProvider",
+      "kind": "class",
+      "file": "src/imagery/BingMapsImageryProvider.ts",
+      "line": 183,
+      "fingerprint": "00c7d329091d3798"
+    },
+    {
+      "name": "BingMapsImageryProviderOptions",
+      "kind": "interface",
+      "file": "src/imagery/BingMapsImageryProvider.ts",
+      "line": 148,
+      "fingerprint": "73e68d40e41d72ad"
+    },
+    {
+      "name": "BingMetadata",
+      "kind": "interface",
+      "file": "src/imagery/BingMapsImageryProvider.ts",
+      "line": 29,
+      "fingerprint": "8ea806f59db4bc39"
+    },
+    {
       "name": "BloomParams",
       "kind": "interface",
       "file": "src/postprocessing/PostProcessConfig.ts",
@@ -493,28 +570,28 @@
       "kind": "class",
       "file": "src/effect/BoatReflection.ts",
       "line": 109,
-      "fingerprint": "51915ff7ca42e1f0"
+      "fingerprint": "c89bb5dd6cbee9cb"
     },
     {
       "name": "BoatReflectionMeshOptions",
       "kind": "interface",
       "file": "src/effect/BoatReflection.ts",
       "line": 32,
-      "fingerprint": "708d1f196e01b28c"
+      "fingerprint": "098c79cd2f63e596"
     },
     {
       "name": "BoatReflectionOptions",
       "kind": "interface",
       "file": "src/effect/BoatReflection.ts",
       "line": 40,
-      "fingerprint": "3d93d378c0fb588b"
+      "fingerprint": "6d1541b1513492b4"
     },
     {
       "name": "Borehole",
       "kind": "interface",
       "file": "src/analysis/BoreholeStrata.ts",
       "line": 45,
-      "fingerprint": "c446eb757c49c273"
+      "fingerprint": "6dd1c41b566f732b"
     },
     {
       "name": "BoreholeLonLatPoint",
@@ -549,7 +626,7 @@
       "kind": "class",
       "file": "src/effect/BowSpray.ts",
       "line": 125,
-      "fingerprint": "887ac5e6eeda03ad"
+      "fingerprint": "dbc4feb1844c97bf"
     },
     {
       "name": "BowSprayBoatState",
@@ -563,7 +640,28 @@
       "kind": "interface",
       "file": "src/effect/BowSpray.ts",
       "line": 49,
-      "fingerprint": "b50937d1abf044dd"
+      "fingerprint": "935b610eac1909ac"
+    },
+    {
+      "name": "BoxGeometry",
+      "kind": "class",
+      "file": "src/geometry/BoxGeometry.ts",
+      "line": 22,
+      "fingerprint": "84f1bfa7cb038898"
+    },
+    {
+      "name": "BoxGeometryOptions",
+      "kind": "interface",
+      "file": "src/geometry/BoxGeometry.ts",
+      "line": 6,
+      "fingerprint": "42d8508345674fe6"
+    },
+    {
+      "name": "BoxGraphics",
+      "kind": "interface",
+      "file": "src/dataSource/Entity.ts",
+      "line": 306,
+      "fingerprint": "7133c8dfe736b2bb"
     },
     {
       "name": "BreachGrowthOptions",
@@ -591,7 +689,7 @@
       "kind": "class",
       "file": "src/effect/BreakSpray.ts",
       "line": 110,
-      "fingerprint": "ac340b5a3c7c9ed4"
+      "fingerprint": "e427db349911da72"
     },
     {
       "name": "BreakSprayBand",
@@ -605,7 +703,7 @@
       "kind": "interface",
       "file": "src/effect/BreakSpray.ts",
       "line": 51,
-      "fingerprint": "ce50af4a46524028"
+      "fingerprint": "d8e8e439771fd953"
     },
     {
       "name": "BridgeLoadOptions",
@@ -640,7 +738,7 @@
       "kind": "type",
       "file": "src/analysis/BufferAnalysis.ts",
       "line": 31,
-      "fingerprint": "a66fea89c8e81b44"
+      "fingerprint": "77d31db72e7c9f42"
     },
     {
       "name": "BufferOptions",
@@ -654,14 +752,14 @@
       "kind": "interface",
       "file": "src/analysis/BufferAnalysis.ts",
       "line": 34,
-      "fingerprint": "b1399bece268368a"
+      "fingerprint": "25a0d1e38fdc98a1"
     },
     {
       "name": "BufferRingInput",
       "kind": "type",
       "file": "src/analysis/BufferAnalysis.ts",
       "line": 71,
-      "fingerprint": "6a6fc61801011802"
+      "fingerprint": "7a9f539afbd8058e"
     },
     {
       "name": "BufferViewData",
@@ -675,14 +773,14 @@
       "kind": "interface",
       "file": "src/effect/VegetationPlacement.ts",
       "line": 443,
-      "fingerprint": "feab4f95bddbc41b"
+      "fingerprint": "e6fcce091e648a2a"
     },
     {
       "name": "BuildPrimitiveOptions",
       "kind": "interface",
       "file": "src/loader/OsgbData.ts",
       "line": 568,
-      "fingerprint": "b0e320233ba0c958"
+      "fingerprint": "60d2011d99a30ebf"
     },
     {
       "name": "BuildingCollapseOptions",
@@ -703,7 +801,7 @@
       "kind": "interface",
       "file": "src/tileset/TilesetPrimitive.ts",
       "line": 107,
-      "fingerprint": "5e42755d360184b4"
+      "fingerprint": "3e977a10b86f48e7"
     },
     {
       "name": "CAMERA_UBO_SIZE",
@@ -759,21 +857,21 @@
       "kind": "class",
       "file": "src/dataSource/CallbackProperty.ts",
       "line": 51,
-      "fingerprint": "444af2a5c8a07ac9"
+      "fingerprint": "b5c94a9f9bafa10d"
     },
     {
       "name": "Camera",
       "kind": "class",
       "file": "src/scene/Camera.ts",
       "line": 168,
-      "fingerprint": "1f920c806c75a355"
+      "fingerprint": "80c6a67254c4296f"
     },
     {
       "name": "CameraFlightPath",
       "kind": "class",
       "file": "src/scene/CameraFlightPath.ts",
       "line": 38,
-      "fingerprint": "ad7228ac0e48914f"
+      "fingerprint": "9e311bf19872b2a5"
     },
     {
       "name": "CameraFrame",
@@ -815,7 +913,7 @@
       "kind": "interface",
       "file": "src/sensors/SensorCam.ts",
       "line": 465,
-      "fingerprint": "a45b0af5a9cc5d66"
+      "fingerprint": "0b50ee0be1241977"
     },
     {
       "name": "CanvasAnimationSource",
@@ -878,21 +976,21 @@
       "kind": "class",
       "file": "src/effect/CausticsFloor.ts",
       "line": 56,
-      "fingerprint": "d2117b83a0a88c41"
+      "fingerprint": "59039c7cc9c16b33"
     },
     {
       "name": "CausticsFloorOptions",
       "kind": "interface",
       "file": "src/effect/CausticsFloor.ts",
       "line": 12,
-      "fingerprint": "9de013af5b808a4a"
+      "fingerprint": "6e15a214ca6267ee"
     },
     {
       "name": "Cesium3DTileFeature",
       "kind": "class",
       "file": "src/tileset/Cesium3DTileFeature.ts",
       "line": 12,
-      "fingerprint": "d32fa8655e251554"
+      "fingerprint": "6ea19e049bb3a387"
     },
     {
       "name": "CesiumMath",
@@ -913,14 +1011,14 @@
       "kind": "class",
       "file": "src/effect/CfdGeoSlice.ts",
       "line": 71,
-      "fingerprint": "13ba240571701b8d"
+      "fingerprint": "b41a9b2960044134"
     },
     {
       "name": "CfdGeoSliceOptions",
       "kind": "interface",
       "file": "src/effect/CfdGeoSlice.ts",
       "line": 38,
-      "fingerprint": "b8f136ae5ac5a220"
+      "fingerprint": "88bc19630e5a75af"
     },
     {
       "name": "CfdObstacleBox",
@@ -934,7 +1032,7 @@
       "kind": "class",
       "file": "src/effect/CfdWindField.ts",
       "line": 372,
-      "fingerprint": "d1baa690220918c4"
+      "fingerprint": "71f2258355b0206e"
     },
     {
       "name": "CfdWindFieldOptions",
@@ -948,42 +1046,42 @@
       "kind": "type",
       "file": "src/imagery/CompositeImageryProvider.ts",
       "line": 81,
-      "fingerprint": "f37c9f3c4502ebbe"
+      "fingerprint": "475070b8fa77ff83"
     },
     {
       "name": "ChinaBasemapPresets",
       "kind": "const",
       "file": "src/imagery/WmsWmtsProvider.ts",
-      "line": 459,
-      "fingerprint": "877c68ce0d1e4654"
+      "line": 513,
+      "fingerprint": "a24be908840581fb"
     },
     {
       "name": "CircleScan",
       "kind": "class",
       "file": "src/effect/CircleScan.ts",
       "line": 62,
-      "fingerprint": "4b117134f4ea1661"
+      "fingerprint": "66de6211ee30ae6d"
     },
     {
       "name": "CircleScanOptions",
       "kind": "interface",
       "file": "src/effect/CircleScan.ts",
       "line": 32,
-      "fingerprint": "c4a1923d538830a2"
+      "fingerprint": "3908782078425561"
     },
     {
       "name": "CityBlockBuilder",
       "kind": "class",
       "file": "src/geometry/CityBlockBuilder.ts",
       "line": 69,
-      "fingerprint": "fe2675b3f5381097"
+      "fingerprint": "71a992cbbc0c2176"
     },
     {
       "name": "CityBlockBuilderOptions",
       "kind": "interface",
       "file": "src/geometry/CityBlockBuilder.ts",
       "line": 8,
-      "fingerprint": "ec226bb0e88af23f"
+      "fingerprint": "68922cd55ccf1425"
     },
     {
       "name": "CityBlockChunk",
@@ -1004,14 +1102,14 @@
       "kind": "type",
       "file": "src/tileset/TilesetModifier.ts",
       "line": 461,
-      "fingerprint": "6ce3f8991aad94dc"
+      "fingerprint": "7e3d6d7365d8bb9e"
     },
     {
       "name": "ClassificationVolume",
       "kind": "interface",
       "file": "src/tileset/TilesetModifier.ts",
       "line": 446,
-      "fingerprint": "1461d2b71204d27c"
+      "fingerprint": "bf6735c2829d7b40"
     },
     {
       "name": "ClipResult",
@@ -1032,7 +1130,7 @@
       "kind": "class",
       "file": "src/core/Clock.ts",
       "line": 13,
-      "fingerprint": "47a9231b8f0d030f"
+      "fingerprint": "47bf528948b8c5cf"
     },
     {
       "name": "ClothMesh",
@@ -1060,7 +1158,7 @@
       "kind": "class",
       "file": "src/effect/ClothSim.ts",
       "line": 60,
-      "fingerprint": "558daefa584c4278"
+      "fingerprint": "7afffce6ae94362f"
     },
     {
       "name": "ClothSimOptions",
@@ -1074,21 +1172,21 @@
       "kind": "class",
       "file": "src/effect/CloudLayer.ts",
       "line": 123,
-      "fingerprint": "752a1cc7fb7fa8f2"
+      "fingerprint": "184f217b4b03da05"
     },
     {
       "name": "CloudLayerOptions",
       "kind": "interface",
       "file": "src/effect/CloudLayer.ts",
       "line": 50,
-      "fingerprint": "0fbc024a52dc2e6d"
+      "fingerprint": "71377257064a0b10"
     },
     {
       "name": "CloudShadowInfo",
       "kind": "interface",
       "file": "src/effect/CloudLayer.ts",
       "line": 20,
-      "fingerprint": "8470f8a406bbd1e4"
+      "fingerprint": "2318904fcb556248"
     },
     {
       "name": "Color",
@@ -1123,7 +1221,7 @@
       "kind": "class",
       "file": "src/imagery/CompositeImageryProvider.ts",
       "line": 200,
-      "fingerprint": "7426dd759b2b66f8"
+      "fingerprint": "ea06e91f4cbddc20"
     },
     {
       "name": "CompositeInnerTile",
@@ -1131,6 +1229,13 @@
       "file": "src/tileset/CmptDecoder.ts",
       "line": 19,
       "fingerprint": "226abe679f99971a"
+    },
+    {
+      "name": "ConstantProperty",
+      "kind": "class",
+      "file": "src/dataSource/ConstantProperty.ts",
+      "line": 18,
+      "fingerprint": "5f190f34acfe4c5f"
     },
     {
       "name": "ContextMenuItem",
@@ -1151,7 +1256,28 @@
       "kind": "interface",
       "file": "src/analysis/TerrainModification.ts",
       "line": 124,
-      "fingerprint": "00dc2476786a3a93"
+      "fingerprint": "28bf02f332ee0dc0"
+    },
+    {
+      "name": "CorridorGeometry",
+      "kind": "class",
+      "file": "src/geometry/CorridorGeometry.ts",
+      "line": 86,
+      "fingerprint": "e21ad76f7367660f"
+    },
+    {
+      "name": "CorridorGeometryOptions",
+      "kind": "interface",
+      "file": "src/geometry/CorridorGeometry.ts",
+      "line": 12,
+      "fingerprint": "e825fdc13ac3ffe9"
+    },
+    {
+      "name": "CorridorGraphics",
+      "kind": "interface",
+      "file": "src/dataSource/Entity.ts",
+      "line": 249,
+      "fingerprint": "ffde90d743a8cd23"
     },
     {
       "name": "CoverageUnion",
@@ -1165,14 +1291,14 @@
       "kind": "interface",
       "file": "src/analysis/MachineryScenarios.ts",
       "line": 321,
-      "fingerprint": "afd848072060a810"
+      "fingerprint": "3f9c668165b08372"
     },
     {
       "name": "CraneLiftScenario",
       "kind": "class",
       "file": "src/analysis/MachineryScenarios.ts",
       "line": 389,
-      "fingerprint": "344af83066a0a432"
+      "fingerprint": "3131ac2f49c50d78"
     },
     {
       "name": "CreateArrowOptions",
@@ -1186,7 +1312,7 @@
       "kind": "interface",
       "file": "src/effect/VegetationPlacement.ts",
       "line": 461,
-      "fingerprint": "74ae94d519fb87a8"
+      "fingerprint": "b5607cadf9d854ae"
     },
     {
       "name": "CrowdAgent",
@@ -1269,8 +1395,36 @@
       "name": "CylinderGraphics",
       "kind": "interface",
       "file": "src/dataSource/Entity.ts",
-      "line": 199,
+      "line": 201,
       "fingerprint": "db082dbd7058d5f4"
+    },
+    {
+      "name": "CzmlDataSource",
+      "kind": "class",
+      "file": "src/dataSource/CzmlDataSource.ts",
+      "line": 1270,
+      "fingerprint": "71d6ed869c72c0f4"
+    },
+    {
+      "name": "CzmlDataSourceClock",
+      "kind": "interface",
+      "file": "src/dataSource/CzmlDataSource.ts",
+      "line": 62,
+      "fingerprint": "c6ceeffb6e841598"
+    },
+    {
+      "name": "CzmlLoadOptions",
+      "kind": "interface",
+      "file": "src/dataSource/CzmlDataSource.ts",
+      "line": 80,
+      "fingerprint": "e2b8e5c7b50f3378"
+    },
+    {
+      "name": "CzmlParseResult",
+      "kind": "interface",
+      "file": "src/dataSource/CzmlDataSource.ts",
+      "line": 97,
+      "fingerprint": "f6dea05274d477e8"
     },
     {
       "name": "D8_DX",
@@ -1305,7 +1459,7 @@
       "kind": "const",
       "file": "src/analysis/DebrisFlowErosion.ts",
       "line": 148,
-      "fingerprint": "d4a53d0c80e3eb4c"
+      "fingerprint": "ed5608ff9e1c0ea9"
     },
     {
       "name": "DEBRIS_FLOW_FLUX_WGSL",
@@ -1368,7 +1522,7 @@
       "kind": "const",
       "file": "src/sensors/SensorCam.ts",
       "line": 92,
-      "fingerprint": "444c6f9e50f633d5"
+      "fingerprint": "6c133ae520bd3383"
     },
     {
       "name": "DEFAULT_RISK_THRESHOLDS",
@@ -1382,7 +1536,7 @@
       "kind": "const",
       "file": "src/effect/VegetationPlacement.ts",
       "line": 437,
-      "fingerprint": "d48eacd02db455c2"
+      "fingerprint": "7a231132921ffe63"
     },
     {
       "name": "DIGIT_NEIGHBOR_A",
@@ -1431,14 +1585,14 @@
       "kind": "class",
       "file": "src/analysis/DebrisFlowErosion.ts",
       "line": 656,
-      "fingerprint": "246f4cac1a5f8333"
+      "fingerprint": "ab0c2e357cb035df"
     },
     {
       "name": "DebrisFlowOptions",
       "kind": "interface",
       "file": "src/analysis/DebrisFlowErosion.ts",
       "line": 36,
-      "fingerprint": "e5c9c419a5c8222c"
+      "fingerprint": "0c8ca805e7b031fe"
     },
     {
       "name": "DebrisFlowParity",
@@ -1452,14 +1606,14 @@
       "kind": "interface",
       "file": "src/analysis/DebrisFlowErosion.ts",
       "line": 72,
-      "fingerprint": "d45b7026fc03b042"
+      "fingerprint": "956fafedbc4db119"
     },
     {
       "name": "DebrisFlowScenario",
       "kind": "interface",
       "file": "src/analysis/DebrisFlowErosion.ts",
       "line": 1162,
-      "fingerprint": "ae85f07490ba675b"
+      "fingerprint": "6341ad3c87f659ca"
     },
     {
       "name": "DebrisFlowScenarioKind",
@@ -1480,14 +1634,14 @@
       "kind": "type",
       "file": "src/analysis/DebrisFlowErosion.ts",
       "line": 25,
-      "fingerprint": "85828a48f1da1cd8"
+      "fingerprint": "0a9660134b6bbd8d"
     },
     {
       "name": "DebrisFlowState",
       "kind": "interface",
       "file": "src/analysis/DebrisFlowErosion.ts",
       "line": 77,
-      "fingerprint": "ef632497c4aef2b0"
+      "fingerprint": "98d40d380534f452"
     },
     {
       "name": "DebrisFlowStepInfo",
@@ -1522,7 +1676,7 @@
       "kind": "interface",
       "file": "src/analysis/SpatialDataViz.ts",
       "line": 135,
-      "fingerprint": "d5f6cba39daf3f23"
+      "fingerprint": "50c2aca7fb61f640"
     },
     {
       "name": "DepthTextureSource",
@@ -1543,7 +1697,7 @@
       "kind": "interface",
       "file": "src/dataSource/DggsGrid.ts",
       "line": 46,
-      "fingerprint": "b946398ca26cadec"
+      "fingerprint": "94522392c7b24e21"
     },
     {
       "name": "DggsAggregatePoint",
@@ -1564,7 +1718,7 @@
       "kind": "class",
       "file": "src/scene/DirectionalLight.ts",
       "line": 5,
-      "fingerprint": "d1a2be5426c92bb0"
+      "fingerprint": "4fa3de3aa8fb9a28"
     },
     {
       "name": "DisplacementSimSpec",
@@ -1592,14 +1746,14 @@
       "kind": "interface",
       "file": "src/handler/DrawHandler.ts",
       "line": 20,
-      "fingerprint": "a2f45b4b07f62e28"
+      "fingerprint": "d9ed88fd15afbf7e"
     },
     {
       "name": "DrawHandler",
       "kind": "class",
       "file": "src/handler/DrawHandler.ts",
       "line": 75,
-      "fingerprint": "40bdaac0b73f48e1"
+      "fingerprint": "349114d2debee7ac"
     },
     {
       "name": "DrawType",
@@ -1620,35 +1774,35 @@
       "kind": "class",
       "file": "src/effect/DynamicWall.ts",
       "line": 65,
-      "fingerprint": "de7dac1fad20d61b"
+      "fingerprint": "7771880da68d86d1"
     },
     {
       "name": "DynamicWallOptions",
       "kind": "interface",
       "file": "src/effect/DynamicWall.ts",
       "line": 12,
-      "fingerprint": "bd3fcf23e4a08dfe"
+      "fingerprint": "0774e0b5db431c06"
     },
     {
       "name": "DynamicWater",
       "kind": "class",
       "file": "src/effect/DynamicWater.ts",
       "line": 54,
-      "fingerprint": "ab903e2b697437cc"
+      "fingerprint": "f6a20ca7e70d9915"
     },
     {
       "name": "DynamicWaterOptions",
       "kind": "interface",
       "file": "src/effect/DynamicWater.ts",
       "line": 8,
-      "fingerprint": "4f01de583468a66d"
+      "fingerprint": "e9522f237203ef34"
     },
     {
       "name": "EARTH_AXIS",
       "kind": "const",
       "file": "src/analysis/EarthRotationDemo.ts",
       "line": 40,
-      "fingerprint": "d34a4c180c219b79"
+      "fingerprint": "9dff5118861adb9a"
     },
     {
       "name": "EARTH_J2",
@@ -1711,7 +1865,7 @@
       "kind": "const",
       "file": "src/analysis/MachineryScenarios.ts",
       "line": 613,
-      "fingerprint": "c9566f28315207e8"
+      "fingerprint": "d93d166d43de618c"
     },
     {
       "name": "EXCAVATOR_STICK_LEN",
@@ -1746,35 +1900,35 @@
       "kind": "interface",
       "file": "src/analysis/SatelliteOrbit.ts",
       "line": 60,
-      "fingerprint": "99cfe5b225028d5d"
+      "fingerprint": "e25714811c852106"
     },
     {
       "name": "Effect",
       "kind": "type",
       "file": "src/effect/EffectManager.ts",
       "line": 14,
-      "fingerprint": "3c5d6cf79b223707"
+      "fingerprint": "205785011292efb8"
     },
     {
       "name": "EffectManager",
       "kind": "class",
       "file": "src/effect/EffectManager.ts",
       "line": 43,
-      "fingerprint": "7bf6552c9b9a94fe"
+      "fingerprint": "7f56f600fcf53cdd"
     },
     {
       "name": "ElecSphereEffect",
       "kind": "class",
       "file": "src/effect/ElecSphereEffect.ts",
       "line": 235,
-      "fingerprint": "6e0dae9a6d6160c6"
+      "fingerprint": "e39efb6bbf91e74e"
     },
     {
       "name": "ElecSphereEffectOptions",
       "kind": "interface",
       "file": "src/effect/ElecSphereEffect.ts",
       "line": 30,
-      "fingerprint": "d6bfb81f569b582d"
+      "fingerprint": "7680f968a53f87e6"
     },
     {
       "name": "Ellipsoid",
@@ -1788,56 +1942,77 @@
       "kind": "class",
       "file": "src/scene/EllipsoidGeometry.ts",
       "line": 79,
-      "fingerprint": "fba9d41146f9c0a3"
+      "fingerprint": "361c79c8fb09a61a"
+    },
+    {
+      "name": "EllipsoidGraphics",
+      "kind": "interface",
+      "file": "src/dataSource/Entity.ts",
+      "line": 293,
+      "fingerprint": "60c2d9e890d7b83e"
     },
     {
       "name": "Entity",
       "kind": "class",
       "file": "src/dataSource/Entity.ts",
-      "line": 256,
-      "fingerprint": "a874714fe0c46fcd"
+      "line": 406,
+      "fingerprint": "1fd53357c5364244"
     },
     {
       "name": "EntityCollection",
       "kind": "class",
       "file": "src/dataSource/EntityCollection.ts",
       "line": 11,
-      "fingerprint": "afde62a78f8b813b"
+      "fingerprint": "ed09e2250a7a4678"
+    },
+    {
+      "name": "EntityEllipsoidGeometry",
+      "kind": "class",
+      "file": "src/geometry/EntityEllipsoidGeometry.ts",
+      "line": 28,
+      "fingerprint": "f1340a91f8e3adb5"
+    },
+    {
+      "name": "EntityEllipsoidGeometryOptions",
+      "kind": "interface",
+      "file": "src/geometry/EntityEllipsoidGeometry.ts",
+      "line": 7,
+      "fingerprint": "68224f00d33b2215"
     },
     {
       "name": "EntityOptions",
       "kind": "interface",
       "file": "src/dataSource/Entity.ts",
-      "line": 211,
-      "fingerprint": "64c169fb92265809"
+      "line": 347,
+      "fingerprint": "b9c56c9808b6005c"
     },
     {
       "name": "EntityTracker",
       "kind": "class",
       "file": "src/scene/EntityTracker.ts",
       "line": 22,
-      "fingerprint": "049fc63b62c13272"
+      "fingerprint": "24e5a48df649ac27"
     },
     {
       "name": "EnuBasis",
       "kind": "type",
       "file": "src/analysis/MachineryScenarios.ts",
       "line": 45,
-      "fingerprint": "297512afb6f04daf"
+      "fingerprint": "698922d637f658ac"
     },
     {
       "name": "EnuVec3",
       "kind": "type",
       "file": "src/analysis/MachineryScenarios.ts",
       "line": 43,
-      "fingerprint": "02e9fd3bba1ac538"
+      "fingerprint": "3af36bc52c05efa0"
     },
     {
       "name": "EpisodeResult",
       "kind": "interface",
       "file": "src/sensors/SensorCam.ts",
       "line": 1671,
-      "fingerprint": "ef5c34a9c1118696"
+      "fingerprint": "f3e91efc3ff2d4ee"
     },
     {
       "name": "Event",
@@ -1872,7 +2047,7 @@
       "kind": "class",
       "file": "src/analysis/MachineryScenarios.ts",
       "line": 642,
-      "fingerprint": "c59b845fc04d3f2b"
+      "fingerprint": "2d4e58d80f78f483"
     },
     {
       "name": "ExpandedBatchTable",
@@ -1900,7 +2075,7 @@
       "kind": "class",
       "file": "src/geometry/ExtrudedGeometry.ts",
       "line": 86,
-      "fingerprint": "a01469997cc09a1b"
+      "fingerprint": "c832e513e92de4d5"
     },
     {
       "name": "ExtrudedGeometryBuffers",
@@ -1914,7 +2089,7 @@
       "kind": "interface",
       "file": "src/geometry/ExtrudedGeometry.ts",
       "line": 21,
-      "fingerprint": "e340604b77cd8e3f"
+      "fingerprint": "83a0d041d6962694"
     },
     {
       "name": "FACE_AXIS_AZIMUTH",
@@ -1928,7 +2103,7 @@
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
       "line": 1833,
-      "fingerprint": "e9789a1b016db1f3"
+      "fingerprint": "912f7b775ef655d6"
     },
     {
       "name": "FACE_IJK_TO_BASE_CELL",
@@ -1991,13 +2166,13 @@
       "kind": "const",
       "file": "src/analysis/FireSpreadCA.ts",
       "line": 548,
-      "fingerprint": "d451d836e5ec7cc9"
+      "fingerprint": "18b993327714750b"
     },
     {
       "name": "FLOATS_PER_LOCAL_LIGHT",
       "kind": "const",
       "file": "src/scene/LocalLight.ts",
-      "line": 14,
+      "line": 15,
       "fingerprint": "b52728aeab5fa057"
     },
     {
@@ -2005,7 +2180,7 @@
       "kind": "const",
       "file": "src/effect/FlowArrowMath.ts",
       "line": 107,
-      "fingerprint": "b5b128ca11bf6fcc"
+      "fingerprint": "5b74d1294434e33b"
     },
     {
       "name": "FLOW_ARROW_SHAPE",
@@ -2019,7 +2194,7 @@
       "kind": "const",
       "file": "src/effect/FoamFilamentsTexture.ts",
       "line": 17,
-      "fingerprint": "d85356d656389812"
+      "fingerprint": "07615aef9516c63c"
     },
     {
       "name": "FXAA_DEFAULTS",
@@ -2082,7 +2257,7 @@
       "kind": "interface",
       "file": "src/analysis/FireSpreadCA.ts",
       "line": 527,
-      "fingerprint": "271b2a9a7b07e7f0"
+      "fingerprint": "d2fb068da92b14a7"
     },
     {
       "name": "FireMeshBounds",
@@ -2166,7 +2341,7 @@
       "kind": "class",
       "file": "src/analysis/FloodAnalysis.ts",
       "line": 63,
-      "fingerprint": "31112a4c1f56dfa2"
+      "fingerprint": "2057453c5fb1f2a2"
     },
     {
       "name": "FloodAnalysisOptions",
@@ -2187,28 +2362,28 @@
       "kind": "class",
       "file": "src/effect/FloodWater.ts",
       "line": 82,
-      "fingerprint": "fb131b90e01c8504"
+      "fingerprint": "09ff2975f2de9aec"
     },
     {
       "name": "FloodWaterOptions",
       "kind": "interface",
       "file": "src/effect/FloodWater.ts",
       "line": 17,
-      "fingerprint": "d590280c9b4ae95c"
+      "fingerprint": "9536acfce11facae"
     },
     {
       "name": "FlowArrowPolyline",
       "kind": "class",
       "file": "src/effect/FlowArrowPolyline.ts",
       "line": 49,
-      "fingerprint": "6a8ca289ebaef4e0"
+      "fingerprint": "663b390b297e2117"
     },
     {
       "name": "FlowArrowPolylineMaterial",
       "kind": "interface",
       "file": "src/effect/FlowArrowMath.ts",
       "line": 86,
-      "fingerprint": "99d6fa58ecb64591"
+      "fingerprint": "8fb638f725e7e445"
     },
     {
       "name": "FlowLength",
@@ -2222,14 +2397,14 @@
       "kind": "class",
       "file": "src/effect/FoamFilamentsTexture.ts",
       "line": 70,
-      "fingerprint": "93beb7b8b3237684"
+      "fingerprint": "6d68b98858081357"
     },
     {
       "name": "FoamPatternTexture",
       "kind": "class",
       "file": "src/effect/FoamPatternTexture.ts",
       "line": 27,
-      "fingerprint": "a41a443ef867c635"
+      "fingerprint": "bdb0e46c2bd8c074"
     },
     {
       "name": "FoamPatternTextureOptions",
@@ -2243,21 +2418,21 @@
       "kind": "class",
       "file": "src/effect/WeatherFx.ts",
       "line": 148,
-      "fingerprint": "6e304dbffe406131"
+      "fingerprint": "ce1905bfdcd5794e"
     },
     {
       "name": "FogParams",
       "kind": "interface",
       "file": "src/effect/WeatherMath.ts",
       "line": 45,
-      "fingerprint": "7c8d9645330c8949"
+      "fingerprint": "f81dd100b6a8e9e2"
     },
     {
       "name": "Footprint",
       "kind": "interface",
       "file": "src/media/GimbalMath.ts",
       "line": 43,
-      "fingerprint": "af141d981fbb255a"
+      "fingerprint": "8f6bd50e26bbdcb3"
     },
     {
       "name": "FootprintSpacingResult",
@@ -2292,7 +2467,7 @@
       "kind": "interface",
       "file": "src/sensors/SensorCam.ts",
       "line": 1392,
-      "fingerprint": "205280d3bab17943"
+      "fingerprint": "71667e1d8bf6e41d"
     },
     {
       "name": "FrameSample",
@@ -2306,7 +2481,7 @@
       "kind": "interface",
       "file": "src/analysis/CameraCoverage.ts",
       "line": 45,
-      "fingerprint": "3c28f283f6324c18"
+      "fingerprint": "52327faf40186ce6"
     },
     {
       "name": "FxaaParams",
@@ -2320,7 +2495,7 @@
       "kind": "class",
       "file": "src/postprocessing/FxaaPass.ts",
       "line": 161,
-      "fingerprint": "805002404dccc78f"
+      "fingerprint": "922f2d484da87b81"
     },
     {
       "name": "FxaaPassOptions",
@@ -2425,7 +2600,7 @@
       "kind": "class",
       "file": "src/dataSource/GeoJsonDataSource.ts",
       "line": 167,
-      "fingerprint": "c092e409ba37156c"
+      "fingerprint": "598204f2c69ea7d8"
     },
     {
       "name": "GeoJsonFeature",
@@ -2558,7 +2733,7 @@
       "kind": "interface",
       "file": "src/handler/TransformGizmo.ts",
       "line": 9,
-      "fingerprint": "f9b1699de0d3a921"
+      "fingerprint": "b069ee449f16cbb0"
     },
     {
       "name": "GizmoAxis",
@@ -2579,14 +2754,28 @@
       "kind": "interface",
       "file": "src/handler/TransformGizmo.ts",
       "line": 25,
-      "fingerprint": "59b17d3ef5ab1406"
+      "fingerprint": "5c16beefae895187"
     },
     {
       "name": "Globe",
       "kind": "class",
       "file": "src/scene/Globe.ts",
       "line": 90,
-      "fingerprint": "bc2b9028482e293c"
+      "fingerprint": "512b448704b6dd7f"
+    },
+    {
+      "name": "GltfAnimationInterpolation",
+      "kind": "type",
+      "file": "src/loader/GltfLoader.ts",
+      "line": 321,
+      "fingerprint": "cbe4b2ad3e1f642a"
+    },
+    {
+      "name": "GltfAnimationPath",
+      "kind": "type",
+      "file": "src/loader/GltfLoader.ts",
+      "line": 318,
+      "fingerprint": "7502f3182bd19b85"
     },
     {
       "name": "GltfBufferLike",
@@ -2613,8 +2802,8 @@
       "name": "GltfLoader",
       "kind": "class",
       "file": "src/loader/GltfLoader.ts",
-      "line": 305,
-      "fingerprint": "aa5f09a584706a0b"
+      "line": 417,
+      "fingerprint": "12d6f407e4520756"
     },
     {
       "name": "GltfMeshoptCompressionExtension",
@@ -2642,14 +2831,14 @@
       "kind": "interface",
       "file": "src/postprocessing/PostProcessConfig.ts",
       "line": 35,
-      "fingerprint": "61479a76793210f5"
+      "fingerprint": "76f645e6eea50e6d"
     },
     {
       "name": "GoogleTiles3D",
       "kind": "class",
       "file": "src/tileset/GoogleTilesProvider.ts",
       "line": 48,
-      "fingerprint": "de61761f86c91306"
+      "fingerprint": "a2e8b7921258ecfa"
     },
     {
       "name": "GoogleTiles3DOptions",
@@ -2698,7 +2887,7 @@
       "kind": "interface",
       "file": "src/analysis/RasterGroundMesh.ts",
       "line": 162,
-      "fingerprint": "6730db5ced7fb592"
+      "fingerprint": "c2f32ab402ff0173"
     },
     {
       "name": "GroundTextureMeshOptions",
@@ -2740,7 +2929,7 @@
       "kind": "type",
       "file": "src/analysis/H3Grid.ts",
       "line": 55,
-      "fingerprint": "2fb7458c4bf960cf"
+      "fingerprint": "e7cc5d0d56382b0a"
     },
     {
       "name": "H3LineSegments",
@@ -2761,7 +2950,7 @@
       "kind": "interface",
       "file": "src/analysis/H3Grid.ts",
       "line": 71,
-      "fingerprint": "cedc9bd8724d6ddf"
+      "fingerprint": "790647f1bb4b2bbe"
     },
     {
       "name": "HALF_NEIGHBOR_OFFSETS",
@@ -2803,7 +2992,7 @@
       "kind": "type",
       "file": "src/effect/HeatmapLayer.ts",
       "line": 15,
-      "fingerprint": "f1bb4eb77594d02b"
+      "fingerprint": "0a98d41bb409c30b"
     },
     {
       "name": "HeatPoint",
@@ -2817,14 +3006,14 @@
       "kind": "class",
       "file": "src/effect/HeatmapLayer.ts",
       "line": 91,
-      "fingerprint": "5744f9306d8d7682"
+      "fingerprint": "1b76e70baea324bf"
     },
     {
       "name": "HeatmapLayerOptions",
       "kind": "interface",
       "file": "src/effect/HeatmapLayer.ts",
       "line": 17,
-      "fingerprint": "b35a523e3fdb89dd"
+      "fingerprint": "dbdb36bce6117fd0"
     },
     {
       "name": "HeightGridData",
@@ -2858,8 +3047,8 @@
       "name": "HemisphereLight",
       "kind": "class",
       "file": "src/scene/LocalLight.ts",
-      "line": 192,
-      "fingerprint": "819f4abef5c7bc95"
+      "line": 193,
+      "fingerprint": "fe91f6aa5836d8d8"
     },
     {
       "name": "HermiteSpline",
@@ -2887,14 +3076,14 @@
       "kind": "class",
       "file": "src/terrain/TerrainProvider.ts",
       "line": 443,
-      "fingerprint": "5186d1a456abb562"
+      "fingerprint": "54117209794070a3"
     },
     {
       "name": "Hydrograph",
       "kind": "type",
       "file": "src/analysis/BarrierLakeScenario.ts",
       "line": 44,
-      "fingerprint": "812f6059db661a0e"
+      "fingerprint": "1bd0d366a7d9aeef"
     },
     {
       "name": "HydrographPoints",
@@ -2915,21 +3104,28 @@
       "kind": "interface",
       "file": "src/tileset/TilesetPrimitive.ts",
       "line": 643,
-      "fingerprint": "52f34dc65768451b"
+      "fingerprint": "32c7936813183f4f"
     },
     {
       "name": "I3dmTile",
       "kind": "interface",
       "file": "src/tileset/I3dmDecoder.ts",
       "line": 39,
-      "fingerprint": "9e9c44a976949b2f"
+      "fingerprint": "072fdfe73f6b2f17"
+    },
+    {
+      "name": "ION_DEFAULT_SERVER",
+      "kind": "const",
+      "file": "src/loader/IonResource.ts",
+      "line": 63,
+      "fingerprint": "0b1ec394eeec8253"
     },
     {
       "name": "IPass",
       "kind": "interface",
       "file": "src/scene/passes/IPass.ts",
       "line": 18,
-      "fingerprint": "d1dc159ad0bbbe4f"
+      "fingerprint": "33964d8331a6b019"
     },
     {
       "name": "ISOMETRIC_PITCH_DEG",
@@ -2950,34 +3146,34 @@
       "kind": "class",
       "file": "src/imagery/ImageryLayer.ts",
       "line": 34,
-      "fingerprint": "725758ad564d4395"
+      "fingerprint": "cbfb34cd0b6dbbde"
     },
     {
       "name": "ImageryLayerCollection",
       "kind": "class",
       "file": "src/imagery/ImageryLayerCollection.ts",
       "line": 17,
-      "fingerprint": "05a9602dc9ee3453"
+      "fingerprint": "fd729ab7d1da9990"
     },
     {
       "name": "ImageryLayerCompleteness",
       "kind": "interface",
       "file": "src/imagery/ImageryLayer.ts",
-      "line": 896,
+      "line": 1248,
       "fingerprint": "e40073066e52a348"
     },
     {
       "name": "ImageryLayerOptions",
       "kind": "interface",
       "file": "src/imagery/ImageryLayer.ts",
-      "line": 933,
-      "fingerprint": "1f81f4a4bd5f152b"
+      "line": 1285,
+      "fingerprint": "5c99ef1808ad0d1a"
     },
     {
       "name": "ImageryLayerStats",
       "kind": "interface",
       "file": "src/imagery/ImageryLayer.ts",
-      "line": 875,
+      "line": 1227,
       "fingerprint": "c033126d169a4b1b"
     },
     {
@@ -2985,13 +3181,13 @@
       "kind": "interface",
       "file": "src/imagery/ImageryProvider.ts",
       "line": 26,
-      "fingerprint": "5b0bf2be6cf36c13"
+      "fingerprint": "ffb7964ee2afd2b8"
     },
     {
       "name": "ImplicitTileInfo",
       "kind": "interface",
       "file": "src/tileset/TilesetContentLoader.ts",
-      "line": 96,
+      "line": 110,
       "fingerprint": "f532ae862d01db18"
     },
     {
@@ -2999,13 +3195,13 @@
       "kind": "interface",
       "file": "src/analysis/GnssDisplacement.ts",
       "line": 276,
-      "fingerprint": "a5a07aabfc58994e"
+      "fingerprint": "9b079f518580fc4f"
     },
     {
       "name": "InjectPbrOptions",
       "kind": "interface",
       "file": "src/shaders/LightingShader.ts",
-      "line": 1025,
+      "line": 1045,
       "fingerprint": "b350c2f597961099"
     },
     {
@@ -3014,6 +3210,55 @@
       "file": "src/tileset/FeatureTable.ts",
       "line": 66,
       "fingerprint": "3dda90d56c83790e"
+    },
+    {
+      "name": "InterpolationAlgorithm",
+      "kind": "type",
+      "file": "src/dataSource/SampledProperty.ts",
+      "line": 137,
+      "fingerprint": "006643eb44573032"
+    },
+    {
+      "name": "InterpolationOptions",
+      "kind": "interface",
+      "file": "src/dataSource/SampledProperty.ts",
+      "line": 140,
+      "fingerprint": "44d89773c7950072"
+    },
+    {
+      "name": "IonAssetEndpoint",
+      "kind": "interface",
+      "file": "src/loader/IonResource.ts",
+      "line": 33,
+      "fingerprint": "b68567cd1e0bfc13"
+    },
+    {
+      "name": "IonAssetEndpointAttribution",
+      "kind": "interface",
+      "file": "src/loader/IonResource.ts",
+      "line": 25,
+      "fingerprint": "7345fda0525c505a"
+    },
+    {
+      "name": "IonResource",
+      "kind": "class",
+      "file": "src/loader/IonResource.ts",
+      "line": 156,
+      "fingerprint": "6b6d5b099606b406"
+    },
+    {
+      "name": "IonResourceFromAssetIdOptions",
+      "kind": "interface",
+      "file": "src/loader/IonResource.ts",
+      "line": 47,
+      "fingerprint": "85bf3c0338c98680"
+    },
+    {
+      "name": "IonTilesetOptions",
+      "kind": "interface",
+      "file": "src/loader/IonResource.ts",
+      "line": 57,
+      "fingerprint": "003b0ef7a27030a4"
     },
     {
       "name": "J2000_UNIX_MS",
@@ -3026,8 +3271,8 @@
       "name": "JulianDate",
       "kind": "class",
       "file": "src/math/JulianDate.ts",
-      "line": 5,
-      "fingerprint": "bfc6095784468d43"
+      "line": 28,
+      "fingerprint": "420f15d032fc99d7"
     },
     {
       "name": "KdeGridResult",
@@ -3042,6 +3287,62 @@
       "file": "src/analysis/TrackExtrapolation.ts",
       "line": 34,
       "fingerprint": "4f762d2e8efa3055"
+    },
+    {
+      "name": "KmlAltitudeMode",
+      "kind": "type",
+      "file": "src/dataSource/KmlParser.ts",
+      "line": 56,
+      "fingerprint": "22f3d8d7aa481dca"
+    },
+    {
+      "name": "KmlCoordinate",
+      "kind": "interface",
+      "file": "src/dataSource/KmlParser.ts",
+      "line": 46,
+      "fingerprint": "a56ac8b70cfb037a"
+    },
+    {
+      "name": "KmlDataSource",
+      "kind": "class",
+      "file": "src/dataSource/KmlDataSource.ts",
+      "line": 31,
+      "fingerprint": "21bdf52cb526e7a4"
+    },
+    {
+      "name": "KmlGeometry",
+      "kind": "type",
+      "file": "src/dataSource/KmlParser.ts",
+      "line": 59,
+      "fingerprint": "3cbb303b02b7d83d"
+    },
+    {
+      "name": "KmlLoadOptions",
+      "kind": "interface",
+      "file": "src/dataSource/KmlDataSource.ts",
+      "line": 16,
+      "fingerprint": "d1466d8d65666fd3"
+    },
+    {
+      "name": "KmlModel",
+      "kind": "interface",
+      "file": "src/dataSource/KmlParser.ts",
+      "line": 112,
+      "fingerprint": "4f6f5416b8da1caf"
+    },
+    {
+      "name": "KmlPlacemark",
+      "kind": "interface",
+      "file": "src/dataSource/KmlParser.ts",
+      "line": 94,
+      "fingerprint": "addc191e7658fcc8"
+    },
+    {
+      "name": "KmlStyle",
+      "kind": "interface",
+      "file": "src/dataSource/KmlParser.ts",
+      "line": 70,
+      "fingerprint": "b31f4785bd0e881e"
     },
     {
       "name": "LAKE_STANDARD_GRAVITY",
@@ -3089,35 +3390,35 @@
       "name": "LOCAL_LIGHT_HEADER_FLOATS",
       "kind": "const",
       "file": "src/scene/LocalLight.ts",
-      "line": 25,
+      "line": 26,
       "fingerprint": "761b204b61ca7dc5"
     },
     {
       "name": "LOCAL_LIGHT_UBO_BYTES",
       "kind": "const",
       "file": "src/scene/LocalLight.ts",
-      "line": 30,
+      "line": 31,
       "fingerprint": "78d4c2fa2f1dbad1"
     },
     {
       "name": "LOCAL_LIGHT_UBO_FLOATS",
       "kind": "const",
       "file": "src/scene/LocalLight.ts",
-      "line": 28,
+      "line": 29,
       "fingerprint": "78d4c2fa2f1dbad1"
     },
     {
       "name": "LOCAL_LIGHT_WGSL_MODULE",
       "kind": "const",
       "file": "src/scene/LocalLight.ts",
-      "line": 476,
+      "line": 608,
       "fingerprint": "cfa81b06f24ce725"
     },
     {
       "name": "LabelGraphics",
       "kind": "interface",
       "file": "src/dataSource/Entity.ts",
-      "line": 130,
+      "line": 132,
       "fingerprint": "c71adf4b865ee07d"
     },
     {
@@ -3139,7 +3440,7 @@
       "kind": "interface",
       "file": "src/effect/SphFluid.ts",
       "line": 221,
-      "fingerprint": "c2cb32880c4489bf"
+      "fingerprint": "d7939ed31a4a810e"
     },
     {
       "name": "LayerSwipeWidget",
@@ -3202,7 +3503,7 @@
       "kind": "class",
       "file": "src/terrain/LercTerrainProvider.ts",
       "line": 44,
-      "fingerprint": "7a4fa79ca9f271ef"
+      "fingerprint": "2bb9ba7284ad9db4"
     },
     {
       "name": "LercTerrainProviderOptions",
@@ -3223,7 +3524,7 @@
       "kind": "interface",
       "file": "src/analysis/SpatialDataViz.ts",
       "line": 108,
-      "fingerprint": "cb7e32318a2348a2"
+      "fingerprint": "209fcea8b1f6cc5b"
     },
     {
       "name": "LiftedSurfaceOptions",
@@ -3243,7 +3544,7 @@
       "name": "LightingOutputOptions",
       "kind": "interface",
       "file": "src/shaders/LightingShader.ts",
-      "line": 1095,
+      "line": 1125,
       "fingerprint": "893afcabd397a87c"
     },
     {
@@ -3251,21 +3552,21 @@
       "kind": "class",
       "file": "src/effect/WeatherFx.ts",
       "line": 231,
-      "fingerprint": "a6f953b146311d3b"
+      "fingerprint": "f762133f167c9faa"
     },
     {
       "name": "LightningParams",
       "kind": "interface",
       "file": "src/effect/WeatherMath.ts",
       "line": 57,
-      "fingerprint": "2041d30ec669b680"
+      "fingerprint": "cc1f50e83a911233"
     },
     {
       "name": "LineOfSightResult",
       "kind": "interface",
       "file": "src/analysis/UrbanAnalysis.ts",
       "line": 43,
-      "fingerprint": "38fc24fa458a9203"
+      "fingerprint": "54f733dd6213befe"
     },
     {
       "name": "LineOfSightSample",
@@ -3285,14 +3586,14 @@
       "name": "LoadSubtreeDecodeOptions",
       "kind": "interface",
       "file": "src/tileset/TilesetContentLoader.ts",
-      "line": 248,
+      "line": 270,
       "fingerprint": "08940981e38cb598"
     },
     {
       "name": "LoadTilesetOptions",
       "kind": "interface",
       "file": "src/tileset/TilesetContentLoader.ts",
-      "line": 148,
+      "line": 166,
       "fingerprint": "32bab61c32f4604b"
     },
     {
@@ -3306,29 +3607,29 @@
       "name": "LocalLight",
       "kind": "type",
       "file": "src/scene/LocalLight.ts",
-      "line": 206,
-      "fingerprint": "df789ad62f0efa62"
+      "line": 207,
+      "fingerprint": "35fb6277b621c891"
     },
     {
       "name": "LocalLightKind",
       "kind": "enum",
       "file": "src/scene/LocalLight.ts",
-      "line": 4,
+      "line": 5,
       "fingerprint": "265c5bef1bfb2f2f"
     },
     {
       "name": "LocalLightManager",
       "kind": "class",
       "file": "src/scene/LocalLight.ts",
-      "line": 209,
-      "fingerprint": "73a9c04b9f766bc4"
+      "line": 210,
+      "fingerprint": "f35dc19ef9b9742d"
     },
     {
       "name": "LocalQuantizedMeshProvider",
       "kind": "class",
       "file": "src/terrain/LocalQuantizedMeshProvider.ts",
       "line": 49,
-      "fingerprint": "21d54c71e1a9bdd4"
+      "fingerprint": "26b71e62def7c789"
     },
     {
       "name": "LocalQuantizedMeshProviderOptions",
@@ -3363,14 +3664,14 @@
       "kind": "type",
       "file": "src/analysis/RegionClip.ts",
       "line": 22,
-      "fingerprint": "a66fea89c8e81b44"
+      "fingerprint": "77d31db72e7c9f42"
     },
     {
       "name": "LonLatCoord",
       "kind": "type",
       "file": "src/analysis/TerrainModification.ts",
       "line": 5,
-      "fingerprint": "d8c75e49bb081390"
+      "fingerprint": "ed356fdff13ce62f"
     },
     {
       "name": "LonLatHeight",
@@ -3412,7 +3713,7 @@
       "kind": "const",
       "file": "src/analysis/MachineryScenarios.ts",
       "line": 1466,
-      "fingerprint": "ab504a226967f7fa"
+      "fingerprint": "c0501dec28f27ad4"
     },
     {
       "name": "MAX_COORD_SUM",
@@ -3425,7 +3726,7 @@
       "name": "MAX_LOCAL_LIGHTS",
       "kind": "const",
       "file": "src/scene/LocalLight.ts",
-      "line": 11,
+      "line": 12,
       "fingerprint": "b52728aeab5fa057"
     },
     {
@@ -3468,7 +3769,7 @@
       "kind": "interface",
       "file": "src/analysis/MachineryScenarios.ts",
       "line": 65,
-      "fingerprint": "b7dfb411199e677d"
+      "fingerprint": "bb2429c9a7c4a135"
     },
     {
       "name": "MachineryMetrics",
@@ -3482,21 +3783,21 @@
       "kind": "interface",
       "file": "src/analysis/MachineryScenarios.ts",
       "line": 48,
-      "fingerprint": "f78631002fe616b9"
+      "fingerprint": "829a07d9e2bc8873"
     },
     {
       "name": "MachineryScenario",
       "kind": "interface",
       "file": "src/analysis/MachineryScenarios.ts",
       "line": 76,
-      "fingerprint": "df24025d88f1902e"
+      "fingerprint": "f3d7e8bb25f2973c"
     },
     {
       "name": "Matrix4",
       "kind": "class",
       "file": "src/math/Matrix4.ts",
       "line": 7,
-      "fingerprint": "9ac9f7a2f01d20ac"
+      "fingerprint": "3b5b7d6cf37b7c0c"
     },
     {
       "name": "Measure",
@@ -3527,32 +3828,95 @@
       "fingerprint": "8093426827c99bd7"
     },
     {
+      "name": "MetadataClass",
+      "kind": "interface",
+      "file": "src/tileset/TilesetMetadata.ts",
+      "line": 82,
+      "fingerprint": "6c0cc349d950aaf0"
+    },
+    {
+      "name": "MetadataClassProperty",
+      "kind": "interface",
+      "file": "src/tileset/TilesetMetadata.ts",
+      "line": 60,
+      "fingerprint": "e6fdffe17969954d"
+    },
+    {
+      "name": "MetadataComponentType",
+      "kind": "type",
+      "file": "src/tileset/TilesetMetadata.ts",
+      "line": 32,
+      "fingerprint": "fb2dbedaacd150d9"
+    },
+    {
+      "name": "MetadataEnum",
+      "kind": "interface",
+      "file": "src/tileset/TilesetMetadata.ts",
+      "line": 51,
+      "fingerprint": "9523ef838c51bf49"
+    },
+    {
+      "name": "MetadataEnumValue",
+      "kind": "interface",
+      "file": "src/tileset/TilesetMetadata.ts",
+      "line": 44,
+      "fingerprint": "59f2abdc6dff6fec"
+    },
+    {
+      "name": "MetadataPropertyTable",
+      "kind": "interface",
+      "file": "src/tileset/TilesetMetadata.ts",
+      "line": 111,
+      "fingerprint": "acd420a17d11de65"
+    },
+    {
+      "name": "MetadataPropertyTableValue",
+      "kind": "interface",
+      "file": "src/tileset/TilesetMetadata.ts",
+      "line": 105,
+      "fingerprint": "9c257824cf597ab7"
+    },
+    {
+      "name": "MetadataPropertyType",
+      "kind": "type",
+      "file": "src/tileset/TilesetMetadata.ts",
+      "line": 27,
+      "fingerprint": "57011c21f96927fa"
+    },
+    {
+      "name": "MetadataSchema",
+      "kind": "interface",
+      "file": "src/tileset/TilesetMetadata.ts",
+      "line": 89,
+      "fingerprint": "322998e8df1df5f0"
+    },
+    {
       "name": "MilitaryPlotGeoJsonCollection",
       "kind": "interface",
       "file": "src/handler/MilitaryPlot.ts",
       "line": 108,
-      "fingerprint": "403db182fad01bac"
+      "fingerprint": "66ea760b08f8ddd5"
     },
     {
       "name": "MilitaryPlotGeoJsonFeature",
       "kind": "interface",
       "file": "src/handler/MilitaryPlot.ts",
       "line": 98,
-      "fingerprint": "2bf301533bdcb557"
+      "fingerprint": "78f67ad834862f18"
     },
     {
       "name": "MilitaryPlotItem",
       "kind": "interface",
       "file": "src/handler/MilitaryPlot.ts",
       "line": 90,
-      "fingerprint": "d67cfdf11fe69809"
+      "fingerprint": "0ea6f77ad74010f1"
     },
     {
       "name": "MilitaryPlotManager",
       "kind": "class",
       "file": "src/handler/MilitaryPlot.ts",
       "line": 542,
-      "fingerprint": "5ab7bae66f8fbe43"
+      "fingerprint": "3c1858696b558fb9"
     },
     {
       "name": "MilitaryPlotType",
@@ -3586,21 +3950,35 @@
       "name": "Model",
       "kind": "class",
       "file": "src/scene/Model.ts",
-      "line": 99,
-      "fingerprint": "8bfb45cbfb3a0738"
+      "line": 133,
+      "fingerprint": "26814a78f0b77031"
+    },
+    {
+      "name": "ModelAnimationInfo",
+      "kind": "interface",
+      "file": "src/scene/Model.ts",
+      "line": 32,
+      "fingerprint": "e4f66ab7e1a4f7ef"
     },
     {
       "name": "ModelFromGltfOptions",
       "kind": "interface",
       "file": "src/scene/Model.ts",
-      "line": 23,
-      "fingerprint": "2ea45bbd70bc21a8"
+      "line": 52,
+      "fingerprint": "92a3a0ac561dc8b1"
+    },
+    {
+      "name": "ModelPlayAnimationOptions",
+      "kind": "interface",
+      "file": "src/scene/Model.ts",
+      "line": 40,
+      "fingerprint": "0804e12f91523eda"
     },
     {
       "name": "ModelShadingModel",
       "kind": "type",
       "file": "src/scene/Model.ts",
-      "line": 21,
+      "line": 29,
       "fingerprint": "6acacd875e0d1ea4"
     },
     {
@@ -3608,7 +3986,7 @@
       "kind": "interface",
       "file": "src/terrain/TerrainHeightModifier.ts",
       "line": 59,
-      "fingerprint": "199651552896cea0"
+      "fingerprint": "ff97f305d5797237"
     },
     {
       "name": "MotionBlurOptions",
@@ -3748,28 +4126,28 @@
       "kind": "class",
       "file": "src/effect/OceanCaustics.ts",
       "line": 118,
-      "fingerprint": "4a59e1bc5e5bee0a"
+      "fingerprint": "423694e1959f8893"
     },
     {
       "name": "OceanCausticsOptions",
       "kind": "interface",
       "file": "src/effect/OceanCaustics.ts",
       "line": 25,
-      "fingerprint": "0a761658c55df09c"
+      "fingerprint": "cc841cace3e8c53c"
     },
     {
       "name": "OceanFFTWater",
       "kind": "class",
       "file": "src/effect/OceanFFTWater.ts",
       "line": 314,
-      "fingerprint": "df061b252db85a98"
+      "fingerprint": "44af97136fa8971a"
     },
     {
       "name": "OceanFFTWaterOptions",
       "kind": "interface",
       "file": "src/effect/OceanFFTWater.ts",
       "line": 77,
-      "fingerprint": "36b468bef38b7dad"
+      "fingerprint": "d2adfefec4803899"
     },
     {
       "name": "OlcDecoded",
@@ -3818,7 +4196,7 @@
       "kind": "interface",
       "file": "src/loader/OsgbData.ts",
       "line": 524,
-      "fingerprint": "64dbb84bd6c946e4"
+      "fingerprint": "7893d0383d2cda4e"
     },
     {
       "name": "OsgbClassSchema",
@@ -3874,35 +4252,35 @@
       "kind": "interface",
       "file": "src/loader/OsgbData.ts",
       "line": 244,
-      "fingerprint": "bb6a4f5a8bccac93"
+      "fingerprint": "1b1d75225ed3eb25"
     },
     {
       "name": "OsgbMaterial",
       "kind": "interface",
       "file": "src/loader/OsgbData.ts",
       "line": 217,
-      "fingerprint": "93b7d1505da67be5"
+      "fingerprint": "1b5d240924ebe064"
     },
     {
       "name": "OsgbMaterialInput",
       "kind": "interface",
       "file": "src/loader/OsgbWriter.ts",
       "line": 118,
-      "fingerprint": "1f8644367729d0b1"
+      "fingerprint": "67c9f591cd5be9da"
     },
     {
       "name": "OsgbMeshEntry",
       "kind": "interface",
       "file": "src/loader/OsgbData.ts",
       "line": 236,
-      "fingerprint": "9d304512adc97a76"
+      "fingerprint": "49233a56959ee540"
     },
     {
       "name": "OsgbNode",
       "kind": "type",
       "file": "src/loader/OsgbData.ts",
       "line": 42,
-      "fingerprint": "ec4918b9b8c53a51"
+      "fingerprint": "757bdfc8b115465c"
     },
     {
       "name": "OsgbNumericArray",
@@ -3916,28 +4294,28 @@
       "kind": "interface",
       "file": "src/loader/OsgbBinary.ts",
       "line": 164,
-      "fingerprint": "ec4918b9b8c53a51"
+      "fingerprint": "757bdfc8b115465c"
     },
     {
       "name": "OsgbPagedLodInput",
       "kind": "interface",
       "file": "src/loader/OsgbWriter.ts",
       "line": 201,
-      "fingerprint": "b2972f28643b7427"
+      "fingerprint": "e25b50c041334671"
     },
     {
       "name": "OsgbPlane",
       "kind": "type",
       "file": "src/loader/OsgbBinary.ts",
       "line": 138,
-      "fingerprint": "9905d05b4bb3b39b"
+      "fingerprint": "3ccade759e449d43"
     },
     {
       "name": "OsgbProperty",
       "kind": "interface",
       "file": "src/loader/OsgbBinary.ts",
       "line": 169,
-      "fingerprint": "5cc4e2cea0f09c7e"
+      "fingerprint": "9f7def9e7622aafe"
     },
     {
       "name": "OsgbPropertySpec",
@@ -3958,21 +4336,21 @@
       "kind": "type",
       "file": "src/loader/OsgbBinary.ts",
       "line": 137,
-      "fingerprint": "924c3a4ee32904f8"
+      "fingerprint": "a45b530c297f6677"
     },
     {
       "name": "OsgbScene",
       "kind": "interface",
       "file": "src/loader/OsgbData.ts",
       "line": 260,
-      "fingerprint": "bc8fa01b08e576dc"
+      "fingerprint": "8c1310ee068ec4ff"
     },
     {
       "name": "OsgbSphere",
       "kind": "interface",
       "file": "src/loader/OsgbBinary.ts",
       "line": 142,
-      "fingerprint": "e64e093d3fda5e10"
+      "fingerprint": "576dd2658694e0af"
     },
     {
       "name": "OsgbTextureLoader",
@@ -3993,21 +4371,21 @@
       "kind": "interface",
       "file": "src/loader/OsgbTilesetProvider.ts",
       "line": 125,
-      "fingerprint": "5c1070a75fa1744f"
+      "fingerprint": "d878180dd64feba5"
     },
     {
       "name": "OsgbTileset",
       "kind": "class",
       "file": "src/loader/OsgbTilesetProvider.ts",
       "line": 252,
-      "fingerprint": "ee6265cd100bf93f"
+      "fingerprint": "d1b109984c39722a"
     },
     {
       "name": "OsgbTilesetOptions",
       "kind": "interface",
       "file": "src/loader/OsgbTilesetProvider.ts",
       "line": 79,
-      "fingerprint": "69bc58f230d3c0a1"
+      "fingerprint": "3ad4912748ba8398"
     },
     {
       "name": "OsgbTilesetStats",
@@ -4021,56 +4399,56 @@
       "kind": "interface",
       "file": "src/loader/OsgbBinary.ts",
       "line": 174,
-      "fingerprint": "4a19c5e6c9035247"
+      "fingerprint": "698343fe90b583e8"
     },
     {
       "name": "OsgbValue",
       "kind": "type",
       "file": "src/loader/OsgbBinary.ts",
       "line": 179,
-      "fingerprint": "f4ce881362a50b51"
+      "fingerprint": "e622f49201eae550"
     },
     {
       "name": "OsgbVec2",
       "kind": "type",
       "file": "src/loader/OsgbBinary.ts",
       "line": 134,
-      "fingerprint": "1ad3db265147446f"
+      "fingerprint": "cf15aea0fcfa69f5"
     },
     {
       "name": "OsgbVec3",
       "kind": "type",
       "file": "src/loader/OsgbBinary.ts",
       "line": 135,
-      "fingerprint": "e01c45a589093815"
+      "fingerprint": "4eee3c717663b8bc"
     },
     {
       "name": "OsgbVec4",
       "kind": "type",
       "file": "src/loader/OsgbBinary.ts",
       "line": 136,
-      "fingerprint": "68e6174541e631b4"
+      "fingerprint": "41abc7243802d30a"
     },
     {
       "name": "OutlineHaloOptions",
       "kind": "interface",
       "file": "src/postprocessing/OutlineHaloPass.ts",
       "line": 50,
-      "fingerprint": "5bfd96cd5d61f186"
+      "fingerprint": "84e585c607f438e5"
     },
     {
       "name": "OutlineHaloPass",
       "kind": "class",
       "file": "src/postprocessing/OutlineHaloPass.ts",
       "line": 281,
-      "fingerprint": "c8c9a32f67e72d3e"
+      "fingerprint": "15de7fe1a7c8b495"
     },
     {
       "name": "OverlayLayer",
       "kind": "interface",
       "file": "src/analysis/WeightedOverlay.ts",
       "line": 26,
-      "fingerprint": "fbcdd822053670c4"
+      "fingerprint": "6123728db9733c6a"
     },
     {
       "name": "OverlayResult",
@@ -4227,25 +4605,53 @@
       "fingerprint": "b975fc3b68acb3d1"
     },
     {
+      "name": "ParsedGltfAnimation",
+      "kind": "interface",
+      "file": "src/loader/GltfLoader.ts",
+      "line": 349,
+      "fingerprint": "7d3453d32e4a09f1"
+    },
+    {
+      "name": "ParsedGltfAnimationChannel",
+      "kind": "interface",
+      "file": "src/loader/GltfLoader.ts",
+      "line": 324,
+      "fingerprint": "96b9dca8521cb7da"
+    },
+    {
+      "name": "ParsedGltfAnimationSampler",
+      "kind": "interface",
+      "file": "src/loader/GltfLoader.ts",
+      "line": 339,
+      "fingerprint": "05b8a55f5f5e4cb5"
+    },
+    {
       "name": "ParsedGltfModel",
       "kind": "interface",
       "file": "src/loader/GltfLoader.ts",
-      "line": 259,
-      "fingerprint": "b1eaf5b82b42d8b8"
+      "line": 359,
+      "fingerprint": "b432888c20bfd776"
+    },
+    {
+      "name": "ParsedGltfNode",
+      "kind": "interface",
+      "file": "src/loader/GltfLoader.ts",
+      "line": 298,
+      "fingerprint": "affd766d6ab125ec"
     },
     {
       "name": "ParsedMaterial",
       "kind": "interface",
       "file": "src/loader/GltfLoader.ts",
-      "line": 196,
-      "fingerprint": "6e6ea19ce85bad33"
+      "line": 223,
+      "fingerprint": "c8a7e5d315c6ba77"
     },
     {
       "name": "ParsedMeshPrimitive",
       "kind": "interface",
       "file": "src/loader/GltfLoader.ts",
-      "line": 235,
-      "fingerprint": "b1948aba9a94e2d1"
+      "line": 268,
+      "fingerprint": "d071acfe819462ec"
     },
     {
       "name": "ParticleColorMode",
@@ -4266,7 +4672,7 @@
       "kind": "interface",
       "file": "src/effect/ParticleSystem.ts",
       "line": 56,
-      "fingerprint": "4fbbecb4c00ca752"
+      "fingerprint": "57363e6a947c18de"
     },
     {
       "name": "ParticleOrigin",
@@ -4280,27 +4686,27 @@
       "kind": "interface",
       "file": "src/effect/ParticleSystem.ts",
       "line": 39,
-      "fingerprint": "705cad97091b679e"
+      "fingerprint": "3ef8c6504c28d727"
     },
     {
       "name": "ParticleSystem",
       "kind": "class",
       "file": "src/effect/ParticleSystem.ts",
       "line": 104,
-      "fingerprint": "51ee30bd100d1f59"
+      "fingerprint": "87a11a0579e2ac70"
     },
     {
       "name": "PartitionedWaylineOptions",
       "kind": "interface",
       "file": "src/analysis/DroneWaylinePlanner.ts",
       "line": 107,
-      "fingerprint": "4ffbc11acef6e8e6"
+      "fingerprint": "d57a72885159d9c5"
     },
     {
       "name": "PathGraphics",
       "kind": "interface",
       "file": "src/dataSource/Entity.ts",
-      "line": 183,
+      "line": 185,
       "fingerprint": "502a102a563a5be9"
     },
     {
@@ -4321,14 +4727,14 @@
       "name": "PbrConfig",
       "kind": "interface",
       "file": "src/scene/Scene.ts",
-      "line": 75,
+      "line": 76,
       "fingerprint": "fd4f4e47958c1717"
     },
     {
       "name": "PbrCullPair",
       "kind": "interface",
       "file": "src/scene/Primitive.ts",
-      "line": 1221,
+      "line": 1256,
       "fingerprint": "f629a1146a28280c"
     },
     {
@@ -4336,35 +4742,35 @@
       "kind": "interface",
       "file": "src/math/Brdf.ts",
       "line": 142,
-      "fingerprint": "4be37918fd99bdee"
+      "fingerprint": "e49a2bae51e9ad4d"
     },
     {
       "name": "PbrIblAmbientEnv",
       "kind": "interface",
       "file": "src/math/Brdf.ts",
       "line": 207,
-      "fingerprint": "4e979cca12cf8b81"
+      "fingerprint": "cde9e61c25c3ed06"
     },
     {
       "name": "PbrIblSkyEnv",
       "kind": "interface",
       "file": "src/math/Brdf.ts",
       "line": 200,
-      "fingerprint": "0d0b051cf8b56798"
+      "fingerprint": "aab99ee340bc58be"
     },
     {
       "name": "PbrIndirectParams",
       "kind": "interface",
       "file": "src/math/Brdf.ts",
       "line": 187,
-      "fingerprint": "49d717183a3a0932"
+      "fingerprint": "0c290f91f71bc6fa"
     },
     {
       "name": "PbrMaterialInput",
       "kind": "interface",
       "file": "src/scene/Primitive.ts",
       "line": 43,
-      "fingerprint": "6f95d3b48a8e2cc3"
+      "fingerprint": "dba92b39fe2e2c14"
     },
     {
       "name": "PbrMaterialValues",
@@ -4377,7 +4783,7 @@
       "name": "PbrPipelines",
       "kind": "interface",
       "file": "src/scene/Primitive.ts",
-      "line": 1229,
+      "line": 1264,
       "fingerprint": "19acbb14a944ddc9"
     },
     {
@@ -4406,14 +4812,14 @@
       "kind": "class",
       "file": "src/picking/PickPass.ts",
       "line": 178,
-      "fingerprint": "dd925efe33571a70"
+      "fingerprint": "bd6254e7d1a1f512"
     },
     {
       "name": "PickResult",
       "kind": "interface",
       "file": "src/picking/PickPass.ts",
       "line": 79,
-      "fingerprint": "bfdc1b9e359f2639"
+      "fingerprint": "c3b68607d96c08c4"
     },
     {
       "name": "PinchPosition",
@@ -4434,21 +4840,21 @@
       "kind": "type",
       "file": "src/dataSource/BillboardStyle.ts",
       "line": 80,
-      "fingerprint": "ae9c1ec48e8032e0"
+      "fingerprint": "9f5912a316f2495b"
     },
     {
       "name": "PlaceVegetationOptions",
       "kind": "interface",
       "file": "src/effect/VegetationPlacement.ts",
       "line": 148,
-      "fingerprint": "9adcd54829bd1cd8"
+      "fingerprint": "c31652256ac5b09f"
     },
     {
       "name": "PlotGeometry",
       "kind": "interface",
       "file": "src/handler/MilitaryPlot.ts",
       "line": 68,
-      "fingerprint": "e92c9354cb7cf631"
+      "fingerprint": "3c6e7aafd722181b"
     },
     {
       "name": "PlotGeometryOptions",
@@ -4462,14 +4868,14 @@
       "kind": "type",
       "file": "src/handler/MilitaryPlot.ts",
       "line": 13,
-      "fingerprint": "a66fea89c8e81b44"
+      "fingerprint": "77d31db72e7c9f42"
     },
     {
       "name": "PlotTransformOptions",
       "kind": "interface",
       "file": "src/handler/MilitaryPlot.ts",
       "line": 80,
-      "fingerprint": "8db67bed4e9fa628"
+      "fingerprint": "23b73d3ed4212d33"
     },
     {
       "name": "PntsColorSource",
@@ -4483,14 +4889,14 @@
       "kind": "interface",
       "file": "src/tileset/PntsDecoder.ts",
       "line": 46,
-      "fingerprint": "545da16729b90e0d"
+      "fingerprint": "9c2d0aeb1a972151"
     },
     {
       "name": "PointBatchGeometry",
       "kind": "class",
       "file": "src/geometry/PointBatchGeometry.ts",
       "line": 178,
-      "fingerprint": "da2145151af54b33"
+      "fingerprint": "3346b81256a6173b"
     },
     {
       "name": "PointBatchOptions",
@@ -4504,7 +4910,7 @@
       "kind": "class",
       "file": "src/scene/PointCloudCollection.ts",
       "line": 82,
-      "fingerprint": "0b7150c27ef63837"
+      "fingerprint": "9a4f62c8c5daa051"
     },
     {
       "name": "PointCloudBatchOptions",
@@ -4525,7 +4931,7 @@
       "kind": "class",
       "file": "src/scene/PointCloudCollection.ts",
       "line": 209,
-      "fingerprint": "298c650f1db643e8"
+      "fingerprint": "0a07efa2a928a9bf"
     },
     {
       "name": "PointCloudRecords",
@@ -4538,36 +4944,36 @@
       "name": "PointGraphics",
       "kind": "interface",
       "file": "src/dataSource/Entity.ts",
-      "line": 19,
+      "line": 21,
       "fingerprint": "a5f8710a8e960424"
     },
     {
       "name": "PointLight",
       "kind": "class",
       "file": "src/scene/LocalLight.ts",
-      "line": 44,
-      "fingerprint": "8baea557fb9ccb5b"
+      "line": 45,
+      "fingerprint": "d99c38041a09e84c"
     },
     {
       "name": "PolygonGraphics",
       "kind": "interface",
       "file": "src/dataSource/Entity.ts",
-      "line": 92,
+      "line": 94,
       "fingerprint": "a51fca639e955e4e"
     },
     {
       "name": "PolygonHierarchy",
       "kind": "interface",
       "file": "src/dataSource/Entity.ts",
-      "line": 82,
+      "line": 84,
       "fingerprint": "2c3c2582d60000a6"
     },
     {
       "name": "PolylineGraphics",
       "kind": "interface",
       "file": "src/dataSource/Entity.ts",
-      "line": 34,
-      "fingerprint": "583222d90e65a396"
+      "line": 36,
+      "fingerprint": "8c1f19cbff21d903"
     },
     {
       "name": "PostFilterPreset",
@@ -4581,14 +4987,21 @@
       "kind": "interface",
       "file": "src/postprocessing/PostProcessConfig.ts",
       "line": 64,
-      "fingerprint": "c12e65031ae65bb6"
+      "fingerprint": "910e5a03bc618241"
     },
     {
       "name": "PostProcessManager",
       "kind": "class",
       "file": "src/postprocessing/PostProcessManager.ts",
       "line": 65,
-      "fingerprint": "83fc59d14e85508c"
+      "fingerprint": "d62260beec1d65ac"
+    },
+    {
+      "name": "PreFrameUpdater",
+      "kind": "type",
+      "file": "src/scene/Model.ts",
+      "line": 50,
+      "fingerprint": "090453059518fc94"
     },
     {
       "name": "PresentationAction",
@@ -4637,21 +5050,21 @@
       "kind": "class",
       "file": "src/scene/Primitive.ts",
       "line": 180,
-      "fingerprint": "682d3a04a7ce9818"
+      "fingerprint": "a37ff38316298232"
     },
     {
       "name": "PrimitiveCollection",
       "kind": "class",
       "file": "src/scene/Primitive.ts",
-      "line": 910,
-      "fingerprint": "b3d51bc747e88abc"
+      "line": 945,
+      "fingerprint": "e5f85cb5d0c4cd3f"
     },
     {
       "name": "ProceduralBaker",
       "kind": "class",
       "file": "src/effect/ProceduralBaker.ts",
       "line": 49,
-      "fingerprint": "aa71ae6b35b5abca"
+      "fingerprint": "73a831dbf8fc4d16"
     },
     {
       "name": "ProceduralBakerOptions",
@@ -4687,6 +5100,20 @@
       "file": "src/dataSource/CallbackProperty.ts",
       "line": 14,
       "fingerprint": "96b51f1f4592c974"
+    },
+    {
+      "name": "PropertyPacker",
+      "kind": "interface",
+      "file": "src/dataSource/SampledProperty.ts",
+      "line": 15,
+      "fingerprint": "7a18cd8afbe7fd7f"
+    },
+    {
+      "name": "PropertyPackers",
+      "kind": "const",
+      "file": "src/dataSource/SampledProperty.ts",
+      "line": 128,
+      "fingerprint": "af9d84491eda85f1"
     },
     {
       "name": "QUALITY_PRESETS",
@@ -4763,14 +5190,14 @@
       "kind": "interface",
       "file": "src/analysis/CameraCoverage.ts",
       "line": 30,
-      "fingerprint": "b6a6ddf2b9c6cfdf"
+      "fingerprint": "0e0a6fccbae8c994"
     },
     {
       "name": "ReclassRule",
       "kind": "type",
       "file": "src/analysis/WeightedOverlay.ts",
       "line": 23,
-      "fingerprint": "6aa6f46a8949731e"
+      "fingerprint": "b92e38b180694ebd"
     },
     {
       "name": "RecordingOptions",
@@ -4780,11 +5207,32 @@
       "fingerprint": "8caa758fefd9640a"
     },
     {
+      "name": "RecoverReport",
+      "kind": "interface",
+      "file": "src/scene/Scene.ts",
+      "line": 103,
+      "fingerprint": "3ee5036b98f5cf4a"
+    },
+    {
+      "name": "RecoverResult",
+      "kind": "type",
+      "file": "src/scene/Scene.ts",
+      "line": 109,
+      "fingerprint": "d480f061d550d9a7"
+    },
+    {
       "name": "RectAreaLight",
       "kind": "class",
       "file": "src/scene/LocalLight.ts",
-      "line": 143,
-      "fingerprint": "cce611ca29aee1e0"
+      "line": 144,
+      "fingerprint": "a8ce4dfbc99ffde8"
+    },
+    {
+      "name": "RectangleCoordinates",
+      "kind": "interface",
+      "file": "src/dataSource/Entity.ts",
+      "line": 264,
+      "fingerprint": "6df3c686332ab02f"
     },
     {
       "name": "RectangleDeg",
@@ -4792,6 +5240,13 @@
       "file": "src/analysis/FloodAnalysis.ts",
       "line": 7,
       "fingerprint": "569901ab710a9284"
+    },
+    {
+      "name": "RectangleGraphics",
+      "kind": "interface",
+      "file": "src/dataSource/Entity.ts",
+      "line": 277,
+      "fingerprint": "380a076dcb915f48"
     },
     {
       "name": "RegionCaptureWidget",
@@ -4832,7 +5287,7 @@
       "name": "ResolvedTileTexture",
       "kind": "interface",
       "file": "src/imagery/ImageryLayer.ts",
-      "line": 869,
+      "line": 1221,
       "fingerprint": "ee4b57b6953c13bb"
     },
     {
@@ -4840,21 +5295,21 @@
       "kind": "type",
       "file": "src/math/Brdf.ts",
       "line": 19,
-      "fingerprint": "6f94ea175117ab2f"
+      "fingerprint": "4be26bc14287c805"
     },
     {
       "name": "RgbColor",
       "kind": "type",
       "file": "src/scene/LocalLight.ts",
-      "line": 32,
-      "fingerprint": "e2209019edf55f74"
+      "line": 33,
+      "fingerprint": "95e0868d09f744cc"
     },
     {
       "name": "RgbTuple",
       "kind": "type",
       "file": "src/math/ColorSpace.ts",
       "line": 51,
-      "fingerprint": "d712e08c1a09c03f"
+      "fingerprint": "d1c47845daf5647d"
     },
     {
       "name": "RidgeLinesOptions",
@@ -4868,7 +5323,7 @@
       "kind": "interface",
       "file": "src/physics/RigidBodyWorld.ts",
       "line": 13,
-      "fingerprint": "bd6348a125276c22"
+      "fingerprint": "95ffcd19ebd5c960"
     },
     {
       "name": "RigidBodyShape",
@@ -4882,7 +5337,7 @@
       "kind": "class",
       "file": "src/physics/RigidBodyWorld.ts",
       "line": 67,
-      "fingerprint": "9cd7a7eb6fb14370"
+      "fingerprint": "91d21ecd122a6a98"
     },
     {
       "name": "RigidBodyWorldOptions",
@@ -4924,7 +5379,7 @@
       "kind": "interface",
       "file": "src/analysis/SpatialDataViz.ts",
       "line": 230,
-      "fingerprint": "c6fb5acdd77b8520"
+      "fingerprint": "022bc31a4fe02f40"
     },
     {
       "name": "RiverFlowFieldOptions",
@@ -5035,14 +5490,14 @@
       "name": "SHADOW_CASCADE_COUNT",
       "kind": "const",
       "file": "src/shadow/ShadowMap.ts",
-      "line": 94,
+      "line": 111,
       "fingerprint": "39ee7155789409e5"
     },
     {
       "name": "SHADOW_DEFAULTS",
       "kind": "const",
       "file": "src/shadow/ShadowMap.ts",
-      "line": 73,
+      "line": 90,
       "fingerprint": "4d38c63132a0500f"
     },
     {
@@ -5098,7 +5553,7 @@
       "name": "SHADOW_LEGACY_DEFAULTS",
       "kind": "const",
       "file": "src/shadow/ShadowMap.ts",
-      "line": 84,
+      "line": 101,
       "fingerprint": "8769b283a00558da"
     },
     {
@@ -5119,7 +5574,7 @@
       "name": "SHADOW_RECEIVER_UBO_SIZE",
       "kind": "const",
       "file": "src/shadow/ShadowMap.ts",
-      "line": 41,
+      "line": 46,
       "fingerprint": "a8bbe7928bc638aa"
     },
     {
@@ -5197,7 +5652,7 @@
       "kind": "const",
       "file": "src/effect/SphFluid.ts",
       "line": 1716,
-      "fingerprint": "4ad04402a886d9dd"
+      "fingerprint": "be6e257441bfd57b"
     },
     {
       "name": "SPLAT_LAYER_DEFAULTS",
@@ -5333,18 +5788,25 @@
       "fingerprint": "ddeb8e274cc46598"
     },
     {
+      "name": "SampledProperty",
+      "kind": "class",
+      "file": "src/dataSource/SampledProperty.ts",
+      "line": 186,
+      "fingerprint": "fbbf9d1d7e9834d1"
+    },
+    {
       "name": "SandstormEffect",
       "kind": "class",
       "file": "src/effect/SandstormEffect.ts",
       "line": 185,
-      "fingerprint": "1be01dfaa970a506"
+      "fingerprint": "7a77e474b92df43a"
     },
     {
       "name": "SandstormEffectOptions",
       "kind": "interface",
       "file": "src/effect/SandstormEffect.ts",
       "line": 23,
-      "fingerprint": "17658cfb0482e35e"
+      "fingerprint": "e92ba03554aac1e5"
     },
     {
       "name": "SatellitePass",
@@ -5358,7 +5820,7 @@
       "kind": "interface",
       "file": "src/analysis/SatelliteOrbit.ts",
       "line": 120,
-      "fingerprint": "09950da9e94cafec"
+      "fingerprint": "c644facb73fc445f"
     },
     {
       "name": "ScalarGrid",
@@ -5392,8 +5854,8 @@
       "name": "Scene",
       "kind": "class",
       "file": "src/scene/Scene.ts",
-      "line": 99,
-      "fingerprint": "d1bab840bace78e8"
+      "line": 165,
+      "fingerprint": "b45aaadb3ab55902"
     },
     {
       "name": "SceneDiagnostics",
@@ -5491,14 +5953,14 @@
       "kind": "class",
       "file": "src/scene/SceneTransforms.ts",
       "line": 24,
-      "fingerprint": "ea37845f68076bc5"
+      "fingerprint": "fabf018e4cf56bbc"
     },
     {
       "name": "SceneTransformsScene",
       "kind": "interface",
       "file": "src/scene/SceneTransforms.ts",
       "line": 10,
-      "fingerprint": "58862c3123e0e78f"
+      "fingerprint": "2f25cd47d60faad0"
     },
     {
       "name": "ScreenGridCell",
@@ -5547,7 +6009,7 @@
       "kind": "class",
       "file": "src/effect/SeabedHeightField.ts",
       "line": 73,
-      "fingerprint": "157cdcbdf4188423"
+      "fingerprint": "42df88fcabc4f0a8"
     },
     {
       "name": "SeabedHeightOptions",
@@ -5561,14 +6023,14 @@
       "kind": "class",
       "file": "src/sensors/SensorCam.ts",
       "line": 602,
-      "fingerprint": "b49e5110980d90c7"
+      "fingerprint": "eb4bd57d56ed9c9b"
     },
     {
       "name": "SensorCamOptions",
       "kind": "interface",
       "file": "src/sensors/SensorCam.ts",
       "line": 358,
-      "fingerprint": "b651d66f1e362555"
+      "fingerprint": "87b10835acb9a5ba"
     },
     {
       "name": "SensorCamParams",
@@ -5589,28 +6051,28 @@
       "kind": "interface",
       "file": "src/sensors/SensorCam.ts",
       "line": 283,
-      "fingerprint": "a5cc5d604d63e26f"
+      "fingerprint": "0c0875458f5b6dfc"
     },
     {
       "name": "SensorFrameMeta",
       "kind": "interface",
       "file": "src/sensors/SensorCam.ts",
       "line": 206,
-      "fingerprint": "76be9443ec05ff4f"
+      "fingerprint": "8bebebb1bcd5d416"
     },
     {
       "name": "SensorPose",
       "kind": "interface",
       "file": "src/sensors/SensorCam.ts",
       "line": 115,
-      "fingerprint": "737e40d7f0564cd4"
+      "fingerprint": "496cd61bc274445a"
     },
     {
       "name": "SensorPostEffect",
       "kind": "class",
       "file": "src/postprocessing/ScreenSpaceEffects.ts",
       "line": 631,
-      "fingerprint": "61b6fb94c693d5d7"
+      "fingerprint": "e2f50c09aa49cac8"
     },
     {
       "name": "SensorPostEffectOptions",
@@ -5624,14 +6086,14 @@
       "kind": "class",
       "file": "src/sensors/SensorCam.ts",
       "line": 1761,
-      "fingerprint": "1a9a66395a347ace"
+      "fingerprint": "6878298156a50a3f"
     },
     {
       "name": "SensorRecorderOptions",
       "kind": "interface",
       "file": "src/sensors/SensorCam.ts",
       "line": 1685,
-      "fingerprint": "166d5bd3d21c1aa1"
+      "fingerprint": "15c5e23b865a74fd"
     },
     {
       "name": "SensorSizeMismatchInfo",
@@ -5658,14 +6120,14 @@
       "name": "ShadowMap",
       "kind": "class",
       "file": "src/shadow/ShadowMap.ts",
-      "line": 331,
-      "fingerprint": "1d12c560996f56e9"
+      "line": 348,
+      "fingerprint": "c38efb081abf5b03"
     },
     {
       "name": "ShadowReceiverBinding",
       "kind": "interface",
       "file": "src/shadow/ShadowMap.ts",
-      "line": 100,
+      "line": 117,
       "fingerprint": "0bc0fadaf5f788e4"
     },
     {
@@ -5673,7 +6135,7 @@
       "kind": "interface",
       "file": "src/shadow/shadowMath.ts",
       "line": 375,
-      "fingerprint": "1d2ef9fc31be4b9f"
+      "fingerprint": "494631a6e57e80fe"
     },
     {
       "name": "SkylineComparison",
@@ -5701,7 +6163,7 @@
       "kind": "interface",
       "file": "src/analysis/SkylineAnalysis.ts",
       "line": 93,
-      "fingerprint": "92557389b7f376b5"
+      "fingerprint": "f03f6b6e3f353ad5"
     },
     {
       "name": "SkylineOverlayStyle",
@@ -5736,42 +6198,42 @@
       "kind": "class",
       "file": "src/effect/SphFluid.ts",
       "line": 564,
-      "fingerprint": "1efe70a4187d4579"
+      "fingerprint": "edcee7f9dca42464"
     },
     {
       "name": "SphFluidOptions",
       "kind": "interface",
       "file": "src/effect/SphFluid.ts",
       "line": 82,
-      "fingerprint": "d6baa119152bd2c3"
+      "fingerprint": "a79267aceb0aa87e"
     },
     {
       "name": "SphFluidPass",
       "kind": "class",
       "file": "src/effect/SphFluid.ts",
       "line": 1874,
-      "fingerprint": "a7fe4fe4f4f2398e"
+      "fingerprint": "5daae24a441e7c47"
     },
     {
       "name": "SphFluidPassOptions",
       "kind": "interface",
       "file": "src/effect/SphFluid.ts",
       "line": 1832,
-      "fingerprint": "d5b103da9d143f45"
+      "fingerprint": "78e8fb280e64a649"
     },
     {
       "name": "SphFrame",
       "kind": "interface",
       "file": "src/effect/SphFluid.ts",
       "line": 1673,
-      "fingerprint": "68c4e1a2002b2fec"
+      "fingerprint": "aed46766256b30a6"
     },
     {
       "name": "SphObstacle",
       "kind": "interface",
       "file": "src/effect/SphFluid.ts",
       "line": 76,
-      "fingerprint": "9c581d9a589b8e9d"
+      "fingerprint": "00cd1db46fea5e8d"
     },
     {
       "name": "SphScenario",
@@ -5785,7 +6247,7 @@
       "kind": "interface",
       "file": "src/effect/SphFluid.ts",
       "line": 134,
-      "fingerprint": "e867c8c25c02a5f8"
+      "fingerprint": "f99bff0e01ecdf09"
     },
     {
       "name": "SpiderfyOffset",
@@ -5799,28 +6261,28 @@
       "kind": "interface",
       "file": "src/splats/SplatTiles.ts",
       "line": 20,
-      "fingerprint": "8cac15cc62cd2c67"
+      "fingerprint": "73e75283e42ce6fc"
     },
     {
       "name": "SplatChunk",
       "kind": "interface",
       "file": "src/splats/SplatTiles.ts",
       "line": 47,
-      "fingerprint": "bcd997daa6c6f097"
+      "fingerprint": "8888a29f1a8c0a6e"
     },
     {
       "name": "SplatCollection",
       "kind": "class",
       "file": "src/splats/SplatCollection.ts",
       "line": 25,
-      "fingerprint": "d4d60cf309f032c1"
+      "fingerprint": "aaf205483f3b8b16"
     },
     {
       "name": "SplatData",
       "kind": "interface",
       "file": "src/splats/SplatData.ts",
       "line": 15,
-      "fingerprint": "704fb600ffcb1001"
+      "fingerprint": "c0a43e1bedd65675"
     },
     {
       "name": "SplatFrustumPlane",
@@ -5841,35 +6303,35 @@
       "kind": "class",
       "file": "src/splats/SplatLayer.ts",
       "line": 241,
-      "fingerprint": "9beec6a6ea802413"
+      "fingerprint": "5ca4cbb8c4c91fab"
     },
     {
       "name": "SplatLayerLike",
       "kind": "interface",
       "file": "src/splats/SplatCollection.ts",
       "line": 14,
-      "fingerprint": "a8aec1c5977f2aff"
+      "fingerprint": "2f750bb47ba3553a"
     },
     {
       "name": "SplatLayerManifestSource",
       "kind": "type",
       "file": "src/splats/SplatLayer.ts",
       "line": 76,
-      "fingerprint": "244dc3bf5203e985"
+      "fingerprint": "a91b19361c2a831f"
     },
     {
       "name": "SplatLayerOptions",
       "kind": "interface",
       "file": "src/splats/SplatLayer.ts",
       "line": 33,
-      "fingerprint": "2c1fcf83b0ade429"
+      "fingerprint": "9c99aae86012dfea"
     },
     {
       "name": "SplatLayerSource",
       "kind": "type",
       "file": "src/splats/SplatLayer.ts",
       "line": 70,
-      "fingerprint": "102e3c5ffb7f7da0"
+      "fingerprint": "6bc1cace0bc39c50"
     },
     {
       "name": "SplatLayerStats",
@@ -5883,14 +6345,14 @@
       "kind": "interface",
       "file": "src/splats/SplatManifest.ts",
       "line": 53,
-      "fingerprint": "79f920863b5dcb6d"
+      "fingerprint": "82e3b0c600a2813b"
     },
     {
       "name": "SplatManifestBounds",
       "kind": "interface",
       "file": "src/splats/SplatManifest.ts",
       "line": 39,
-      "fingerprint": "d14f9a8988cd2bf5"
+      "fingerprint": "9d10d4eb012e0373"
     },
     {
       "name": "SplatManifestSerializeOptions",
@@ -5911,35 +6373,35 @@
       "kind": "interface",
       "file": "src/splats/SplatManifest.ts",
       "line": 45,
-      "fingerprint": "80e11a0181f91c93"
+      "fingerprint": "84f9972d49928c07"
     },
     {
       "name": "SplatModel",
       "kind": "class",
       "file": "src/splats/SplatModel.ts",
       "line": 144,
-      "fingerprint": "f64a162173110a26"
+      "fingerprint": "11adc70042dd96be"
     },
     {
       "name": "SplatModelOptions",
       "kind": "interface",
       "file": "src/splats/SplatModel.ts",
       "line": 27,
-      "fingerprint": "5081c96e1275cd9d"
+      "fingerprint": "945d9a501f7b940f"
     },
     {
       "name": "SplatPartitionInput",
       "kind": "type",
       "file": "src/splats/SplatTiles.ts",
       "line": 77,
-      "fingerprint": "c399c1333e804543"
+      "fingerprint": "416f0a545ea9b048"
     },
     {
       "name": "SplatPartitionOptions",
       "kind": "interface",
       "file": "src/splats/SplatTiles.ts",
       "line": 80,
-      "fingerprint": "0fbaa9a42f05b7bc"
+      "fingerprint": "28e6aa50436abc88"
     },
     {
       "name": "SplatRawDataInput",
@@ -5960,7 +6422,7 @@
       "kind": "interface",
       "file": "src/splats/SplatModel.ts",
       "line": 21,
-      "fingerprint": "6b1676ce680c714e"
+      "fingerprint": "85f5147dc8e1169d"
     },
     {
       "name": "SplatShDegree",
@@ -5974,7 +6436,7 @@
       "kind": "interface",
       "file": "src/splats/SplatLayer.ts",
       "line": 81,
-      "fingerprint": "629a3e7e9dc561d2"
+      "fingerprint": "f8d7927105710342"
     },
     {
       "name": "SplatTileCacheEntry",
@@ -5995,7 +6457,7 @@
       "kind": "interface",
       "file": "src/splats/SplatTiles.ts",
       "line": 29,
-      "fingerprint": "4c0bd8493837295d"
+      "fingerprint": "ec08b4f075065231"
     },
     {
       "name": "SplatTileFetcher",
@@ -6016,21 +6478,21 @@
       "kind": "interface",
       "file": "src/splats/SplatTileSelector.ts",
       "line": 29,
-      "fingerprint": "a0f06332e67cbcae"
+      "fingerprint": "f3cfa321b52eeb6b"
     },
     {
       "name": "SplatTileSelectionResult",
       "kind": "interface",
       "file": "src/splats/SplatTileSelector.ts",
       "line": 49,
-      "fingerprint": "343e9a3efbb29322"
+      "fingerprint": "d62924989ee9bcb1"
     },
     {
       "name": "SplatTileSelectorOptions",
       "kind": "interface",
       "file": "src/splats/SplatTileSelector.ts",
       "line": 62,
-      "fingerprint": "d69ea29f4d81ead8"
+      "fingerprint": "36a36683cc286f97"
     },
     {
       "name": "SplatTileState",
@@ -6050,8 +6512,8 @@
       "name": "SpotLight",
       "kind": "class",
       "file": "src/scene/LocalLight.ts",
-      "line": 72,
-      "fingerprint": "cb5d6b6a155fa444"
+      "line": 73,
+      "fingerprint": "04984ffe07dbe29f"
     },
     {
       "name": "SsaoBinding",
@@ -6072,7 +6534,7 @@
       "kind": "class",
       "file": "src/scene/passes/SsaoPass.ts",
       "line": 94,
-      "fingerprint": "5b1054f8b63dc583"
+      "fingerprint": "c6f62545d47816cc"
     },
     {
       "name": "SsaoReceiverBinding",
@@ -6135,7 +6597,7 @@
       "kind": "interface",
       "file": "src/analysis/BoreholeStrata.ts",
       "line": 68,
-      "fingerprint": "3a30bb46b871f967"
+      "fingerprint": "ace06d2ae2554c56"
     },
     {
       "name": "StrataColumnOptions",
@@ -6149,14 +6611,14 @@
       "kind": "interface",
       "file": "src/analysis/BoreholeStrata.ts",
       "line": 281,
-      "fingerprint": "056088cff8e9ff70"
+      "fingerprint": "314c71b5bf3ee839"
     },
     {
       "name": "Stratum",
       "kind": "interface",
       "file": "src/analysis/BoreholeStrata.ts",
       "line": 31,
-      "fingerprint": "b294910cf74fc623"
+      "fingerprint": "c4f2b1e1ef357ed0"
     },
     {
       "name": "StreamOptions",
@@ -6219,14 +6681,14 @@
       "kind": "class",
       "file": "src/scene/SunPosition.ts",
       "line": 10,
-      "fingerprint": "8ee5971a38060fa4"
+      "fingerprint": "39da1bbece1174d9"
     },
     {
       "name": "SunshineOptions",
       "kind": "interface",
       "file": "src/analysis/UrbanAnalysis.ts",
       "line": 79,
-      "fingerprint": "587822d66c084cb9"
+      "fingerprint": "722d9dd19cf90553"
     },
     {
       "name": "SunshinePointResult",
@@ -6240,7 +6702,7 @@
       "kind": "class",
       "file": "src/effect/SwashField.ts",
       "line": 68,
-      "fingerprint": "d8ae2874d8efacde"
+      "fingerprint": "44cdc32c503b1266"
     },
     {
       "name": "SwashFieldOptions",
@@ -6261,7 +6723,7 @@
       "kind": "class",
       "file": "src/terrain/SyntheticTerrainProvider.ts",
       "line": 266,
-      "fingerprint": "6fdd22c355e862f9"
+      "fingerprint": "d1a3991e2db900d1"
     },
     {
       "name": "SyntheticTerrainProviderOptions",
@@ -6275,7 +6737,7 @@
       "kind": "class",
       "file": "src/scene/passes/TAAPass.ts",
       "line": 50,
-      "fingerprint": "5afcf1f1a9a55b6b"
+      "fingerprint": "e3c33e53e0b92339"
     },
     {
       "name": "TAA_BOX_MIN_HALF",
@@ -6330,7 +6792,7 @@
       "name": "TILESET_EARTH_SCALE",
       "kind": "const",
       "file": "src/tileset/TilesetContentLoader.ts",
-      "line": 58,
+      "line": 67,
       "fingerprint": "7fecc6f57cfb4ada"
     },
     {
@@ -6345,7 +6807,7 @@
       "kind": "const",
       "file": "src/analysis/MachineryScenarios.ts",
       "line": 1271,
-      "fingerprint": "6e01005506d80cce"
+      "fingerprint": "6506267b6b6050f9"
     },
     {
       "name": "TRUCK_RADIUS",
@@ -6401,14 +6863,14 @@
       "kind": "interface",
       "file": "src/scene/taaMath.ts",
       "line": 125,
-      "fingerprint": "0d0b0dc55db9aef2"
+      "fingerprint": "3f8003537cdead36"
     },
     {
       "name": "TaaReprojectResult",
       "kind": "interface",
       "file": "src/scene/taaMath.ts",
       "line": 151,
-      "fingerprint": "f408a2b65e45c3ef"
+      "fingerprint": "50333479cf3bd7c9"
     },
     {
       "name": "TaaSettings",
@@ -6436,7 +6898,7 @@
       "kind": "class",
       "file": "src/analysis/MachineryScenarios.ts",
       "line": 1044,
-      "fingerprint": "334e3fb2695ff8fe"
+      "fingerprint": "a7e4665ddb29125d"
     },
     {
       "name": "TelemetryBuffer",
@@ -6471,20 +6933,20 @@
       "kind": "class",
       "file": "src/analysis/TerrainModification.ts",
       "line": 578,
-      "fingerprint": "1e084beb6103a16d"
+      "fingerprint": "c020010719346f19"
     },
     {
       "name": "TerrainFlattenRegion",
       "kind": "interface",
       "file": "src/analysis/TerrainModification.ts",
       "line": 50,
-      "fingerprint": "ef8cf263acbbabdc"
+      "fingerprint": "d35b15a544948ecb"
     },
     {
       "name": "TerrainHeightModifier",
       "kind": "type",
       "file": "src/terrain/TerrainLayer.ts",
-      "line": 2395,
+      "line": 2612,
       "fingerprint": "71781c73a75ffaba"
     },
     {
@@ -6492,7 +6954,7 @@
       "kind": "interface",
       "file": "src/terrain/TerrainHeightModifier.ts",
       "line": 49,
-      "fingerprint": "e6bc961be6d16075"
+      "fingerprint": "8fab66cdb6545bd2"
     },
     {
       "name": "TerrainHeightSampler",
@@ -6513,20 +6975,20 @@
       "kind": "class",
       "file": "src/terrain/TerrainLayer.ts",
       "line": 48,
-      "fingerprint": "7c1fb8ace95419aa"
+      "fingerprint": "8131759f4ceb1bca"
     },
     {
       "name": "TerrainLayerOptions",
       "kind": "interface",
       "file": "src/terrain/TerrainLayer.ts",
-      "line": 2431,
-      "fingerprint": "320247d8e14dec0a"
+      "line": 2648,
+      "fingerprint": "53ac9fedfe459bbc"
     },
     {
       "name": "TerrainLayerStats",
       "kind": "interface",
       "file": "src/terrain/TerrainLayer.ts",
-      "line": 2456,
+      "line": 2673,
       "fingerprint": "4b2dd6f8569b6032"
     },
     {
@@ -6534,27 +6996,27 @@
       "kind": "interface",
       "file": "src/terrain/TerrainProvider.ts",
       "line": 45,
-      "fingerprint": "af20da948984027b"
+      "fingerprint": "32a06888a9cec576"
     },
     {
       "name": "TerrainProvider",
       "kind": "interface",
       "file": "src/terrain/TerrainProvider.ts",
       "line": 92,
-      "fingerprint": "83e593c69d0bd7da"
+      "fingerprint": "27a2e43d18b6ce64"
     },
     {
       "name": "TerrainRenderTile",
       "kind": "interface",
       "file": "src/terrain/TerrainLayer.ts",
-      "line": 2409,
+      "line": 2626,
       "fingerprint": "c9a3db4c5931510b"
     },
     {
       "name": "TerrainTileBounds",
       "kind": "interface",
       "file": "src/terrain/TerrainLayer.ts",
-      "line": 2374,
+      "line": 2591,
       "fingerprint": "b81c89125e902b53"
     },
     {
@@ -6569,7 +7031,7 @@
       "kind": "class",
       "file": "src/terrain/TerrariumProvider.ts",
       "line": 47,
-      "fingerprint": "b8e231961db78892"
+      "fingerprint": "b5087295f5821dcf"
     },
     {
       "name": "TerrariumProviderOptions",
@@ -6590,27 +7052,27 @@
       "kind": "interface",
       "file": "src/tileset/TilesetTileCache.ts",
       "line": 38,
-      "fingerprint": "ff154c350c84b58d"
+      "fingerprint": "ad7554877a1d06da"
     },
     {
       "name": "TileCacheEntryExtras",
       "kind": "interface",
       "file": "src/tileset/TilesetTileCache.ts",
       "line": 26,
-      "fingerprint": "bdee1e0b67c73e98"
+      "fingerprint": "0ccf7d069b55f3c0"
     },
     {
       "name": "TileContent",
       "kind": "interface",
       "file": "src/tileset/TilesetContentLoader.ts",
-      "line": 81,
-      "fingerprint": "b6881e74bc74a8b0"
+      "line": 93,
+      "fingerprint": "e77a6da371962904"
     },
     {
       "name": "TileContentKind",
       "kind": "type",
       "file": "src/tileset/TilesetContentLoader.ts",
-      "line": 64,
+      "line": 73,
       "fingerprint": "8b42fc9fefa1ef1d"
     },
     {
@@ -6618,7 +7080,7 @@
       "kind": "type",
       "file": "src/tileset/TilesetPrimitive.ts",
       "line": 163,
-      "fingerprint": "aefc6d70a2a1ad70"
+      "fingerprint": "eb6968046d858733"
     },
     {
       "name": "TileCoordinates",
@@ -6632,14 +7094,21 @@
       "kind": "class",
       "file": "src/imagery/TileKey.ts",
       "line": 22,
-      "fingerprint": "196748485ae487a6"
+      "fingerprint": "a68dd6c4aeb98d8b"
+    },
+    {
+      "name": "TileMetadataEntity",
+      "kind": "interface",
+      "file": "src/tileset/TilesetMetadata.ts",
+      "line": 99,
+      "fingerprint": "41f363ea9e70bd9e"
     },
     {
       "name": "TileNode",
       "kind": "interface",
       "file": "src/tileset/TilesetContentLoader.ts",
-      "line": 124,
-      "fingerprint": "8e5e3e94552040e5"
+      "line": 138,
+      "fingerprint": "12a7a8d6d8cd9be9"
     },
     {
       "name": "TileRectangle",
@@ -6652,35 +7121,35 @@
       "name": "TileRefine",
       "kind": "type",
       "file": "src/tileset/TilesetContentLoader.ts",
-      "line": 61,
+      "line": 70,
       "fingerprint": "24ceb847902a026c"
     },
     {
       "name": "TileUrlDecorator",
       "kind": "type",
       "file": "src/tileset/TilesetContentLoader.ts",
-      "line": 146,
+      "line": 164,
       "fingerprint": "5f2d1da8006cf75f"
     },
     {
       "name": "Tileset3D",
       "kind": "class",
       "file": "src/tileset/Tileset3D.ts",
-      "line": 175,
-      "fingerprint": "d710a85645d537d5"
+      "line": 198,
+      "fingerprint": "4e22716550169001"
     },
     {
       "name": "Tileset3DOptions",
       "kind": "interface",
       "file": "src/tileset/Tileset3D.ts",
-      "line": 88,
-      "fingerprint": "ce67ef6295e78350"
+      "line": 99,
+      "fingerprint": "78ad533b124f5829"
     },
     {
       "name": "Tileset3DStats",
       "kind": "interface",
       "file": "src/tileset/Tileset3D.ts",
-      "line": 122,
+      "line": 133,
       "fingerprint": "bb2bc543ed001465"
     },
     {
@@ -6695,35 +7164,42 @@
       "kind": "class",
       "file": "src/tileset/TilesetModifier.ts",
       "line": 470,
-      "fingerprint": "fe3be6303d8742a6"
+      "fingerprint": "65c4d7b4d3d1c938"
     },
     {
       "name": "TilesetFlattenModifier",
       "kind": "class",
       "file": "src/tileset/TilesetModifier.ts",
       "line": 141,
-      "fingerprint": "a320f9eda1ade17b"
+      "fingerprint": "058e98f0f97782a3"
     },
     {
       "name": "TilesetFlattenRegion",
       "kind": "interface",
       "file": "src/tileset/TilesetModifier.ts",
       "line": 121,
-      "fingerprint": "e9266fa0b52b4af0"
+      "fingerprint": "dcc3d4af7862fbf2"
+    },
+    {
+      "name": "TilesetMetadataResult",
+      "kind": "interface",
+      "file": "src/tileset/TilesetMetadata.ts",
+      "line": 120,
+      "fingerprint": "81e53a311662b02f"
     },
     {
       "name": "TilesetPickRegistry",
       "kind": "class",
       "file": "src/tileset/Cesium3DTileFeature.ts",
       "line": 78,
-      "fingerprint": "e00e91859d113495"
+      "fingerprint": "9a08540da0152e3e"
     },
     {
       "name": "TilesetTileCache",
       "kind": "class",
       "file": "src/tileset/TilesetTileCache.ts",
       "line": 79,
-      "fingerprint": "46cbaf50bb9d8f7d"
+      "fingerprint": "861282297faab8ab"
     },
     {
       "name": "TilesetTileCacheOptions",
@@ -6744,7 +7220,28 @@
       "kind": "type",
       "file": "src/tileset/TilesetPrimitive.ts",
       "line": 157,
-      "fingerprint": "441c09deaf3a7548"
+      "fingerprint": "6cac3beb0fe53baf"
+    },
+    {
+      "name": "TimeInterval",
+      "kind": "class",
+      "file": "src/dataSource/TimeInterval.ts",
+      "line": 31,
+      "fingerprint": "2890ddc78fd6c1a3"
+    },
+    {
+      "name": "TimeIntervalCollection",
+      "kind": "class",
+      "file": "src/dataSource/TimeIntervalCollection.ts",
+      "line": 47,
+      "fingerprint": "89ad49a846ee540c"
+    },
+    {
+      "name": "TimeIntervalOptions",
+      "kind": "interface",
+      "file": "src/dataSource/TimeInterval.ts",
+      "line": 7,
+      "fingerprint": "39166eb4f69faabf"
     },
     {
       "name": "TimeSeries",
@@ -6766,6 +7263,48 @@
       "file": "src/analysis/SatelliteOrbit.ts",
       "line": 111,
       "fingerprint": "35d363437171c24a"
+    },
+    {
+      "name": "TmsFromUrlOptions",
+      "kind": "interface",
+      "file": "src/imagery/TmsImageryProvider.ts",
+      "line": 202,
+      "fingerprint": "559efd3816a73bba"
+    },
+    {
+      "name": "TmsImageryProvider",
+      "kind": "class",
+      "file": "src/imagery/TmsImageryProvider.ts",
+      "line": 217,
+      "fingerprint": "28628bb1cfe572b8"
+    },
+    {
+      "name": "TmsImageryProviderOptions",
+      "kind": "interface",
+      "file": "src/imagery/TmsImageryProvider.ts",
+      "line": 188,
+      "fingerprint": "bc87681f60d1c307"
+    },
+    {
+      "name": "TmsMetadata",
+      "kind": "interface",
+      "file": "src/imagery/TmsImageryProvider.ts",
+      "line": 52,
+      "fingerprint": "746c19dce796c84e"
+    },
+    {
+      "name": "TmsTileFormat",
+      "kind": "interface",
+      "file": "src/imagery/TmsImageryProvider.ts",
+      "line": 30,
+      "fingerprint": "fa0c7e8bb3a44925"
+    },
+    {
+      "name": "TmsTileSetLevel",
+      "kind": "interface",
+      "file": "src/imagery/TmsImageryProvider.ts",
+      "line": 42,
+      "fingerprint": "da0758377878cdc3"
     },
     {
       "name": "ToneMappingMode",
@@ -6821,14 +7360,14 @@
       "kind": "class",
       "file": "src/handler/TransformGizmo.ts",
       "line": 249,
-      "fingerprint": "7da4823340345a27"
+      "fingerprint": "d4cf1176abcfa1b9"
     },
     {
       "name": "Transforms",
       "kind": "class",
       "file": "src/math/Transforms.ts",
       "line": 12,
-      "fingerprint": "7a334a09bc98c2af"
+      "fingerprint": "261a1e57755a9dd4"
     },
     {
       "name": "TriangleMeasureResult",
@@ -6856,14 +7395,14 @@
       "kind": "class",
       "file": "src/effect/UnderwaterFog.ts",
       "line": 76,
-      "fingerprint": "52226c6de40f517e"
+      "fingerprint": "416d2b2835fe2175"
     },
     {
       "name": "UnderwaterFogOptions",
       "kind": "interface",
       "file": "src/effect/UnderwaterFog.ts",
       "line": 46,
-      "fingerprint": "ef8dbfb679b53e9c"
+      "fingerprint": "3ac55763847281d8"
     },
     {
       "name": "UniformNeighborGrid",
@@ -6954,21 +7493,21 @@
       "kind": "type",
       "file": "src/math/Brdf.ts",
       "line": 18,
-      "fingerprint": "bf834c12d3372b06"
+      "fingerprint": "6a0054bc10a16649"
     },
     {
       "name": "Vec3Km",
       "kind": "type",
       "file": "src/analysis/SatelliteOrbit.ts",
       "line": 39,
-      "fingerprint": "9ac2534ede36c76b"
+      "fingerprint": "4e8df6535f8bd4fd"
     },
     {
       "name": "Vec3Tuple",
       "kind": "type",
       "file": "src/shaders/SsaoShader.ts",
       "line": 315,
-      "fingerprint": "6c18efa864f2d4ff"
+      "fingerprint": "ab34162b297696d7"
     },
     {
       "name": "Vector3Mm",
@@ -6989,7 +7528,7 @@
       "kind": "interface",
       "file": "src/effect/VegetationPlacement.ts",
       "line": 429,
-      "fingerprint": "6ed189313b69a25b"
+      "fingerprint": "db52575f74bea7c7"
     },
     {
       "name": "VegetationBounds",
@@ -7017,7 +7556,7 @@
       "kind": "class",
       "file": "src/analysis/MachineryScenarios.ts",
       "line": 1275,
-      "fingerprint": "dd19b9993cd07f40"
+      "fingerprint": "cdfd41256c082768"
     },
     {
       "name": "VerticalOrigin",
@@ -7045,14 +7584,14 @@
       "kind": "class",
       "file": "src/media/VideoOverlay.ts",
       "line": 117,
-      "fingerprint": "7d7d2d19d106d907"
+      "fingerprint": "1b2a711efd5f6472"
     },
     {
       "name": "VideoOverlayOptions",
       "kind": "interface",
       "file": "src/media/VideoOverlay.ts",
       "line": 58,
-      "fingerprint": "f730b96dcc5599e4"
+      "fingerprint": "76f5dd8d8fe180de"
     },
     {
       "name": "VideoOverlayState",
@@ -7066,7 +7605,7 @@
       "kind": "class",
       "file": "src/media/VideoProjection.ts",
       "line": 351,
-      "fingerprint": "a83eb7c08375faa4"
+      "fingerprint": "2f6aeba0d44e245f"
     },
     {
       "name": "VideoProjectionEffectOptions",
@@ -7135,14 +7674,14 @@
       "name": "Viewer",
       "kind": "class",
       "file": "src/core/Viewer.ts",
-      "line": 104,
-      "fingerprint": "ebcee1cc6de0e43d"
+      "line": 113,
+      "fingerprint": "4173b2f0cb6961b9"
     },
     {
       "name": "ViewerDiagnosticsSnapshot",
       "kind": "interface",
       "file": "src/core/Viewer.ts",
-      "line": 61,
+      "line": 70,
       "fingerprint": "07c9f5156d662270"
     },
     {
@@ -7157,7 +7696,7 @@
       "kind": "interface",
       "file": "src/analysis/ViewshedAnalysis.ts",
       "line": 109,
-      "fingerprint": "f5eb24cfca1cceff"
+      "fingerprint": "00e8f2e6f0a38590"
     },
     {
       "name": "ViewshedMeshPart",
@@ -7213,7 +7752,7 @@
       "kind": "interface",
       "file": "src/effect/VolumeRenderer.ts",
       "line": 38,
-      "fingerprint": "7778346ecb636e4c"
+      "fingerprint": "c979b9b1540a8a9b"
     },
     {
       "name": "VolumeRenderMode",
@@ -7227,28 +7766,28 @@
       "kind": "class",
       "file": "src/effect/VolumeRenderer.ts",
       "line": 748,
-      "fingerprint": "85909c98438f5316"
+      "fingerprint": "c08437c5d58c420c"
     },
     {
       "name": "VolumeRendererOptions",
       "kind": "interface",
       "file": "src/effect/VolumeRenderer.ts",
       "line": 60,
-      "fingerprint": "c421b520b8cbffbe"
+      "fingerprint": "6bcb093dc57fad80"
     },
     {
       "name": "VoronoiCell",
       "kind": "interface",
       "file": "src/analysis/SpatialDataViz.ts",
       "line": 145,
-      "fingerprint": "c8adf317601a5c54"
+      "fingerprint": "a656d3c751cf9802"
     },
     {
       "name": "VoronoiResult",
       "kind": "interface",
       "file": "src/analysis/SpatialDataViz.ts",
       "line": 153,
-      "fingerprint": "30d2d7391b633543"
+      "fingerprint": "7c30231d4a9ba7ce"
     },
     {
       "name": "WGS84_POLAR_RATIO",
@@ -7290,7 +7829,7 @@
       "kind": "class",
       "file": "src/effect/WakeField.ts",
       "line": 104,
-      "fingerprint": "07589c5d944746ef"
+      "fingerprint": "2d076e7757eca09b"
     },
     {
       "name": "WakeFieldOptions",
@@ -7307,6 +7846,34 @@
       "fingerprint": "daf9d3e4d6a23476"
     },
     {
+      "name": "WallGeometry",
+      "kind": "class",
+      "file": "src/geometry/WallGeometry.ts",
+      "line": 85,
+      "fingerprint": "1ff88faed42cc54e"
+    },
+    {
+      "name": "WallGeometryOptions",
+      "kind": "interface",
+      "file": "src/geometry/WallGeometry.ts",
+      "line": 12,
+      "fingerprint": "35c166856fc68cca"
+    },
+    {
+      "name": "WallGraphics",
+      "kind": "interface",
+      "file": "src/dataSource/Entity.ts",
+      "line": 234,
+      "fingerprint": "516ec772db3da929"
+    },
+    {
+      "name": "WallHeightReference",
+      "kind": "type",
+      "file": "src/dataSource/Entity.ts",
+      "line": 213,
+      "fingerprint": "dbf119fa09b44917"
+    },
+    {
       "name": "WaterMask",
       "kind": "interface",
       "file": "src/terrain/TerrainProvider.ts",
@@ -7318,7 +7885,7 @@
       "kind": "type",
       "file": "src/analysis/DroneWaylinePlanner.ts",
       "line": 4,
-      "fingerprint": "b36035f4e30847e3"
+      "fingerprint": "6b4d1dc6ec417e18"
     },
     {
       "name": "WaylineMission",
@@ -7339,7 +7906,7 @@
       "kind": "class",
       "file": "src/effect/Weather.ts",
       "line": 100,
-      "fingerprint": "e61a4ebc5bf81b04"
+      "fingerprint": "b7d821a516db9862"
     },
     {
       "name": "WeatherArea",
@@ -7353,7 +7920,7 @@
       "kind": "interface",
       "file": "src/effect/Weather.ts",
       "line": 50,
-      "fingerprint": "cae4118a5853ad47"
+      "fingerprint": "0b6e9ed3b5009807"
     },
     {
       "name": "WeatherType",
@@ -7465,42 +8032,42 @@
       "kind": "interface",
       "file": "src/geometry/WindFieldBuilder.ts",
       "line": 20,
-      "fingerprint": "d8485efa5f295e3d"
+      "fingerprint": "c24c119fceb1f311"
     },
     {
       "name": "WindFieldBucket",
       "kind": "interface",
       "file": "src/geometry/WindFieldBuilder.ts",
       "line": 49,
-      "fingerprint": "1fcf65f4a26202ec"
+      "fingerprint": "378894df7c1127f3"
     },
     {
       "name": "WindFieldBuildOptions",
       "kind": "interface",
       "file": "src/geometry/WindFieldBuilder.ts",
       "line": 106,
-      "fingerprint": "ad0a7edcf542ab28"
+      "fingerprint": "da74eefadb427641"
     },
     {
       "name": "WindFieldBuilder",
       "kind": "class",
       "file": "src/geometry/WindFieldBuilder.ts",
       "line": 142,
-      "fingerprint": "1e6767be5021d6ee"
+      "fingerprint": "5a9f6014a5758e91"
     },
     {
       "name": "WindFieldBuilderOptions",
       "kind": "interface",
       "file": "src/geometry/WindFieldBuilder.ts",
       "line": 63,
-      "fingerprint": "eaf4c82399d21ea7"
+      "fingerprint": "06da455c610032d4"
     },
     {
       "name": "WindFieldData",
       "kind": "interface",
       "file": "src/geometry/WindFieldBuilder.ts",
       "line": 38,
-      "fingerprint": "144683f474e6601b"
+      "fingerprint": "a1a971f398a9d115"
     },
     {
       "name": "WindFieldOrigin",
@@ -7521,7 +8088,7 @@
       "kind": "interface",
       "file": "src/geometry/WindParticles.ts",
       "line": 379,
-      "fingerprint": "173659e22980fcc2"
+      "fingerprint": "13e4f48013078ca9"
     },
     {
       "name": "WindParticleState",
@@ -7535,7 +8102,7 @@
       "kind": "class",
       "file": "src/geometry/WindParticles.ts",
       "line": 415,
-      "fingerprint": "cc25a92e3a078353"
+      "fingerprint": "5a3709c5f9bfd04a"
     },
     {
       "name": "WindParticlesOptions",
@@ -7563,55 +8130,118 @@
       "kind": "interface",
       "file": "src/effect/VegetationPlacement.ts",
       "line": 700,
-      "fingerprint": "c2a6c80cf4efdf9c"
+      "fingerprint": "3d578d817f822ce7"
     },
     {
       "name": "WindSwayPass",
       "kind": "class",
       "file": "src/effect/VegetationPlacement.ts",
       "line": 725,
-      "fingerprint": "0469f28de7e1f839"
+      "fingerprint": "eee97a255e1e2ea4"
     },
     {
       "name": "WmsImageryProvider",
       "kind": "class",
       "file": "src/imagery/WmsWmtsProvider.ts",
-      "line": 251,
-      "fingerprint": "af25b20f259fd517"
+      "line": 254,
+      "fingerprint": "f915b75042f381ad"
     },
     {
       "name": "WmsImageryProviderOptions",
       "kind": "interface",
       "file": "src/imagery/WmsWmtsProvider.ts",
-      "line": 235,
+      "line": 238,
       "fingerprint": "c07d930ad35668f7"
     },
     {
       "name": "WmsTileUrlOptions",
       "kind": "interface",
       "file": "src/imagery/WmsWmtsProvider.ts",
-      "line": 164,
+      "line": 167,
       "fingerprint": "0a9c621287b8b4cb"
+    },
+    {
+      "name": "WmtsCapabilities",
+      "kind": "interface",
+      "file": "src/imagery/WmtsCapabilities.ts",
+      "line": 90,
+      "fingerprint": "fdd1e2e464f0bd6a"
+    },
+    {
+      "name": "WmtsFromUrlOptions",
+      "kind": "interface",
+      "file": "src/imagery/WmtsCapabilities.ts",
+      "line": 300,
+      "fingerprint": "e5ac89a571e6da38"
     },
     {
       "name": "WmtsImageryProvider",
       "kind": "class",
       "file": "src/imagery/WmsWmtsProvider.ts",
-      "line": 398,
-      "fingerprint": "18b77ce584428749"
+      "line": 420,
+      "fingerprint": "bd0367047294da5b"
     },
     {
       "name": "WmtsImageryProviderOptions",
       "kind": "type",
       "file": "src/imagery/WmsWmtsProvider.ts",
-      "line": 391,
+      "line": 401,
       "fingerprint": "9b8b9b76d726cd09"
+    },
+    {
+      "name": "WmtsLayerInfo",
+      "kind": "interface",
+      "file": "src/imagery/WmtsCapabilities.ts",
+      "line": 38,
+      "fingerprint": "d17e23ab68ed2909"
+    },
+    {
+      "name": "WmtsOperationsInfo",
+      "kind": "interface",
+      "file": "src/imagery/WmtsCapabilities.ts",
+      "line": 82,
+      "fingerprint": "d793e4179c8964d4"
+    },
+    {
+      "name": "WmtsResolveOptions",
+      "kind": "interface",
+      "file": "src/imagery/WmtsCapabilities.ts",
+      "line": 282,
+      "fingerprint": "2352f294e2faaaf8"
+    },
+    {
+      "name": "WmtsResolvedRequest",
+      "kind": "interface",
+      "file": "src/imagery/WmtsCapabilities.ts",
+      "line": 310,
+      "fingerprint": "4a358cb14e56f410"
+    },
+    {
+      "name": "WmtsResourceUrlInfo",
+      "kind": "interface",
+      "file": "src/imagery/WmtsCapabilities.ts",
+      "line": 28,
+      "fingerprint": "7e4d7fffa2db0e30"
+    },
+    {
+      "name": "WmtsTileMatrixInfo",
+      "kind": "interface",
+      "file": "src/imagery/WmtsCapabilities.ts",
+      "line": 54,
+      "fingerprint": "6a08a87865cce998"
+    },
+    {
+      "name": "WmtsTileMatrixSetInfo",
+      "kind": "interface",
+      "file": "src/imagery/WmtsCapabilities.ts",
+      "line": 72,
+      "fingerprint": "4fb4711429bb8a55"
     },
     {
       "name": "WmtsTileUrlOptions",
       "kind": "interface",
       "file": "src/imagery/WmsWmtsProvider.ts",
-      "line": 306,
+      "line": 309,
       "fingerprint": "9b8b9b76d726cd09"
     },
     {
@@ -7643,11 +8273,18 @@
       "fingerprint": "3286161052b7fcf7"
     },
     {
+      "name": "XmlElement",
+      "kind": "class",
+      "file": "src/xml/XmlDocument.ts",
+      "line": 21,
+      "fingerprint": "d5c1ed18e9ba1c47"
+    },
+    {
       "name": "XyzImageryProvider",
       "kind": "class",
       "file": "src/imagery/XyzImageryProvider.ts",
       "line": 36,
-      "fingerprint": "f88dca80b06fdd28"
+      "fingerprint": "a543ac467631f80c"
     },
     {
       "name": "XyzImageryProviderOptions",
@@ -7675,7 +8312,7 @@
       "kind": "function",
       "file": "src/geometry/WindParticles.ts",
       "line": 247,
-      "fingerprint": "f61b315d633ea4f2"
+      "fingerprint": "ec66117e50a147b7"
     },
     {
       "name": "aggregatePointsH3",
@@ -7689,7 +8326,7 @@
       "kind": "function",
       "file": "src/dataSource/DggsGrid.ts",
       "line": 407,
-      "fingerprint": "0e04aa7be06273f2"
+      "fingerprint": "3cde07faabe52a4c"
     },
     {
       "name": "angularOffsetDeg",
@@ -7724,7 +8361,7 @@
       "kind": "function",
       "file": "src/analysis/MachineryScenarios.ts",
       "line": 243,
-      "fingerprint": "8812fbd1e39e5eb4"
+      "fingerprint": "f242b1873c2d11b3"
     },
     {
       "name": "applyTerrainExaggeration",
@@ -7738,7 +8375,14 @@
       "kind": "function",
       "file": "src/tileset/TilesetPrimitive.ts",
       "line": 180,
-      "fingerprint": "d8dbcd2c3507c332"
+      "fingerprint": "ef51940d23948ab9"
+    },
+    {
+      "name": "arcgisLevelOffset",
+      "kind": "function",
+      "file": "src/imagery/ArcGisMapServerImageryProvider.ts",
+      "line": 192,
+      "fingerprint": "99f8c2dd0dc7cf24"
     },
     {
       "name": "areNeighborCells",
@@ -7752,7 +8396,7 @@
       "kind": "function",
       "file": "src/analysis/RocketTrajectory.ts",
       "line": 517,
-      "fingerprint": "2715e7ac6cb35c48"
+      "fingerprint": "0f6cd2a09b46f2b8"
     },
     {
       "name": "ascentSummary",
@@ -7794,42 +8438,42 @@
       "kind": "function",
       "file": "src/tileset/TilesetPrimitive.ts",
       "line": 687,
-      "fingerprint": "a7ac51d8ab9642df"
+      "fingerprint": "7f821c2feb7f52d0"
     },
     {
       "name": "basisFromAxis",
       "kind": "function",
       "file": "src/analysis/MachineryScenarios.ts",
       "line": 155,
-      "fingerprint": "ade55b4d8d923ff7"
+      "fingerprint": "6ab7f6e2370ac67b"
     },
     {
       "name": "basisRotY",
       "kind": "function",
       "file": "src/analysis/MachineryScenarios.ts",
       "line": 175,
-      "fingerprint": "ef43fee5476246b7"
+      "fingerprint": "38315169545258c0"
     },
     {
       "name": "basisRotZ",
       "kind": "function",
       "file": "src/analysis/MachineryScenarios.ts",
       "line": 164,
-      "fingerprint": "f80956e2d37a66cd"
+      "fingerprint": "bc19f665581438d2"
     },
     {
       "name": "bd09ToGcj02",
       "kind": "function",
       "file": "src/imagery/WmsWmtsProvider.ts",
-      "line": 114,
-      "fingerprint": "906e90005d24486a"
+      "line": 116,
+      "fingerprint": "c003da80dbbce75f"
     },
     {
       "name": "bd09ToWgs84",
       "kind": "function",
       "file": "src/imagery/WmsWmtsProvider.ts",
-      "line": 129,
-      "fingerprint": "c7e397ee0336b114"
+      "line": 131,
+      "fingerprint": "cd08203c7b222b9c"
     },
     {
       "name": "beltHeight",
@@ -7850,7 +8494,7 @@
       "kind": "function",
       "file": "src/dataSource/BillboardStyle.ts",
       "line": 108,
-      "fingerprint": "c1e338406355fb4d"
+      "fingerprint": "525f39cbdbe5821c"
     },
     {
       "name": "blendSourceOver",
@@ -7878,7 +8522,7 @@
       "kind": "function",
       "file": "src/analysis/BoreholeStrata.ts",
       "line": 186,
-      "fingerprint": "276cfb1ed654d374"
+      "fingerprint": "7a0ea17b1a568e6c"
     },
     {
       "name": "branchingFactor",
@@ -7913,63 +8557,63 @@
       "kind": "function",
       "file": "src/analysis/MachineryScenarios.ts",
       "line": 618,
-      "fingerprint": "34010a40c9e7ecaf"
+      "fingerprint": "5436eb472d49e44e"
     },
     {
       "name": "bufferLine",
       "kind": "function",
       "file": "src/analysis/BufferAnalysis.ts",
       "line": 661,
-      "fingerprint": "1e77f4b66bbb9f19"
+      "fingerprint": "f917debcb71d958d"
     },
     {
       "name": "bufferLineAsync",
       "kind": "function",
       "file": "src/analysis/worker/asyncAnalysis.ts",
       "line": 139,
-      "fingerprint": "c411d61bdfeb4e73"
+      "fingerprint": "aac14f47e5842fcc"
     },
     {
       "name": "bufferPoint",
       "kind": "function",
       "file": "src/analysis/BufferAnalysis.ts",
       "line": 634,
-      "fingerprint": "43d20aa7b90777e1"
+      "fingerprint": "6070318bd2d56ee6"
     },
     {
       "name": "bufferPointAsync",
       "kind": "function",
       "file": "src/analysis/worker/asyncAnalysis.ts",
       "line": 129,
-      "fingerprint": "ffb4c9de4d975613"
+      "fingerprint": "6e89c5cabc26bf68"
     },
     {
       "name": "bufferPolygon",
       "kind": "function",
       "file": "src/analysis/BufferAnalysis.ts",
       "line": 693,
-      "fingerprint": "ce30cc1dd9a3e86a"
+      "fingerprint": "416c9983615969f3"
     },
     {
       "name": "bufferPolygonAsync",
       "kind": "function",
       "file": "src/analysis/worker/asyncAnalysis.ts",
       "line": 152,
-      "fingerprint": "52f12d0abaa42574"
+      "fingerprint": "3ccd2ba5146e11d8"
     },
     {
       "name": "buildCasingColumns",
       "kind": "function",
       "file": "src/analysis/BoreholeStrata.ts",
       "line": 260,
-      "fingerprint": "09dc4ad1622bb2b5"
+      "fingerprint": "b43ded0dbc463d51"
     },
     {
       "name": "buildClothMesh",
       "kind": "function",
       "file": "src/effect/ClothSim.ts",
       "line": 488,
-      "fingerprint": "360085e0abfd2d6d"
+      "fingerprint": "b69a1c873e6129d1"
     },
     {
       "name": "buildColorGradingLut",
@@ -7983,14 +8627,14 @@
       "kind": "function",
       "file": "src/effect/VegetationPlacement.ts",
       "line": 484,
-      "fingerprint": "14f0cfa5e5acd8dc"
+      "fingerprint": "2500e915d6c972ea"
     },
     {
       "name": "buildDebrisFlowScenario",
       "kind": "function",
       "file": "src/analysis/DebrisFlowErosion.ts",
       "line": 1174,
-      "fingerprint": "3be6765155845cee"
+      "fingerprint": "ae073e251a1cf6dd"
     },
     {
       "name": "buildElecArcs",
@@ -8004,7 +8648,7 @@
       "kind": "function",
       "file": "src/analysis/TerrainModification.ts",
       "line": 422,
-      "fingerprint": "722484938d31dca1"
+      "fingerprint": "4c5ac6c138803b82"
     },
     {
       "name": "buildFlowArrowGeometry",
@@ -8018,21 +8662,28 @@
       "kind": "function",
       "file": "src/sensors/SensorCam.ts",
       "line": 1546,
-      "fingerprint": "df61d675dab7a0f2"
+      "fingerprint": "2569c53488f65a30"
     },
     {
       "name": "buildFrustumWireframePositions",
       "kind": "function",
       "file": "src/media/VideoProjection.ts",
       "line": 253,
-      "fingerprint": "5910226bc524fc21"
+      "fingerprint": "b0d56abecec05c41"
+    },
+    {
+      "name": "buildGetCapabilitiesUrl",
+      "kind": "function",
+      "file": "src/imagery/WmtsCapabilities.ts",
+      "line": 110,
+      "fingerprint": "54a04097f942d774"
     },
     {
       "name": "buildGizmoAxes",
       "kind": "function",
       "file": "src/handler/TransformGizmo.ts",
       "line": 65,
-      "fingerprint": "1d4f6dd455813876"
+      "fingerprint": "9e906760b0c7cf26"
     },
     {
       "name": "buildGroundQuadMesh",
@@ -8046,42 +8697,49 @@
       "kind": "function",
       "file": "src/analysis/RasterGroundMesh.ts",
       "line": 184,
-      "fingerprint": "d89731b8d336ec55"
+      "fingerprint": "65d5fbddcac317dd"
     },
     {
       "name": "buildInfluenceZones",
       "kind": "function",
       "file": "src/analysis/GnssDisplacement.ts",
       "line": 289,
-      "fingerprint": "e45336e2b1853667"
+      "fingerprint": "2b2d67674d4cbe96"
+    },
+    {
+      "name": "buildIonEndpointUrl",
+      "kind": "function",
+      "file": "src/loader/IonResource.ts",
+      "line": 74,
+      "fingerprint": "2bfb42ab2926b097"
     },
     {
       "name": "buildLiftedSurfaceMesh",
       "kind": "function",
       "file": "src/analysis/SpatialDataViz.ts",
       "line": 548,
-      "fingerprint": "b6e5cfd3746471e7"
+      "fingerprint": "248f17fbb5bc1328"
     },
     {
       "name": "buildPbrPipelines",
       "kind": "function",
       "file": "src/scene/Primitive.ts",
-      "line": 1267,
-      "fingerprint": "9717e4e759d8e4cc"
+      "line": 1331,
+      "fingerprint": "1f14b4a6d05643d1"
     },
     {
       "name": "buildPointCloudRecords",
       "kind": "function",
       "file": "src/tileset/TilesetPrimitive.ts",
       "line": 573,
-      "fingerprint": "4a88c3b4f895fef5"
+      "fingerprint": "f5379de180466c86"
     },
     {
       "name": "buildPrimitiveFromOsgb",
       "kind": "function",
       "file": "src/loader/OsgbData.ts",
       "line": 584,
-      "fingerprint": "6f77c4762f2160bb"
+      "fingerprint": "2a542002de784be8"
     },
     {
       "name": "buildProjectiveViewProj",
@@ -8109,28 +8767,28 @@
       "kind": "function",
       "file": "src/analysis/SkylineAnalysis.ts",
       "line": 262,
-      "fingerprint": "ec97c7f3717a6418"
+      "fingerprint": "095c22c27b424803"
     },
     {
       "name": "buildStrataColumns",
       "kind": "function",
       "file": "src/analysis/BoreholeStrata.ts",
       "line": 205,
-      "fingerprint": "59474829ddbde6ed"
+      "fingerprint": "9dd7248f12d3684c"
     },
     {
       "name": "buildSyntheticTile",
       "kind": "function",
       "file": "src/terrain/SyntheticTerrainProvider.ts",
       "line": 168,
-      "fingerprint": "0cd2518429780a6a"
+      "fingerprint": "887e05d64e7ab48d"
     },
     {
       "name": "buildTextureMatrix",
       "kind": "function",
       "file": "src/media/GimbalMath.ts",
       "line": 455,
-      "fingerprint": "7cbe75ccd60cf003"
+      "fingerprint": "aba9f327ce0791c6"
     },
     {
       "name": "buildTileInstanceIds",
@@ -8144,7 +8802,7 @@
       "kind": "function",
       "file": "src/tileset/TilesetPrimitive.ts",
       "line": 942,
-      "fingerprint": "c139f2cada5552e3"
+      "fingerprint": "d098757bb6f690d1"
     },
     {
       "name": "buildTransferFunctionRGBA",
@@ -8165,7 +8823,7 @@
       "kind": "function",
       "file": "src/analysis/ViewshedAnalysis.ts",
       "line": 282,
-      "fingerprint": "e5e189067930e3c0"
+      "fingerprint": "b4a68f613edd31a8"
     },
     {
       "name": "buildVolumeBoxModelMatrix",
@@ -8179,21 +8837,21 @@
       "kind": "function",
       "file": "src/geometry/WindFieldBuilder.ts",
       "line": 511,
-      "fingerprint": "63d40d3ef9d8b56c"
+      "fingerprint": "bafbb70b6bafd69a"
     },
     {
       "name": "buildWmsTileUrl",
       "kind": "function",
       "file": "src/imagery/WmsWmtsProvider.ts",
-      "line": 194,
-      "fingerprint": "5a5d635f56d30467"
+      "line": 197,
+      "fingerprint": "b02365d66cbc2ad7"
     },
     {
       "name": "buildWmtsTileUrl",
       "kind": "function",
       "file": "src/imagery/WmsWmtsProvider.ts",
-      "line": 355,
-      "fingerprint": "ac0043c272f2857d"
+      "line": 360,
+      "fingerprint": "77614217e8b675ae"
     },
     {
       "name": "burnoutState",
@@ -8214,7 +8872,7 @@
       "kind": "function",
       "file": "src/sensors/SensorCam.ts",
       "line": 475,
-      "fingerprint": "c6f516724753fdc6"
+      "fingerprint": "41d6b1036a630a36"
     },
     {
       "name": "cameraSpaceDirection",
@@ -8238,11 +8896,25 @@
       "fingerprint": "547bc681c987a67a"
     },
     {
+      "name": "cartesian2Packer",
+      "kind": "const",
+      "file": "src/dataSource/SampledProperty.ts",
+      "line": 45,
+      "fingerprint": "584e898a38428a2d"
+    },
+    {
+      "name": "cartesian3Packer",
+      "kind": "const",
+      "file": "src/dataSource/SampledProperty.ts",
+      "line": 57,
+      "fingerprint": "890bd2a734b70f7f"
+    },
+    {
       "name": "cascadeBlendWeight",
       "kind": "function",
       "file": "src/shadow/shadowMath.ts",
       "line": 469,
-      "fingerprint": "cb7b3c969b64f119"
+      "fingerprint": "6ebb2500d52f4cae"
     },
     {
       "name": "cellAreaKm2",
@@ -8263,7 +8935,7 @@
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
       "line": 1279,
-      "fingerprint": "7853229c59c04b98"
+      "fingerprint": "b04f6f3069318585"
     },
     {
       "name": "cellToCenterChild",
@@ -8298,7 +8970,7 @@
       "kind": "function",
       "file": "src/analysis/HydroAnalysis.ts",
       "line": 806,
-      "fingerprint": "60bef2f5c8bc3f46"
+      "fingerprint": "d660e01449033e75"
     },
     {
       "name": "cellToParent",
@@ -8340,13 +9012,13 @@
       "kind": "function",
       "file": "src/analysis/HydroAnalysis.ts",
       "line": 823,
-      "fingerprint": "5fec86719049bea4"
+      "fingerprint": "842b76a4091af174"
     },
     {
       "name": "checkTilesetExtensions",
       "kind": "function",
       "file": "src/tileset/TilesetContentLoader.ts",
-      "line": 204,
+      "line": 226,
       "fingerprint": "44906021412ebf33"
     },
     {
@@ -8410,21 +9082,28 @@
       "kind": "function",
       "file": "src/analysis/RegionClip.ts",
       "line": 142,
-      "fingerprint": "6e0ff013a9d4bf94"
+      "fingerprint": "4e3edfc56fccd38b"
     },
     {
       "name": "clipPolylineToBox",
       "kind": "function",
       "file": "src/analysis/RegionClip.ts",
       "line": 94,
-      "fingerprint": "1f9e03205fc1c385"
+      "fingerprint": "00b26df05a6ec1bc"
     },
     {
       "name": "collectModifierBounds",
       "kind": "function",
       "file": "src/terrain/TerrainHeightModifier.ts",
       "line": 215,
-      "fingerprint": "5c4e4991675272f9"
+      "fingerprint": "daba1f5878870feb"
+    },
+    {
+      "name": "colorPacker",
+      "kind": "const",
+      "file": "src/dataSource/SampledProperty.ts",
+      "line": 109,
+      "fingerprint": "ab2ae6850ec55d81"
     },
     {
       "name": "compactCells",
@@ -8452,14 +9131,14 @@
       "kind": "function",
       "file": "src/scene/EntityModelMatrix.ts",
       "line": 41,
-      "fingerprint": "f6bf9b837a872ec9"
+      "fingerprint": "f3205681051c9004"
     },
     {
       "name": "composeEntityModelMatrix",
       "kind": "function",
       "file": "src/scene/EntityModelMatrix.ts",
       "line": 23,
-      "fingerprint": "5f97f34d1a61627c"
+      "fingerprint": "cd41a9bb9184daaf"
     },
     {
       "name": "composeHeightModifiers",
@@ -8487,7 +9166,7 @@
       "kind": "function",
       "file": "src/analysis/UrbanAnalysis.ts",
       "line": 120,
-      "fingerprint": "c9e51cfd26be115a"
+      "fingerprint": "21d874c8d21e84a5"
     },
     {
       "name": "computeBudgetMs",
@@ -8500,35 +9179,35 @@
       "name": "computeCascadeCorners",
       "kind": "function",
       "file": "src/shadow/ShadowMap.ts",
-      "line": 261,
-      "fingerprint": "ee9e9fe49c5996be"
+      "line": 278,
+      "fingerprint": "d2b782d1609e20e8"
     },
     {
       "name": "computeCascadeSplitEnds",
       "kind": "function",
       "file": "src/shadow/ShadowMap.ts",
-      "line": 114,
-      "fingerprint": "ffcaee6198ffa538"
+      "line": 131,
+      "fingerprint": "278d9aed1036c17a"
     },
     {
       "name": "computeCutFill",
       "kind": "function",
       "file": "src/analysis/TerrainModification.ts",
       "line": 751,
-      "fingerprint": "5fba6a5c5481c1d3"
+      "fingerprint": "e06b1afe9ade15e6"
     },
     {
       "name": "computeDelaunay",
       "kind": "function",
       "file": "src/analysis/SpatialDataViz.ts",
       "line": 693,
-      "fingerprint": "2d8dadd1712654c5"
+      "fingerprint": "ec681302e8b86d2d"
     },
     {
       "name": "computeDistanceAttenuation",
       "kind": "function",
       "file": "src/scene/LocalLight.ts",
-      "line": 332,
+      "line": 333,
       "fingerprint": "46437eecec829169"
     },
     {
@@ -8599,7 +9278,7 @@
       "kind": "function",
       "file": "src/media/GimbalMath.ts",
       "line": 303,
-      "fingerprint": "cb7ae93c528531f3"
+      "fingerprint": "1a751d5bd6f4c019"
     },
     {
       "name": "computeFootprintAndSpacing",
@@ -8620,7 +9299,7 @@
       "kind": "function",
       "file": "src/analysis/UrbanAnalysis.ts",
       "line": 232,
-      "fingerprint": "db4c5e26c99c3158"
+      "fingerprint": "1952a72a126ab539"
     },
     {
       "name": "computeIdwGrid",
@@ -8647,7 +9326,7 @@
       "name": "computeLightBasis",
       "kind": "function",
       "file": "src/shadow/ShadowMap.ts",
-      "line": 245,
+      "line": 262,
       "fingerprint": "f9f524ec2111acc4"
     },
     {
@@ -8655,35 +9334,35 @@
       "kind": "function",
       "file": "src/analysis/UrbanAnalysis.ts",
       "line": 159,
-      "fingerprint": "10204b9a0a387fdd"
+      "fingerprint": "bfaf8b54f2218b5b"
     },
     {
       "name": "computeOpenness",
       "kind": "function",
       "file": "src/analysis/UrbanAnalysis.ts",
       "line": 338,
-      "fingerprint": "4ce0ff9a0ad1b5a3"
+      "fingerprint": "53c2936658f0da29"
     },
     {
       "name": "computeOsgbMeshBounds",
       "kind": "function",
       "file": "src/loader/OsgbData.ts",
       "line": 534,
-      "fingerprint": "80ef0818a6a0e3bc"
+      "fingerprint": "2cc0388a0ccea7bc"
     },
     {
       "name": "computePolygonAreaM2",
       "kind": "function",
       "file": "src/analysis/TerrainModification.ts",
       "line": 381,
-      "fingerprint": "2e012f7f1bf12ddf"
+      "fingerprint": "acd1cae2e26a3db4"
     },
     {
       "name": "computePolygonBounds",
       "kind": "function",
       "file": "src/analysis/TerrainModification.ts",
       "line": 253,
-      "fingerprint": "ad41dcca597ebfe5"
+      "fingerprint": "8175d194b4e52f86"
     },
     {
       "name": "computeScreenGridAggregate",
@@ -8746,14 +9425,14 @@
       "kind": "function",
       "file": "src/analysis/SatelliteOrbit.ts",
       "line": 426,
-      "fingerprint": "1d20d75a8952e7d0"
+      "fingerprint": "988fd8ac7cbcc67d"
     },
     {
       "name": "computeSunshineAnalysis",
       "kind": "function",
       "file": "src/analysis/UrbanAnalysis.ts",
       "line": 293,
-      "fingerprint": "b47490c7cc13e875"
+      "fingerprint": "0b9bef43943ccd74"
     },
     {
       "name": "computeTerrainFactors",
@@ -8766,7 +9445,7 @@
       "name": "computeTileSse",
       "kind": "function",
       "file": "src/tileset/Tileset3D.ts",
-      "line": 143,
+      "line": 154,
       "fingerprint": "9b88b6aa14aa451a"
     },
     {
@@ -8809,7 +9488,7 @@
       "kind": "function",
       "file": "src/analysis/SpatialDataViz.ts",
       "line": 1048,
-      "fingerprint": "105dfab6cfcda7b5"
+      "fingerprint": "6ecd498a113c94ca"
     },
     {
       "name": "computeWatershed",
@@ -8865,21 +9544,21 @@
       "kind": "function",
       "file": "src/physics/RigidBodyWorld.ts",
       "line": 275,
-      "fingerprint": "d7ee5bc28a6d419f"
+      "fingerprint": "2d706b8d40daac58"
     },
     {
       "name": "createCraneLiftScenario",
       "kind": "function",
       "file": "src/analysis/MachineryScenarios.ts",
       "line": 540,
-      "fingerprint": "f5fa80e23890360b"
+      "fingerprint": "f85156d244510e88"
     },
     {
       "name": "createDebrisFlow",
       "kind": "function",
       "file": "src/analysis/DebrisFlowErosion.ts",
       "line": 292,
-      "fingerprint": "3575ebb63ee3ded6"
+      "fingerprint": "9e192ee6008447ce"
     },
     {
       "name": "createDefaultSsaoSettings",
@@ -8900,70 +9579,70 @@
       "kind": "function",
       "file": "src/analysis/MachineryScenarios.ts",
       "line": 953,
-      "fingerprint": "1a9c4d194f6e2657"
+      "fingerprint": "098bde3164570a82"
     },
     {
       "name": "createFireMesh",
       "kind": "function",
       "file": "src/analysis/FireSpreadCA.ts",
       "line": 583,
-      "fingerprint": "966653793a124ab2"
+      "fingerprint": "3953bc0eaf8a23fa"
     },
     {
       "name": "createGeode",
       "kind": "function",
       "file": "src/loader/OsgbWriter.ts",
       "line": 96,
-      "fingerprint": "bf42de5fdf7201a2"
+      "fingerprint": "fd33b8702c70f48b"
     },
     {
       "name": "createGeometryObject",
       "kind": "function",
       "file": "src/loader/OsgbWriter.ts",
       "line": 54,
-      "fingerprint": "9e1cbf67afa0a989"
+      "fingerprint": "8e51c0cfaa461cd2"
     },
     {
       "name": "createGroup",
       "kind": "function",
       "file": "src/loader/OsgbWriter.ts",
       "line": 111,
-      "fingerprint": "86c921cdb9d552b8"
+      "fingerprint": "9e96d393ca47d1a0"
     },
     {
       "name": "createLandslideScenario",
       "kind": "function",
       "file": "src/physics/RigidBodyWorld.ts",
       "line": 332,
-      "fingerprint": "f2db212f35838dc6"
+      "fingerprint": "50b350644dbf4613"
     },
     {
       "name": "createMaterial",
       "kind": "function",
       "file": "src/loader/OsgbWriter.ts",
       "line": 126,
-      "fingerprint": "cba92aed2c345730"
+      "fingerprint": "a690490947a56cec"
     },
     {
       "name": "createMatrixTransform",
       "kind": "function",
       "file": "src/loader/OsgbWriter.ts",
       "line": 103,
-      "fingerprint": "b54d38f61541b5f7"
+      "fingerprint": "87a0b2aef9de3217"
     },
     {
       "name": "createModificationHeightModifier",
       "kind": "function",
       "file": "src/terrain/TerrainHeightModifier.ts",
       "line": 170,
-      "fingerprint": "9fed9c1885255581"
+      "fingerprint": "b5f49fd3318e1f9d"
     },
     {
       "name": "createPagedLOD",
       "kind": "function",
       "file": "src/loader/OsgbWriter.ts",
       "line": 217,
-      "fingerprint": "19afdb917ec24f71"
+      "fingerprint": "134cc6b77b525db3"
     },
     {
       "name": "createSampleOsgbTileset",
@@ -8977,21 +9656,21 @@
       "kind": "function",
       "file": "src/loader/OsgbWriter.ts",
       "line": 185,
-      "fingerprint": "8beb2660f55c5172"
+      "fingerprint": "34e9678ebd38dd9c"
     },
     {
       "name": "createTbmAdvanceScenario",
       "kind": "function",
       "file": "src/analysis/MachineryScenarios.ts",
       "line": 1225,
-      "fingerprint": "1e0995ee21c4d533"
+      "fingerprint": "7114d23f9e6d8ce3"
     },
     {
       "name": "createTexture2D",
       "kind": "function",
       "file": "src/loader/OsgbWriter.ts",
       "line": 147,
-      "fingerprint": "e9e3d5dc3c354458"
+      "fingerprint": "655a5ca456456d17"
     },
     {
       "name": "createValleyDem",
@@ -9005,7 +9684,7 @@
       "kind": "function",
       "file": "src/analysis/MachineryScenarios.ts",
       "line": 1461,
-      "fingerprint": "f9e146c3aa841423"
+      "fingerprint": "c8a3f4d8da3563bb"
     },
     {
       "name": "createVideoSampler",
@@ -9019,7 +9698,7 @@
       "kind": "function",
       "file": "src/geometry/WindParticles.ts",
       "line": 126,
-      "fingerprint": "a9ffc1157f0c489e"
+      "fingerprint": "01bface8afa7ecf1"
     },
     {
       "name": "cssmIgn",
@@ -9033,7 +9712,7 @@
       "kind": "function",
       "file": "src/shadow/shadowMath.ts",
       "line": 484,
-      "fingerprint": "86463b251b09343c"
+      "fingerprint": "f458f8bdf7fe6c2b"
     },
     {
       "name": "cumulativeDisplacement",
@@ -9047,21 +9726,28 @@
       "kind": "function",
       "file": "src/analysis/MachineryScenarios.ts",
       "line": 186,
-      "fingerprint": "d6fc82467b4b9e90"
+      "fingerprint": "18aa6b6352d5941d"
+    },
+    {
+      "name": "czmlToEntities",
+      "kind": "function",
+      "file": "src/dataSource/CzmlDataSource.ts",
+      "line": 1199,
+      "fingerprint": "3c5161901068aef4"
     },
     {
       "name": "daylightFactor",
       "kind": "function",
       "file": "src/celestial/CelestialClock.ts",
       "line": 240,
-      "fingerprint": "6b0a7ef32df62dd8"
+      "fingerprint": "0799f0370ea5abae"
     },
     {
       "name": "decodeCellIndex",
       "kind": "function",
       "file": "src/effect/SphFluid.ts",
       "line": 332,
-      "fingerprint": "e44ad9d1b70cdac9"
+      "fingerprint": "bfb4b2d18df49a37"
     },
     {
       "name": "decodeGeohash",
@@ -9082,7 +9768,7 @@
       "kind": "function",
       "file": "src/math/Brdf.ts",
       "line": 371,
-      "fingerprint": "fa3d185fa4544d54"
+      "fingerprint": "c3d7a3b16a92a789"
     },
     {
       "name": "decodeMvt",
@@ -9110,7 +9796,7 @@
       "kind": "function",
       "file": "src/sensors/SensorCam.ts",
       "line": 545,
-      "fingerprint": "e049a51ad91d846b"
+      "fingerprint": "7ce7188e4ace87a4"
     },
     {
       "name": "decodeSubtree",
@@ -9124,21 +9810,21 @@
       "kind": "function",
       "file": "src/sensors/SensorCam.ts",
       "line": 1722,
-      "fingerprint": "d9f19cf91695b069"
+      "fingerprint": "7f71b45fdcd3cd20"
     },
     {
       "name": "defaultOsgbTextureLoader",
       "kind": "function",
       "file": "src/loader/OsgbData.ts",
       "line": 746,
-      "fingerprint": "5c0be72c52ee69d9"
+      "fingerprint": "3af00f7f69006846"
     },
     {
       "name": "defaultPostProcessConfig",
       "kind": "function",
       "file": "src/postprocessing/PostProcessConfig.ts",
       "line": 104,
-      "fingerprint": "938e342448e3e991"
+      "fingerprint": "91f25d240ee2de98"
     },
     {
       "name": "depthTestDisabled",
@@ -9180,21 +9866,21 @@
       "kind": "function",
       "file": "src/math/Brdf.ts",
       "line": 159,
-      "fingerprint": "0cfa131f20c2e47d"
+      "fingerprint": "fc1ff23a748f2c61"
     },
     {
       "name": "directedEdgeToBoundary",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
       "line": 1475,
-      "fingerprint": "86bcc625c09fecb7"
+      "fingerprint": "0f8e645b1164a949"
     },
     {
       "name": "directedEdgeToCells",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
       "line": 1429,
-      "fingerprint": "33d31d0744a4acc2"
+      "fingerprint": "e41eac4573c7f90c"
     },
     {
       "name": "disposeSharedAnalysisPool",
@@ -9208,14 +9894,14 @@
       "kind": "function",
       "file": "src/analysis/BufferAnalysis.ts",
       "line": 750,
-      "fingerprint": "8c7ff26144aabbbc"
+      "fingerprint": "ee8880acab8b69f8"
     },
     {
       "name": "dissolveBuffersAsync",
       "kind": "function",
       "file": "src/analysis/worker/asyncAnalysis.ts",
       "line": 165,
-      "fingerprint": "be242d3185a1e6a9"
+      "fingerprint": "8f32d028aca3913a"
     },
     {
       "name": "distanceForFieldM",
@@ -9229,7 +9915,7 @@
       "kind": "function",
       "file": "src/analysis/TerrainModification.ts",
       "line": 215,
-      "fingerprint": "2f2d993cc404777e"
+      "fingerprint": "e5f059c2c0e11a6f"
     },
     {
       "name": "downrange",
@@ -9250,35 +9936,35 @@
       "kind": "function",
       "file": "src/terrain/TerrainProvider.ts",
       "line": 402,
-      "fingerprint": "3db053505a9b4744"
+      "fingerprint": "f0d8ba96548c8574"
     },
     {
       "name": "ecefFromLonLatHeightM",
       "kind": "function",
       "file": "src/analysis/CameraCoverage.ts",
       "line": 138,
-      "fingerprint": "d934571e31c18ec9"
+      "fingerprint": "fb845e12d473f785"
     },
     {
       "name": "ecefKmFromLonLatHeight",
       "kind": "function",
       "file": "src/analysis/SatelliteOrbit.ts",
       "line": 370,
-      "fingerprint": "0d6fd1503ffd993d"
+      "fingerprint": "b598e143a197024b"
     },
     {
       "name": "ecefMeters",
       "kind": "function",
       "file": "src/analysis/TrackExtrapolation.ts",
       "line": 153,
-      "fingerprint": "dbe5dd27243eb6ae"
+      "fingerprint": "68dcd1435c123f3d"
     },
     {
       "name": "ecefToLonLatHeight",
       "kind": "function",
       "file": "src/analysis/SatelliteOrbit.ts",
       "line": 388,
-      "fingerprint": "221a84705ed2ea7d"
+      "fingerprint": "25b0ce102779c59d"
     },
     {
       "name": "ecefToLonLatHeightGeodetic",
@@ -9292,7 +9978,7 @@
       "kind": "function",
       "file": "src/analysis/SatelliteOrbit.ts",
       "line": 359,
-      "fingerprint": "f00742bb3788fa5e"
+      "fingerprint": "748dfcbe059fa4db"
     },
     {
       "name": "effectiveDpr",
@@ -9306,7 +9992,7 @@
       "kind": "function",
       "file": "src/celestial/CelestialClock.ts",
       "line": 227,
-      "fingerprint": "527d749e3b8a30ff"
+      "fingerprint": "44097ce07e462b17"
     },
     {
       "name": "encodeGeohash",
@@ -9320,7 +10006,7 @@
       "kind": "function",
       "file": "src/math/Brdf.ts",
       "line": 356,
-      "fingerprint": "5c0b1654a7a46ac2"
+      "fingerprint": "00b19ca656738082"
     },
     {
       "name": "encodeOlc",
@@ -9341,14 +10027,14 @@
       "kind": "function",
       "file": "src/effect/VegetationPlacement.ts",
       "line": 108,
-      "fingerprint": "8856846323e58a81"
+      "fingerprint": "d051be6af8b8d714"
     },
     {
       "name": "envBrdfApprox",
       "kind": "function",
       "file": "src/math/Brdf.ts",
       "line": 120,
-      "fingerprint": "0348c90fa66bf9e2"
+      "fingerprint": "a765840bcee1a210"
     },
     {
       "name": "estimateKinematics",
@@ -9375,8 +10061,8 @@
       "name": "evaluateLocalLighting",
       "kind": "function",
       "file": "src/scene/LocalLight.ts",
-      "line": 355,
-      "fingerprint": "5839ee3dea571ca3"
+      "line": 356,
+      "fingerprint": "7ae420e7eb79e319"
     },
     {
       "name": "exitPupil",
@@ -9396,14 +10082,14 @@
       "name": "expandImplicitSubtree",
       "kind": "function",
       "file": "src/tileset/TilesetContentLoader.ts",
-      "line": 610,
-      "fingerprint": "b8acdc4cc7b66942"
+      "line": 642,
+      "fingerprint": "08b92cf5348c15a7"
     },
     {
       "name": "expandSubtreeUrl",
       "kind": "function",
       "file": "src/tileset/TilesetContentLoader.ts",
-      "line": 588,
+      "line": 620,
       "fingerprint": "db4a12d6a217407d"
     },
     {
@@ -9425,7 +10111,7 @@
       "kind": "function",
       "file": "src/analysis/TerrainModification.ts",
       "line": 1008,
-      "fingerprint": "df9c177db4f16ed0"
+      "fingerprint": "7584e0e661ad54ba"
     },
     {
       "name": "extractFrustumPlanes",
@@ -9439,7 +10125,7 @@
       "kind": "function",
       "file": "src/loader/OsgbData.ts",
       "line": 395,
-      "fingerprint": "87fe6213f08d9050"
+      "fingerprint": "765c3f1b2fbab1a0"
     },
     {
       "name": "extractGlb",
@@ -9453,35 +10139,35 @@
       "kind": "function",
       "file": "src/loader/OsgbData.ts",
       "line": 279,
-      "fingerprint": "0ae5a260d68702c8"
+      "fingerprint": "a42898b9c361e7ad"
     },
     {
       "name": "extractRidgeLines",
       "kind": "function",
       "file": "src/analysis/RidgeValley.ts",
       "line": 374,
-      "fingerprint": "b7e69a922571f058"
+      "fingerprint": "4a40d11ca41ebf25"
     },
     {
       "name": "extractStreams",
       "kind": "function",
       "file": "src/analysis/HydroAnalysis.ts",
       "line": 901,
-      "fingerprint": "95150b5633f7ae6a"
+      "fingerprint": "6c52079363744c24"
     },
     {
       "name": "extractStreamsAsync",
       "kind": "function",
       "file": "src/analysis/worker/asyncAnalysis.ts",
       "line": 105,
-      "fingerprint": "7a01d5326555e691"
+      "fingerprint": "2b387d686192550d"
     },
     {
       "name": "extractValleyLines",
       "kind": "function",
       "file": "src/analysis/RidgeValley.ts",
       "line": 421,
-      "fingerprint": "a49b3fa063cfb493"
+      "fingerprint": "82b1022ec0b9b2b8"
     },
     {
       "name": "extrapolate",
@@ -9502,14 +10188,21 @@
       "kind": "function",
       "file": "src/imagery/CompositeImageryProvider.ts",
       "line": 171,
-      "fingerprint": "b1077b105c2e3147"
+      "fingerprint": "ca375001008cf0ee"
+    },
+    {
+      "name": "fetchTileBitmap",
+      "kind": "function",
+      "file": "src/imagery/fetchTileBitmap.ts",
+      "line": 22,
+      "fingerprint": "f03a60320ba33577"
     },
     {
       "name": "fetchTilesetJson",
       "kind": "function",
       "file": "src/tileset/TilesetContentLoader.ts",
-      "line": 230,
-      "fingerprint": "4840c9b8b9be8b9f"
+      "line": 252,
+      "fingerprint": "f721ec1eca653351"
     },
     {
       "name": "fieldOfViewM",
@@ -9537,7 +10230,7 @@
       "kind": "function",
       "file": "src/analysis/SpatialDataViz.ts",
       "line": 1181,
-      "fingerprint": "663d7f01656ef2fc"
+      "fingerprint": "a5be0a558f50afae"
     },
     {
       "name": "firePaletteRgba8",
@@ -9564,8 +10257,15 @@
       "name": "fitLightOrtho",
       "kind": "function",
       "file": "src/shadow/ShadowMap.ts",
-      "line": 189,
-      "fingerprint": "b25c0a5af9e5ad13"
+      "line": 206,
+      "fingerprint": "7424f228ce8ee6f5"
+    },
+    {
+      "name": "flipTmsY",
+      "kind": "function",
+      "file": "src/imagery/TmsImageryProvider.ts",
+      "line": 160,
+      "fingerprint": "6629b43528311142"
     },
     {
       "name": "flowArrowMask",
@@ -9656,7 +10356,7 @@
       "kind": "function",
       "file": "src/math/Brdf.ts",
       "line": 102,
-      "fingerprint": "3e41c8b6a579d19c"
+      "fingerprint": "9230b66a93d4ab4e"
     },
     {
       "name": "fresnelSchlickRoughness",
@@ -9670,7 +10370,7 @@
       "kind": "function",
       "file": "src/analysis/CameraCoverage.ts",
       "line": 181,
-      "fingerprint": "d573ef078607fbdf"
+      "fingerprint": "a5bcfdb574e8d8f3"
     },
     {
       "name": "gamma22ToLinear",
@@ -9690,15 +10390,15 @@
       "name": "gcj02ToBd09",
       "kind": "function",
       "file": "src/imagery/WmsWmtsProvider.ts",
-      "line": 107,
-      "fingerprint": "082e2b66c77401d4"
+      "line": 109,
+      "fingerprint": "797313f1234a06ca"
     },
     {
       "name": "gcj02ToWgs84",
       "kind": "function",
       "file": "src/imagery/WmsWmtsProvider.ts",
-      "line": 91,
-      "fingerprint": "758f7f0e3eb898b8"
+      "line": 93,
+      "fingerprint": "fd4c07c229a4ddef"
     },
     {
       "name": "generateOceanTsdVolume",
@@ -9712,7 +10412,7 @@
       "kind": "function",
       "file": "src/handler/MilitaryPlot.ts",
       "line": 284,
-      "fingerprint": "53785923b81dc2d7"
+      "fingerprint": "677da7bb8647d5ba"
     },
     {
       "name": "generatePlumeVolume",
@@ -9733,7 +10433,7 @@
       "kind": "function",
       "file": "src/analysis/SpatialDataViz.ts",
       "line": 1362,
-      "fingerprint": "7523d1a7b3e5343a"
+      "fingerprint": "eb323cca703c9e67"
     },
     {
       "name": "generateSsaoKernel",
@@ -9789,7 +10489,7 @@
       "kind": "function",
       "file": "src/dataSource/DggsGrid.ts",
       "line": 154,
-      "fingerprint": "b77aed9e1ff4fd22"
+      "fingerprint": "0da2552323219297"
     },
     {
       "name": "getAnalysisWorkerUrlOverride",
@@ -9901,7 +10601,7 @@
       "kind": "function",
       "file": "src/scene/EntityTracker.ts",
       "line": 89,
-      "fingerprint": "baefc03087fe9012"
+      "fingerprint": "a33fc0f3d074d2ea"
     },
     {
       "name": "headingToCompass16",
@@ -9915,7 +10615,7 @@
       "kind": "function",
       "file": "src/dataSource/DggsGrid.ts",
       "line": 305,
-      "fingerprint": "6a09aa4d482e862d"
+      "fingerprint": "d2c9b4bced4c8fc7"
     },
     {
       "name": "hexNeighbors",
@@ -9936,42 +10636,42 @@
       "kind": "function",
       "file": "src/analysis/DebrisFlowErosion.ts",
       "line": 246,
-      "fingerprint": "c28022731e66524d"
+      "fingerprint": "766891d43d2ead7a"
     },
     {
       "name": "hydrographVolume",
       "kind": "function",
       "file": "src/analysis/BarrierLakeScenario.ts",
       "line": 534,
-      "fingerprint": "3a24a95f9d0c4a63"
+      "fingerprint": "d374e80786aca6d2"
     },
     {
       "name": "iblIrradiance6Tap",
       "kind": "function",
       "file": "src/math/Brdf.ts",
       "line": 231,
-      "fingerprint": "be309f99b92c2ecb"
+      "fingerprint": "6b5a180badb73613"
     },
     {
       "name": "iblSixDirections",
       "kind": "function",
       "file": "src/math/Brdf.ts",
       "line": 213,
-      "fingerprint": "5f71e0c0a2fdf856"
+      "fingerprint": "2d0597140316f10c"
     },
     {
       "name": "indirectLightHemisphere",
       "kind": "function",
       "file": "src/math/Brdf.ts",
       "line": 283,
-      "fingerprint": "ccec21ab17989629"
+      "fingerprint": "485c54e6ecb3267c"
     },
     {
       "name": "indirectLightSky",
       "kind": "function",
       "file": "src/math/Brdf.ts",
       "line": 253,
-      "fingerprint": "c11bd0efad471a1e"
+      "fingerprint": "a226e00a82e3ac8e"
     },
     {
       "name": "inertialHoldCamera",
@@ -9985,7 +10685,7 @@
       "kind": "function",
       "file": "src/analysis/DebrisFlowErosion.ts",
       "line": 267,
-      "fingerprint": "b3ae24ef3cd40be5"
+      "fingerprint": "5d5a0bebc8bd995d"
     },
     {
       "name": "initParticles",
@@ -10012,7 +10712,7 @@
       "name": "injectPbrCore",
       "kind": "function",
       "file": "src/shaders/LightingShader.ts",
-      "line": 1038,
+      "line": 1058,
       "fingerprint": "4c4f965a62606786"
     },
     {
@@ -10054,7 +10754,7 @@
       "name": "isInChinaBBox",
       "kind": "function",
       "file": "src/imagery/WmsWmtsProvider.ts",
-      "line": 57,
+      "line": 59,
       "fingerprint": "be04ec19857e2317"
     },
     {
@@ -10152,8 +10852,15 @@
       "name": "kindFromTileUri",
       "kind": "function",
       "file": "src/tileset/TilesetContentLoader.ts",
-      "line": 420,
+      "line": 450,
       "fingerprint": "446da8160cb38109"
+    },
+    {
+      "name": "kmlToEntities",
+      "kind": "function",
+      "file": "src/dataSource/KmlParser.ts",
+      "line": 923,
+      "fingerprint": "50ce481b4ddae789"
     },
     {
       "name": "labelSubBasins",
@@ -10173,7 +10880,7 @@
       "name": "latToMercatorY",
       "kind": "function",
       "file": "src/imagery/WmsWmtsProvider.ts",
-      "line": 147,
+      "line": 149,
       "fingerprint": "236d678214eb1d2a"
     },
     {
@@ -10181,7 +10888,7 @@
       "kind": "function",
       "file": "src/effect/SphFluid.ts",
       "line": 236,
-      "fingerprint": "e701764b4b68ae83"
+      "fingerprint": "065bc9a334b0d1df"
     },
     {
       "name": "launchAscent",
@@ -10230,7 +10937,7 @@
       "kind": "function",
       "file": "src/math/ColorSpace.ts",
       "line": 59,
-      "fingerprint": "197a1e251ea4d49b"
+      "fingerprint": "e485f13ecd0c98f2"
     },
     {
       "name": "linearizeDepthMeters",
@@ -10244,13 +10951,13 @@
       "kind": "function",
       "file": "src/loader/OsgbData.ts",
       "line": 619,
-      "fingerprint": "5214ec77863ab7ca"
+      "fingerprint": "52dcbce3134da0d0"
     },
     {
       "name": "loadSubtree",
       "kind": "function",
       "file": "src/tileset/TilesetContentLoader.ts",
-      "line": 261,
+      "line": 283,
       "fingerprint": "647e35b16f55907d"
     },
     {
@@ -10258,14 +10965,14 @@
       "kind": "const",
       "file": "src/tileset/TilesetPrimitive.ts",
       "line": 247,
-      "fingerprint": "d151162d1fa8fd51"
+      "fingerprint": "885765ca1daf2438"
     },
     {
       "name": "lonLatHeightFromEcef",
       "kind": "function",
       "file": "src/analysis/CameraCoverage.ts",
       "line": 150,
-      "fingerprint": "ae3745e4828c4f96"
+      "fingerprint": "2153b2b7af703b13"
     },
     {
       "name": "lonLatToCell",
@@ -10292,7 +10999,7 @@
       "name": "lonToMercatorX",
       "kind": "function",
       "file": "src/imagery/WmsWmtsProvider.ts",
-      "line": 142,
+      "line": 144,
       "fingerprint": "d0177f7d239585ad"
     },
     {
@@ -10300,7 +11007,7 @@
       "kind": "function",
       "file": "src/analysis/SatelliteOrbit.ts",
       "line": 527,
-      "fingerprint": "bc42520a690dc6d8"
+      "fingerprint": "66fdd7eca2af3b0f"
     },
     {
       "name": "magnificationForFov",
@@ -10363,7 +11070,7 @@
       "kind": "function",
       "file": "src/celestial/CelestialClock.ts",
       "line": 210,
-      "fingerprint": "4331b733fd2db6be"
+      "fingerprint": "5279c451240aa456"
     },
     {
       "name": "mortonEncode",
@@ -10419,14 +11126,14 @@
       "kind": "function",
       "file": "src/dataSource/MvtDecoder.ts",
       "line": 155,
-      "fingerprint": "b9e5aff6599b78aa"
+      "fingerprint": "6b23db41109141dd"
     },
     {
       "name": "nearestBorehole",
       "kind": "function",
       "file": "src/analysis/BoreholeStrata.ts",
       "line": 309,
-      "fingerprint": "061fb1992a12a7c6"
+      "fingerprint": "16c5870383ddd2cd"
     },
     {
       "name": "nextPasses",
@@ -10478,11 +11185,18 @@
       "fingerprint": "2c2979efb6054961"
     },
     {
+      "name": "numberPacker",
+      "kind": "const",
+      "file": "src/dataSource/SampledProperty.ts",
+      "line": 34,
+      "fingerprint": "fae61fea5d165d9c"
+    },
+    {
       "name": "olcPolygon",
       "kind": "function",
       "file": "src/dataSource/DggsGrid.ts",
       "line": 240,
-      "fingerprint": "61bf8e87d2b302bd"
+      "fingerprint": "9298ed68b4bc355e"
     },
     {
       "name": "orbitalPeriodSec",
@@ -10517,105 +11231,105 @@
       "kind": "function",
       "file": "src/loader/OsgbData.ts",
       "line": 95,
-      "fingerprint": "17f039a0f71bcd37"
+      "fingerprint": "1e667e680b8a158c"
     },
     {
       "name": "osgbFindAll",
       "kind": "function",
       "file": "src/loader/OsgbData.ts",
       "line": 114,
-      "fingerprint": "66feb878afbfccbb"
+      "fingerprint": "bc8b8902733a3254"
     },
     {
       "name": "osgbFindFirst",
       "kind": "function",
       "file": "src/loader/OsgbData.ts",
       "line": 123,
-      "fingerprint": "2e70433b9e465941"
+      "fingerprint": "70437d403d6cf6af"
     },
     {
       "name": "osgbGet",
       "kind": "function",
       "file": "src/loader/OsgbData.ts",
       "line": 51,
-      "fingerprint": "6cbb9e5f8d0b41be"
+      "fingerprint": "74c6f1f782d3a874"
     },
     {
       "name": "osgbGetList",
       "kind": "function",
       "file": "src/loader/OsgbData.ts",
       "line": 83,
-      "fingerprint": "224143bb218c81f9"
+      "fingerprint": "d58e294e72d19578"
     },
     {
       "name": "osgbGetNumber",
       "kind": "function",
       "file": "src/loader/OsgbData.ts",
       "line": 57,
-      "fingerprint": "5ba6afbb387e993f"
+      "fingerprint": "dd3f58a302e7f56f"
     },
     {
       "name": "osgbGetObject",
       "kind": "function",
       "file": "src/loader/OsgbData.ts",
       "line": 77,
-      "fingerprint": "268616ee0a7a9607"
+      "fingerprint": "bdf00893e2559fe6"
     },
     {
       "name": "osgbGetString",
       "kind": "function",
       "file": "src/loader/OsgbData.ts",
       "line": 62,
-      "fingerprint": "48c276e178080791"
+      "fingerprint": "34d3d09bfe00ecf6"
     },
     {
       "name": "osgbGetVec3",
       "kind": "function",
       "file": "src/loader/OsgbData.ts",
       "line": 67,
-      "fingerprint": "e1c72f1e1d76e05e"
+      "fingerprint": "c6996236cc37b86e"
     },
     {
       "name": "osgbIsA",
       "kind": "function",
       "file": "src/loader/OsgbBinary.ts",
       "line": 897,
-      "fingerprint": "6ef3d5bf46e31eea"
+      "fingerprint": "5f23d21c4f71b24e"
     },
     {
       "name": "osgbObject",
       "kind": "function",
       "file": "src/loader/OsgbWriter.ts",
       "line": 31,
-      "fingerprint": "2a3facd323c8282f"
+      "fingerprint": "d041f353ca1eff64"
     },
     {
       "name": "osgbToNormalized",
       "kind": "function",
       "file": "src/loader/OsgbData.ts",
       "line": 553,
-      "fingerprint": "279f389f64cdc41e"
+      "fingerprint": "a87dd468ef9bf2f4"
     },
     {
       "name": "osgbTraverse",
       "kind": "function",
       "file": "src/loader/OsgbData.ts",
       "line": 103,
-      "fingerprint": "dcaef15dd40b0214"
+      "fingerprint": "929dd0685f59536a"
     },
     {
       "name": "packDebrisFlowUniform",
       "kind": "function",
       "file": "src/analysis/DebrisFlowErosion.ts",
       "line": 604,
-      "fingerprint": "0c2b09863ba9da2e"
+      "fingerprint": "d2e1859f6467ceb5"
     },
     {
       "name": "packMaterialRgba8",
       "kind": "function",
       "file": "src/math/Brdf.ts",
       "line": 326,
-      "fingerprint": "f319cbee5ceb7636"
+      "fingerprint": "064f942d362d3dac"
     },
     {
       "name": "packPointColor",
@@ -10630,6 +11344,20 @@
       "file": "src/effect/VolumeRenderer.ts",
       "line": 224,
       "fingerprint": "b7e9f09c85e1a0ad"
+    },
+    {
+      "name": "parseArcGisMapServerInfo",
+      "kind": "function",
+      "file": "src/imagery/ArcGisMapServerImageryProvider.ts",
+      "line": 123,
+      "fingerprint": "1b88735234c6676c"
+    },
+    {
+      "name": "parseBingMetadata",
+      "kind": "function",
+      "file": "src/imagery/BingMapsImageryProvider.ts",
+      "line": 61,
+      "fingerprint": "0866b0d80be6e79f"
     },
     {
       "name": "parseCmpt",
@@ -10657,21 +11385,56 @@
       "kind": "function",
       "file": "src/tileset/I3dmDecoder.ts",
       "line": 86,
-      "fingerprint": "4fc6586444a98311"
+      "fingerprint": "180e96b9a90dee5a"
+    },
+    {
+      "name": "parseIonEndpoint",
+      "kind": "function",
+      "file": "src/loader/IonResource.ts",
+      "line": 106,
+      "fingerprint": "cce9ae58af084f64"
+    },
+    {
+      "name": "parseKml",
+      "kind": "function",
+      "file": "src/dataSource/KmlParser.ts",
+      "line": 853,
+      "fingerprint": "3a6ab0f73ab70321"
+    },
+    {
+      "name": "parseMetadataEntity",
+      "kind": "function",
+      "file": "src/tileset/TilesetMetadata.ts",
+      "line": 323,
+      "fingerprint": "742656101815ac4b"
+    },
+    {
+      "name": "parseMetadataSchema",
+      "kind": "function",
+      "file": "src/tileset/TilesetMetadata.ts",
+      "line": 283,
+      "fingerprint": "b34529cf21eb2911"
     },
     {
       "name": "parseOsgb",
       "kind": "function",
       "file": "src/loader/OsgbData.ts",
       "line": 45,
-      "fingerprint": "f88d7bd5c9c471dd"
+      "fingerprint": "712e0effa2e867f7"
     },
     {
       "name": "parsePnts",
       "kind": "function",
       "file": "src/tileset/PntsDecoder.ts",
       "line": 83,
-      "fingerprint": "d3b89b4454ea872c"
+      "fingerprint": "19ea8d7670c273d7"
+    },
+    {
+      "name": "parsePropertyTable",
+      "kind": "function",
+      "file": "src/tileset/TilesetMetadata.ts",
+      "line": 354,
+      "fingerprint": "f9c5b16ca29d066d"
     },
     {
       "name": "parseQualityMemory",
@@ -10692,14 +11455,21 @@
       "kind": "function",
       "file": "src/splats/SplatManifest.ts",
       "line": 137,
-      "fingerprint": "a447915c98624abc"
+      "fingerprint": "49e3a38ce199e3ce"
+    },
+    {
+      "name": "parseTileMapResource",
+      "kind": "function",
+      "file": "src/imagery/TmsImageryProvider.ts",
+      "line": 106,
+      "fingerprint": "68f0409a311ccacb"
     },
     {
       "name": "parseTileset",
       "kind": "function",
       "file": "src/tileset/TilesetContentLoader.ts",
-      "line": 318,
-      "fingerprint": "58189371e476682e"
+      "line": 340,
+      "fingerprint": "3a27808ffcfda5d9"
     },
     {
       "name": "parseTour",
@@ -10709,11 +11479,25 @@
       "fingerprint": "e2d5fad5c633ff98"
     },
     {
+      "name": "parseWmtsCapabilities",
+      "kind": "function",
+      "file": "src/imagery/WmtsCapabilities.ts",
+      "line": 188,
+      "fingerprint": "f25ab69fe69bfca0"
+    },
+    {
+      "name": "parseXml",
+      "kind": "function",
+      "file": "src/xml/XmlDocument.ts",
+      "line": 323,
+      "fingerprint": "45cb6250c7626b23"
+    },
+    {
       "name": "partitionSplatsIntoChunks",
       "kind": "function",
       "file": "src/splats/SplatTiles.ts",
       "line": 242,
-      "fingerprint": "793f472024cc8335"
+      "fingerprint": "c72dbee189e62bfb"
     },
     {
       "name": "pbrAlpha",
@@ -10727,7 +11511,7 @@
       "kind": "function",
       "file": "src/math/Brdf.ts",
       "line": 135,
-      "fingerprint": "4009fe3906e28b15"
+      "fingerprint": "0e5056fb5dac1045"
     },
     {
       "name": "pcssVisibility",
@@ -10755,28 +11539,28 @@
       "kind": "function",
       "file": "src/effect/VegetationPlacement.ts",
       "line": 269,
-      "fingerprint": "a18c1c88ae8e7acd"
+      "fingerprint": "9cbecf2acfd52200"
     },
     {
       "name": "planObliqueWayline",
       "kind": "function",
       "file": "src/analysis/DroneWaylinePlanner.ts",
       "line": 372,
-      "fingerprint": "f1c25858cb76e1d7"
+      "fingerprint": "0823be65dadd243f"
     },
     {
       "name": "planOrthoWayline",
       "kind": "function",
       "file": "src/analysis/DroneWaylinePlanner.ts",
       "line": 229,
-      "fingerprint": "01c536192e409442"
+      "fingerprint": "0136cf58bdbfbe6a"
     },
     {
       "name": "planPartitionedWayline",
       "kind": "function",
       "file": "src/analysis/DroneWaylinePlanner.ts",
       "line": 416,
-      "fingerprint": "19a9fcb8f63c5287"
+      "fingerprint": "94fa43da20f0be17"
     },
     {
       "name": "planarAreaM2",
@@ -10790,7 +11574,7 @@
       "kind": "function",
       "file": "src/analysis/TerrainModification.ts",
       "line": 176,
-      "fingerprint": "c4582857df985143"
+      "fingerprint": "6d6bea2b2e2624b0"
     },
     {
       "name": "pointSizePx",
@@ -10825,7 +11609,7 @@
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
       "line": 1651,
-      "fingerprint": "308f5637305d0671"
+      "fingerprint": "b7fd34efd4e6500a"
     },
     {
       "name": "primeVerticalRadius",
@@ -10846,7 +11630,14 @@
       "kind": "function",
       "file": "src/analysis/SatelliteOrbit.ts",
       "line": 313,
-      "fingerprint": "a9364d6b6be1eae3"
+      "fingerprint": "a9a4bad4fb436160"
+    },
+    {
+      "name": "quadkeyFromTile",
+      "kind": "function",
+      "file": "src/imagery/BingMapsImageryProvider.ts",
+      "line": 122,
+      "fingerprint": "89e6ce7376583c83"
     },
     {
       "name": "qualityFromUrl",
@@ -10860,14 +11651,21 @@
       "kind": "function",
       "file": "src/sensors/SensorCam.ts",
       "line": 408,
-      "fingerprint": "b05ed48ba0fc4b9b"
+      "fingerprint": "8fd7a27e5d23190d"
+    },
+    {
+      "name": "quaternionPacker",
+      "kind": "const",
+      "file": "src/dataSource/SampledProperty.ts",
+      "line": 70,
+      "fingerprint": "76f1e241b0351fa5"
     },
     {
       "name": "randomSpherePoint",
       "kind": "function",
       "file": "src/effect/ElecSphereEffect.ts",
       "line": 76,
-      "fingerprint": "00a6c3db5fb4016e"
+      "fingerprint": "d30f34a9cac04c20"
     },
     {
       "name": "readB3dmHeader",
@@ -10884,18 +11682,25 @@
       "fingerprint": "1a162343cb560d06"
     },
     {
+      "name": "readInlineMetadataEntity",
+      "kind": "function",
+      "file": "src/tileset/TilesetMetadata.ts",
+      "line": 483,
+      "fingerprint": "96f6397490f50b9f"
+    },
+    {
       "name": "readNodePath",
       "kind": "function",
       "file": "src/loader/OsgbBinary.ts",
       "line": 972,
-      "fingerprint": "d5fd5820b69bc87f"
+      "fingerprint": "259d029793a36b9e"
     },
     {
       "name": "readOsgbObject",
       "kind": "function",
       "file": "src/loader/OsgbBinary.ts",
       "line": 934,
-      "fingerprint": "8ca124d877811764"
+      "fingerprint": "5b17aea2b74c8220"
     },
     {
       "name": "readTileMagic",
@@ -10905,24 +11710,31 @@
       "fingerprint": "5c97fd9832b4bf49"
     },
     {
+      "name": "readTilesetMetadata",
+      "kind": "function",
+      "file": "src/tileset/TilesetMetadata.ts",
+      "line": 404,
+      "fingerprint": "cece18e379b579f0"
+    },
+    {
       "name": "readback",
       "kind": "function",
       "file": "src/analysis/DebrisFlowErosion.ts",
       "line": 528,
-      "fingerprint": "d9fd6e1abc5a4bb5"
+      "fingerprint": "ca890a0005c420f0"
     },
     {
       "name": "reclassify",
       "kind": "function",
       "file": "src/analysis/WeightedOverlay.ts",
       "line": 75,
-      "fingerprint": "72f6b7583336f470"
+      "fingerprint": "0445f56e39f7f2d6"
     },
     {
       "name": "rectAreaLightBasis",
       "kind": "function",
       "file": "src/scene/LocalLight.ts",
-      "line": 122,
+      "line": 123,
       "fingerprint": "c05bbd77fbeaddd0"
     },
     {
@@ -11003,6 +11815,13 @@
       "fingerprint": "b51aa2534c392fe5"
     },
     {
+      "name": "resolveWmtsRequest",
+      "kind": "function",
+      "file": "src/imagery/WmtsCapabilities.ts",
+      "line": 397,
+      "fingerprint": "5b2f13e14790666c"
+    },
+    {
       "name": "resolveWorkerUrl",
       "kind": "function",
       "file": "src/sensors/workerUrl.ts",
@@ -11021,14 +11840,14 @@
       "kind": "function",
       "file": "src/analysis/BufferAnalysis.ts",
       "line": 799,
-      "fingerprint": "35c0f1c91886e3e4"
+      "fingerprint": "30628a8865ef6928"
     },
     {
       "name": "riseCurve",
       "kind": "function",
       "file": "src/analysis/BarrierLakeScenario.ts",
       "line": 261,
-      "fingerprint": "a8192e80386b81ca"
+      "fingerprint": "abb9192aa70053c2"
     },
     {
       "name": "rotateAboutEarthAxis",
@@ -11042,14 +11861,14 @@
       "kind": "function",
       "file": "src/analysis/EarthRotationDemo.ts",
       "line": 132,
-      "fingerprint": "50b8eedc1516ab29"
+      "fingerprint": "c1eaa604ea7c010e"
     },
     {
       "name": "rotateSubdomain",
       "kind": "function",
       "file": "src/imagery/ImageryProvider.ts",
       "line": 76,
-      "fingerprint": "6d70c96908b49a77"
+      "fingerprint": "7723cfab4572cd0b"
     },
     {
       "name": "rotationAngle",
@@ -11077,21 +11896,21 @@
       "kind": "function",
       "file": "src/analysis/BarrierLakeScenario.ts",
       "line": 409,
-      "fingerprint": "4b8bca9ba53c3010"
+      "fingerprint": "4bed52986e2690d4"
     },
     {
       "name": "runDebrisFlow",
       "kind": "function",
       "file": "src/analysis/DebrisFlowErosion.ts",
       "line": 520,
-      "fingerprint": "cc305da1d2d29682"
+      "fingerprint": "5d854cf00c46bd1a"
     },
     {
       "name": "s2CellToPolygon",
       "kind": "function",
       "file": "src/dataSource/DggsGrid.ts",
       "line": 380,
-      "fingerprint": "787c41c0c8207dc6"
+      "fingerprint": "34a431daf9f0d985"
     },
     {
       "name": "sampleDemRaster",
@@ -11119,7 +11938,7 @@
       "kind": "function",
       "file": "src/analysis/SatelliteOrbit.ts",
       "line": 442,
-      "fingerprint": "43eba3224f1edc0e"
+      "fingerprint": "4ee5310c4a45d40a"
     },
     {
       "name": "sampleSeries",
@@ -11133,14 +11952,14 @@
       "kind": "function",
       "file": "src/terrain/sampleTerrain.ts",
       "line": 31,
-      "fingerprint": "3978a52d0741cec3"
+      "fingerprint": "0467247ee1630fbc"
     },
     {
       "name": "sampleTerrainMostDetailed",
       "kind": "function",
       "file": "src/terrain/sampleTerrain.ts",
       "line": 19,
-      "fingerprint": "23f2d9e0536fe846"
+      "fingerprint": "1f007531724ba071"
     },
     {
       "name": "sampleTrajectory",
@@ -11161,7 +11980,7 @@
       "kind": "function",
       "file": "src/terrain/TerrainProvider.ts",
       "line": 353,
-      "fingerprint": "b188a8941a270106"
+      "fingerprint": "5a374a741cc6a5fb"
     },
     {
       "name": "sandstormAlphaAt",
@@ -11196,7 +12015,7 @@
       "kind": "function",
       "file": "src/effect/WeatherMath.ts",
       "line": 73,
-      "fingerprint": "a27eb5b88211f4e0"
+      "fingerprint": "0757752c25640eb9"
     },
     {
       "name": "sanitizeFxaaParams",
@@ -11210,14 +12029,14 @@
       "kind": "function",
       "file": "src/postprocessing/PostProcessConfig.ts",
       "line": 164,
-      "fingerprint": "7ef2ad33eb9656e3"
+      "fingerprint": "5814cb89effee8dc"
     },
     {
       "name": "sanitizeLightningParams",
       "kind": "function",
       "file": "src/effect/WeatherMath.ts",
       "line": 83,
-      "fingerprint": "6a80da8b1f77dcba"
+      "fingerprint": "43e216dd3b5193c6"
     },
     {
       "name": "secularElements",
@@ -11230,14 +12049,14 @@
       "name": "selectLightingShader",
       "kind": "function",
       "file": "src/shaders/LightingShader.ts",
-      "line": 1117,
+      "line": 1147,
       "fingerprint": "15ee3ee4908e3009"
     },
     {
       "name": "selectPbrPipeline",
       "kind": "function",
       "file": "src/scene/Primitive.ts",
-      "line": 1328,
+      "line": 1383,
       "fingerprint": "3caa1ee6951262e1"
     },
     {
@@ -11245,7 +12064,7 @@
       "kind": "function",
       "file": "src/splats/SplatTileSelector.ts",
       "line": 377,
-      "fingerprint": "bf00c70b6c364fe3"
+      "fingerprint": "9634451b2d7746fd"
     },
     {
       "name": "sensorSizeMismatchError",
@@ -11280,7 +12099,7 @@
       "kind": "function",
       "file": "src/shadow/shadowMath.ts",
       "line": 277,
-      "fingerprint": "b32ad89cb34b4901"
+      "fingerprint": "04109708133a3436"
     },
     {
       "name": "shadowGroundBiasStd",
@@ -11294,14 +12113,14 @@
       "kind": "function",
       "file": "src/shadow/shadowMath.ts",
       "line": 406,
-      "fingerprint": "7e85323a99c975bf"
+      "fingerprint": "1d4dbe844deb9925"
     },
     {
       "name": "shadowReceiverRelEye",
       "kind": "function",
       "file": "src/shadow/shadowMath.ts",
       "line": 349,
-      "fingerprint": "84d1007bdc2e862e"
+      "fingerprint": "40be95a2c6421cff"
     },
     {
       "name": "shadowUndoGroundBiasExact",
@@ -11328,7 +12147,7 @@
       "name": "shouldRefine",
       "kind": "function",
       "file": "src/tileset/Tileset3D.ts",
-      "line": 158,
+      "line": 169,
       "fingerprint": "16338b9035c82e9f"
     },
     {
@@ -11336,7 +12155,7 @@
       "kind": "function",
       "file": "src/analysis/BufferAnalysis.ts",
       "line": 466,
-      "fingerprint": "8bb1fd79af562bf1"
+      "fingerprint": "73bf8ea38e2d0bf8"
     },
     {
       "name": "simulateDisplacementSeries",
@@ -11350,7 +12169,7 @@
       "kind": "function",
       "file": "src/effect/ElecSphereEffect.ts",
       "line": 92,
-      "fingerprint": "adc6cb9b6f614467"
+      "fingerprint": "2954b915bc12be62"
     },
     {
       "name": "smithG",
@@ -11378,28 +12197,28 @@
       "kind": "function",
       "file": "src/analysis/DebrisFlowErosion.ts",
       "line": 260,
-      "fingerprint": "32791aa89c12ca7d"
+      "fingerprint": "7abf88363503475b"
     },
     {
       "name": "spawnEnu",
       "kind": "function",
       "file": "src/geometry/WindParticles.ts",
       "line": 218,
-      "fingerprint": "2bac5cf8ea15af22"
+      "fingerprint": "a5bae0349f11b8c7"
     },
     {
       "name": "sphFrameFromMatrix",
       "kind": "function",
       "file": "src/effect/SphFluid.ts",
       "line": 1684,
-      "fingerprint": "dd46486549063d63"
+      "fingerprint": "752000c32dab2395"
     },
     {
       "name": "sphLocalToEcef",
       "kind": "function",
       "file": "src/effect/SphFluid.ts",
       "line": 1700,
-      "fingerprint": "8b4d30cb59efbff2"
+      "fingerprint": "1cedffd52d0c4013"
     },
     {
       "name": "spikyGradientMagnitude",
@@ -11427,28 +12246,28 @@
       "kind": "function",
       "file": "src/math/ColorSpace.ts",
       "line": 54,
-      "fingerprint": "e766dc803a781206"
+      "fingerprint": "2a9a3c4be197e801"
     },
     {
       "name": "ssaoProjectToUv",
       "kind": "function",
       "file": "src/shaders/SsaoShader.ts",
       "line": 358,
-      "fingerprint": "65d55461caa00821"
+      "fingerprint": "04f6698ad61b3dcc"
     },
     {
       "name": "ssaoTangentFrame",
       "kind": "function",
       "file": "src/shaders/SsaoShader.ts",
       "line": 393,
-      "fingerprint": "b766a4e8b0793577"
+      "fingerprint": "f416f9d4cdb5a592"
     },
     {
       "name": "ssaoViewTransform",
       "kind": "function",
       "file": "src/shaders/SsaoShader.ts",
       "line": 346,
-      "fingerprint": "23dbdd6d94192266"
+      "fingerprint": "e916153025f6bb51"
     },
     {
       "name": "standardAtmosphere",
@@ -11462,7 +12281,7 @@
       "kind": "function",
       "file": "src/analysis/DebrisFlowErosion.ts",
       "line": 348,
-      "fingerprint": "767bb5454f12fcb4"
+      "fingerprint": "0be6479468520bf7"
     },
     {
       "name": "stepParticles",
@@ -11476,14 +12295,14 @@
       "kind": "function",
       "file": "src/sensors/SensorCam.ts",
       "line": 443,
-      "fingerprint": "22534f402d37d391"
+      "fingerprint": "a345578eb55167c4"
     },
     {
       "name": "strataLegend",
       "kind": "function",
       "file": "src/analysis/BoreholeStrata.ts",
       "line": 289,
-      "fingerprint": "5e21887dc6797426"
+      "fingerprint": "0f1838582b562a4a"
     },
     {
       "name": "streamCells",
@@ -11525,14 +12344,14 @@
       "kind": "function",
       "file": "src/celestial/CelestialClock.ts",
       "line": 198,
-      "fingerprint": "4b1e06292c8f7a0e"
+      "fingerprint": "32fdb0432dbb4b67"
     },
     {
       "name": "sunDirectionEci",
       "kind": "function",
       "file": "src/analysis/SatelliteOrbit.ts",
       "line": 409,
-      "fingerprint": "d8a174c1fb77c960"
+      "fingerprint": "9fac7b7cd7930b19"
     },
     {
       "name": "syntheticMountainDem",
@@ -11595,7 +12414,7 @@
       "kind": "function",
       "file": "src/scene/taaMath.ts",
       "line": 172,
-      "fingerprint": "40e278497bf2cdec"
+      "fingerprint": "aba9c80537d7faa1"
     },
     {
       "name": "tbmStateAt",
@@ -11616,7 +12435,7 @@
       "kind": "const",
       "file": "src/tileset/Cesium3DTileFeature.ts",
       "line": 146,
-      "fingerprint": "5f54480213fcbfd6"
+      "fingerprint": "6ca0bc9c9cd1673d"
     },
     {
       "name": "tleChecksum",
@@ -11679,7 +12498,7 @@
       "kind": "function",
       "file": "src/handler/MilitaryPlot.ts",
       "line": 509,
-      "fingerprint": "ec9e9fa70a2ac4f7"
+      "fingerprint": "bb28b877085a2ecb"
     },
     {
       "name": "triangularWedgeStorage",
@@ -11693,7 +12512,7 @@
       "kind": "function",
       "file": "src/analysis/TerrainModification.ts",
       "line": 301,
-      "fingerprint": "e4354f88c62b2841"
+      "fingerprint": "d00a391e7c67e222"
     },
     {
       "name": "twilightFactor",
@@ -11707,7 +12526,7 @@
       "kind": "function",
       "file": "src/analysis/MachineryScenarios.ts",
       "line": 217,
-      "fingerprint": "012f657d7a9ce747"
+      "fingerprint": "72f5f48ee2857f82"
     },
     {
       "name": "uncertaintyCone",
@@ -11728,42 +12547,42 @@
       "kind": "function",
       "file": "src/analysis/BufferAnalysis.ts",
       "line": 790,
-      "fingerprint": "764f77bc130dbc9e"
+      "fingerprint": "a2f8980f469c1660"
     },
     {
       "name": "unionBufferedAsync",
       "kind": "function",
       "file": "src/analysis/worker/asyncAnalysis.ts",
       "line": 177,
-      "fingerprint": "9327b38c73f37803"
+      "fingerprint": "bbc4ca021f1af3ff"
     },
     {
       "name": "unpackMaterialRgba8",
       "kind": "function",
       "file": "src/math/Brdf.ts",
       "line": 341,
-      "fingerprint": "f4e506c2c1cd08f6"
+      "fingerprint": "d9b47e14f8f2519b"
     },
     {
       "name": "unpackPointColor",
       "kind": "function",
       "file": "src/geometry/PointBatchGeometry.ts",
       "line": 156,
-      "fingerprint": "a127c9b0e27d3d9c"
+      "fingerprint": "e927f5be76ed9f36"
     },
     {
       "name": "upVectorECEF",
       "kind": "function",
       "file": "src/celestial/CelestialClock.ts",
       "line": 219,
-      "fingerprint": "429fb6613cf876fe"
+      "fingerprint": "36bf46c85ced5d13"
     },
     {
       "name": "validateBoreholes",
       "kind": "function",
       "file": "src/analysis/BoreholeStrata.ts",
       "line": 152,
-      "fingerprint": "d10b8dcce94b4fd1"
+      "fingerprint": "75858e5d802e0002"
     },
     {
       "name": "validateBox",
@@ -11777,21 +12596,21 @@
       "kind": "function",
       "file": "src/analysis/BarrierLakeScenario.ts",
       "line": 67,
-      "fingerprint": "20d448be74730407"
+      "fingerprint": "4b225046abfce219"
     },
     {
       "name": "validatePostProcessConfig",
       "kind": "function",
       "file": "src/postprocessing/PostProcessConfig.ts",
       "line": 198,
-      "fingerprint": "6868767e6fadecf0"
+      "fingerprint": "568b37d73f9be0f8"
     },
     {
       "name": "validateSource",
       "kind": "function",
       "file": "src/analysis/DebrisFlowErosion.ts",
       "line": 209,
-      "fingerprint": "81d26f55b6a47be2"
+      "fingerprint": "0ffb79ac71715608"
     },
     {
       "name": "validateSseScale",
@@ -11854,21 +12673,21 @@
       "kind": "function",
       "file": "src/analysis/WeightedOverlay.ts",
       "line": 88,
-      "fingerprint": "e72d93a810c654ea"
+      "fingerprint": "ef291fd0eab48df0"
     },
     {
       "name": "wgs84ToBd09",
       "kind": "function",
       "file": "src/imagery/WmsWmtsProvider.ts",
-      "line": 123,
-      "fingerprint": "22c62095384e042c"
+      "line": 125,
+      "fingerprint": "3d5f182115f5866a"
     },
     {
       "name": "wgs84ToGcj02",
       "kind": "function",
       "file": "src/imagery/WmsWmtsProvider.ts",
-      "line": 71,
-      "fingerprint": "70604a91c17491e3"
+      "line": 73,
+      "fingerprint": "ccc292c425dbc849"
     },
     {
       "name": "windEnuToLonLatAlt",
@@ -11882,13 +12701,13 @@
       "kind": "function",
       "file": "src/geometry/WindFieldBuilder.ts",
       "line": 483,
-      "fingerprint": "0c6a59a2a93ffabf"
+      "fingerprint": "0e7cf267d4a7915a"
     },
     {
       "name": "wmtsFormatExtension",
       "kind": "function",
       "file": "src/imagery/WmsWmtsProvider.ts",
-      "line": 338,
+      "line": 343,
       "fingerprint": "7cb341cad7223b9b"
     },
     {
@@ -11903,14 +12722,14 @@
       "kind": "function",
       "file": "src/loader/OsgbBinary.ts",
       "line": 990,
-      "fingerprint": "f72ae65c05a81533"
+      "fingerprint": "7aa52ebb5bc18f3d"
     },
     {
       "name": "writeOsgbObject",
       "kind": "function",
       "file": "src/loader/OsgbBinary.ts",
       "line": 915,
-      "fingerprint": "d3142712fb4af896"
+      "fingerprint": "d40fa35ab875e2f8"
     },
     {
       "name": "zoomFov",

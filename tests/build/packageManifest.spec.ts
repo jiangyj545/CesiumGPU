@@ -50,10 +50,14 @@ describe('② package.json 发布必需字段', () => {
   it('main 指向 UMD 产物（不再指 src/index.ts），module/types/exports 入口都在 dist-lib 下', () => {
     expect(pkg.main).toBe('dist-lib/cesiumgpu.umd.js');
     expect(pkg.main).not.toMatch(/\.ts$/);
-    expect(pkg.module).toBe('dist-lib/cesiumgpu.es.js');
+    expect(pkg.module).toBe('dist-lib/cesiumgpu.es.mjs');
     expect(pkg.types).toBe('dist-lib/types/index.d.ts');
     const dot = pkg.exports['.'];
     expect(dot).toBeDefined();
+    // ESM 产物必须 `.mjs`（Node 原生 import；无 `type: module` 时 `.js` 会被按 CJS 解析），
+    // require 通道保持 UMD `.js`。
+    expect(dot.import).toBe('./dist-lib/cesiumgpu.es.mjs');
+    expect(dot.require).toBe('./dist-lib/cesiumgpu.umd.js');
     for (const cond of ['types', 'import', 'require'] as const) {
       expect(dot[cond]).toBeDefined();
       expect(String(dot[cond]).replace(/^\.\//, '')).toMatch(/^dist-lib\//);
