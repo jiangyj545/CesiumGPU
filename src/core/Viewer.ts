@@ -14,6 +14,7 @@ import { VideoRecorder } from '../media/VideoRecorder';
 import type { RecordingOptions } from '../media/VideoRecorder';
 import { Entity } from '../dataSource/Entity';
 import { resolveProperty } from '../dataSource/CallbackProperty';
+import { Clock } from './Clock';
 import { EntityTracker } from '../scene/EntityTracker';
 import { BoundingSphere } from '../scene/BoundingSphere';
 import { HeadingPitchRange } from '../scene/HeadingPitchRange';
@@ -22,6 +23,7 @@ import type { TerrainLayer } from '../terrain/TerrainLayer';
 import { RenderScheduler } from './RenderScheduler';
 import { autoQualityFromUrl, effectiveDpr, type AutoQualityOptions } from './AutoQuality';
 import type { SceneDiagnosticsSnapshot } from './SceneDiagnostics';
+import type { RecoverReport, RecoverResult } from '../scene/Scene';
 
 export interface ViewerOptions {
   /** GPU power preference. Default: 'high-performance' */
@@ -52,6 +54,13 @@ export interface ViewerOptions {
    * 简化语义）。默认 Infinity（永不，对齐 hexapod mapController）。
    */
   maximumRenderTimeChange?: number;
+  /**
+   * 模拟时钟（W3 时间通路）。缺省 `new Clock({ shouldAnimate: false })`：每帧 `tick()`
+   * 但不推进，场景内容逐位不变。页面可 `viewer.clock.shouldAnimate = true` 并显式
+   * `viewer.scene.clock = viewer.clock` 绑定后，`SampledProperty` / `entity.availability`
+   * 才按时间求值（未绑定时 `resolveProperty` 仍收到 `undefined`）。
+   */
+  clock?: Clock;
 }
 
 /**
@@ -138,8 +147,12 @@ export class Viewer {
    * Optional callback invoked when the WebGPU device is lost at runtime
    * (before the viewer stops the render loop and shows its overlay).
    * A deliberate `destroy()` never triggers it. Throw inside and the error is
-   * logged without blocking the default handling; recovery path is to
-   * `viewer.destroy()` and create a new Viewer with the content re-attached.
+   * logged without blocking the default handling.
+   *
+   * 两条恢复路径（任选其一）：
+   * 1. **首选（状态最确定）**：无状态 / 低状态页面在回调里 `viewer.destroy()` 后新建 Viewer 并重放初始化代码；
+   * 2. 不愿重放初始化代码的页面：调 `await viewer.recover()` 原地恢复（相机 / 光照 / 影像 / 地形 /
+   *    实体自动保留），并在 {@link onRecover} 里按 `report.needsRemount` 重挂页面自有的 GPU 内容。
    *
    * ```typescript
    * viewer.onDeviceLost = (info) => console.error('GPU lost', info.reason, info.message);
@@ -148,11 +161,38 @@ export class Viewer {
   onDeviceLost: ((info: { reason: string; message: string }) => void) | null = null;
 
   /**
+   * Optional callback invoked after {@link recover} rebuilt the scene on the new device (success
+   * path only; never on the idempotent no-op). `report.needsRemount` lists page-owned GPU content
+   * that was **not** restored — `primitives` added to `scene.primitives` (including those mounted by
+   * `Tileset3D`), `SplatModel`s in `scene.splats`, `PointCloudBatch`es, `effects`, tilesets / OSGB
+   * sources registered as LOD sources, `shadow.addCaster()` registrations, an enabled `postProcess`
+   * configuration and manually `PickPass.register()`-ed primitives. Re-create those from CPU data /
+   * URLs here. Throw inside and the error is logged without breaking the recovered render loop.
+   *
+   * Two page-level wirings are **kept but not re-pointed** by `recover()`: `scene.cloudShadowSource` /
+   * `scene.aerialSource` still reference the pre-loss producers (re-create those effects and re-assign
+   * the getters here), and persistent `scene.frameHooks` entries survive as closures over GPU objects
+   * from the lost device — remove the old hooks and re-register them against the rebuilt resources here.
+   * This callback is also skipped on the idempotent no-op path and after a failed `recover()` retry
+   * (`{ ok: false }`); it fires exactly once per successful rebuild.
+   *
+   * ```typescript
+   * viewer.onRecover = (report) => {
+   *   if (report.needsRemount.includes('tilesets')) reloadMyTileset();
+   * };
+   * ```
+   */
+  onRecover: ((report: RecoverReport) => void) | null = null;
+
+  /**
    * When true (drawing tools active, e.g. DrawHandler), camera drag handlers
    * are suppressed so pointer input drives drawing instead of orbiting.
    * Wheel / pinch zoom stay active.
    */
   drawMode = false;
+
+  /** W3 模拟时钟（`ViewerOptions.clock`，缺省 shouldAnimate=false）；见 {@link Viewer.clock}。 */
+  private _clock: Clock;
 
   private _animFrameId: number | null = null;
   private _fps = 0;
@@ -232,6 +272,15 @@ export class Viewer {
   private _initPromise: Promise<void> | null = null;
   private _resizeObserver: ResizeObserver | null = null;
 
+  /** 恢复进行中（并发 / 重入 recover() 直接返回失败结果，不重复重建）。 */
+  private _recovering = false;
+
+  /**
+   * 设备已重建（`context.recreate()` 成功、`deviceLost === false`）但 `scene.recover()` 失败的待重试
+   * 标记：此时再次 `recover()` 不再重复 `recreate()`，直接重试 `scene.recover()`（场景失败后可重试）。
+   */
+  private _sceneRebuildPending = false;
+
   /** Tracked-entity follow logic (`trackedEntity` getter/setter below). */
   private _tracker: EntityTracker;
 
@@ -245,6 +294,8 @@ export class Viewer {
   private _scheduler = new RenderScheduler(Number.POSITIVE_INFINITY);
   private _lastCameraFp = '';
   private _lastSceneFp = '';
+  /** `scene.clock.currentTime` 指纹（`dayNumber:secondsOfDay`）；null = 尚未建立基线。 */
+  private _lastClockFp: string | null = null;
 
   /** 自动画质选项（构造时记下；initialize 据此决定是否申请 timestamp-query 特性）。 */
   private _autoQualityOpt: boolean | AutoQualityOptions | undefined;
@@ -286,6 +337,7 @@ export class Viewer {
     this._context = new Context(this._canvas);
     this._scene   = new Scene(this._context, { gpuTiming: this._gpuTimingEnabled });
     this._tracker = new EntityTracker(this._scene.camera);
+    this._clock   = options.clock ?? new Clock({ shouldAnimate: false });
     // P2-5 按需渲染：调度器 + scene.requestRender 钩子。
     this._requestRenderMode = options.requestRenderMode ?? false;
     this._scheduler = new RenderScheduler(options.maximumRenderTimeChange ?? Number.POSITIVE_INFINITY);
@@ -304,6 +356,18 @@ export class Viewer {
   get camera(): Camera { return this._scene.camera; }
   get globe(): Globe   { return this._scene.globe; }
   get canvas(): HTMLCanvasElement { return this._canvas; }
+  /**
+   * 模拟时钟（Cesium `viewer.clock` 同形）：渲染循环每帧 `tick()`（`shouldAnimate`
+   * 为真时推进）。它**不**自动绑定到 `scene.clock`——显式 `viewer.scene.clock = viewer.clock`
+   * 后实体属性才按时间求值。可整体替换（传 Cesium 风格自建时钟）。
+   */
+  get clock(): Clock { return this._clock; }
+  set clock(value: Clock) {
+    if (!(value instanceof Clock)) {
+      throw new Error('Viewer.clock: expected a Clock instance');
+    }
+    this._clock = value;
+  }
   /** WebGPU device context. Valid after {@link initialize}. */
   get context(): Context { return this._context; }
   /** True once the underlying WebGPU device has been lost (rendering is no longer possible). */
@@ -356,18 +420,9 @@ export class Viewer {
         throw err;
       }
 
-      // Stop the render loop and surface a message as soon as the device is lost.
-      this._context.onDeviceLost = (reason: string, message: string) => {
-        if (this._destroyed || reason === 'destroyed') return; // deliberate destroy() also resolves device.lost
-        // 用户回调先于默认处理（停循环 + 提示层）；回调抛错只记日志，不阻断默认处理
-        try {
-          this.onDeviceLost?.({ reason, message });
-        } catch (err) {
-          console.error('[Viewer] onDeviceLost callback threw:', err);
-        }
-        this._stopRenderLoop();
-        this._showDeviceLostMessage();
-      };
+      // Stop the render loop and surface a message as soon as the device is lost
+      //（与拆分前同一时序：context 就绪后、场景初始化前绑定）
+      this._bindDeviceLostHandler();
 
       this._resizeCanvas();
       await this._scene.initialize();
@@ -413,6 +468,91 @@ export class Viewer {
     this._canvas.remove();
     // 清理 GPU 提示层（初始化失败提示 / device.lost 遮罩），避免 destroy 后残留覆盖容器
     this._container.querySelectorAll('[data-gpu-lost],[data-gpu-error]').forEach((el) => el.remove());
+  }
+
+  /**
+   * `device.lost` 后的原地恢复（第三波 W3）：在同一画布 / 同一 Viewer 上重建 WebGPU 设备
+   * （`Context.recreate()`）与场景 GPU 资源（`Scene.recover()`），保留相机、光照、影像 / 地形层、
+   * 实体与各类配置，然后重启渲染循环。
+   *
+   * **永不 reject、不抛**：
+   * - `{ ok: true, report }`：恢复完成（或设备并未丢失时的幂等 no-op，`report` 两表为空）；
+   * - `{ ok: false, error }`：Viewer 已销毁、恢复正在进行中、设备重建失败或场景重建失败——
+   *   失败时 `[data-gpu-lost]` 遮罩文案改为「恢复失败，请刷新页面」，原始错误原样带回。
+   *   场景重建失败（设备已重建成功）后再次调用 `recover()` **不会**返回假成功：它跳过
+   *   `Context.recreate()`、直接重试 `Scene.recover()`；成功后才清遮罩、重启循环。
+   *   设备重建失败（`deviceLost` 仍为 true）则再次调用会重新走 `recreate()`。
+   *
+   * 页面级首选模式仍是 `onDeviceLost` 里 `destroy()` 后重建（无状态页面，状态最确定）；
+   * `recover()` 面向不愿重放初始化代码的页面：自动保留相机 / 光照 / 背景色 / 阴影 / TAA·SSAO
+   * 配置 / 自动画质 / 影像与地形图层 / 实体；**页面自有的 GPU 内容不自动恢复**——
+   * `scene.primitives`（含 `Tileset3D` 挂入的）、`SplatModel`、`PointCloudBatch`、effects、
+   * 已开启的 postProcess 配置、`PickPass` 手动 `register()` 项——必须在 {@link onRecover} 里按
+   * `report.needsRemount` 重挂，否则画面会「看起来恢复但其实丢内容」。
+   *
+   * 输入处理器、`ResizeObserver`、canvas 元素与 `_initPromise` 不动；只换底层 GPUDevice。
+   *
+   * ```typescript
+   * viewer.onDeviceLost = () => { void viewer.recover(); };
+   * viewer.onRecover = (report) => { for (const c of report.needsRemount) remount(c); };
+   * ```
+   */
+  async recover(): Promise<RecoverResult> {
+    if (this._destroyed) {
+      return { ok: false, error: new Error('Viewer.recover(): viewer has been destroyed.') };
+    }
+    if (this._recovering) {
+      return { ok: false, error: new Error('Viewer.recover(): recovery is already in progress.') };
+    }
+    const deviceLost = this._context.deviceLost;
+    if (!deviceLost && !this._sceneRebuildPending) {
+      return { ok: true, report: { recovered: [], needsRemount: [] } }; // 幂等 no-op
+    }
+
+    this._recovering = true;
+    try {
+      // 设备仍丢失 → 先重建设备；设备已重建但上次场景重建失败（_sceneRebuildPending）→ 跳过 recreate
+      // 直接重试 scene.recover()（V1：场景重建失败后可重试，不假成功、不重复 recreate）。
+      if (deviceLost) {
+        try {
+          await this._context.recreate();
+        } catch (err) {
+          console.error('[Viewer] recover: WebGPU device recreate failed:', err);
+          this._showRecoverFailedMessage();
+          return { ok: false, error: err };
+        }
+        // 新设备的 lost 事件走同一处理（停循环 + 遮罩 + 用户回调）
+        this._bindDeviceLostHandler();
+      }
+
+      let report: RecoverReport;
+      try {
+        report = await this._scene.recover();
+      } catch (err) {
+        console.error('[Viewer] recover: scene rebuild failed:', err);
+        this._sceneRebuildPending = true; // 设备已就绪，下次 recover() 只重试场景重建
+        this._showRecoverFailedMessage();
+        return { ok: false, error: err };
+      }
+      this._sceneRebuildPending = false;
+
+      this._resizeCanvas(); // 画布尺寸 / aspect 与容器重新对齐（录制挂起时早退）
+      this._lastFrameTime = null; // 帧间隔统计不把恢复耗时算成慢帧
+      this._lastInertiaTime = null;
+      this._lastFrameNow = -1;
+      this._container.querySelectorAll('[data-gpu-lost]').forEach((el) => el.remove());
+      this._startRenderLoop();
+
+      try {
+        this.onRecover?.(report);
+      } catch (err) {
+        // 回调抛错只记日志，不阻断已恢复的渲染循环
+        console.error('[Viewer] onRecover callback threw:', err);
+      }
+      return { ok: true, report };
+    } finally {
+      this._recovering = false;
+    }
   }
 
   // ── 4K 视频输出（委托 VideoRecorder） ─────────────────────────────────────
@@ -615,9 +755,37 @@ export class Viewer {
     }
   }
 
+  /**
+   * Wire the Context device-lost handler（`initialize()` 与 `recover()` 复用）：
+   * 用户回调先于默认处理（停循环 + 提示层）；回调抛错只记日志，不阻断默认处理。
+   */
+  private _bindDeviceLostHandler(): void {
+    this._context.onDeviceLost = (reason: string, message: string) => {
+      if (this._destroyed || reason === 'destroyed') return; // deliberate destroy() also resolves device.lost
+      try {
+        this.onDeviceLost?.({ reason, message });
+      } catch (err) {
+        console.error('[Viewer] onDeviceLost callback threw:', err);
+      }
+      this._stopRenderLoop();
+      this._showDeviceLostMessage();
+    };
+  }
+
   /** Show a device-lost overlay in the container (created once). */
   private _showDeviceLostMessage(): void {
     this._showOverlay('data-gpu-lost', 'WebGPU device lost — rendering stopped. Reload the page to recover.');
+  }
+
+  /** `recover()` 失败：把已存在的 `[data-gpu-lost]` 遮罩文案改成失败提示（没有则新建）。 */
+  private _showRecoverFailedMessage(): void {
+    if (this._destroyed) return;
+    const existing = this._container.querySelector('[data-gpu-lost]');
+    if (existing) {
+      existing.textContent = '恢复失败，请刷新页面';
+      return;
+    }
+    this._showOverlay('data-gpu-lost', '恢复失败，请刷新页面');
   }
 
   /** Create the absolute-positioned GPU message overlay (once per attribute) inside the container. */
@@ -676,6 +844,10 @@ export class Viewer {
       const cpuStart = performance.now();
 
       this._animFrameId = requestAnimationFrame(loop);
+
+      // W3 模拟时钟：每帧 tick（shouldAnimate=false 时 no-op，不推进）。放在页面
+      // preRender 钩子之前——页面自建的时钟与 viewer.clock 互不影响。
+      this._clock.tick();
 
       // Pre-render hook (clock tick, sun direction update, etc.)
       this.preRender?.();
@@ -755,6 +927,25 @@ export class Viewer {
    */
   private _pollDirtySources(timeSec: number): void {
     if (this._scene.updateDynamicEntities(timeSec)) this._scheduler.markDirty();
+
+    // W3：场景绑定了正在推进的时钟 → SampledProperty / availability 逐帧变化，持续脏。
+    if (this._scene.clock?.shouldAnimate) {
+      this._scheduler.markDirty();
+    } else {
+      // 暂停 / 不推进的时钟：外部直接改 `clock.currentTime`（拖时间滑块）也要触发重绘（W3 审查 R4）。
+      const ct = this._scene.clock?.currentTime;
+      const clockFp = ct ? `${ct.dayNumber}:${ct.secondsOfDay}` : '';
+      if (this._lastClockFp === null) {
+        this._lastClockFp = clockFp;
+      } else if (clockFp !== this._lastClockFp) {
+        this._lastClockFp = clockFp;
+        this._scheduler.markDirty();
+      }
+    }
+
+    // W3 R4：glTF 节点动画（Model.playAnimation）注册在 `preFrameUpdaters`，只在 Scene.render 内推进
+    // → 存在即视为持续动画（按需渲染模式下必须每帧出帧，否则动画停住）。
+    if (this._scene.preFrameUpdaters.length > 0) this._scheduler.markDirty();
 
     const cam = this._scene.camera;
     const camFp = [

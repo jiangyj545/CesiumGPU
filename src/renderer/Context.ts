@@ -20,12 +20,15 @@ export class Context {
   private _initialized = false;
   private _deviceLost = false;
   private _errorListener: ((event: Event) => void) | null = null;
+  /** `initialize()` 收到的选项（`recreate()` 按同一份 requiredFeatures / optionalFeatures 重建设备）。 */
+  private _options: ContextOptions = {};
 
   /**
    * Optional callback invoked once when the WebGPU device is lost.
    * `reason` is `GPUDeviceLostInfo.reason` (`'unknown'` | `'destroyed'`) and `message`
    * is the browser-provided description. A deliberate `destroy()` resolves
    * `device.lost` with `reason === 'destroyed'`, which is silent (no flag, no log, no callback).
+   * 重新 {@link recreate} 拿到新设备后回调仍然有效（新设备的 `lost` 同样走这里）。
    */
   onDeviceLost: ((reason: string, message: string) => void) | null = null;
 
@@ -58,6 +61,97 @@ export class Context {
       throw new WebGPUInitError(support.reason, 'WebGPU is not supported in this browser.');
     }
 
+    this._options = { ...options };
+    this._device = await this._openDevice(options);
+    this._bindDeviceEvents(this._device);
+
+    this._context = this._canvas.getContext('webgpu') as GPUCanvasContext;
+    if (!this._context) {
+      throw new WebGPUInitError('no-canvas-context', 'Failed to obtain WebGPU canvas context.');
+    }
+
+    this._format = navigator.gpu.getPreferredCanvasFormat();
+    this._context.configure({
+      device: this._device,
+      format: this._format,
+      alphaMode: 'opaque',
+    });
+
+    this._initialized = true;
+  }
+
+  /**
+   * 运行期 `device.lost` 后的原地恢复（`deviceLost === true` 时）：
+   * 释放旧设备（best-effort `destroy()`）、重新 requestAdapter/requestDevice（复用
+   * {@link initialize} 的 features / limits 逻辑，含 `maxColorAttachmentBytesPerSample` 申请）、
+   * 用新设备重新 `configure` 画布上下文并重绑 `lost` / `uncapturederror` 监听。
+   *
+   * - 前置条件不满足（未初始化或设备未丢失）→ reject（不改变任何状态）；
+   * - 重建失败 → 抛 {@link WebGPUInitError}（`no-adapter` / `init-failed`），`deviceLost` 保持 true，可再次调用
+   *   （`configure` 失败时新设备 best-effort `destroy()`，不泄漏）；
+   * - 成功 → `deviceLost` 置 false，`device` / `adapter` getter 指向新对象，`onDeviceLost` 回调保留。
+   *
+   * 只负责设备层；场景侧资源释放与重建由 `Scene.recover()` / `Viewer.recover()` 完成。
+   */
+  async recreate(): Promise<void> {
+    if (!this._initialized || !this._deviceLost) {
+      throw new Error('Context.recreate(): WebGPU device is not lost.');
+    }
+
+    // 旧设备：先摘错误监听器，再 best-effort destroy（已丢失设备上的 destroy 通常为 no-op）
+    if (this._errorListener) {
+      try {
+        this._device?.removeEventListener('uncapturederror', this._errorListener as EventListener);
+      } catch (err) {
+        console.warn('[Context] failed to remove listener from lost GPUDevice:', err);
+      }
+      this._errorListener = null;
+    }
+    try {
+      this._device?.destroy();
+    } catch (err) {
+      console.warn('[Context] failed to destroy lost GPUDevice:', err);
+    }
+
+    this._deviceLost = false;
+    let device: GPUDevice;
+    try {
+      device = await this._openDevice(this._options);
+    } catch (err) {
+      this._deviceLost = true; // 仍处丢失态：调用方可再次尝试 recreate()
+      throw err;
+    }
+
+    this._device = device;
+    try {
+      this._context.configure({
+        device,
+        format: this._format,
+        alphaMode: 'opaque',
+      });
+    } catch (err) {
+      // configure 失败：新设备未通过画布绑定，best-effort 释放（避免泄漏）并保持 deviceLost === true
+      //（调用方可再次 recreate()；下次 recreate 开头对旧设备的 destroy 亦为 no-op）。
+      this._deviceLost = true;
+      try {
+        device.destroy();
+      } catch (destroyErr) {
+        console.warn('[Context] failed to destroy GPUDevice after configure failure:', destroyErr);
+      }
+      throw new WebGPUInitError(
+        'init-failed',
+        err instanceof Error ? err.message : 'Failed to configure WebGPU canvas context.',
+        err,
+      );
+    }
+    this._bindDeviceEvents(device);
+  }
+
+  /**
+   * 获取适配器并请求设备（`initialize()` / `recreate()` 共用，行为与拆分前逐行等价）。
+   * 失败抛 {@link WebGPUInitError}（`no-adapter` / `init-failed`）。
+   */
+  private async _openDevice(options: ContextOptions): Promise<GPUDevice> {
     try {
       this._adapter = await navigator.gpu.requestAdapter({
         powerPreference: options.powerPreference ?? 'high-performance',
@@ -76,7 +170,7 @@ export class Context {
     // 不传 optionalFeatures 时数组内容与旧版逐项相同，设备创建零差异。
     const availableFeatures: GPUFeatureName[] = ['float32-filterable', ...(options.optionalFeatures ?? [])];
     for (const feat of availableFeatures) {
-      if (this._adapter.features.has(feat)) {
+      if (this._adapter.features.has(feat) && !requiredFeatures.includes(feat)) {
         requiredFeatures.push(feat);
       }
     }
@@ -109,8 +203,9 @@ export class Context {
       requiredLimits.maxColorAttachmentBytesPerSample = Math.min(48, adapterCat);
     }
 
+    let device: GPUDevice | null;
     try {
-      this._device = await this._adapter.requestDevice({
+      device = await this._adapter.requestDevice({
         requiredFeatures,
         requiredLimits,
       });
@@ -121,9 +216,13 @@ export class Context {
         err,
       );
     }
+    if (!device) {
+      // 规范上 requestDevice 只会 reject，但旧 stub / 异常实现可能 resolve null：统一成 WebGPUInitError
+      throw new WebGPUInitError('init-failed', 'Failed to request WebGPU device.');
+    }
 
     // 能力提示：限值 < 48 的设备无法通过 5 附件 G-Buffer 的管线校验（见上）。
-    const deviceCat = (this._device.limits as { maxColorAttachmentBytesPerSample?: number } | undefined)
+    const deviceCat = (device.limits as { maxColorAttachmentBytesPerSample?: number } | undefined)
       ?.maxColorAttachmentBytesPerSample;
     if (typeof deviceCat === 'number' && deviceCat < 48) {
       console.warn(
@@ -132,9 +231,19 @@ export class Context {
       );
     }
 
-    this._device.lost.then((info) => {
+    return device;
+  }
+
+  /**
+   * 绑定设备事件：`device.lost`（置位 + 日志 + 回调一次）与 `uncapturederror`（诊断日志）。
+   * 只对当前 `_device` 生效的迟到 lost 事件会被忽略（`recreate()` 换设备后旧设备的
+   * 事件不应再影响状态）。
+   */
+  private _bindDeviceEvents(device: GPUDevice): void {
+    device.lost.then((info) => {
       // 主动 destroy() 也会 resolve device.lost（reason === 'destroyed'）：静默，不置位、不打日志、不回调
       if (info.reason === 'destroyed') return;
+      if (this._device !== device) return; // 已被 recreate() 替换的旧设备：迟到事件忽略
       this._deviceLost = true;
       console.error(`WebGPU device lost: ${info.message}`);
       try {
@@ -149,21 +258,7 @@ export class Context {
     this._errorListener = (event: Event) => {
       console.error('WebGPU uncaptured error:', (event as GPUUncapturedErrorEvent).error.message);
     };
-    this._device.addEventListener('uncapturederror', this._errorListener as EventListener);
-
-    this._context = this._canvas.getContext('webgpu') as GPUCanvasContext;
-    if (!this._context) {
-      throw new WebGPUInitError('no-canvas-context', 'Failed to obtain WebGPU canvas context.');
-    }
-
-    this._format = navigator.gpu.getPreferredCanvasFormat();
-    this._context.configure({
-      device: this._device,
-      format: this._format,
-      alphaMode: 'opaque',
-    });
-
-    this._initialized = true;
+    device.addEventListener('uncapturederror', this._errorListener as EventListener);
   }
 
   /**

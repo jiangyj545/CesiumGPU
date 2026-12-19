@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>设备丢失恢复（viewer.recover）- CesiumGPU</title>
+<style>
+  body { background: #05080d; color: #d8e0e8; font: 14px/1.8 system-ui, sans-serif; margin: 0; padding: 24px; }
+  h1 { color: #8ee6ff; font-size: 18px; }
+  .desc { color: #9db4d0; font-size: 12px; margin-bottom: 10px; max-width: 900px; }
+  .row { margin: 8px 0; padding: 10px 14px; border: 1px solid rgba(92,207,255,.25); border-radius: 8px; max-width: 720px; }
+  .ok { border-color: #4caf50; }
+  .bad { border-color: #ff5252; background: rgba(255,82,82,.08); }
+  .k { color: #8ee6ff; font-weight: 600; margin-right: 8px; }
+  .v { color: #ffb86c; font-family: Consolas, Monaco, monospace; }
+  .hint { color: #7a8a99; font-size: 12px; margin-top: 10px; max-width: 900px; }
+  .logline { font: 12px/1.7 Consolas, Monaco, monospace; color: #7fd3ff; }
+  #log { max-height: 150px; overflow: auto; max-width: 720px; margin: 6px 0; }
+  button { background: rgba(92,207,255,.12); color: #8ee6ff; border: 1px solid rgba(92,207,255,.35); border-radius: 6px; padding: 4px 12px; font: 12px/1.6 system-ui, sans-serif; cursor: pointer; margin: 0 8px 8px 0; }
+  #viewer-container { position: relative; width: 100%; height: 420px; margin-top: 12px; border: 1px solid rgba(92,207,255,.2); border-radius: 8px; overflow: hidden; }
+</style>
+</head>
+<body>
+<h1>WebGPU 设备丢失与恢复（viewer.recover）</h1>
+<p class="desc">演示 WebGPU 设备丢失闭环：设备 lost 后渲染循环停帧并出现 <code>[data-gpu-lost]</code> 遮罩；页面在 onDeviceLost 里延迟 2 秒自动调用
+  <code>viewer.recover()</code>（重建 GPU 设备、重启渲染循环）。丢失前场景已挂：整球底图、一个影像图层、一个点实体、一个自带 Primitive 与它的阴影 caster；恢复时影像层与实体自动恢复，onRecover 按 <code>report.needsRemount</code> 重挂 primitive / caster 并重拉整球底图。下方诊断面板实时显示 deviceLost / frames / overlay / report。</p>
+<div id="out"></div>
+<div id="log"></div>
+<div class="hint">说明：真实驱动级崩溃无法用脚本触发。本页配合 e2e 场景 <code>device-lost-recover</code> 使用——测试注入包装 <code>GPUAdapter.requestDevice</code>，把
+  <code>device.lost</code> 换成可控 Promise，<code>window.__simulateDeviceLoss()</code> 即模拟丢失。覆盖范围：lost 事件路径、设备重建、场景重挂；不含驱动崩溃本身。</div>
+<button id="btn-simulate">模拟设备丢失（需测试注入）</button>
+<button id="btn-recover">手动恢复</button>
+<div id="viewer-container"></div>
+
+<script>
+// 页面协议先于引擎 module 注册（module 加载失败也能被 e2e 看到）。
+window.__errors = [];
+window.__frames = 0;
+window.__recovered = false;
+window.__report = null;
+window.__lostInfo = null;
+window.__remount = { baseImagery: false, primitive: false, shadowCaster: false };
+window.__ready = false;
+window.addEventListener('error', (e) => {
+  window.__errors.push({ msg: String(e.message || (e.error && e.error.message) || e), stack: e.error && e.error.stack ? String(e.error.stack) : '', time: Date.now() });
+});
+window.addEventListener('unhandledrejection', (e) => {
+  const r = e.reason;
+  window.__errors.push({ msg: String((r && r.message) || r), stack: r && r.stack ? String(r.stack) : '', time: Date.now() });
+});
+window.__state = () => {
+  const v = window.viewer;
+  const scene = v && v.scene;
+  const layers = v && v.globe && v.globe.layers;
+  const prims = scene && scene.primitives;
+  const ent = scene && scene.entities ? scene.entities.getById('loss-point') : null;
+  let renderLayer = false;
+  try { renderLayer = !!(layers && layers.renderLayer); } catch { renderLayer = false; }
+  return {
+    deviceLost: !!(v && v.deviceLost),
+    frames: window.__frames,
+    recovered: window.__recovered === true,
+    hasOverlay: !!document.querySelector('[data-gpu-lost]'),
+    report: window.__report,
+    entities: scene && scene.entities ? scene.entities.length : 0,
+    entityVisible: !!(ent && ent.show !== false),
+    imageryLayers: layers ? layers.length : 0,
+    imageryRenderable: renderLayer,
+    primitiveCount: prims ? prims.opaque.length + prims.transparent.length : 0,
+    shadowCasters: scene && scene.shadow ? scene.shadow.casterCount : 0,
+  };
+};
+</script>
+
+<script type="module">
+import * as engine from '/src/index.ts';
+
+const container = document.getElementById('viewer-container');
+const out = document.getElementById('out');
+const logEl = document.getElementById('log');
+const RECOVER_DELAY_MS = 2000; // 丢失后延迟恢复：让「遮罩可见 + 帧停」窗口稳定可观测（e2e 依赖此窗口）
+
+function row(label, value, ok) {
+  const d = document.createElement('div');
+  d.className = 'row ' + (ok === null ? '' : ok ? 'ok' : 'bad');
+  const k = document.createElement('span');
+  k.className = 'k';
+  k.textContent = label;
+  const v = document.createElement('span');
+  v.className = 'v';
+  v.textContent = String(value);
+  d.appendChild(k);
+  d.appendChild(v);
+  out.appendChild(d);
+  return d;
+}
+function note(msg) {
+  const d = document.createElement('div');
+  d.className = 'logline';
+  d.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
+  logEl.appendChild(d);
+}
+
+(async () => {
+  let viewer = null;
+  let triangle = null;
+  try {
+    viewer = new engine.Viewer(container);
+    await viewer.initialize();
+  } catch (err) {
+    window.__errors.push({ msg: 'Viewer 初始化失败：' + ((err && err.message) || err), stack: (err && err.stack) ? String(err.stack) : '', time: Date.now() });
+    row('viewer.initialize()', '失败：' + ((err && err.message) || err), false);
+    return; // __ready 保持 false，e2e 等待超时即红
+  }
+  window.viewer = viewer;
+  row('viewer.initialize()', '成功', true);
+
+  viewer.camera.setView({ destination: { lon: 105, lat: 36, height: 14000000 } });
+  // Viewer 只有 preRender 钩子（无 postRender）：帧计数挂这里
+  viewer.preRender = () => { window.__frames += 1; };
+
+  // 整球底图：本地单图，失败回退程序化纹理（README 快速开始口径）
+  viewer.globe.loadImageryFromUrl('/images/world.jpg').catch(() => {
+    viewer.globe.generateProceduralTexture();
+  });
+
+  // ── 设备丢失前就挂好的场景内容（覆盖 recover 的自动恢复 + needsRemount 两条路径）──
+  // 1) 影像层（本地单图，maximumLevel 0）：丢失后由 globe.layers 保留并自动重拉
+  viewer.globe.layers.addImageryProvider(new engine.XyzImageryProvider({
+    url: '/images/world.jpg',
+    maximumLevel: 0,
+    tileSize: 256,
+    subdomains: [],
+  }));
+  // 2) 点实体：EntityVisualizer 重建后自动恢复
+  viewer.scene.entities.add({
+    id: 'loss-point',
+    name: 'loss-point',
+    position: engine.Cartesian3.fromDegreesNormalized(116.4, 39.9, 0),
+    point: { pixelSize: 12, color: new engine.Color(1.0, 0.8, 0.2, 1.0) },
+  });
+  // 3) 页面自挂 primitive（镜头中心附近的小三角）与它的阴影 caster：不自动恢复，须 onRecover 重挂
+  function makeTrianglePrimitive() {
+    const pts = [
+      engine.Cartesian3.fromDegreesNormalized(104, 35, 1500000),
+      engine.Cartesian3.fromDegreesNormalized(107, 36, 1500000),
+      engine.Cartesian3.fromDegreesNormalized(105, 38, 1500000),
+    ];
+    const verts = new Float32Array(3 * 8);
+    for (let i = 0; i < 3; i++) {
+      const o = i * 8;
+      verts[o] = pts[i].x; verts[o + 1] = pts[i].y; verts[o + 2] = pts[i].z;
+      // 粗糙向外法线（径向）
+      verts[o + 3] = pts[i].x; verts[o + 4] = pts[i].y; verts[o + 5] = pts[i].z;
+      verts[o + 6] = i === 1 || i === 2 ? 1 : 0;
+      verts[o + 7] = i >= 2 ? 1 : 0;
+    }
+    return new engine.Primitive(viewer.context, {
+      vertices: verts,
+      indices: new Uint32Array([0, 1, 2]),
+      color: new engine.Color(1.0, 0.35, 0.2, 1.0),
+    });
+  }
+  triangle = makeTrianglePrimitive();
+  viewer.scene.addPrimitive(triangle);
+  viewer.scene.shadow.enabled = true;
+  viewer.scene.shadow.addCaster(triangle);
+
+  window.__ready = true;
+
+  // 设备丢失：页面延迟 2s 自动 recover（测试注入下由 __simulateDeviceLoss 触发；真机由驱动触发）
+  viewer.onDeviceLost = (info) => {
+    const reason = info && info.reason ? String(info.reason) : 'unknown';
+    const message = info && info.message ? String(info.message) : '';
+    window.__lostInfo = { reason, message };
+    note(`设备丢失：${reason} ${message}，${RECOVER_DELAY_MS}ms 后自动恢复`);
+    window.__recoverTimer = setTimeout(() => {
+      window.__recoverPromise = viewer.recover();
+    }, RECOVER_DELAY_MS);
+  };
+
+  // 恢复完成：整球底图重拉 + 按 report.needsRemount 重挂页面自有的 primitive / shadow caster；
+  // 影像层与实体已由 Scene.recover 自动恢复（图层对象与 entities 集合保留），不重复添加。
+  viewer.onRecover = (report) => {
+    window.__report = report || null;
+    try {
+      const needs = report && Array.isArray(report.needsRemount) ? report.needsRemount : [];
+      // 1) 整球底图（recover 释放了 globe 底座纹理）
+      viewer.globe.loadImageryFromUrl('/images/world.jpg').catch(() => {
+        viewer.globe.generateProceduralTexture();
+      });
+      window.__remount.baseImagery = true;
+      // 2) 页面自挂 primitive（旧缓冲随设备失效）：按 needsRemount 用新 device 重建并加回场景
+      if (needs.includes('primitives')) {
+        triangle = makeTrianglePrimitive();
+        viewer.scene.addPrimitive(triangle);
+        window.__remount.primitive = true;
+      }
+      // 3) 阴影 caster（Scene.recover 清空了 caster 列表）：对重建的图元重新注册
+      if (needs.includes('shadowCasters') && triangle) {
+        viewer.scene.shadow.addCaster(triangle);
+        window.__remount.shadowCaster = true;
+      }
+      note('recover 完成：recovered=' + JSON.stringify(report && report.recovered) + ' needsRemount=' + JSON.stringify(report && report.needsRemount));
+    } catch (err) {
+      window.__errors.push({ msg: 'onRecover 重挂失败：' + ((err && err.message) || err), stack: (err && err.stack) ? String(err.stack) : '', time: Date.now() });
+    }
+    window.__recovered = true;
+  };
+
+  // GPU 回读探针（e2e 用）：在当前交换链抓 3 个像素判画布非全黑。
+  // 与 138_pbrMaterials 同款配方：reconfigure 出 COPY_SRC，本帧末尾 frameHooks 里 copyTextureToBuffer。
+  window.__probePixels = async function () {
+    const v = window.viewer;
+    if (!v || v.deviceLost) return { error: 'viewer 不可用或设备丢失' };
+    const ctx = v.context;
+    const device = ctx.device;
+    if (!device) return { error: '无 GPUDevice' };
+    const canvas = v.canvas;
+    const gpuCanvas = canvas.getContext('webgpu');
+    if (!gpuCanvas) return { error: '无 webgpu 画布上下文' };
+    gpuCanvas.configure({
+      device,
+      format: ctx.preferredFormat,
+      alphaMode: 'opaque',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+    });
+    const W = canvas.width, H = canvas.height;
+    const pts = [[0.5, 0.5], [0.35, 0.5], [0.65, 0.5]].map(([fx, fy]) => ({ x: Math.floor(W * fx), y: Math.floor(H * fy) }));
+    const STRIDE = 256;
+    const buf = device.createBuffer({ size: STRIDE * pts.length, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    let copied = false;
+    const hook = (encoder) => {
+      if (copied) return;
+      copied = true;
+      const tex = gpuCanvas.getCurrentTexture();
+      for (let i = 0; i < pts.length; i++) {
+        encoder.copyTextureToBuffer(
+          { texture: tex, origin: { x: pts[i].x, y: pts[i].y } },
+          { buffer: buf, offset: i * STRIDE, bytesPerRow: STRIDE, rowsPerImage: 1 },
+          [1, 1, 1],
+        );
+      }
+    };
+    v.scene.frameHooks.push(hook);
+    const t0 = performance.now();
+    while (!copied && performance.now() - t0 < 10000) {
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    }
+    const idx = v.scene.frameHooks.indexOf(hook);
+    if (idx !== -1) v.scene.frameHooks.splice(idx, 1);
+    if (!copied) {
+      buf.destroy();
+      return { error: '帧钩子 10s 内未执行（渲染循环停帧？）' };
+    }
+    await device.queue.onSubmittedWorkDone();
+    await buf.mapAsync(GPUMapMode.READ);
+    const src = new Uint8Array(buf.getMappedRange());
+    const bgra = ctx.preferredFormat === 'bgra8unorm';
+    const pixels = pts.map((pt, i) => {
+      const o = i * STRIDE;
+      return { x: pt.x, y: pt.y, r: bgra ? src[o + 2] : src[o], g: src[o + 1], b: bgra ? src[o] : src[o + 2] };
+    });
+    buf.unmap();
+    buf.destroy();
+    return { width: W, height: H, format: ctx.preferredFormat, pixels };
+  };
+
+  // 诊断面板
+  const rowLost = row('viewer.deviceLost', 'false', true);
+  const rowFrames = row('window.__frames', '0', null);
+  const rowRecovered = row('window.__recovered', 'false', null);
+  const rowOverlay = row('[data-gpu-lost] 遮罩', '无', true);
+  const rowReport = row('window.__report', 'null', null);
+  setInterval(() => {
+    const st = window.__state();
+    rowLost.className = 'row ' + (st.deviceLost ? 'bad' : 'ok');
+    rowLost.lastElementChild.textContent = String(st.deviceLost);
+    rowFrames.lastElementChild.textContent = String(st.frames);
+    rowRecovered.className = 'row ' + (st.recovered ? 'ok' : '');
+    rowRecovered.lastElementChild.textContent = String(st.recovered);
+    rowOverlay.className = 'row ' + (st.hasOverlay ? 'bad' : 'ok');
+    rowOverlay.lastElementChild.textContent = st.hasOverlay ? '可见' : '无';
+    rowReport.className = 'row ' + (st.report ? 'ok' : '');
+    rowReport.lastElementChild.textContent = st.report ? JSON.stringify(st.report) : 'null';
+  }, 200);
+
+  document.getElementById('btn-simulate').addEventListener('click', () => {
+    if (typeof window.__simulateDeviceLoss === 'function') {
+      window.__simulateDeviceLoss();
+    } else {
+      note('未检测到测试注入（window.__simulateDeviceLoss 不存在）——注入只在 e2e 场景里安装；真机丢失由驱动触发');
+    }
+  });
+  document.getElementById('btn-recover').addEventListener('click', () => {
+    note('手动调用 viewer.recover()');
+    window.__recoverPromise = viewer.recover();
+  });
+  note('页面就绪：viewer 已初始化，底图加载中');
+})();
+</script>
+</body>
+</html>

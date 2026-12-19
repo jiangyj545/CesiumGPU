@@ -20,8 +20,9 @@ import diagnosticsZero from './scenarios/diagnostics-zero-after-destroy.mjs';
 import libConsumer from './scenarios/lib-consumer.mjs';
 import noWebgpuFallback from './scenarios/no-webgpu-fallback.mjs';
 import pbrSmoke from './scenarios/pbr-smoke.mjs';
+import deviceLostRecover from './scenarios/device-lost-recover.mjs';
 
-const SCENARIOS = [diagRoundtrip, sceneReady, diagnosticsZero, libConsumer, noWebgpuFallback, pbrSmoke];
+const SCENARIOS = [diagRoundtrip, sceneReady, diagnosticsZero, libConsumer, noWebgpuFallback, pbrSmoke, deviceLostRecover];
 
 const USAGE = [
   '用法：node scripts/e2e/run.mjs [--list] [--only a,b] [--json]',

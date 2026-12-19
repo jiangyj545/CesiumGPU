@@ -48,6 +48,7 @@ import type { SceneDiagnosticsSnapshot } from '../core/SceneDiagnostics';
 import { TaaController } from './TaaController';
 import { TAAPass } from './passes/TAAPass';
 import { GpuFrameTimer } from '../renderer/GpuFrameTimer';
+import type { Clock } from '../core/Clock';
 
 /**
  * GPU 帧计时（ViewerOptions.gpuTiming）常量：
@@ -76,6 +77,71 @@ export interface PbrConfig {
   enabled: boolean;
   iblScale: number;
   derivativeTbn: boolean;
+}
+
+/**
+ * `Scene.recover()` / `Viewer.recover()` 的恢复报告。
+ *
+ * - `recovered`：已自动恢复（CPU 真值保留、GPU 资源重建）的类别名，可能取值：
+ *   `'camera'`、`'lights'`、`'globe'`、`'imagery'`（存在影像层）、`'terrain'`（挂有地形层）、
+ *   `'entities'`（存在实体，EntityVisualizer 重建、glTF 重新异步加载）、`'localLights'`、
+ *   `'shadow'`（丢失前已开启）、`'taa'`（丢失前已开启）、`'ssao'`（丢失前已开启）、
+ *   `'autoQuality'`（丢失前已开启）、`'gpuTiming'`（ViewerOptions.gpuTiming）。
+ * - `needsRemount`：**不自动恢复**、页面须在 `Viewer.onRecover` 里用自有 CPU 数据 / URL 重挂的
+ *   类别名：`'primitives'`（页面加入 `scene.primitives` 的 opaque / transparent 图元，含
+ *   `Tileset3D` 挂入的）、`'splats'`（`scene.splats` 里的模型）、`'pointClouds'`、`'effects'`、
+ *   `'tilesets'`（登记进 `scene.registerLodSource` 的瓦片集 / OSGB）、`'shadowCasters'`
+ *   （`scene.shadow.addCaster()` 注册的投射体——旧图元缓冲已失效，须对重建的图元重新注册）、
+ *   `'postProcess'`（`scene.postProcess` 已开启的配置）、`'pickPass'`（`PickPass.register()` 手动注册项）。
+ *
+ * 另有两类页面级接线 **保留但不自动重指 / 重注册**（不计入 `needsRemount`）：`scene.cloudShadowSource` /
+ * `scene.aerialSource` 是工厂回调，恢复后仍指向丢失前的生产者——页面须在 `Viewer.onRecover` 里把它们
+ * 重新指向重建后的生产者（CloudLayer / AtmosphereSky 等特效实例随 `'effects'` 重挂）；常驻
+ * `scene.frameHooks`（`addFrameHook` 注册）数组本身保留，但闭包里的旧设备资源已失效——页面须移除旧钩子
+ * 并按重建后的资源重新注册。
+ */
+export interface RecoverReport {
+  recovered: string[];
+  needsRemount: string[];
+}
+
+/** {@link Viewer.recover} 的返回值：永不 reject；失败时带回原始错误对象。 */
+export type RecoverResult = { ok: true; report: RecoverReport } | { ok: false; error: unknown };
+
+/** `Scene.recover()` 释放前快照 + 待重试记录（见 `Scene._recoverPending`）。 */
+interface SceneRecoverSnapshot {
+  shadowWasEnabled: boolean;
+  taaWasEnabled: boolean;
+  ssaoWasEnabled: boolean;
+  autoQualityWasEnabled: boolean;
+  localLightsPresent: boolean;
+  hadImagery: boolean;
+  hadTerrain: boolean;
+  hadEntities: boolean;
+  needsRemount: string[];
+}
+
+/** `needsRemount` 的稳定输出顺序（报告可被测试逐项断言）。 */
+const RECOVER_REMOUNT_ORDER = [
+  'primitives', 'splats', 'pointClouds', 'effects', 'tilesets', 'shadowCasters', 'postProcess', 'pickPass',
+] as const;
+
+/**
+ * 带「手动注册计数」的 PickPass（Scene 内部用）：`PickPass.register()` 的图元不在场景图里，
+ * PickPass 随 GPU 释放一起销毁后不会自动回来——`Scene.recover` 据此把
+ * `report.needsRemount` 里的 `'pickPass'` 报出来。
+ */
+class ScenePickPass extends PickPass {
+  private readonly _manual = new Set<Primitive>();
+  get manualRegistrationCount(): number { return this._manual.size; }
+  register(primitive: Primitive): number {
+    this._manual.add(primitive);
+    return super.register(primitive);
+  }
+  unregister(primitive: Primitive): void {
+    this._manual.delete(primitive);
+    super.unregister(primitive);
+  }
 }
 
 /**
@@ -134,6 +200,31 @@ export class Scene {
    * drawn in screen space by the overlay pass.
    */
   readonly entities: EntityCollection = new EntityCollection();
+
+  /**
+   * 帧前更新回调（W3 glTF 节点动画等逐帧推进）：`render()` 在 `updateDynamicEntities` 之后、任何 pass
+   * 消费场景状态之前按注册顺序调用；重复注册去重；`destroy()` 清空。
+   */
+  readonly preFrameUpdaters: Array<(timeSec: number) => void> = [];
+  addPreFrameUpdater(fn: (timeSec: number) => void): void {
+    if (!this.preFrameUpdaters.includes(fn)) this.preFrameUpdaters.push(fn);
+  }
+  removePreFrameUpdater(fn: (timeSec: number) => void): void {
+    const i = this.preFrameUpdaters.indexOf(fn);
+    if (i >= 0) this.preFrameUpdaters.splice(i, 1);
+  }
+
+  /**
+   * Optional simulation clock for time-dependent Entity content (W3).
+   *
+   * `null` (default) = not bound: `resolveProperty` receives `undefined`
+   * everywhere and time-aware consumers (`CallbackProperty`, `OverlayPass`)
+   * keep their pre-W3 contract (no time / numeric seconds) — existing scenes
+   * are bit-for-bit unchanged. Assign `viewer.scene.clock = viewer.clock` to
+   * evaluate `SampledProperty`s, `entity.availability` and time-aware
+   * callbacks with a `JulianDate`.
+   */
+  clock: Clock | null = null;
 
   /** Directional lights in the scene (max 8). */
   readonly lights: DirectionalLight[] = [];
@@ -363,6 +454,12 @@ export class Scene {
   private _ssaoPass: SsaoPass | null = null;
 
   private _prepared = false;
+  /**
+   * `recover()` 的释放前快照 + 待重试状态（W3 审查 V1 / V2）：`_releaseGpu(true)` 之后 `initialize()`
+   * 失败时保留；再次 `recover()` 跳过 `_prepared` 守卫、不重复快照（释放后的开关已不能反映丢失前状态），
+   * 只重新 `initialize()`。成功 / `destroy()` 清空。
+   */
+  private _recoverPending: SceneRecoverSnapshot | null = null;
   private _initPromise: Promise<void> | null = null;
   private _width  = 1;
   private _height = 1;
@@ -521,7 +618,9 @@ export class Scene {
   updateDynamicEntities(nowSec: number): boolean {
     if (nowSec === this._lastDynamicTime) return false;
     this._lastDynamicTime = nowSec;
-    this._entityVisualizer?.update(nowSec);
+    // Scene.clock is null by default → `time` is undefined → every Property
+    // consumer keeps its pre-W3 contract (see `Scene.clock`).
+    this._entityVisualizer?.update(nowSec, this.clock?.currentTime);
     return this._entityVisualizer?.consumeChange() ?? false;
   }
 
@@ -776,6 +875,8 @@ export class Scene {
         }
       );
       this._overlayPass.prepare();
+      // W3：billboard 图片异步到位后请求一帧（按需渲染模式下由 RenderScheduler 出帧）。
+      this._overlayPass.onBillboardLoaded = () => this.requestRender();
       this._entityVisualizer = new EntityVisualizer(this._context, this.entities, this);
 
       // Frame pipeline order — overlay stays before transparent so WBOIT
@@ -870,7 +971,7 @@ export class Scene {
    * PickPass themselves.
    */
   createPickPass(): PickPass {
-    if (!this._pickPass) this._pickPass = new PickPass(this._buildPickDeps());
+    if (!this._pickPass) this._pickPass = new ScenePickPass(this._buildPickDeps());
     return this._pickPass;
   }
 
@@ -925,6 +1026,9 @@ export class Scene {
     // 标注延后到 resolve 之后执行、按未抖动投影定位，但遮挡判定读抖动渲染的 G-Buffer；
     // OverlayPass 用同一抖动把深度取样坐标还原到「内容在 p」的位置（null → (0,0) 逐位不变）。
     this._overlayPass?.setCameraJitter(jitter);
+    // W3 时间通路：把绑定的场景时钟下发给标注通道（未绑定 = null → resolveProperty
+    // 收到 undefined，与引入前逐位一致）。必须在 pass 的 updateCamera 之前。
+    this._overlayPass?.setTime(this.clock?.currentTime ?? null);
     // scene 层屏幕空间特效（OutlineHalo 等）按「未抖动内容坐标」采样 G-Buffer：下发同一抖动（null → 0，逐位同引入前）。
     this.effects.setCameraJitter(jitter);
 
@@ -979,6 +1083,8 @@ export class Scene {
     //（P2-5：经 updateDynamicEntities 幂等入口——requestRenderMode 下 Viewer
     // 在渲染决策前先行推进并读取脏标记，渲染帧内同 time 不会双跑。）
     this.updateDynamicEntities(time);
+    // 帧前更新（glTF 节点动画等）：在动态实体之后、pass 消费之前推进
+    for (const fn of this.preFrameUpdaters.slice()) fn(time);
 
     // ── 统一线性 HDR 色彩管线（设计 §2）────────────────────────────────────
     // 规范：HDR（postProcess.enabled）且 toneMapping !== 'none' 时，场景颜色 RT 为线性域、
@@ -1160,41 +1266,187 @@ export class Scene {
     if (this._destroyed) return; // 销毁幂等（同 Viewer.destroy）：二次调用完全 no-op
     // 就绪信号：先置销毁位并放行全部等待者（destroyed:true），再释放资源。
     this._destroyed = true;
+    this._recoverPending = null;
     this._readiness.destroyAll();
+    this._releaseGpu(false);
+    // 诊断契约：销毁后 getDiagnostics() 必须全零（leaks 恒空）。destroy 原本不清理的
+    // 骨架在这里补清——诊断采样如实读真实状态（不做 _destroyed 短路掩饰），泄漏必须真清。
+    this.entities.removeAll();    // EntityVisualizer 已在上方解绑销毁，清实体集合安全
+    this.preFrameUpdaters.length = 0;
+    this._localLights?.clear();   // 清列表；采样器读 _localLights 判空，置 null 后恒 0
+    this._localLights = null;
+    this.shadow.enabled = false;  // ShadowMap.destroy 不动 enabled 标志，这里复位
+  }
+
+  /**
+   * `device.lost` 后的原地恢复（第三波 W3）：释放旧设备上的全部 GPU 资源（CPU 真值与可恢复
+   * 配置保留），重新 `initialize()` 建管线 / pass / 相机 UBO / Globe 底座，并返回
+   * {@link RecoverReport}。
+   *
+   * 前置条件：`Context.recreate()` 已成功（`context.deviceLost === false`）、场景已
+   * `initialize()` 且未销毁（或上一次 `recover()` 失败、尚待重试）；不满足直接抛错。重建失败把
+   * `_prepared` 置 false、重置 `_initPromise` 并重抛（由 `Viewer.recover()` 捕获，调用方不会拿到
+   * 半恢复的渲染循环）；失败后**可再次调用 `recover()` 重试**——跳过 `_prepared` 守卫与重复快照，
+   * 重新 `initialize()`，恢复开关沿用首次释放前快照。
+   *
+   * 自动恢复：相机 / 光照 / 背景色 / 局部光 / 阴影配置与 casters / TAA·SSAO 配置 / 自动画质 /
+   * GPU 帧计时 / 影像层与地形层对象（纹理从 provider 重拉）/ 实体（EntityVisualizer 重建）。
+   * **不自动恢复**（见 {@link RecoverReport.needsRemount}）：页面自挂的 `primitives`、`splats`、
+   * `pointClouds`、`effects`、瓦片集等 LOD 源、`postProcess` 配置、`PickPass` 手动注册项。
+   *
+   * 页面级首选仍是 `onDeviceLost` 里 `viewer.destroy()` 后重建（状态最确定）；`recover()` 面向
+   * 不愿重放初始化代码的页面，必须在 `Viewer.onRecover` 里按 `needsRemount` 重挂内容。
+   */
+  async recover(): Promise<RecoverReport> {
+    if (this._destroyed) {
+      throw new Error('Scene.recover(): scene has been destroyed.');
+    }
+    if (this._context.deviceLost) {
+      throw new Error('Scene.recover(): WebGPU device is still lost (await context.recreate() first).');
+    }
+
+    let snap: SceneRecoverSnapshot;
+    if (this._recoverPending === null) {
+      if (!this._prepared) {
+        throw new Error('Scene.recover(): scene is not initialized.');
+      }
+      // 释放前快照 CPU 真值（重放与报告都依赖它们；读 _taa 私有字段，不触发惰性创建）
+      const shadowWasEnabled = this.shadow.enabled;
+      const taaWasEnabled = this._taa?.enabled === true;
+      const ssaoWasEnabled = this.ssao.enabled;
+      const autoQualityWasEnabled = this.autoQuality.enabled;
+      const localLightsPresent = this.localLightingEnabled
+        || (this._localLights !== null && this._localLights.list.length > 0);
+      const hadImagery = this.globe.layers.length > 0;
+      const hadTerrain = this.globe.terrainLayer !== null;
+      const hadEntities = this.entities.length > 0;
+
+      const needsRemount = this._releaseGpu(true);
+      snap = {
+        shadowWasEnabled, taaWasEnabled, ssaoWasEnabled, autoQualityWasEnabled, localLightsPresent,
+        hadImagery, hadTerrain, hadEntities, needsRemount,
+      };
+      this._recoverPending = snap; // 提前记录：initialize 失败后仍可再次 recover() 重试
+    } else {
+      snap = this._recoverPending;
+      // 重试路径：上次 initialize() 可能已建了部分新设备资源，再释放一遍同时清掉（needsRemount 以首次
+      // 释放前的快照为准，忽略本次返回值；开关也按首次快照而非当前已释放状态恢复）。
+      this._releaseGpu(true);
+    }
+
+    this._initPromise = null;
+    try {
+      await this.initialize();
+    } catch (err) {
+      this._prepared = false;
+      this._initPromise = null; // 允许再次尝试（不缓存 rejection）
+      throw err; // _recoverPending 保留 → 下次 recover() 直接重试场景重建
+    }
+    this._recoverPending = null;
+
+    // 重放阴影开关（disposeGpu 不动它；按快照显式回写，保证与释放前一致）
+    this.shadow.enabled = snap.shadowWasEnabled;
+    // 自动画质：释放时走 enabled=false（_stop 释放计时器、回第 0 档），这里按新 device 重新启动
+    //（AutoQualityRuntime.destroy() 置 _destroyed 终态，之后 configure/_start 全部早退，不可重入）
+    if (snap.autoQualityWasEnabled) this.autoQuality.enabled = true;
+
+    const recovered: string[] = ['camera', 'lights', 'globe'];
+    if (snap.hadImagery) recovered.push('imagery');
+    if (snap.hadTerrain) recovered.push('terrain');
+    if (snap.hadEntities) recovered.push('entities');
+    if (snap.localLightsPresent) recovered.push('localLights');
+    if (snap.shadowWasEnabled) recovered.push('shadow');
+    if (snap.taaWasEnabled) recovered.push('taa');
+    if (snap.ssaoWasEnabled) recovered.push('ssao');
+    if (snap.autoQualityWasEnabled) recovered.push('autoQuality');
+    if (this._gpuTiming) recovered.push('gpuTiming');
+    return { recovered, needsRemount: snap.needsRemount };
+  }
+
+  /**
+   * 释放全部 GPU 资源与 GPU 派生状态（`destroy()` 与 `recover()` 共用）。
+   *
+   * - `recovering === false`：与拆分前 `destroy()` 的释放段逐行等价（含 `_taa = null`、
+   *   `shadow.destroy()`、`globe.destroy()`、`autoQuality.destroy()`），末尾 `_prepared = false`。
+   * - `recovering === true`：保留可重建的 CPU 状态——`_taa` 控制器（只 reset 历史）、
+   *   `_localLights` 对象（脏标记复位）、`shadow` 的配置与 enabled（`disposeGpu()`；失效的
+   *   caster 引用清掉并记入 needsRemount）、`globe.layers` / `globe.terrainLayer`
+   *   （`globe.disposeGpu()`）、`preFrameUpdaters`、`entities`、`frameHooks`、`_requestRenderHook`；
+   *   `EntityVisualizer` 销毁后由 `initialize()` 重建。
+   *
+   * 返回页面须在 `Viewer.onRecover` 重挂的类别名（固定顺序，见 `RECOVER_REMOUNT_ORDER`）。
+   */
+  private _releaseGpu(recovering: boolean): string[] {
+    const needsRemount = new Set<string>();
     // 自动画质：释放时间戳查询集与 staging 缓冲（未开启 / 已释放时 no-op）
-    this.autoQuality.destroy();
-    // GPU 帧计时（gpuTiming opt-in）：释放计时器与在途 pending / 样本（未开启时 no-op）
+    if (!recovering) {
+      this.autoQuality.destroy();
+    } else if (this.autoQuality.enabled) {
+      this.autoQuality.enabled = false; // → _stop()：销毁计时器、恒回第 0 档
+    }
+    // GPU 帧计时（gpuTiming opt-in）：释放计时器与在途 pending / 样本（未开启时 no-op）；
+    // recover 后 initialize() 的 _ensureGpuTimer() 按新 device 重建
     this._gpuTimer?.destroy();
     this._gpuTimer = null;
     this._gpuPendingCpu.clear();
     this._gpuFrameSamples.length = 0;
-    this.shadow.destroy();
-    this._pickPass?.destroy();
-    this._pickPass = null;
+    if (recovering) {
+      // 阴影配置与 enabled 保留；但 caster 是页面自挂的 Primitive，缓冲已随设备丢失 / 下面的
+      // primitives.removeAll() 失效——继续按它们画深度 pass 会每帧校验失败，故清掉死引用，
+      // 页面须在 onRecover 对重建的图元重新 addCaster（记入 needsRemount）。
+      if (this.shadow.casterCount > 0) needsRemount.add('shadowCasters');
+      this.shadow.disposeGpu();
+      this.shadow.clearCasters();
+    } else {
+      this.shadow.destroy();
+    }
+    // PickPass：手动 register() 的图元不在场景图里，销毁后须页面重新注册
+    if (this._pickPass) {
+      if (this._pickPass instanceof ScenePickPass && this._pickPass.manualRegistrationCount > 0) {
+        needsRemount.add('pickPass');
+      }
+      this._pickPass.destroy();
+      this._pickPass = null;
+    }
     this._ssaoPass?.destroy();
     this._ssaoPass = null;
+    if (this.splats.list.length > 0) needsRemount.add('splats');
     // 高斯泼溅：模型 GPU 缓冲随集合释放；pass 将在下方 _renderPasses 循环里 destroy。
     // 必须早于 `_taa = null`：SplatModel.destroy 会经 taa getter 通知，若 _taa 已为 null，
     // 惰性 getter 会在销毁过程中重建一个 TaaController。
     this.splats.destroy();
+    if (this.pointClouds.list.length > 0) needsRemount.add('pointClouds');
     // 点云批次：GPU 实例缓冲随批次释放（pass 的共享资源在下方 _renderPasses 循环里 destroy；
     // PointCloudBatch.destroy 是幂等空操作，瓦片集 destroy 时再调一次安全）。
     this.pointClouds.destroy();
-    // TAA：释放 self-owned RT / 管线 / UBO，控制器随场景丢弃（纯 CPU 状态）。
+    // TAA：释放 self-owned RT / 管线 / UBO；控制器只随 destroy 丢弃（recover 保留配置与状态机，
+    // 但丢弃历史：新 pass 的历史为空，下一帧必须 reset）
     this._taaPassInstance?.destroy();
     this._taaPassInstance = null;
     this._taaParams = null;
-    this._taa = null;
+    if (recovering) {
+      this._taaContentVersion = -1;
+      this._taa?.reset();
+    } else {
+      this._taa = null;
+    }
     this._localLightBuffer?.destroy();
     this._localLightBuffer = null;
     this._localLightPack = null;
-    this._localLightUploaded = null;
-    this._postProcess?.destroy();
-    this._postProcess = null;
+    this._localLightUploaded = null; // 脏标记复位：开启局部光时首帧重新上传 UBO
+    // 后处理：PostProcessManager 持有旧 device 的 pass / RT 且 destroy 为终态，只能丢弃；
+    // 已开启的配置无法重建 → 报给页面重放
+    if (this._postProcess) {
+      if (this._postProcess.enabled) needsRemount.add('postProcess');
+      this._postProcess.destroy();
+      this._postProcess = null;
+    }
     this._sceneColorRT?.destroy();
     this._sceneColorRT = null;
     this._sceneColorHistory?.destroy();
     this._sceneColorHistory = null;
+    // EntityVisualizer：解绑实体图元（同时从 primitives 摘除并销毁）；recover 后由 initialize()
+    // 重建并按保留的 entities 集合重新跟踪（glTF model 重新异步加载）
     this._entityVisualizer?.destroy();
     this._entityVisualizer = null;
     for (const pass of this._renderPasses) pass.destroy();
@@ -1206,19 +1458,24 @@ export class Scene {
     this._backgroundPass  = null;
     this._splatPass = null;
     this._pointCloudPass = null;
-    this.globe.destroy();
+    if (recovering) {
+      this.globe.disposeGpu(); // 保留 layers / terrainLayer / 影像壳缩放
+    } else {
+      this.globe.destroy();
+    }
+    // 此时集合里只剩页面自挂的图元（实体图元已随 EntityVisualizer.destroy 摘除）
+    if (this.primitives.opaque.length + this.primitives.transparent.length > 0) {
+      needsRemount.add('primitives');
+    }
     this.primitives.removeAll();
     this._cameraUniformBuffer?.destroy();
+    if (this.effects.list.length > 0) needsRemount.add('effects');
     this.effects.destroy();
     // LOD 源注册表随场景清空（瓦片集 destroy 时各自注销，这里兜底）。
+    if (this._lodSources.size > 0) needsRemount.add('tilesets');
     this._lodSources.clear();
-    // 诊断契约：销毁后 getDiagnostics() 必须全零（leaks 恒空）。destroy 原本不清理的
-    // 骨架在这里补清——诊断采样如实读真实状态（不做 _destroyed 短路掩饰），泄漏必须真清。
-    this.entities.removeAll();    // EntityVisualizer 已在上方解绑销毁，清实体集合安全
-    this._localLights?.clear();   // 清列表；采样器读 _localLights 判空，置 null 后恒 0
-    this._localLights = null;
-    this.shadow.enabled = false;  // ShadowMap.destroy 不动 enabled 标志，这里复位
     this._prepared = false;       // initialized 标志复位（否则采集器 leaks 报 'initialized'）
+    return RECOVER_REMOUNT_ORDER.filter((key) => needsRemount.has(key));
   }
 
   // ── Private ────────────────────────────────────────────────────────────────
