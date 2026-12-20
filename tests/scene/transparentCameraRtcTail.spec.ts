@@ -326,7 +326,7 @@ function makePass(h: Harness): TransparentPass {
 }
 
 describe('② TransparentPass.updateCamera：只多了 RTC 尾段，前 60 个数不动', () => {
-  it('相机缓冲 = TransparentPass.CameraUBO、大小 CAMERA_UBO_SIZE；每次 updateCamera 写一次 84 × f32', () => {
+  it('相机缓冲 = TransparentPass.CameraUBO、大小 CAMERA_UBO_SIZE；内容变化的 updateCamera 各写一次 84 × f32', () => {
     const h = makeHarness();
     const pass = makePass(h);
     expect(h.buffers).toContainEqual({ label: TRANSPARENT_UBO_LABEL, size: CAMERA_UBO_SIZE });
@@ -370,14 +370,15 @@ describe('② TransparentPass.updateCamera：只多了 RTC 尾段，前 60 个�
     expect(data[CAM_LO_W]).toBe(0);
   });
 
-  it('相机移动后尾段跟着变：相机没动 → 逐位不变；换机位 → 与新机位的参考逐位相同、与旧尾段不同', () => {
+  it('相机移动后尾段跟着变：相机没动 → 载荷逐位不变（内容未变不再上传）；换机位 → 必上传且与新机位的参考逐位相同', () => {
     const h = makeHarness();
     const pass = makePass(h);
     const camera = cameraAt(POSES[0]);
     pass.updateCamera(camera);
     const before = bits(lastWrite(h.writes, TRANSPARENT_UBO_LABEL), TAIL_START, FLOATS);
 
-    pass.updateCamera(camera); // 相机没动：幂等
+    pass.updateCamera(camera); // 相机没动：幂等——W4 P2 逐位去重后内容未变就不再 writeBuffer
+    expect(writeCount(h.writes, TRANSPARENT_UBO_LABEL), '内容未变不得重复上传').toBe(1);
     expect(bits(lastWrite(h.writes, TRANSPARENT_UBO_LABEL), TAIL_START, FLOATS)).toEqual(before);
 
     placeCamera(camera, POSES[1]);
@@ -385,7 +386,7 @@ describe('② TransparentPass.updateCamera：只多了 RTC 尾段，前 60 个�
     const after = bits(lastWrite(h.writes, TRANSPARENT_UBO_LABEL), TAIL_START, FLOATS);
     expect(after).not.toEqual(before);
     expect(after).toEqual(expectedTailBits(sceneFormulaTail(camera)));
-    expect(writeCount(h.writes, TRANSPARENT_UBO_LABEL)).toBe(3);
+    expect(writeCount(h.writes, TRANSPARENT_UBO_LABEL), '内容变了必须上传').toBe(2);
   });
 });
 

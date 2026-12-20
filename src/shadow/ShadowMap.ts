@@ -487,7 +487,11 @@ export class ShadowMap {
   /** 当前 caster 数（验证 / 调试）。 */
   get casterCount(): number { return this._casters.size; }
 
-  /** 本帧级联远边界（米制，验证 / 调试）。 */
+  /**
+   * 本帧三个级联的远边界（米制，验证 / 调试；`enabled=true` 时每帧 `updateFrame` 重算）。**仅 `enabled=true` 时随
+   * 相机 / 级联更新**：总开关关闭时 `updateFrame` 早退，这里返回初值或最后一次开启时的旧值（同时
+   * `execute` / `receiverBinding` 也本就早退，渲染与 GPU 输出不受影响；只影响调试读数、HUD）。
+   */
   get splitEndsMetres(): readonly [number, number, number] { return this._splitEndsM; }
 
   /** 调试：深度 pass 累计执行次数与累计 draw 调用数（验证探针用）。 */
@@ -542,7 +546,10 @@ export class ShadowMap {
    * 纯数学，不触碰 device（GPU 资源由 execute 内 prepare 惰性创建）。
    */
   updateFrame(camera: Camera, lights: DirectionalLight[]): void {
-    if (lights.length === 0) return;
+    // 总开关关闭 → 跳过整套级联拟合与 UBO 打包（关闭时 execute / receiverBinding 本就早退，
+    // CPU 侧数组没有消费者）。updateFrame 每帧全量重算、无增量缓存，所以重新 enabled=true
+    // 后的第一帧（Scene.render 先 updateFrame 再 execute）就是完整结果。
+    if (!this.enabled || lights.length === 0) return;
     const ld = lights[0].direction;
     const dir = new Cartesian3(ld[0], ld[1], ld[2]);
 

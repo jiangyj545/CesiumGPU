@@ -138,6 +138,30 @@ export class BackgroundPass implements IPass, TargetFormatAware {
   private _bindGroup: GPUBindGroup | null = null;
   private readonly _uboData: Float32Array<ArrayBuffer> =
     new Float32Array(new ArrayBuffer(BACKGROUND_UNIFORM_BYTES));
+  /**
+   * 上传去重：`_uboData` 的 u32 位视图 + 上次已上传载荷的位快照（null = 尚未上传 → 下一次必写）。
+   * 颜色 / 线性标志都没变 → 跳过 writeBuffer；任一字节变化都上传（逐位一致）。
+   */
+  private readonly _uboBits: Uint32Array<ArrayBuffer> =
+    new Uint32Array(this._uboData.buffer, this._uboData.byteOffset, BACKGROUND_UNIFORM_BYTES / 4);
+  private _uboUploaded: Uint32Array<ArrayBuffer> | null = null;
+  /** 颜色净化的复用输出对象（语义同 {@link sanitizeBackgroundColor}，零每帧分配）。 */
+  private readonly _colorScratch = { r: 0, g: 0, b: 0, a: 0 };
+  /** render pass 描述符复用：只改 view（WebGPU 在 beginRenderPass 调用时同步读取字典）。 */
+  private readonly _colorAttachment: GPURenderPassColorAttachment = {
+    view: null as unknown as GPUTextureView,
+    loadOp:  'load', // 目标里已是光照结果——只覆盖天空像素，绝不能 clear
+    storeOp: 'store',
+  };
+  private readonly _passDescriptor: GPURenderPassDescriptor = {
+    label: 'Background Pass',
+    colorAttachments: [this._colorAttachment],
+    depthStencilAttachment: {
+      // 只读挂 GBuffer 深度（depthReadOnly 时不许写 depthLoadOp / depthStoreOp）
+      view: null as unknown as GPUTextureView,
+      depthReadOnly: true,
+    },
+  };
   private _destroyed = false;
   /** 线性目标下游是否还有色调映射 + gamma（见 {@link setToneMapped}）。 */
   private _toneMapped = true;
@@ -171,8 +195,8 @@ export class BackgroundPass implements IPass, TargetFormatAware {
    * `false` 时 execute 不编码任何命令。
    */
   get active(): boolean {
-    const c = sanitizeBackgroundColor(this._color);
-    return c !== null && (c.r !== 0 || c.g !== 0 || c.b !== 0);
+    const c = this._colorScratch;
+    return this._sanitizeInto(c) && (c.r !== 0 || c.g !== 0 || c.b !== 0);
   }
 
   /** 设置背景色；null / 纯黑 = 关闭。 */
@@ -237,9 +261,10 @@ export class BackgroundPass implements IPass, TargetFormatAware {
    */
   execute(encoder: GPUCommandEncoder, target: GPUTextureView, _time?: number): void {
     if (this._destroyed) return;
-    const c = sanitizeBackgroundColor(this._color);
+    const c = this._colorScratch;
+    const hasColor = this._sanitizeInto(c);
     // 缺省黑 / 关闭：不编码任何命令（缺省路径逐字节不变）
-    if (!c || (c.r === 0 && c.g === 0 && c.b === 0)) return;
+    if (!hasColor || (c.r === 0 && c.g === 0 && c.b === 0)) return;
     if (!this._pipeline || !this._bindGroup || !this._uniformBuffer) this.prepare();
     if (!this._pipeline || !this._bindGroup || !this._uniformBuffer) {
       // 正常路径走不到这里（prepare 同步建资源）；只在 device 不可用时发生——警告一次，不逐帧刷屏
@@ -259,21 +284,25 @@ export class BackgroundPass implements IPass, TargetFormatAware {
     this._uboData[5] = 0;
     this._uboData[6] = 0;
     this._uboData[7] = 0;
-    this._context.device.queue.writeBuffer(this._uniformBuffer, 0, this._uboData);
+    // 逐位去重：颜色 / 线性标志与上次已上传载荷逐 32 位相同 → 跳过上传
+    const bits = this._uboBits;
+    const uploaded = this._uboUploaded;
+    let dirty = true;
+    if (uploaded) {
+      dirty = false;
+      for (let i = 0; i < bits.length; i++) {
+        if (bits[i] !== uploaded[i]) { dirty = true; break; }
+      }
+    }
+    if (dirty) {
+      this._context.device.queue.writeBuffer(this._uniformBuffer, 0, this._uboData);
+      (this._uboUploaded ??= new Uint32Array(bits.length)).set(bits);
+    }
 
-    const pass = encoder.beginRenderPass({
-      label: 'Background Pass',
-      colorAttachments: [{
-        view: target,
-        loadOp:  'load', // 目标里已是光照结果——只覆盖天空像素，绝不能 clear
-        storeOp: 'store',
-      }],
-      depthStencilAttachment: {
-        // 只读挂 GBuffer 深度（depthReadOnly 时不许写 depthLoadOp / depthStoreOp）
-        view: this._gbufferPass.getDepthView(),
-        depthReadOnly: true,
-      },
-    });
+    this._colorAttachment.view = target;
+    (this._passDescriptor.depthStencilAttachment as GPURenderPassDepthStencilAttachment).view =
+      this._gbufferPass.getDepthView();
+    const pass = encoder.beginRenderPass(this._passDescriptor);
     pass.setPipeline(this._pipeline);
     pass.setBindGroup(0, this._bindGroup);
     pass.draw(3); // 全屏三角形
@@ -288,9 +317,25 @@ export class BackgroundPass implements IPass, TargetFormatAware {
     this._pipeline = null;
     this._bindGroup = null;
     this._bgl = null;
+    this._uboUploaded = null;
   }
 
   // ── Private ────────────────────────────────────────────────────────────────
+
+  /**
+   * 把当前颜色的净化结果写进 `out`（与 {@link sanitizeBackgroundColor} 逐项同语义：null → false；
+   * 非有限 → 0；RGB 下限 0、不设上限；alpha 夹 [0,1]）。零分配，供 {@link active} / {@link execute} 共用。
+   */
+  private _sanitizeInto(out: { r: number; g: number; b: number; a: number }): boolean {
+    const color = this._color;
+    if (!color) return false;
+    const r = color.red, g = color.green, b = color.blue, a = color.alpha;
+    out.r = Math.max(0, Number.isFinite(r) ? r : 0);
+    out.g = Math.max(0, Number.isFinite(g) ? g : 0);
+    out.b = Math.max(0, Number.isFinite(b) ? b : 0);
+    out.a = Math.min(1, Math.max(0, Number.isFinite(a) ? a : 0));
+    return true;
+  }
 
   private _buildPipeline(): void {
     const device = this._context.device;

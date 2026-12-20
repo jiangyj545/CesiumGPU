@@ -630,6 +630,11 @@ export class EntityVisualizer {
     // 脏标记不在此清零：由 consumeChange() 消费时清零，保证 update 窗口外
     //（definitionChanged → _rebuild / collectionChanged）的变更不被吞掉。
     this._time = time;
+    // 没有任何被跟踪实体：下面两段都只遍历 _visuals（空表 = 逐项无操作），提前返回省掉每帧
+    // `_screenDpr()` → 宿主 `viewportHeightPx`（Scene 实现读 canvas.clientHeight，可能触发
+    // 样式 / 布局查询）。`_lastScreenDpr` 不推进是安全的：新建图元时 `_addPrimitive`
+    // 直接用 `_screenDpr()` 赋值，之后有实体时 update 再按实际 dpr 同步。
+    if (this._visuals.size === 0) return;
 
     // Screen-space polyline width: CSS→device pixel factor (canvas resize /
     // display moves). Pushed into ribbon primitives only when it changed.

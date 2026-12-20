@@ -16,7 +16,9 @@ import {
 import {
   CAMERA_UBO_SIZE,
   buildCameraRtcTail,
+  createCameraRtcTailScratch,
   writeCameraUniforms,
+  type CameraRtcTailScratch,
 } from '../../renderer/CameraUniforms';
 import type { CameraJitter } from '../../renderer/CameraUniforms';
 
@@ -126,6 +128,17 @@ export class TransparentPass implements IPass {
 
   /** Camera reference (set each frame via updateCamera) for frustum culling. */
   private _camera: Camera | null = null;
+  /**
+   * 相机 UBO 打包复用缓冲 + 逐 32 位位快照（null = 尚未上传过 → 下一次必写）。打包结果与
+   * 上次已上传载荷完全相同 → 跳过 `writeBuffer`（静止相机下每帧省一次 336 B 上传）；
+   * 任何字段（含 RTC 尾段 / TAA 抖动 / 视口）变化都上传，字节逐位不变。
+   */
+  private readonly _cameraUboData: Float32Array<ArrayBuffer> = new Float32Array(CAMERA_UBO_SIZE / 4);
+  private readonly _cameraUboBits: Uint32Array<ArrayBuffer> = new Uint32Array(
+    this._cameraUboData.buffer, this._cameraUboData.byteOffset, CAMERA_UBO_SIZE / 4);
+  private _cameraUboUploaded: Uint32Array<ArrayBuffer> | null = null;
+  /** `buildCameraRtcTail` 就地重填壳（本 pass 自持，不与 Scene 共享）。 */
+  private readonly _rtcTail: CameraRtcTailScratch = createCameraRtcTailScratch();
   /**
    * TAA 抖动（Scene 每帧下发；null = 未抖动）。与 G-Buffer 同一份抖动：半透明
    * 图元的裁剪坐标必须落在和不透明图元同一个像素网格上，WBOIT 的深度比较才对齐。
@@ -269,8 +282,9 @@ export class TransparentPass implements IPass {
    */
   updateCamera(camera: Camera): void {
     this._camera = camera;
-    const data = new Float32Array(CAMERA_UBO_SIZE / 4);
-    const rtcTail = buildCameraRtcTail(camera, this._jitter ?? undefined);
+    // 复用缓冲（未用槽保持 0，与每次 new 的全零数组逐位一致）与尾段复用壳（只在本函数内消费）。
+    const data = this._cameraUboData;
+    const rtcTail = buildCameraRtcTail(camera, this._jitter ?? undefined, this._rtcTail);
     // Layout lives in src/renderer/CameraUniforms.ts (single source of truth).
     writeCameraUniforms(data, {
       viewMatrix:           camera.viewMatrix.values,
@@ -285,7 +299,19 @@ export class TransparentPass implements IPass {
       positionHi:           rtcTail.positionHi,
       positionLo:           rtcTail.positionLo,
     });
+    // 逐位去重：打包结果与上次已上传载荷的 32 位位完全相同 → 跳过上传
+    const bits = this._cameraUboBits;
+    const uploaded = this._cameraUboUploaded;
+    let dirty = true;
+    if (uploaded) {
+      dirty = false;
+      for (let i = 0; i < bits.length; i++) {
+        if (bits[i] !== uploaded[i]) { dirty = true; break; }
+      }
+    }
+    if (!dirty) return;
     this._context.writeBuffer(this.cameraUniformBuffer, 0, data);
+    (this._cameraUboUploaded ??= new Uint32Array(bits.length)).set(bits);
   }
 
   /**

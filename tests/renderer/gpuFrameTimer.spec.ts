@@ -327,4 +327,73 @@ describe('GpuFrameTimer（timestamp-query 环形回读）', () => {
     expect(h.resolveQuerySet).toHaveBeenLastCalledWith(h.querySet, 0, 2, h.resolve, 0);
     expect(h.copyBufferToBuffer).toHaveBeenLastCalledWith(h.resolve, 0, h.staging[0], 0, 16);
   });
+
+  /**
+   * stride 契约（Scene 层 `seq % gpuTimingStride === 0` 门控依赖的不变量）：
+   * 1) 槽位只由调用方传入的 `seq % ringSlots` 决定，不另外维护「调用次数」计数器——稀疏 seq
+   *    （0, 2, 4, 6）仍按 seq 落槽，readback 回调的 seq 与调用方传入的一致；
+   * 2) 调用方对非采样帧不调用任何方法时，timer 不产生任何命令 / mapAsync（所有命令都只在三个
+   *    方法体内发起，没有隐式的逐帧行为）。
+   * 红-proof 变异点：
+   * - 把 beginFrame / endFrame / readback 里的 `seq % this._ringSlots` 改成内部自增计数器取模
+   *   → seq 2 会落到槽 1（writeIndex 2/3、resolve 偏移 256）而不是槽 2（4/5、512），断言红；
+   * - 把 readback 回调的 seq 改成槽号 → onSample 收到 [0, 2, 0, 2] 而不是 [0, 2, 4, 6]，断言红；
+   * - 构造函数里预置一条时间戳命令 / readback 自动重放 → 「跳过帧零命令」计数断言红。
+   */
+  it('stride 契约：稀疏 seq（0,2,4,6）按 seq % ringSlots 落槽、回读按传入 seq 配对；跳过帧零命令零 mapAsync', async () => {
+    const h = makeHarness();
+    const timer = new GpuFrameTimer(h.device);
+    const onSample = vi.fn();
+    timer.onSample = onSample;
+    const maps = (): number => h.staging.reduce((n, s) => n + s.mapAsync.mock.calls.length, 0);
+
+    // 采样帧 seq = 0（槽 0）：写 0 / 1，resolve 偏移 0，拷到 staging[0]，回读回调 seq = 0
+    timer.beginFrame(h.encoder, 0);
+    expect(timer.endFrame(h.encoder, 0)).toBe(true);
+    timer.readback(0);
+    await settle();
+    expect(onSample).toHaveBeenCalledWith(0, 3.099);
+
+    // 跳过一帧（seq = 1）：调用方什么都不调 → 命令与 mapAsync 计数原地不动
+    const passesBefore = h.beginComputePass.mock.calls.length;
+    const resolvesBefore = h.resolveQuerySet.mock.calls.length;
+    const copiesBefore = h.copyBufferToBuffer.mock.calls.length;
+    const mapsBefore = maps();
+    expect(h.beginComputePass.mock.calls.length).toBe(passesBefore);
+    expect(h.resolveQuerySet.mock.calls.length).toBe(resolvesBefore);
+    expect(h.copyBufferToBuffer.mock.calls.length).toBe(copiesBefore);
+    expect(maps()).toBe(mapsBefore);
+
+    // 采样帧 seq = 2（槽 2）：writeIndex = 2 × 2 = 4 / 5，resolve 偏移 = 2 × 256 = 512，拷到 staging[2]
+    timer.beginFrame(h.encoder, 2);
+    expect(h.beginComputePass.mock.calls[h.beginComputePass.mock.calls.length - 1]![0]).toMatchObject({
+      timestampWrites: { querySet: h.querySet, beginningOfPassWriteIndex: 4 },
+    });
+    expect(timer.endFrame(h.encoder, 2)).toBe(true);
+    expect(h.beginComputePass.mock.calls[h.beginComputePass.mock.calls.length - 1]![0]).toMatchObject({
+      timestampWrites: { querySet: h.querySet, endOfPassWriteIndex: 5 },
+    });
+    expect(h.resolveQuerySet).toHaveBeenLastCalledWith(h.querySet, 4, 2, h.resolve, RESOLVE_ALIGN * 2);
+    expect(h.copyBufferToBuffer).toHaveBeenLastCalledWith(h.resolve, RESOLVE_ALIGN * 2, h.staging[2], 0, 16);
+    timer.readback(2);
+    await settle();
+
+    // 槽 0 / 槽 2 已被前两次 readback 释放 → seq = 4 复用槽 0、seq = 6 复用槽 2
+    timer.beginFrame(h.encoder, 4);
+    expect(timer.endFrame(h.encoder, 4)).toBe(true);
+    timer.readback(4);
+    await settle();
+    timer.beginFrame(h.encoder, 6);
+    expect(timer.endFrame(h.encoder, 6)).toBe(true);
+    timer.readback(6);
+    await settle();
+
+    expect(onSample.mock.calls.map((c) => c[0])).toEqual([0, 2, 4, 6]);
+    for (const call of onSample.mock.calls) expect(call[1]).toBeCloseTo(3.099, 6);
+    // 只碰过槽 0 与槽 2（各两次）；槽 1 / 槽 3 从未被 mapAsync
+    expect(h.staging[0]!.mapAsync).toHaveBeenCalledTimes(2);
+    expect(h.staging[2]!.mapAsync).toHaveBeenCalledTimes(2);
+    expect(h.staging[1]!.mapAsync).not.toHaveBeenCalled();
+    expect(h.staging[3]!.mapAsync).not.toHaveBeenCalled();
+  });
 });

@@ -278,6 +278,9 @@ export class SplatPass implements IPass, TargetFormatAware {
    */
   execute(encoder: GPUCommandEncoder, target: GPUTextureView, _time: number): void {
     if (this._destroyed || this._context.deviceLost) return;
+    // 空集合且无分块层：下面的 collection.update（零层）/ visible()（零模型 → 新数组）/ 合计对象 /
+    // 视口对象全是空操作（visibleSplats 恒 0、原样早退），直接返回——没有高斯模型的页面每帧零分配。
+    if (this._collection.list.length === 0 && this._collection.layers.length === 0) return;
 
     const camera = this._camera;
     // 分块层挂点：在 visible() 之前驱动层按当前相机 / 视口选块（首帧 0 可见也能选出块）。

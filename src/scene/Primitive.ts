@@ -254,6 +254,20 @@ export class Primitive {
   /** 上次真正上传的 48 × f32 比特快照；null = 当前 `_modelUniformBuffer` 还没收到过上传。 */
   private _modelUboUploaded: Uint32Array<ArrayBuffer> | null = null;
 
+  // ── P5a 输入版早退快照（见 `_modelInputsChanged`）────────────────────────────
+  /** 当前模型矩阵的 16 × f32 位暂存 + 上次打包时的同一份比特快照。 */
+  private readonly _modelInMatrixScratch = new Float32Array(16);
+  private readonly _modelInMatrixBits = new Uint32Array(this._modelInMatrixScratch.buffer);
+  private readonly _modelInMatrixPrev = new Uint32Array(16);
+  /** RTC 尾段输入（`_origin` 或矩阵 RTC 的 `exactTranslation`）的 3 × f64 位暂存与快照。 */
+  private readonly _modelInTailScratch = new Float64Array(3);
+  private readonly _modelInTailBits = new Uint32Array(this._modelInTailScratch.buffer);
+  private readonly _modelInTailPrev = new Uint32Array(6);
+  /** 上次打包时尾段输入是否为 null（无 RTC 图元 / 矩阵 RTC 无旁车）。 */
+  private _modelInTailNull = true;
+  /** 上次打包时的地表深度偏置开关。 */
+  private _modelInGroundDepthBias = false;
+
   private _color: Color;
   private _alpha: number;
 
@@ -633,18 +647,24 @@ export class Primitive {
    * Bind and draw this primitive in the G-Buffer pass.
    * @param pass         - active render pass encoder
    * @param cameraGroup  - bind group 0 (camera uniforms)
+   * @param cameraBound  - true = 调用方已在本 pass 当前管线下把 `cameraGroup` 绑到组 0
+   *                       （同 layout 下 `setPipeline` 不重置已绑定的组）→ 跳过冗余的
+   *                       `setBindGroup(0)`。缺省 false = 历史行为（每次都绑）。
+   * @returns 本次调用结束后组 0 是否已绑定：true = 本次画了或调用方已绑；false = 早退
+   *          未绘制且调用方也没绑（调用方据此不得假设组 0 已绑）。
    */
-  drawOpaque(pass: GPURenderPassEncoder, cameraGroup: GPUBindGroup): void {
-    if (!this.show || this._translucent) return;
-    if (!this._opaqueModelBindGroup) return;
+  drawOpaque(pass: GPURenderPassEncoder, cameraGroup: GPUBindGroup, cameraBound = false): boolean {
+    if (!this.show || this._translucent) return cameraBound;
+    if (!this._opaqueModelBindGroup) return cameraBound;
 
     this._updateModelUBO();
 
-    pass.setBindGroup(0, cameraGroup);
+    if (!cameraBound) pass.setBindGroup(0, cameraGroup);
     pass.setBindGroup(1, this._opaqueModelBindGroup);
     pass.setVertexBuffer(0, this._vertexBuffer);
     pass.setIndexBuffer(this._indexBuffer, 'uint32');
     pass.drawIndexed(this._indexCount);
+    return true;
   }
 
   /**
@@ -809,12 +829,14 @@ export class Primitive {
    * setter），每帧最多各来一次，而位姿绝大多数帧不变——此前每次都新分配两个数组并无条件
    * writeBuffer（千级瓦片 = 每帧千次 192 B 下发 + 2000 次分配）。
    *
-   * 判脏按**输出数据**的 32 位比特：modelMatrix.values、_origin、_transSplit、
-   * modelMatrix.exactTranslation、_groundDepthBias 任一输入变了，打包结果必然不同，天然
-   * 全覆盖；上传的字节与旧算法逐位相同。复用的缓冲可以安全地交给 writeBuffer——
+   * P5a 输入版早退：输入（modelMatrix.values、RTC 尾段、_groundDepthBias）与上次打包时
+   * 逐位相同就直接返回，省掉整段法线矩阵拷贝 / fround / 48 槽位比对；首帧（尚未上传）必走
+   * 打包。输入不同才走原算法，再按**输出数据**的 32 位比特判要不要真的 writeBuffer——
+   * 上传的字节与旧算法逐位相同（NaN / −0 稳定）。复用的缓冲可以安全地交给 writeBuffer——
    * GPUQueue.writeBuffer 在调用时就拷走数据（Scene 局部光 UBO 同款先例）。
    */
   private _updateModelUBO(): void {
+    if (this._modelUboUploaded !== null && !this._modelInputsChanged()) return;
     const m = this.modelMatrix.values;
 
     // Compute the normal matrix = transpose(inverse(upper-left 3x3 of model))
@@ -875,12 +897,66 @@ export class Primitive {
       for (let i = 0; i < 48; i++) {
         if (uploaded[i] !== bits[i]) { same = false; break; }
       }
-      if (same) return;
-      uploaded.set(bits);
+      if (!same) {
+        uploaded.set(bits);
+        this._context.writeBuffer(this._modelUniformBuffer, 0, data);
+      }
     } else {
       this._modelUboUploaded = new Uint32Array(bits); // 当前缓冲的首次上传
+      this._context.writeBuffer(this._modelUniformBuffer, 0, data);
     }
-    this._context.writeBuffer(this._modelUniformBuffer, 0, data);
+    // 输入快照紧跟打包（含「输入变了但输出比特恰同」而免上传的分支）：下次同输入直接早退。
+    this._recordModelInputs();
+  }
+
+  /** 打包时取的 RTC 尾段输入：`_origin` 优先，其次矩阵 RTC 的精确平移旁车（可能为 null）。 */
+  private _modelTailInput(): ArrayLike<number> | null {
+    if (this._origin) return this._origin;
+    return this._transSplit ? this.modelMatrix.exactTranslation : null;
+  }
+
+  /**
+   * P5a：当前输入是否与上次打包时逐位不同。输入全集 = `modelMatrix.values`（16 × f32）、
+   * 尾段（`_origin` 或 `exactTranslation` 的 3 × f64 / null）、`_groundDepthBias`；全部按
+   * 比特比较（NaN 稳定、+0 与 −0 区分）。相同 ⇒ 打包输出必然逐位相同，可整段跳过。
+   */
+  private _modelInputsChanged(): boolean {
+    this._modelInMatrixScratch.set(this.modelMatrix.values);
+    const cur = this._modelInMatrixBits;
+    const prev = this._modelInMatrixPrev;
+    for (let i = 0; i < 16; i++) {
+      if (cur[i] !== prev[i]) return true;
+    }
+    const tail = this._modelTailInput();
+    if (tail === null) {
+      if (!this._modelInTailNull) return true;
+    } else {
+      if (this._modelInTailNull) return true;
+      const s = this._modelInTailScratch;
+      s[0] = tail[0]; s[1] = tail[1]; s[2] = tail[2];
+      const bits = this._modelInTailBits;
+      const tailPrev = this._modelInTailPrev;
+      for (let i = 0; i < 6; i++) {
+        if (bits[i] !== tailPrev[i]) return true;
+      }
+    }
+    return this._groundDepthBias !== this._modelInGroundDepthBias;
+  }
+
+  /** 把当前输入记入快照（紧跟在一次真正打包之后调用；与 `_updateModelUBO` 读的输入在调用内不变）。 */
+  private _recordModelInputs(): void {
+    this._modelInMatrixScratch.set(this.modelMatrix.values);
+    this._modelInMatrixPrev.set(this._modelInMatrixBits);
+    const tail = this._modelTailInput();
+    if (tail === null) {
+      this._modelInTailNull = true;
+    } else {
+      this._modelInTailNull = false;
+      const s = this._modelInTailScratch;
+      s[0] = tail[0]; s[1] = tail[1]; s[2] = tail[2];
+      this._modelInTailPrev.set(this._modelInTailBits);
+    }
+    this._modelInGroundDepthBias = this._groundDepthBias;
   }
 
   private _updateMaterialUBO(): void {

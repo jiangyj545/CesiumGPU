@@ -206,6 +206,15 @@ export class OverlayPass implements IPass {
 
   /** Monotonic frame counter driving deferred texture retirement. */
   private _frameIndex = 0;
+  /**
+   * 相机 UBO 打包复用缓冲 + 逐 32 位位快照（null = 尚未上传过 → 下一次必写）。打包结果与
+   * 上次已上传载荷完全相同 → 跳过 `writeBuffer`（静止相机 / 关 TAA 时每帧省一次 96 B 上传）；
+   * viewProj / 视口 / 抖动任一变化都上传，字节与每次新建数组的旧写法逐位一致。
+   */
+  private readonly _cameraUboData: Float32Array<ArrayBuffer> = new Float32Array(OVERLAY_CAMERA_UBO_SIZE >> 2);
+  private readonly _cameraUboBits: Uint32Array<ArrayBuffer> = new Uint32Array(
+    this._cameraUboData.buffer, this._cameraUboData.byteOffset, OVERLAY_CAMERA_UBO_SIZE >> 2);
+  private _cameraUboUploaded: Uint32Array<ArrayBuffer> | null = null;
   private _labelCanvas: HTMLCanvasElement | null = null;
 
   /** CPU-built quad data for the current frame. */
@@ -273,6 +282,8 @@ export class OverlayPass implements IPass {
       size:  OVERLAY_CAMERA_UBO_SIZE,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
+    // 新缓冲：作废「上次已上传」快照（prepare 可重复调用，新缓冲首帧必须真正写一次）
+    this._cameraUboUploaded = null;
 
     this._cameraBindGroup = device.createBindGroup({
       label:  'Overlay.CameraBG',
@@ -355,8 +366,9 @@ export class OverlayPass implements IPass {
     this._height = this._context.drawingBufferHeight || 1;
 
     // Mirrors OverlayCamera — offsets single source: OVERLAY_CAMERA_OFFSETS
-    // (byte offset >> 2 = index).
-    const uniform = new Float32Array(OVERLAY_CAMERA_UBO_SIZE >> 2);
+    // (byte offset >> 2 = index). 复用缓冲：只写固定下标（18 / 19 / 23 槽保持 0），与每次 new 的
+    // 全零数组逐位一致。
+    const uniform = this._cameraUboData;
     const o = OVERLAY_CAMERA_OFFSETS;
     uniform.set(camera.viewProjectionMatrix.values, o.viewProj >> 2);
     uniform[o.viewport >> 2]       = this._width;
@@ -364,10 +376,23 @@ export class OverlayPass implements IPass {
     uniform[o.params >> 2]         = DEPTH_BIAS; // params.x
     uniform[(o.params >> 2) + 1]   = this._jitterX; // params.y：TAA 抖动 jx（像素）
     uniform[(o.params >> 2) + 2]   = this._jitterY; // params.z：TAA 抖动 jy（像素）
-    this._context.writeBuffer(this._cameraUBO, 0, uniform);
+    // 逐位去重：与上次已上传载荷的 32 位位完全相同 → 跳过上传
+    const bits = this._cameraUboBits;
+    const uploaded = this._cameraUboUploaded;
+    let dirty = true;
+    if (uploaded) {
+      dirty = false;
+      for (let i = 0; i < bits.length; i++) {
+        if (bits[i] !== uploaded[i]) { dirty = true; break; }
+      }
+    }
+    if (dirty) {
+      this._context.writeBuffer(this._cameraUBO, 0, uniform);
+      (this._cameraUboUploaded ??= new Uint32Array(bits.length)).set(bits);
+    }
 
     this._quadCount = 0;
-    this._segments  = [];
+    this._segments.length = 0; // 原地清空（execute 只读本次 updateCamera 产出的段），不再每帧新建数组
     // Contiguous run of point quads sharing one bind group → drawn in one call.
     let pointSegment: DrawSegment | null = null;
 

@@ -77,6 +77,37 @@ export class LightingPass implements IPass {
 
   private _cameraUniformBuffer: GPUBuffer;
   private _lightingUniformBuffer: GPUBuffer;
+  /**
+   * Camera / Lighting UBO 打包复用缓冲 + 逐 32 位位快照（null = 尚未上传过 → 下一帧必写）。
+   * 打包后与上次已上传载荷按 u32 逐位比对，完全相同才跳过 `writeBuffer`（静止相机 / 静止灯光
+   * 下每帧省两次上传）；任何字段变化都上传，字节与每次新建数组的旧写法逐位一致。
+   */
+  private readonly _cameraUboData: Float32Array<ArrayBuffer> = new Float32Array(CAMERA_UBO_SIZE / 4);
+  private readonly _cameraUboBits: Uint32Array<ArrayBuffer> = new Uint32Array(
+    this._cameraUboData.buffer, this._cameraUboData.byteOffset, CAMERA_UBO_SIZE / 4);
+  private _cameraUboUploaded: Uint32Array<ArrayBuffer> | null = null;
+  private readonly _lightingUboData: Float32Array<ArrayBuffer> = new Float32Array(MAX_LIGHTS * 12 + 4);
+  private readonly _lightingUboBits: Uint32Array<ArrayBuffer> = new Uint32Array(
+    this._lightingUboData.buffer, this._lightingUboData.byteOffset, MAX_LIGHTS * 12 + 4);
+  private readonly _lightingUboCountView: Uint32Array<ArrayBuffer> = new Uint32Array(
+    this._lightingUboData.buffer, MAX_LIGHTS * 12 * 4, 4);
+  private _lightingUboUploaded: Uint32Array<ArrayBuffer> | null = null;
+  /**
+   * 光照 pass 描述符复用：每帧只改 `view` 与 `clearValue`（HDR / LDR 两个常量对象），不再新建
+   * 描述符 + 附件 + 清屏色对象。WebGPU 在 beginRenderPass 调用时同步读取字典，复用等价。
+   */
+  private readonly _clearLdr: GPUColor = { r: 0.0, g: 0.0, b: 0.05, a: 1.0 };
+  private readonly _clearHdr: GPUColor = { r: 0.0, g: 0.0, b: 0.02, a: 1.0 };
+  private readonly _colorAttachment: GPURenderPassColorAttachment = {
+    view: null as unknown as GPUTextureView,
+    clearValue: this._clearLdr,
+    loadOp:  'clear',
+    storeOp: 'store',
+  };
+  private readonly _passDescriptor: GPURenderPassDescriptor = {
+    label: 'Lighting Pass',
+    colorAttachments: [this._colorAttachment],
+  };
 
   private _gbufferPass: GBufferPass;
   /**
@@ -634,7 +665,8 @@ export class LightingPass implements IPass {
    * Update camera uniform buffer.
    */
   updateCamera(camera: Camera): void {
-    const data = new Float32Array(CAMERA_UBO_SIZE / 4);
+    // 复用缓冲：writeCameraUniforms 只写固定下标（未用槽保持 0），与每次 new 的全零数组逐位一致。
+    const data = this._cameraUboData;
     // Layout lives in src/renderer/CameraUniforms.ts (single source of truth).
     writeCameraUniforms(data, {
       viewMatrix:           camera.viewMatrix.values,
@@ -647,7 +679,19 @@ export class LightingPass implements IPass {
       far:                  camera.frustum.far,
     });
 
+    // 逐位去重：与上次已上传载荷的 32 位位完全相同 → 跳过上传
+    const bits = this._cameraUboBits;
+    const uploaded = this._cameraUboUploaded;
+    let dirty = true;
+    if (uploaded) {
+      dirty = false;
+      for (let i = 0; i < bits.length; i++) {
+        if (bits[i] !== uploaded[i]) { dirty = true; break; }
+      }
+    }
+    if (!dirty) return;
     this._context.writeBuffer(this._cameraUniformBuffer, 0, data);
+    (this._cameraUboUploaded ??= new Uint32Array(bits.length)).set(bits);
   }
 
   /**
@@ -656,7 +700,9 @@ export class LightingPass implements IPass {
   updateLights(lights: DirectionalLight[]): void {
     const count = Math.min(lights.length, MAX_LIGHTS);
     const LIGHT_FLOATS = 12; // 48 bytes / 4
-    const data = new Float32Array(MAX_LIGHTS * LIGHT_FLOATS + 4);
+    // 复用缓冲先清零：旧写法每次新建全零数组，上一帧多出的灯光槽不能残留。
+    const data = this._lightingUboData;
+    data.fill(0);
 
     for (let i = 0; i < count; i++) {
       const ld = lights[i].toFloat32Array();
@@ -664,10 +710,21 @@ export class LightingPass implements IPass {
     }
 
     // lightCount (u32) at offset MAX_LIGHTS * LIGHT_FLOATS
-    const countView = new Uint32Array(data.buffer, MAX_LIGHTS * LIGHT_FLOATS * 4, 4);
-    countView[0] = count;
+    this._lightingUboCountView[0] = count;
 
+    // 逐位去重（同 updateCamera）：灯光数量 / 方向 / 颜色未变 → 跳过上传
+    const bits = this._lightingUboBits;
+    const uploaded = this._lightingUboUploaded;
+    let dirty = true;
+    if (uploaded) {
+      dirty = false;
+      for (let i = 0; i < bits.length; i++) {
+        if (bits[i] !== uploaded[i]) { dirty = true; break; }
+      }
+    }
+    if (!dirty) return;
     this._context.writeBuffer(this._lightingUniformBuffer, 0, data);
+    (this._lightingUboUploaded ??= new Uint32Array(bits.length)).set(bits);
   }
 
   /**
@@ -727,18 +784,10 @@ export class LightingPass implements IPass {
       return;
     }
 
-    const pass = encoder.beginRenderPass({
-      label: 'Lighting Pass',
-      colorAttachments: [{
-        view: outputView,
-        // HDR 路径背景更暗（(0,0,0.02,1)）：后续 bloom 阈值提取不被背景抬亮
-        clearValue: this._hdr
-          ? { r: 0.0, g: 0.0, b: 0.02, a: 1.0 }
-          : { r: 0.0, g: 0.0, b: 0.05, a: 1.0 },
-        loadOp:     'clear',
-        storeOp:    'store',
-      }],
-    });
+    // HDR 路径背景更暗（(0,0,0.02,1)）：后续 bloom 阈值提取不被背景抬亮
+    this._colorAttachment.view = outputView;
+    this._colorAttachment.clearValue = this._hdr ? this._clearHdr : this._clearLdr;
+    const pass = encoder.beginRenderPass(this._passDescriptor);
 
     pass.setPipeline(this._pipeline);
     pass.setBindGroup(0, this._cameraBindGroup);

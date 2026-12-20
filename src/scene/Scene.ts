@@ -29,7 +29,13 @@ import { EntityCollection } from '../dataSource/EntityCollection';
 import { EffectManager } from '../effect/EffectManager';
 import { PostProcessManager } from '../postprocessing/PostProcessManager';
 import { RenderTexture } from '../renderer/RenderTexture';
-import { CAMERA_UBO_SIZE, buildCameraRtcTail, writeCameraUniforms } from '../renderer/CameraUniforms';
+import {
+  CAMERA_UBO_SIZE,
+  buildCameraRtcTail,
+  createCameraRtcTailScratch,
+  writeCameraUniforms,
+  type CameraRtcTailScratch,
+} from '../renderer/CameraUniforms';
 import type { CameraJitter } from '../renderer/CameraUniforms';
 import { ShadowMap } from '../shadow/ShadowMap';
 import type { CloudShadowReceiverBinding, AerialReceiverBinding } from './passes/LightingPass';
@@ -61,10 +67,29 @@ import type { Clock } from '../core/Clock';
  *   默认 4 槽，不受影响。
  * - MAX_SAMPLES = 4096：公开样本上限（超出丢最旧）。
  * - MAX_PENDING = 1024：seq → cpuMs 配对表上限（正常 ≤ 环槽数 256；仅 readback 停用时兜底淘汰）。
+ * - STRIDE（gpuTimingStride，Scene 构造选项）：每 stride 个渲染帧才编码一次括号、发起一次 mapAsync
+ *   （主线程挤压降到 1/stride）；采样帧 seq 是 stride 的倍数，同一槽的复用间隔仍是 256 帧（壁钟余量
+ *   不随 stride 变小）。缺省 1 = 逐渲染帧（第四波起基准页也全用 1：GPU 背压门控 + 保持帧下回读不再饿死；
+ *   第三波 points-1m 曾用 4 对抗无门控时的回读饿死）。
  */
 const GPU_TIMING_RING_SLOTS = 256;
 const GPU_TIMING_MAX_SAMPLES = 4096;
 const GPU_TIMING_MAX_PENDING = 1024;
+
+/**
+ * `gpuTimingStride` 的唯一校验规则（`ViewerOptions.gpuTimingStride` 与 `Scene` 构造选项共用）：
+ * - `undefined` → `1`（缺省 = 逐帧采样，命令流与引入 stride 之前逐字节相同）；
+ * - 正整数 → 原样返回；
+ * - 其余（`0` / 负数 / 小数 / `NaN` / `±Infinity` / 非数字）→ 抛 `RangeError`（先校验后写入，
+ *   调用方不得在抛错前改动任何状态）。
+ */
+export function resolveGpuTimingStride(stride: number | undefined): number {
+  if (stride === undefined) return 1;
+  if (!Number.isInteger(stride) || stride < 1) {
+    throw new RangeError(`gpuTimingStride 须为正整数，收到 ${String(stride)}`);
+  }
+  return stride;
+}
 
 /**
  * PBR 渲染配置（{@link Scene.pbr}，设计 §4）。
@@ -373,6 +398,18 @@ export class Scene {
    * resize 重建（RenderTexture.ensure 内部）均走该单一来源。
    */
   private _sceneColorRT: RenderTexture | null = null;
+  // ── 保持帧（Viewer GPU 背压门控；默认关闭 = 零纹理、零命令）──────────────────────
+  /** 是否在每次 render() 末尾把交换链成品拷进保持帧纹理（Viewer 首次发现 GPU 在途跨 rAF 时开启）。 */
+  private _retainPresentFrame = false;
+  /** 保持帧纹理（与画布后备缓冲同尺寸、同交换链格式；COPY_DST | COPY_SRC）；null = 未建 / 已释放。 */
+  private _heldPresentTexture: GPUTexture | null = null;
+  private _heldPresentW = 0;
+  private _heldPresentH = 0;
+  /**
+   * 保持帧路径出过错（纹理创建失败 / 拷贝被校验拒绝，例如页面自行 reconfigure 画布时没带
+   * COPY_SRC）→ 停用并只告警一次；之后 retain / present 都是 no-op。
+   */
+  private _heldPresentBroken = false;
   /**
    * B1 折射用场景颜色历史：postProcess.enabled 时每帧把 _sceneColorRT
    * copyTexture 进来（effects.execute 之前入队 → 特效采样到的是无特效的
@@ -405,6 +442,20 @@ export class Scene {
   private _globePipeline: GPURenderPipeline | null = null;
   private _cameraUniformBuffer: GPUBuffer | null = null;
   private _cameraBindGroup: GPUBindGroup | null = null;
+  /**
+   * 相机 UBO 每帧打包的复用缓冲（84 × f32）、它的 u32 位视图，以及上次**已上传**载荷的
+   * 位快照（null = 缓冲新建 / 释放后尚未上传过 → 下一帧必写）。打包后逐 32 位比对，
+   * 完全相同才跳过 `writeBuffer`（静止相机下每帧省一次 336 B 上传）；任何字段变化都上传。
+   * 布局 / 打包顺序 / fround 时机与每次新建数组的旧写法完全相同，上传字节逐位一致。
+   */
+  private readonly _cameraUboData: Float32Array<ArrayBuffer> = new Float32Array(CAMERA_UBO_SIZE / 4);
+  private readonly _cameraUboBits: Uint32Array<ArrayBuffer> = new Uint32Array(
+    this._cameraUboData.buffer, this._cameraUboData.byteOffset, CAMERA_UBO_SIZE / 4);
+  private _cameraUboUploaded: Uint32Array<ArrayBuffer> | null = null;
+  /** `buildCameraRtcTail` 的就地重填壳（Scene 自持一份，不与 TransparentPass 共享）。 */
+  private readonly _cameraRtcTail: CameraRtcTailScratch = createCameraRtcTailScratch();
+  /** 传给 `shadow.execute` 的惰性管线 getter（每帧同一个函数对象，不再新建闭包）。 */
+  private readonly _opaquePipelineGetter = (): GPURenderPipeline | null => this.getOpaquePipeline();
 
   /** GPU picking (lazily created on the first {@link pick} call). */
   private _pickPass: PickPass | null = null;
@@ -434,9 +485,18 @@ export class Scene {
    * 不编码时间戳命令）。与 `autoQuality` 的计时路径互不共用（后者超预算会降画质）。
    */
   private readonly _gpuTiming: boolean;
+  /**
+   * GPU 时间戳 stride 采样（`ViewerOptions.gpuTimingStride`，正整数，缺省 1 = 逐帧）：只有
+   * `_gpuTimingSeq % stride === 0` 的帧才编码时间戳括号并把 cpuMs 记入 `_gpuPendingCpu`；
+   * 非采样帧 gpuSeq = -1（零命令、零 mapAsync）。`_gpuTimingSeq` 仍逐帧自增（seq = 帧序号）。
+   */
+  private readonly _gpuTimingStride: number;
   /** 帧计时器：initialize() 时创建；适配器不支持 timestamp-query 时 supported=false（方法全 no-op）。 */
   private _gpuTimer: GpuFrameTimer | null = null;
-  /** gpuTiming 帧序号（每编码一帧 +1）。 */
+  /**
+   * gpuTiming 帧序号（gpuTiming 可用时每次 render() +1，**含 stride 非采样帧**：seq = 帧序号，
+   * 基准页用它界定采样窗）。只有 seq 是 stride 倍数的帧会出现在 `_gpuPendingCpu` / 样本里。
+   */
   private _gpuTimingSeq = 0;
   /** seq → 该帧 `Scene.render()` 同步耗时（等 readback 到账后配对成样本）。 */
   private readonly _gpuPendingCpu = new Map<number, number>();
@@ -476,10 +536,14 @@ export class Scene {
    * @param options.gpuTiming 性能基准 GPU 帧计时（缺省 false）：true 时在 initialize() 建
    *   `GpuFrameTimer`，每帧编码起止时间戳并把 `{ seq, gpuMs, cpuMs }` 推入
    *   `gpuFrameSamples`。
+   * @param options.gpuTimingStride GPU 时间戳采样步长（正整数，缺省 1 = 逐帧）：只有帧序号
+   *   `seq % stride === 0` 的帧编码时间戳括号 / 回读 / 入样本，非采样帧零命令、零 mapAsync。
+   *   非正整数在构造时抛 `RangeError`（此时本对象尚未改动任何状态）。
    */
-  constructor(context: Context, options: { gpuTiming?: boolean } = {}) {
+  constructor(context: Context, options: { gpuTiming?: boolean; gpuTimingStride?: number } = {}) {
     this._context = context;
     this._gpuTiming = options?.gpuTiming === true;
+    this._gpuTimingStride = resolveGpuTimingStride(options?.gpuTimingStride);
 
     // None of these touch context.device — safe to call before initialize().
     this.shadow = new ShadowMap(context);
@@ -674,6 +738,7 @@ export class Scene {
 
   /**
    * GPU 帧计时样本（`ViewerOptions.gpuTiming: true` 时逐帧推入 `{ seq, gpuMs, cpuMs }`；
+   * `gpuTimingStride > 1` 时只含 `seq % stride === 0` 的采样帧，非采样帧不产生样本也不插值；
    * 上限 4096，超出丢最旧；`cpuMs` = `Scene.render()` 同步耗时；缺省关闭时恒空）。
    * 与 `autoQuality` 的计时路径完全独立。
    */
@@ -697,6 +762,145 @@ export class Scene {
       }
     };
     this._gpuTimer = timer;
+  }
+
+  // ── 保持帧（Viewer GPU 背压门控）──────────────────────────────────────────────
+
+  /**
+   * 开启 / 关闭「保持帧留存」。大白话：让引擎每画完一帧都把最终画面复印一份存起来。
+   *
+   * 专业版：开启后每次 {@link render} 在同一 encoder 末尾（所有 pass / frameHooks / 后处理之后、
+   * GPU 时间戳帧尾括号之前）`copyTextureToTexture(交换链 → 内部保持帧纹理)`，供 Viewer 背压门控
+   * 跳帧时用 {@link presentHeldFrame} 原样拷回交换链——合成器每个 rAF 都要拿到一张画布帧，整帧
+   * 不出会让 Chrome 把无节流 rAF 节流到 ~30 ms 一拍。缺省关闭：不建纹理、不编码任何命令（零回归）；
+   * 关闭会释放保持帧纹理。需要画布配置带 `COPY_SRC`（`ContextOptions.canvasHoldUsage`）。
+   * 只留存显示帧：`render({ temporal: false })`（SensorCam 等非显示采集）不留存，保持帧不会被
+   * 传感器机位画面覆盖。拷贝被 WebGPU 校验拒绝 → 停用保持帧并 `console.warn` 一次（不逐帧刷错）。
+   * Viewer 侧有滞回撤防：布防后连续 120 个空闲 rAF（GPU 在途为 0）即关闭留存（`GPU_HOLD_DISARM_FRAMES`）。
+   */
+  retainPresentFrame(enabled: boolean): void {
+    if (!enabled) {
+      this._retainPresentFrame = false;
+      this._releaseHeldPresent();
+      return;
+    }
+    if (this._destroyed) return;
+    this._retainPresentFrame = true;
+  }
+
+  /** 当前是否有可重放的保持帧（false = 还没留过 / 已停用 / 已销毁 / 设备丢失）。 */
+  get hasHeldPresentFrame(): boolean {
+    return this._heldPresentTexture !== null && !this._heldPresentBroken
+      && !this._destroyed && !this._context.deviceLost;
+  }
+
+  /**
+   * 把最近的保持帧拷回交换链并提交（Viewer 背压门控跳帧时调用）：不跑任何 pass、不产生 GPU 计时
+   * 样本、不计入 `_framesRendered`。返回 true = 已提交一张保持帧；false = 无保持帧 / 已停用 / 设备
+   * 丢失 / 画布尺寸刚变（先释放，下一帧 render 按新尺寸重留）——调用方按「本 rAF 不出帧」处理。
+   * 画布尺寸取 `context.drawingBufferWidth/Height`（= 本帧交换链纹理尺寸）。需要画布配置带 `COPY_DST`；
+   * 拷贝被校验拒绝（页面自行 reconfigure 画布没带 COPY_DST）→ 停用保持帧并 `console.warn` 一次。
+   */
+  presentHeldFrame(): boolean {
+    if (!this.hasHeldPresentFrame || !this._heldPresentTexture) return false;
+    const ctx = this._context;
+    const device = ctx.device;
+    const w = ctx.drawingBufferWidth;
+    const h = ctx.drawingBufferHeight;
+    if (w !== this._heldPresentW || h !== this._heldPresentH) {
+      this._releaseHeldPresent(); // 尺寸不同不能拷：释放，下一帧 render 按新尺寸重留
+      return false;
+    }
+    const scoped = typeof device.pushErrorScope === 'function' && typeof device.popErrorScope === 'function';
+    try {
+      if (scoped) device.pushErrorScope('validation');
+      const encoder = device.createCommandEncoder({ label: 'Scene.HeldPresent' });
+      encoder.copyTextureToTexture(
+        { texture: this._heldPresentTexture },
+        { texture: ctx.getCurrentTexture() }, // 同一帧内与 Scene.render 取到的是同一张交换链纹理
+        [w, h, 1],
+      );
+      ctx.submit([encoder.finish()]);
+    } catch (err) {
+      if (scoped) device.popErrorScope().then(() => undefined, (e: unknown) => this._breakHeldPresent(e));
+      this._breakHeldPresent(err);
+      return false;
+    }
+    if (scoped) {
+      const pop = device.popErrorScope();
+      if (pop && typeof pop.then === 'function') {
+        pop.then((err) => { if (err) this._breakHeldPresent(err); }, (err: unknown) => this._breakHeldPresent(err));
+      }
+    }
+    return true;
+  }
+
+  /**
+   * render() 末尾：交换链 → 保持帧（同一 encoder、GPU 时间戳帧尾括号之前 → 拷贝计入本帧 GPU 时间；
+   * 规范保证同一帧内 getCurrentTexture() 返回同一张纹理，所以这里再取一次拿到的就是本帧的交换链纹理）。
+   * 尺寸变了先释放重建。拷贝被校验拒绝（画布配置缺 COPY_SRC）→ 本 encoder 仍会作废（该帧丢失），
+   * 作用域只为拿到错误并停用保持帧，后续帧不再出错。
+   */
+  private _retainHeldPresent(encoder: GPUCommandEncoder): void {
+    if (this._heldPresentBroken || this._destroyed) return;
+    const ctx = this._context;
+    const device = ctx.device;
+    const w = ctx.drawingBufferWidth;
+    const h = ctx.drawingBufferHeight;
+    if (w <= 0 || h <= 0) return;
+    let tex = this._heldPresentTexture;
+    if (tex && (this._heldPresentW !== w || this._heldPresentH !== h)) {
+      this._releaseHeldPresent();
+      tex = null;
+    }
+    if (!tex) {
+      try {
+        tex = device.createTexture({
+          label: 'Scene.HeldPresent',
+          size: [w, h, 1],
+          format: ctx.preferredFormat,
+          usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC,
+        });
+      } catch (err) {
+        this._breakHeldPresent(err);
+        return;
+      }
+      this._heldPresentTexture = tex;
+      this._heldPresentW = w;
+      this._heldPresentH = h;
+    }
+    const scoped = typeof device.pushErrorScope === 'function' && typeof device.popErrorScope === 'function';
+    if (scoped) device.pushErrorScope('validation');
+    // 源 = 本帧交换链纹理（同一帧内 getCurrentTexture() 与 render() 开头取到的是同一张）
+    encoder.copyTextureToTexture({ texture: ctx.getCurrentTexture() }, { texture: tex }, [w, h, 1]);
+    if (scoped) {
+      const pop = device.popErrorScope();
+      if (pop && typeof pop.then === 'function') {
+        pop.then((err) => { if (err) this._breakHeldPresent(err); }, (err: unknown) => this._breakHeldPresent(err));
+      }
+    }
+  }
+
+  /** 停用保持帧（只告警一次）并释放纹理；之后 retain / present 全是 no-op。 */
+  private _breakHeldPresent(err: unknown): void {
+    if (this._heldPresentBroken) return;
+    this._heldPresentBroken = true;
+    this._releaseHeldPresent();
+    console.warn('[Scene] 保持帧已停用（GPU 背压门控跳帧时将不出帧；页面若自行 reconfigure 画布须带 COPY_SRC | COPY_DST）：', err);
+  }
+
+  /** 释放保持帧纹理（幂等）。 */
+  private _releaseHeldPresent(): void {
+    if (this._heldPresentTexture) {
+      try {
+        this._heldPresentTexture.destroy();
+      } catch (err) {
+        console.warn('[Scene] 保持帧纹理释放失败：', err);
+      }
+      this._heldPresentTexture = null;
+    }
+    this._heldPresentW = 0;
+    this._heldPresentH = 0;
   }
 
   /**
@@ -755,6 +959,9 @@ export class Scene {
         size:  CAMERA_UBO_SIZE,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC, // COPY_SRC: RTC 诊断回读
       });
+      // 新缓冲：清掉打包缓冲与「上次已上传」快照（首帧必须真正上传一次，不能与旧设备载荷去重）
+      this._cameraUboData.fill(0);
+      this._cameraUboUploaded = null;
 
       // Build globe geometry
       const globePrimitive = this.globe.initialize();
@@ -991,16 +1198,22 @@ export class Scene {
 
     const ctx     = this._context;
     const device  = ctx.device;
-    // GPU 帧计时（gpuTiming opt-in）：cpuStart 只在计时器可用时取，缺省路径多一次 null 判断即返回。
+    // GPU 帧计时（gpuTiming opt-in）：cpuStart / 采样门控只在计时器可用时评估；缺省路径多一次 null 判断即返回。
     const gpuTimer = this._gpuTimer;
     const gpuOn = gpuTimer !== null && gpuTimer.supported;
-    const cpuStart = gpuOn ? performance.now() : 0;
+    // stride 门控：只有本帧 seq（= 自增前的 _gpuTimingSeq）是 stride 倍数才采样；缺省 stride=1 → 恒 true，
+    // 与引入前逐字节相同。_gpuTimingSeq 无论是否采样都自增（seq = 帧序号，基准页据此界定采样窗）。
+    const gpuSample = gpuOn && this._gpuTimingSeq % this._gpuTimingStride === 0;
+    const cpuStart = gpuSample ? performance.now() : 0;
     const encoder = device.createCommandEncoder({ label: 'Frame Encoder' });
-    // GPU 帧计时括号（帧首）：空 compute pass 写 beginning 时间戳；关闭时 gpuSeq = -1、不编码任何命令。
+    // GPU 帧计时括号（帧首）：空 compute pass 写 beginning 时间戳；关闭 / 非采样帧 gpuSeq = -1、不编码任何命令。
     let gpuSeq = -1;
     if (gpuOn && gpuTimer) {
-      gpuSeq = this._gpuTimingSeq++;
-      gpuTimer.beginFrame(encoder, gpuSeq);
+      const seq = this._gpuTimingSeq++;
+      if (gpuSample) {
+        gpuSeq = seq;
+        gpuTimer.beginFrame(encoder, gpuSeq);
+      }
     }
     // 自动画质 GPU 时间戳括号（帧首）：只有被显示循环 armDisplayFrame() 点过名的这一次 render()
     // 才编码（SensorCam 等一帧内的额外 render() 拿不到点名，返回 -1）；关闭时首行早退、不编码任何命令。
@@ -1051,7 +1264,7 @@ export class Scene {
     // 最小挂点接入（渲染顺序不动；关阴影时 execute/receiverBinding 均为
     // no-op/null，LightingPass 保持原双组管线逐字节回归安全）。
     this.shadow.updateFrame(this.camera, this.lights);
-    this.shadow.execute(encoder, () => this.getOpaquePipeline());
+    this.shadow.execute(encoder, this._opaquePipelineGetter);
     this._lightingPass.setShadowSource(this.shadow.receiverBinding());
     // ── Track C 云影挂点：每帧惰性求值工厂（CloudLayer prepare 前为 null，
     // LightingPass 同引用零开销早退内置；null 时保持原 4 变体管线零回归）──
@@ -1084,7 +1297,11 @@ export class Scene {
     // 在渲染决策前先行推进并读取脏标记，渲染帧内同 time 不会双跑。）
     this.updateDynamicEntities(time);
     // 帧前更新（glTF 节点动画等）：在动态实体之后、pass 消费之前推进
-    for (const fn of this.preFrameUpdaters.slice()) fn(time);
+    // 空表跳过（绝大多数页面不注册）：避免每帧空数组 slice 分配；非空仍走副本迭代
+    //（updater 内增删自身数组安全）。
+    if (this.preFrameUpdaters.length > 0) {
+      for (const fn of this.preFrameUpdaters.slice()) fn(time);
+    }
 
     // ── 统一线性 HDR 色彩管线（设计 §2）────────────────────────────────────
     // 规范：HDR（postProcess.enabled）且 toneMapping !== 'none' 时，场景颜色 RT 为线性域、
@@ -1239,8 +1456,15 @@ export class Scene {
       }
     }
 
+    // ── 保持帧留存（Viewer GPU 背压门控；默认关闭 → 零命令、零纹理）──────────────
+    // 本帧最终成品已在交换链上（TAA / 后处理 / frameHooks 之后）；拷一份到内部纹理，供门控跳帧的
+    // rAF 用 presentHeldFrame() 原样拷回交换链。放在 GPU 时间戳帧尾括号之前 → 拷贝计入本帧 GPU 时间。
+    // 只留存显示帧：`render({ temporal: false })`（SensorCam 等非显示采集直接渲染主画布）不留存——
+    // 否则保持帧会被传感器机位画面覆盖，门控跳帧时持续把错误机位重放到用户画布。
+    if (this._retainPresentFrame && temporal) this._retainHeldPresent(encoder);
+
     // ── Submit ────────────────────────────────────────────────────────────
-    // GPU 帧计时括号（帧尾）：空 pass 写 end 时间戳 + resolve + 拷到 staging（gpuSeq < 0 时 no-op）
+    // GPU 帧计时括号（帧尾）：空 pass 写 end 时间戳 + resolve + 拷到 staging（关闭 / 非采样帧 gpuSeq < 0 时 no-op）
     let gpuCopied = false;
     if (gpuOn && gpuTimer && gpuSeq >= 0) gpuCopied = gpuTimer.endFrame(encoder, gpuSeq);
     // 自动画质时间戳括号（帧尾）：空 pass 写 end 时间戳 + resolve + 拷到 staging（seq < 0 时 no-op）
@@ -1249,7 +1473,8 @@ export class Scene {
     // 提交之后才能 mapAsync 回读（挂起映射的缓冲不能再当拷贝目的地）；顺带做一次队列探针
     this.autoQuality.afterFrameSubmit(aqSeq);
     if (gpuOn && gpuTimer && gpuSeq >= 0 && gpuCopied) {
-      // cpuMs = Scene.render() 同步耗时（含编码与提交）；先登记再回读，等 onSample 配对
+      // cpuMs = Scene.render() 同步耗时（含编码与提交）；先登记再回读，等 onSample 配对。
+      // 只有采样帧（gpuSeq >= 0）走到这里：非采样帧不写 _gpuPendingCpu、不发 mapAsync。
       this._gpuPendingCpu.set(gpuSeq, performance.now() - cpuStart);
       if (this._gpuPendingCpu.size > GPU_TIMING_MAX_PENDING) {
         const oldest = this._gpuPendingCpu.keys().next().value;
@@ -1445,6 +1670,9 @@ export class Scene {
     this._sceneColorRT = null;
     this._sceneColorHistory?.destroy();
     this._sceneColorHistory = null;
+    this._retainPresentFrame = false; // 保持帧随 GPU 资源一起释放（Viewer 复位门控后会重新布防）
+    this._heldPresentBroken = false;  // 新设备（recover）重新给保持帧机会：旧设备的瞬态失败（如建纹理 OOM）不再永久停用
+    this._releaseHeldPresent();
     // EntityVisualizer：解绑实体图元（同时从 primitives 摘除并销毁）；recover 后由 initialize()
     // 重建并按保留的 entities 集合重新跟踪（glTF model 重新异步加载）
     this._entityVisualizer?.destroy();
@@ -1469,6 +1697,7 @@ export class Scene {
     }
     this.primitives.removeAll();
     this._cameraUniformBuffer?.destroy();
+    this._cameraUboUploaded = null; // 缓冲已销毁：恢复 / 重建后首帧必须重新上传
     if (this.effects.list.length > 0) needsRemount.add('effects');
     this.effects.destroy();
     // LOD 源注册表随场景清空（瓦片集 destroy 时各自注销，这里兜底）。
@@ -1481,9 +1710,13 @@ export class Scene {
   // ── Private ────────────────────────────────────────────────────────────────
 
   private _uploadCameraUBO(jitter?: CameraJitter | null): void {
-    if (!this._cameraUniformBuffer) return;
+    const buffer = this._cameraUniformBuffer;
+    if (!buffer) return;
     const cam = this.camera;
-    const data = new Float32Array(CAMERA_UBO_SIZE / 4);
+    // 复用缓冲（首次 / 重新 initialize 后内容为 0 或上一帧的载荷）：writeCameraUniforms 对
+    // 同一组下标逐个覆盖（54 / 55 / 58 / 59 四个垫片槽永远不写、保持 0），与每次 new 的全零
+    // 数组结果逐位相同。
+    const data = this._cameraUboData;
 
     // RTC（相对相机渲染）尾段：proj·viewRot（f64 预乘，view 平移列置零）+
     // 相机位置 double-single 高低位拆分。f64 消除矩阵 f32 化的抵消损失，
@@ -1493,7 +1726,7 @@ export class Scene {
     // 不透明图元落在同一个网格上。
     // TAA 第 ② 波：可选 jitter 只改 viewRotProj（光栅化入口）；省略 / null → 逐位同
     // 引入前（PickPass 的内联副本永远不抖动——拾取结果不能因抖动偏移）。
-    const rtcTail = buildCameraRtcTail(cam, jitter ?? undefined);
+    const rtcTail = buildCameraRtcTail(cam, jitter ?? undefined, this._cameraRtcTail);
 
     // Layout lives in src/renderer/CameraUniforms.ts (single source of truth).
     writeCameraUniforms(data, {
@@ -1510,7 +1743,19 @@ export class Scene {
       positionLo:           rtcTail.positionLo,
     });
 
-    this._context.writeBuffer(this._cameraUniformBuffer, 0, data);
+    // 逐位去重：打包结果与上次已上传的 32 位位完全相同 → 不写（NaN / ±0 载荷按位区分，稳定）。
+    const bits = this._cameraUboBits;
+    const uploaded = this._cameraUboUploaded;
+    let dirty = true;
+    if (uploaded) {
+      dirty = false;
+      for (let i = 0; i < bits.length; i++) {
+        if (bits[i] !== uploaded[i]) { dirty = true; break; }
+      }
+    }
+    if (!dirty) return;
+    this._context.writeBuffer(buffer, 0, data);
+    (this._cameraUboUploaded ??= new Uint32Array(bits.length)).set(bits);
   }
 
   /**

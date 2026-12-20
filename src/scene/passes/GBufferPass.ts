@@ -105,6 +105,23 @@ export class GBufferPass implements IPass {
    * PBR 图元才建（`primitives.hasPbr`），无 PBR 图元的页面零成本（不编译 PBR 着色器模块）。
    */
   private _pbrPipelines: PbrPipelines | null = null;
+  /**
+   * G-Buffer render pass 描述符复用：首次 execute 建好描述符 + 5 个颜色附件（含 clearValue）
+   * + 深度附件，之后只把各 `view` 指向当前 textures（resize 重建纹理后自动跟上新视图）。
+   * WebGPU 在 beginRenderPass 调用时同步读取描述符字典，复用同一对象与原每次新建等价。
+   */
+  private _passDescriptor: GPURenderPassDescriptor | null = null;
+  private _passColorAttachments: GPURenderPassColorAttachment[] | null = null;
+  private _passDepthAttachment: GPURenderPassDepthStencilAttachment | null = null;
+  /**
+   * 视锥提取缓存：相机 viewProjection 的 16 个 f32 位未变 → 复用上次的 Frustum（静止相机下
+   * 省掉每帧 `Frustum.fromViewProjection` 的新 Frustum + Float32Array(24) + 两个数组与
+   * 6 平面提取）；矩阵任一位变化即重新提取（行为与每帧重建逐位相同）。
+   */
+  private _cullFrustum: Frustum | null = null;
+  private readonly _cullProbe: Float32Array<ArrayBuffer> = new Float32Array(16);
+  private readonly _cullProbeBits: Uint32Array<ArrayBuffer> = new Uint32Array(this._cullProbe.buffer);
+  private readonly _cullFrustumBits: Uint32Array<ArrayBuffer> = new Uint32Array(16);
 
   constructor(context: Context, width: number, height: number, inputs: GBufferDrawInputs) {
     this._context = context;
@@ -243,12 +260,9 @@ export class GBufferPass implements IPass {
     }
 
     // Frustum culling (disable via Scene.debugFrustumCulling). The frustum is
-    // rebuilt once per execute from the camera's cached view-projection
-    // matrix; primitives whose bounding sphere is entirely outside are skipped.
-    const frustum =
-      inputs.frustumCullingEnabled() && this._camera
-        ? Frustum.fromViewProjection(this._camera.viewProjectionMatrix)
-        : null;
+    // rebuilt from the camera's cached view-projection matrix whenever any bit
+    // of it changes; unchanged frames reuse the previous extraction (same planes).
+    const frustum = this._resolveCullFrustum(inputs);
 
     // Other opaque primitives (switch to the unlit pipeline for emissive
     // geometry, or to a PBR pipeline variant for PBR primitives — bind groups
@@ -333,12 +347,31 @@ export class GBufferPass implements IPass {
     };
   }
 
-  /** Build the render pass descriptor for filling the G-Buffer. */
+  /** 本帧视锥：viewProjection 任一位变则重提取，未变复用上次结果；关闭裁剪 → null。 */
+  private _resolveCullFrustum(inputs: GBufferDrawInputs): Frustum | null {
+    if (!inputs.frustumCullingEnabled() || !this._camera) return null;
+    const vp = this._camera.viewProjectionMatrix.values;
+    this._cullProbe.set(vp);
+    let same = this._cullFrustum !== null;
+    if (same) {
+      for (let i = 0; i < 16; i++) {
+        if (this._cullProbeBits[i] !== this._cullFrustumBits[i]) { same = false; break; }
+      }
+    }
+    if (!same) {
+      this._cullFrustum = Frustum.fromViewProjection(this._camera.viewProjectionMatrix);
+      this._cullFrustumBits.set(this._cullProbeBits);
+    }
+    return this._cullFrustum;
+  }
+
+  /** Build the render pass descriptor for filling the G-Buffer (descriptor / attachments reused across frames). */
   private _beginRenderPass(encoder: GPUCommandEncoder): GPURenderPassEncoder {
     const tex = this.textures;
-    return encoder.beginRenderPass({
-      label: 'GBuffer Pass',
-      colorAttachments: [
+    let desc = this._passDescriptor;
+    if (!desc) {
+      this._passColorAttachments = [
+        // W1 材质 / 自发光通道清空 (0,0,0,0) ⇒ shadingModel 0 = legacy（legacy 管线 writeMask: 0 不写）
         {
           view: tex.albedoView,
           clearValue: { r: 0, g: 0, b: 0, a: 0 },
@@ -358,27 +391,40 @@ export class GBufferPass implements IPass {
           storeOp: 'store',
         },
         {
-          // W1 材质通道：清空 (0,0,0,0) ⇒ shadingModel 0 = legacy（legacy 管线 writeMask: 0 不写）
           view: tex.materialView,
           clearValue: { r: 0, g: 0, b: 0, a: 0 },
           loadOp:  'clear',
           storeOp: 'store',
         },
         {
-          // W1 自发光通道：清空 0（legacy 像素不写）
           view: tex.emissiveView,
           clearValue: { r: 0, g: 0, b: 0, a: 0 },
           loadOp:  'clear',
           storeOp: 'store',
         },
-      ],
-      depthStencilAttachment: {
+      ];
+      this._passDepthAttachment = {
         view:              tex.depthView,
         depthClearValue:   1.0,
         depthLoadOp:       'clear',
         depthStoreOp:      'store',
-      },
-    });
+      };
+      desc = this._passDescriptor = {
+        label: 'GBuffer Pass',
+        colorAttachments: this._passColorAttachments,
+        depthStencilAttachment: this._passDepthAttachment,
+      };
+      return encoder.beginRenderPass(desc);
+    }
+    // 复用：只更新各附件视图（resize 后 textures 换新，视图必须跟着换）
+    const colors = this._passColorAttachments!;
+    colors[0].view = tex.albedoView;
+    colors[1].view = tex.normalView;
+    colors[2].view = tex.worldPosView;
+    colors[3].view = tex.materialView;
+    colors[4].view = tex.emissiveView;
+    this._passDepthAttachment!.view = tex.depthView;
+    return encoder.beginRenderPass(desc);
   }
 
   private _destroyTextures(): void {

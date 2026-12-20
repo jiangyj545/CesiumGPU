@@ -87,7 +87,7 @@ shadow.enabled = true;   // 总开关，下一帧生效
 
 ```js
 shadow.casterCount;         // 已注册的 caster 数
-shadow.splitEndsMetres;     // 本帧三个级联的远边界（米）
+shadow.splitEndsMetres;     // 本帧三个级联的远边界（米；仅 shadow.enabled=true 时每帧更新，关闭时返回初值/上次旧值）
 shadow.debugCastersDrawn;   // 本帧实际画进深度 pass 的 caster 次数（跨级联求和）
 shadow.debugCastersCulled;  // 本帧被级联视锥裁掉的次数
 ```

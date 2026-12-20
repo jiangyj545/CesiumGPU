@@ -153,13 +153,15 @@ export class Globe {
   private _opaquePipeline: GPURenderPipeline | null = null;
   private _tileSampler: GPUSampler | null = null;
   /** Live tile primitives, keyed by tile key. */
-  private _tilePrimitives = new Map<string, TilePrimitiveEntry>();
+  private _tilePrimitives = new VersionedMap<TilePrimitiveEntry>();
   /**
    * 影像瓦片的绘制顺序缓存（按 tile key 升序，见 {@link _sortedImagery}）；null = 需重排。
    * `_tilePrimitives` 的任何增删（都在 {@link _syncTilePrimitives} / {@link _clearTilePrimitives}
    * 里）把它置空。
    */
   private _imageryDrawOrder: Array<[string, TilePrimitiveEntry]> | null = null;
+  /** {@link _imageryDrawOrder} 对应的 `_tilePrimitives.version`（版本相同即集合逐项同一）。 */
+  private _imageryDrawOrderVersion = -1;
   /**
    * 影像 / 地形绘制集合发生变化的无符号计数（只增不减；对外见 {@link contentVersion}）。
    * 只做计数，不参与任何绘制决策。计数点：`_syncTilePrimitives`（影像增删 / 重建）、
@@ -217,9 +219,14 @@ export class Globe {
    */
   private _sseScale = 1;
   /** Live terrain tile primitives, keyed by rendered tile key. */
-  private _terrainPrimitives = new Map<string, TilePrimitiveEntry>();
-  /** 地形图元绘制顺序缓存（按 tile key 升序，见 {@link _sortedTerrain}）；取用前自校验。 */
+  private _terrainPrimitives = new VersionedMap<TilePrimitiveEntry>();
+  /**
+   * 地形图元绘制顺序缓存（按 tile key 升序，见 {@link _sortedTerrain}）；取用前按 Map 版本自校验。
+   * `null` = 需重排。
+   */
   private _terrainDrawOrder: Array<[string, TilePrimitiveEntry]> | null = null;
+  /** {@link _terrainDrawOrder} 对应的 `_terrainPrimitives.version`（版本相同 ⇒ 集合逐项同一）。 */
+  private _terrainDrawOrderVersion = -1;
   /** 上次 update 看到的地形绘制顺序数组（按数组身份判断地形集合是否变过，见 update）。 */
   private _terrainOrderSeen: Array<[string, TilePrimitiveEntry]> | null = null;
   /** CPU geometry cache for terrain meshes, keyed `terrain:<key>#<levels>`. */
@@ -779,11 +786,15 @@ export class Globe {
     // visible never starts from an empty cache (no full-screen hole).
     // Composite members are skipped: the composite layer drives their
     // providers directly（合成层已取瓦片，避免成员层再跑一套四叉树双份拉取）.
-    const members = new Set(this.layers.compositedMembers());
-    for (const hidden of this.layers) {
-      if (hidden !== layer && !members.has(hidden)) {
-        hidden.update(this._context.device, camera, this._context.drawingBufferHeight);
-      }
+    // 单层集合：唯一那层就是 renderLayer（可见）或隐藏层——跳过 `compositedMembers()`
+    // 的 filter 分配；多层时按 `includes` 判成员（成员数 = 可见层数，个位数），不再每帧 `new Set`。
+    const layerCount = this.layers.length;
+    const members = layerCount > 1 ? this.layers.compositedMembers() : null;
+    for (let i = 0; i < layerCount; i++) {
+      const hidden = this.layers.get(i);
+      if (hidden === layer) continue;
+      if (members !== null && members.includes(hidden)) continue;
+      hidden.update(this._context.device, camera, this._context.drawingBufferHeight);
     }
 
     // Terrain streaming runs alongside imagery: meshes arrive asynchronously
@@ -833,7 +844,8 @@ export class Globe {
    *
    * 多纹理披覆的地形条目（有条目级 drape 记录）走地形管线：`surfacePipeline`
    * 给出时（G-Buffer 主通道）地形段 `setPipeline(地形管线)`、每块
-   * `setBindGroup(2, drape 绑定组)` 后再 `drawOpaque`（它只设组 0/1），画完恢复
+   * `setBindGroup(2, drape 绑定组)` 后再 `drawOpaque`（它设组 0/1；组 0 = 相机绑定组，
+   * 同一管线段内只由首条图元绑一次，之后经 `drawOpaque` 第三参复用），画完恢复
    * `surfacePipeline` 再画平面影像瓦片与极地填充（它们继续走原管线）。按
    * `enableLighting` 选 lit / unlit 变体，与 GBufferPass 选球面管线的判据一致。
    * 没给 `surfacePipeline`（拾取等不经此处的调用方）或未接入地形管线的条目
@@ -849,31 +861,43 @@ export class Globe {
       ? (this.enableLighting ? pipelines.lit : pipelines.unlit)
       : null;
     let onTerrainPipeline = false;
+    // 组 0（相机）每段管线只绑一次（P5b）：`drawOpaque` 第三参告知「组 0 已绑」，返回值
+    // 回报「调用后组 0 是否仍绑着」（图元早退未绘制 → 回传调用前的状态）。保守口径：
+    // 每次 `setPipeline` 切换后重置为未绑，下一条图元重绑一次组 0（同一管线下已绑定的
+    // bind group 不会被后续 draw 重置，绑定对象与旧实现逐次设的是同一个）。
+    let cameraBound = false;
     for (const [, entry] of this._sortedTerrain()) {
       const bindGroup = entry.drape !== undefined ? entry.drape.bindGroup : null;
       if (terrainPipeline !== null && bindGroup !== null) {
         if (!onTerrainPipeline) {
           pass.setPipeline(terrainPipeline);
           onTerrainPipeline = true;
+          cameraBound = false;
         }
         pass.setBindGroup(2, bindGroup);
       } else if (onTerrainPipeline) {
         pass.setPipeline(surfacePipeline as GPURenderPipeline);
         onTerrainPipeline = false;
+        cameraBound = false;
       }
-      entry.primitive.drawOpaque(pass, cameraBindGroup);
+      cameraBound = entry.primitive.drawOpaque(pass, cameraBindGroup, cameraBound) === true;
     }
-    if (onTerrainPipeline) pass.setPipeline(surfacePipeline as GPURenderPipeline);
+    if (onTerrainPipeline) {
+      pass.setPipeline(surfacePipeline as GPURenderPipeline);
+      cameraBound = false;
+    }
     const skip = this._imagerySkipKeys;
     for (const [imageryKey, entry] of this._sortedImagery()) {
       if (skip.has(imageryKey)) continue;
-      entry.primitive.drawOpaque(pass, cameraBindGroup);
+      cameraBound = entry.primitive.drawOpaque(pass, cameraBindGroup, cameraBound) === true;
     }
     // Polar fills ride along with the flat imagery path.
-    for (const which of ['north', 'south'] as const) {
+    for (const which of POLAR_SIDES) {
       const entries = this._polarFills[which];
       if (entries === null) continue;
-      for (const entry of entries) entry.primitive.drawOpaque(pass, cameraBindGroup);
+      for (const entry of entries) {
+        cameraBound = entry.primitive.drawOpaque(pass, cameraBindGroup, cameraBound) === true;
+      }
     }
   }
 
@@ -901,7 +925,7 @@ export class Globe {
       if (skip.has(imageryKey)) continue;
       out.push(entry.primitive);
     }
-    for (const which of ['north', 'south'] as const) {
+    for (const which of POLAR_SIDES) {
       const entries = this._polarFills[which];
       if (entries === null) continue;
       for (const entry of entries) out.push(entry.primitive);
@@ -921,10 +945,15 @@ export class Globe {
    * 缓存只在集合变化时重排（置 null），每帧零排序开销。
    */
   private _sortedImagery(): Array<[string, TilePrimitiveEntry]> {
-    // 长度不等也视为过期：防将来有人绕过 sync 直接改 Map（测试替身就会这么注入）
-    if (this._imageryDrawOrder === null || this._imageryDrawOrder.length !== this._tilePrimitives.size) {
-      this._imageryDrawOrder = [...this._tilePrimitives.entries()].sort((a, b) => compareTileKeys(a[0], b[0]));
+    // 长度不等 / 版本不同都视为过期：版本由 `_tilePrimitives` 的 set/delete/clear 自增
+    // （换对象、增删 key 都算），绕过 sync 直接注入（测试替身就会这么干）同样会自愈。
+    const cached = this._imageryDrawOrder;
+    if (cached !== null && cached.length === this._tilePrimitives.size &&
+        this._imageryDrawOrderVersion === this._tilePrimitives.version) {
+      return cached;
     }
+    this._imageryDrawOrder = [...this._tilePrimitives.entries()].sort((a, b) => compareTileKeys(a[0], b[0]));
+    this._imageryDrawOrderVersion = this._tilePrimitives.version;
     return this._imageryDrawOrder;
   }
 
@@ -941,25 +970,20 @@ export class Globe {
    * （天底视角为何没有观测到平局，机制未完全定清；修复针对「结果依赖加载时序」
    * 这一确定事实，不依赖该机制。）
    *
-   * 缓存**自校验**，不靠在各写入点逐处置空：地形 Map 的写入点分散在异步回调
-   * （{@link setTerrainProvider} 里的 onTileReady）、退役循环和两处「先建后拆」的
-   * 原子换画里，漏掉任何一处都会让缓存继续画已销毁的图元。所以每次取用先做
-   * O(n) 身份核对——长度相等，且每个缓存条目仍是该 key 在 Map 里的当前值——任何
-   * 改写（包括将来新增的写入点、测试替身直接注入）都会自愈；集合没变时不重排
-   * （返回同一数组），稳态零排序开销。
+   * 缓存**按 Map 版本自校验**（P3）：`_terrainPrimitives` 的 set / delete / clear（含异步
+   * onTileReady、退役循环、先建后拆的原子换画与测试替身直接注入）都会把 `version` +1——
+   * 版本与缓存一致即「长度相等且每个缓存条目仍是该 key 在 Map 里的当前值」，O(1) 复核，
+   * 无需逐 key 哈希查找；集合没变时不重排（返回同一数组），稳态零排序开销。
    */
   private _sortedTerrain(): Array<[string, TilePrimitiveEntry]> {
     const map = this._terrainPrimitives;
     const cached = this._terrainDrawOrder;
-    if (cached !== null && cached.length === map.size) {
-      let fresh = true;
-      for (let i = 0; i < cached.length; i++) {
-        if (map.get(cached[i][0]) !== cached[i][1]) { fresh = false; break; }
-      }
-      if (fresh) return cached;
+    if (cached !== null && cached.length === map.size && this._terrainDrawOrderVersion === map.version) {
+      return cached;
     }
     const sorted = [...map.entries()].sort((a, b) => compareTileKeys(a[0], b[0]));
     this._terrainDrawOrder = sorted;
+    this._terrainDrawOrderVersion = map.version;
     return sorted;
   }
 
@@ -1072,7 +1096,9 @@ export class Globe {
    * 所以「选择集坐标序列 + 缓存身份/代数 + 条目 Map 逐项同一」足以证明本函数零动作。
    * keep-stale 条目的 pin 是 `Set` 成员、只会经 `_destroyTilePrimitive` 释放，缓存代数不变
    * 时 `staleTextureLive` 结论不变，跳过重申等价。测试替身层（非 ImageryLayer 实例）恒走
-   * 慢路径。选择集按 level/x/y 数值比较、条目按 Map 迭代序核对——不拼 key 字符串（零分配）。
+   * 慢路径。选择集按 level/x/y 数值比较、条目集按 Map 版本核对（P3：`_tilePrimitives`
+   * 的任何增删 / 换对象都让 `version` +1，版本与快照一致即逐项同一——不拼 key 字符串、
+   * 不逐项哈希查找，稳态零分配）。
    */
   private _canSkipTileSync(layer: ImageryLayer): boolean {
     const snap = this._tileSyncSnapshot;
@@ -1081,21 +1107,7 @@ export class Globe {
     if (snap.cache !== cache || snap.cacheGeneration !== cache.generation) return false;
     // 零分配比较（selectedTiles getter 每帧 map 新数组）：ImageryLayer 内部直接比 _selected。
     if (!layer.selectedTilesMatch(snap.selectedCoords)) return false;
-    const map = this._tilePrimitives;
-    const keys = snap.mapKeys;
-    const entries = snap.mapEntries;
-    if (map.size !== keys.length) return false;
-    let i = 0;
-    for (const key of map.keys()) {
-      if (key !== keys[i]) return false;
-      i++;
-    }
-    i = 0;
-    for (const entry of map.values()) {
-      if (entry !== entries[i]) return false;
-      i++;
-    }
-    return true;
+    return this._tilePrimitives.version === snap.mapVersion;
   }
 
   /**
@@ -1118,23 +1130,18 @@ export class Globe {
     // 复用上一份快照对象与数组（稳态外的慢帧也不每帧新建）。
     const snap: TileSyncSnapshot = previous ?? {
       layer, cache, cacheGeneration: 0,
-      selectedCoords: new Int32Array(0), mapKeys: [], mapEntries: [],
+      selectedCoords: new Int32Array(0), mapVersion: -1,
     };
     snap.layer = layer;
     snap.cache = cache;
     snap.cacheGeneration = cache.generation;
+    snap.mapVersion = map.version;
     if (snap.selectedCoords.length !== selected.length * 3) snap.selectedCoords = new Int32Array(selected.length * 3);
     for (let i = 0; i < selected.length; i++) {
       const tile = selected[i];
       snap.selectedCoords[i * 3] = tile.level;
       snap.selectedCoords[i * 3 + 1] = tile.x;
       snap.selectedCoords[i * 3 + 2] = tile.y;
-    }
-    snap.mapKeys.length = 0;
-    snap.mapEntries.length = 0;
-    for (const [key, entry] of map) {
-      snap.mapKeys.push(key);
-      snap.mapEntries.push(entry);
     }
     this._tileSyncSnapshot = snap;
   }
@@ -1160,7 +1167,7 @@ export class Globe {
     for (const entry of this._tilePrimitives.values()) {
       Matrix4.fromUniformScale(scale, entry.primitive.modelMatrix);
     }
-    for (const which of ['north', 'south'] as const) {
+    for (const which of POLAR_SIDES) {
       const entries = this._polarFills[which];
       if (entries === null) continue;
       for (const entry of entries) {
@@ -1195,7 +1202,7 @@ export class Globe {
     this._polarFillColumns = n;
 
     const ice = this._getIceTexture();
-    for (const which of ['north', 'south'] as const) {
+    for (const which of POLAR_SIDES) {
       const isNorth = which === 'north';
       const entries: TilePrimitiveEntry[] = [];
       for (let x = 0; x < n; x++) {
@@ -1335,7 +1342,7 @@ export class Globe {
 
   /** Destroy both polar fill patches (the shared ice texture stays). */
   private _clearPolarFills(): void {
-    for (const which of ['north', 'south'] as const) {
+    for (const which of POLAR_SIDES) {
       const entries = this._polarFills[which];
       if (entries === null) continue;
       for (const entry of entries) this._destroyTilePrimitive(entry);
@@ -1838,14 +1845,14 @@ export class Globe {
       }
       if (t.stitchSignature !== sigs[i] || t.stitchedPositions !== stitched[i]) return false;
     }
+    // 条目集核对（P3）：Map 版本一致即「key → 条目对象」逐项同一（任何增删 / 换对象
+    // 都会让 version +1），比逐 key `map.get` 省掉 O(n) 字符串哈希查找。宽限计数仍逐项
+    // 过一遍（纯字段读）：快照只在全 0 时记录，这里兜住将来新增的原地写计数点。
     const map = this._terrainPrimitives;
-    const keys = snap.entryKeys;
     const entries = snap.entries;
-    if (map.size !== entries.length) return false;
+    if (map.size !== entries.length || map.version !== snap.mapVersion) return false;
     for (let i = 0; i < entries.length; i++) {
-      const entry = map.get(keys[i]);
-      if (entry !== entries[i]) return false;
-      if ((entry.staleFrames ?? 0) !== 0) return false;
+      if ((entries[i].staleFrames ?? 0) !== 0) return false;
     }
     if (this._terrainPipelines !== null && layer !== null) {
       const p = camera.position;
@@ -1900,7 +1907,7 @@ export class Globe {
       tileCoords: new Int32Array(0),
       tileStitchSig: [],
       tileStitched: [],
-      entryKeys: [],
+      mapVersion: -1,
       entries: [],
     };
     this._terrainSyncSnapshot = snap;
@@ -1934,10 +1941,9 @@ export class Globe {
       snap.tileStitchSig[i] = t.stitchSignature;
       snap.tileStitched[i] = t.stitchedPositions;
     }
-    snap.entryKeys.length = 0;
+    snap.mapVersion = this._terrainPrimitives.version;
     snap.entries.length = 0;
-    for (const [key, entry] of this._terrainPrimitives) {
-      snap.entryKeys.push(key);
+    for (const entry of this._terrainPrimitives.values()) {
       snap.entries.push(entry);
     }
   }
@@ -2837,7 +2843,7 @@ export class Globe {
     this._imageryDrawOrder = null;
     this._tilePrimitivesRev++;
     this._tileSyncSnapshot = null;
-    for (const which of ['north', 'south'] as const) {
+    for (const which of POLAR_SIDES) {
       const entries = this._polarFills[which];
       if (entries === null) continue;
       for (const entry of entries) entry.primitive.destroy();
@@ -2928,6 +2934,35 @@ export class Globe {
   }
 }
 
+/**
+ * 条目 Map（key → 条目对象）带「内容版本」：只要 key→条目对象的对应关系变了（新 key、同 key
+ * 换成别的对象、删掉已有 key、清空非空表）`version` 就 +1；同 key 重设同一对象不算。稳态
+ * 守卫与绘制顺序缓存据此 O(1) 判「集合没变」，不必每帧逐 key 哈希查找核对。任何写入路径
+ * ——包括异步回调与测试替身直接 `map.set / delete`——都会经过这三个方法，版本不会漏记。
+ */
+class VersionedMap<V> extends Map<string, V> {
+  version = 0;
+
+  override set(key: string, value: V): this {
+    if (super.get(key) !== value) this.version++;
+    super.set(key, value);
+    return this;
+  }
+
+  override delete(key: string): boolean {
+    if (super.has(key)) this.version++;
+    return super.delete(key);
+  }
+
+  override clear(): void {
+    if (this.size > 0) this.version++;
+    super.clear();
+  }
+}
+
+/** 极地填充的两个方向（模块常量：每帧 / 每次清空不再新建数组字面量）。 */
+const POLAR_SIDES = ['north', 'south'] as const;
+
 /** @internal Live tile primitive plus the texture currently bound to it. */
 interface TilePrimitiveEntry {
   primitive: Primitive;
@@ -2990,10 +3025,8 @@ interface TileSyncSnapshot {
   cacheGeneration: number;
   /** 选中瓦片坐标（每块 3 个整数：level, x, y；与 `selectedTiles` 同序）。 */
   selectedCoords: Int32Array;
-  /** `_tilePrimitives` 的键迭代序（与 `mapEntries` 对齐）。 */
-  mapKeys: string[];
-  /** 与 `mapKeys` 对齐的条目对象（要求 Map 里逐项仍是同一对象）。 */
-  mapEntries: TilePrimitiveEntry[];
+  /** 快照时 `_tilePrimitives.version`：相同即条目 Map 逐 key 同一对象（见 VersionedMap）。 */
+  mapVersion: number;
 }
 
 /** @internal `Globe._syncTerrainPrimitives` 稳态快路径快照（T2）。 */
@@ -3019,8 +3052,9 @@ interface TerrainSyncSnapshot {
   tileCoords: Int32Array;
   tileStitchSig: string[];
   tileStitched: Array<Float32Array | null>;
-  /** 期望的 `_terrainPrimitives` 内容（键 → 条目对象逐项同一）。 */
-  entryKeys: string[];
+  /** 快照时 `_terrainPrimitives.version`：相同即条目 Map 逐 key 同一对象（见 VersionedMap）。 */
+  mapVersion: number;
+  /** 快照时的条目对象（按 Map 迭代序；宽限计数逐项读）。 */
   entries: TilePrimitiveEntry[];
 }
 

@@ -175,6 +175,23 @@ function applyJitterToProjection(proj: ArrayLike<number>, jitter: CameraJitter):
 }
 
 /**
+ * 复用壳：给 {@link buildCameraRtcTail} 传第三参 `out` 时按此形状就地重填（省掉每帧
+ * `vr` / `m` / `new Float32Array(16)` / hi-lo / 返回对象共 6 个分配）。每个调用方
+ * （Scene / TransparentPass）各持一份实例，不跨对象共享；返回值里的字段会被下一次
+ * 调用覆盖，只可在调用后立即消费（写进 UBO / 拷贝），不可长期持有。
+ */
+export type CameraRtcTailScratch = CameraRtcTail;
+
+/** 新建一份 {@link CameraRtcTailScratch}（16 + 3 + 3 个 f32，初值全 0）。 */
+export function createCameraRtcTailScratch(): CameraRtcTailScratch {
+  return {
+    viewRotProjMatrix: new Float32Array(16),
+    positionHi: { x: 0, y: 0, z: 0 },
+    positionLo: { x: 0, y: 0, z: 0 },
+  };
+}
+
+/**
  * 构造相机 UBO 的 RTC 尾段（@240 viewRotProj + @304 camHi + @320 camLo），供
  * {@link writeCameraUniforms} 的 `viewRotProjMatrix` / `positionHi` / `positionLo` 使用。
  *
@@ -202,25 +219,38 @@ function applyJitterToProjection(proj: ArrayLike<number>, jitter: CameraJitter):
 export function buildCameraRtcTail(
   camera: CameraRtcTailSource,
   jitter?: CameraJitter | null,
+  out?: CameraRtcTailScratch,
 ): CameraRtcTail {
   const v = camera.viewMatrix.values;
-  const vr = [v[0], v[1], v[2], 0, v[4], v[5], v[6], 0, v[8], v[9], v[10], 0, 0, 0, 0, 1];
   // 抖动只进投影的副本（f64）再参与同一个乘积；不传时直接用原 f32 数组，路径逐字未变。
   const pj = jitter ? applyJitterToProjection(camera.projectionMatrix.values, jitter) : camera.projectionMatrix.values;
-  const m = new Array<number>(16).fill(0);
+  const m = out ? out.viewRotProjMatrix : new Float32Array(16);
+  // vr = view 的平移列置零：前 3 列 = view 的旋转列（第 4 行 0），第 4 列 = (0, 0, 0, 1)。
+  // 累加顺序 k = 0..3 与内联写法相同，结果逐位相同；直接落 f32（与「先存 f64 数组再
+  // new Float32Array(m)」的舍入一致）。
   for (let c = 0; c < 4; c++) {
+    const c0 = c === 3 ? 0 : v[c * 4];
+    const c1 = c === 3 ? 0 : v[c * 4 + 1];
+    const c2 = c === 3 ? 0 : v[c * 4 + 2];
+    const c3 = c === 3 ? 1 : 0;
+    const kc = c * 4;
     for (let r = 0; r < 4; r++) {
       let s = 0;
-      for (let k = 0; k < 4; k++) s += pj[k * 4 + r] * vr[c * 4 + k];
-      m[c * 4 + r] = s;
+      s += pj[r] * c0;
+      s += pj[4 + r] * c1;
+      s += pj[8 + r] * c2;
+      s += pj[12 + r] * c3;
+      m[kc + r] = s;
     }
   }
-  const fr = (x: number): number => Math.fround(x);
-  const positionHi = { x: fr(camera.position.x), y: fr(camera.position.y), z: fr(camera.position.z) };
-  const positionLo = {
-    x: camera.position.x - positionHi.x,
-    y: camera.position.y - positionHi.y,
-    z: camera.position.z - positionHi.z,
-  };
-  return { viewRotProjMatrix: new Float32Array(m), positionHi, positionLo };
+  const px = camera.position.x, py = camera.position.y, pz = camera.position.z;
+  const hx = Math.fround(px), hy = Math.fround(py), hz = Math.fround(pz);
+  if (out) {
+    out.positionHi.x = hx; out.positionHi.y = hy; out.positionHi.z = hz;
+    out.positionLo.x = px - hx; out.positionLo.y = py - hy; out.positionLo.z = pz - hz;
+    return out;
+  }
+  const positionHi = { x: hx, y: hy, z: hz };
+  const positionLo = { x: px - hx, y: py - hy, z: pz - hz };
+  return { viewRotProjMatrix: m, positionHi, positionLo };
 }

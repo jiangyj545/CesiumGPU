@@ -247,3 +247,45 @@ describe('Viewer 静态能力探测（T2）', () => {
     expect(Viewer.webgpuSupport()).toEqual({ supported: false, reason: 'no-navigator-gpu' });
   });
 });
+
+describe('Context canvasHoldUsage（W4 GPU 背压门控的保持帧拷贝所需交换链 usage）', () => {
+  it('缺省不传 → configure 参数与引入前逐字相同（没有 usage 键）', async () => {
+    const gpu = {
+      requestAdapter: vi.fn(async () => makeAdapterStub(async () => makeDeviceStub(new Promise(() => {})))),
+      getPreferredCanvasFormat: vi.fn(() => 'bgra8unorm'),
+    };
+    vi.stubGlobal('navigator', { gpu });
+    const gpuCtx = { configure: vi.fn() };
+    const ctx = new Context(makeCanvas(gpuCtx));
+    await ctx.initialize();
+    expect(gpuCtx.configure).toHaveBeenCalledTimes(1);
+    const cfg = gpuCtx.configure.mock.calls[0][0] as Record<string, unknown>;
+    expect(cfg).toMatchObject({ format: 'bgra8unorm', alphaMode: 'opaque' });
+    expect('usage' in cfg).toBe(false);
+  });
+
+  it('canvasHoldUsage:true → usage = RENDER_ATTACHMENT | COPY_SRC | COPY_DST（16 | 4 | 2 = 22）；recreate 同样带', async () => {
+    let n = 0;
+    let resolveLost!: (info: GPUDeviceLostInfo) => void;
+    const lost = new Promise<GPUDeviceLostInfo>((r) => { resolveLost = r; });
+    const devs: Array<ReturnType<typeof makeDeviceStub> & { destroy: ReturnType<typeof vi.fn> }> = [];
+    const gpu = {
+      requestAdapter: vi.fn(async () => makeAdapterStub(async () => {
+        const d = makeDeviceStub(n++ === 0 ? lost : new Promise(() => {})) as ReturnType<typeof makeDeviceStub> & { destroy: ReturnType<typeof vi.fn> };
+        devs.push(d);
+        return d;
+      })),
+      getPreferredCanvasFormat: vi.fn(() => 'bgra8unorm'),
+    };
+    vi.stubGlobal('navigator', { gpu });
+    const gpuCtx = { configure: vi.fn() };
+    const ctx = new Context(makeCanvas(gpuCtx));
+    await ctx.initialize({ canvasHoldUsage: true });
+    expect((gpuCtx.configure.mock.calls[0][0] as { usage?: number }).usage).toBe(16 | 4 | 2);
+    resolveLost({ reason: 'unknown', message: 'x' } as GPUDeviceLostInfo);
+    await settle();
+    await ctx.recreate();
+    expect((gpuCtx.configure.mock.calls[1][0] as { usage?: number }).usage).toBe(16 | 4 | 2);
+    // 红-proof 变异点：去掉 recreate 路径的 usage → 第二处断言 red；缺省路径无条件写 usage → 第一组 `'usage' in cfg` red。
+  });
+});

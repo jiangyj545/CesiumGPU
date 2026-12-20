@@ -59,9 +59,13 @@ class FakeBuffer {
 
 interface RecordedPass {
   label: string;
+  /** beginRenderPass 的完整描述符（GPU 成本契约：附件 load/store、深度只读）。 */
+  desc: GPURenderPassDescriptor & { label?: string };
   pipeline: unknown;
   bindGroups: Array<{ index: number; group: unknown; offsets?: number[] }>;
   vertexBuffers: Array<{ slot: number; buffer: unknown }>;
+  /** setIndexBuffer 的 indexFormat（按调用顺序）。 */
+  indexFormats: string[];
   draws: Array<[number, number]>;
 }
 
@@ -105,9 +109,11 @@ function makePassHarness(): PassHarness {
     beginRenderPass: (desc: GPURenderPassDescriptor & { label?: string }) => {
       const rec: RecordedPass = {
         label: desc.label ?? '',
+        desc,
         pipeline: null,
         bindGroups: [],
         vertexBuffers: [],
+        indexFormats: [],
         draws: [],
       };
       scenePasses.push(rec);
@@ -117,7 +123,7 @@ function makePassHarness(): PassHarness {
           rec.bindGroups.push({ index, group, offsets });
         },
         setVertexBuffer: (slot: number, buffer: unknown) => { rec.vertexBuffers.push({ slot, buffer }); },
-        setIndexBuffer: () => { /* 记录型桩不校验 */ },
+        setIndexBuffer: (_buffer: unknown, format?: GPUIndexFormat) => { rec.indexFormats.push(String(format)); },
         drawIndexed: (indexCount: number, instanceCount: number) => {
           rec.draws.push([indexCount, instanceCount]);
         },
@@ -497,6 +503,84 @@ describe('PointCloudPass – 批参数缓冲容量增长与视图生命周期', 
     expect(data17again.length).toBe(17 * PARAMS_FLOATS_PER_BATCH);
     expect(data17again[16 * PARAMS_FLOATS_PER_BATCH + 8]).toBe(2);
     expect(h.pipelines.length).toBe(1); // 全程未换格式/色调 → 管线零新建
+    pass.destroy();
+  });
+});
+
+// ── ④ GPU 成本契约（W4-F points-1m 背压归因）────────────────────────────────────
+
+/**
+ * 钉住 PointCloudPass 每帧的 GPU 工作形态，供逐 pass 消融（.omc/tmp/w4-gpu-probe）与后续优化对照：
+ * 每帧恰好 1 个 render pass（颜色 load/store + 只读深度）、每点 6 次顶点调用（两三角形 + 恒等索引，
+ * 对角线 (−1,−1)→(1,1)）、管线 = triangle-list / 不剔除 / 深度 less-equal 不写 / src-alpha 混合。
+ * 红证明：把 loadOp 改成 'clear'、深度改可写、拓扑改 triangle-strip、顶点数或角点顺序一变，本组立刻变红——
+ * 任何改动 GPU 成本的拓扑 / 状态调整都必须显式经过这里。
+ */
+describe('PointCloudPass – GPU 成本契约：每帧 1 个 render pass、6 顶点/点、只读深度、混合状态', () => {
+  it('多批次同帧只开 1 个 render pass（颜色 load/store + 深度只读），每批 drawIndexed(6, n) + uint16 索引', () => {
+    const h = makePassHarness();
+    const collection = new PointCloudCollection();
+    collection.add(new PointCloudBatch(h.context, makeRecords(3)));
+    collection.add(new PointCloudBatch(h.context, makeRecords(5, { x: 1, y: 0.00005, z: 0 })));
+    const pass = new PointCloudPass(
+      h.context, makeGbuffer(h.depthView), makeCameraBuffer(), collection, 'bgra8unorm',
+    );
+    pass.updateCamera(makeCamera({ lon: 0, lat: 0, height: R }));
+    const target = makeTarget();
+
+    pass.execute(h.encoder, target, 0);
+    pass.execute(h.encoder, target, 1);
+    expect(h.scenePasses.length).toBe(2); // 每帧恰好 1 个 render pass（红证明：按批开 pass → 4）
+    for (const rec of h.scenePasses) {
+      expect(rec.label).toBe('Point Cloud Pass');
+      const colorAtts = Array.from(rec.desc.colorAttachments ?? []);
+      expect(colorAtts).toHaveLength(1);
+      // 颜色：load（叠加在已光照场景色上，不清屏）+ store
+      expect(colorAtts[0]).toEqual({ view: target, loadOp: 'load', storeOp: 'store' });
+      // 深度：只读挂 GBuffer 深度（depthReadOnly 时不带 load/store op）
+      expect(rec.desc.depthStencilAttachment).toEqual({ view: h.depthView, depthReadOnly: true });
+      expect(rec.indexFormats).toEqual(['uint16']);
+      expect(rec.draws).toEqual([[6, 3], [6, 5]]);
+    }
+    pass.destroy();
+  });
+
+  it('绘制形态：quad 6 顶点两三角形（对角线 (−1,−1)→(1,1)）+ 恒等索引；管线 triangle-list / 不剔除 / 深度 less-equal 不写 / src-alpha 混合', () => {
+    const h = makePassHarness();
+    const collection = new PointCloudCollection();
+    collection.add(new PointCloudBatch(h.context, makeRecords(2)));
+    const pass = new PointCloudPass(
+      h.context, makeGbuffer(h.depthView), makeCameraBuffer(), collection, 'bgra8unorm',
+    );
+    pass.updateCamera(makeCamera({ lon: 0, lat: 0, height: R }));
+    pass.execute(h.encoder, makeTarget(), 0);
+
+    // 共享 quad / 索引：前两笔 device.queue.writeBuffer（之后才是批次实例缓冲上传）
+    const quad = h.queueWriteBuffer.mock.calls[0][2] as Float32Array;
+    const indices = h.queueWriteBuffer.mock.calls[1][2] as Uint16Array;
+    expect(Array.from(quad)).toEqual([-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1]);
+    expect(Array.from(indices)).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(indices.BYTES_PER_ELEMENT).toBe(2);
+
+    expect(h.pipelines).toHaveLength(1);
+    const d = h.pipelines[0].desc;
+    expect(d.primitive).toEqual({ topology: 'triangle-list', cullMode: 'none' });
+    expect(d.depthStencil).toEqual({ format: 'depth32float', depthWriteEnabled: false, depthCompare: 'less-equal' });
+    const blend = {
+      color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+      alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+    };
+    expect(d.fragment?.targets).toEqual([{ format: 'bgra8unorm', blend }]);
+    expect(Array.from(d.vertex?.buffers ?? [])).toEqual([
+      { arrayStride: 8, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x2' }] },
+      {
+        arrayStride: 16, stepMode: 'instance',
+        attributes: [
+          { shaderLocation: 1, offset: 0, format: 'float32x3' },
+          { shaderLocation: 2, offset: 12, format: 'uint32' },
+        ],
+      },
+    ]);
     pass.destroy();
   });
 });

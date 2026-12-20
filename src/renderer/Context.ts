@@ -9,7 +9,18 @@ export interface ContextOptions {
   requiredFeatures?: GPUFeatureName[];
   /** 「适配器支持才申请」的可选特性：不支持时静默跳过，不会让 requestDevice 失败。 */
   optionalFeatures?: GPUFeatureName[];
+  /**
+   * 交换链纹理额外允许 `COPY_SRC | COPY_DST`（第四波 W4，供 Viewer GPU 背压门控的「保持帧」在
+   * 交换链与内部纹理之间 `copyTextureToTexture`）。缺省 undefined / false = 不写 `usage`，画布
+   * 配置与引入前逐字相同（渲染路径与像素不受 usage 影响；只在门控开启时由 Viewer 置 true）。
+   */
+  canvasHoldUsage?: boolean;
 }
+
+/** 画布交换链 usage：渲染附件 + 可拷出（保持帧留存）+ 可拷入（保持帧重放）。 */
+const CANVAS_HOLD_USAGE = (typeof GPUTextureUsage !== 'undefined' ? GPUTextureUsage.RENDER_ATTACHMENT : 0x10)
+  | (typeof GPUTextureUsage !== 'undefined' ? GPUTextureUsage.COPY_SRC : 0x04)
+  | (typeof GPUTextureUsage !== 'undefined' ? GPUTextureUsage.COPY_DST : 0x02);
 
 export class Context {
   private _adapter!: GPUAdapter;
@@ -75,6 +86,8 @@ export class Context {
       device: this._device,
       format: this._format,
       alphaMode: 'opaque',
+      // 门控开启时才多带 usage（缺省不写：画布配置与引入前逐字相同）
+      ...(this._options.canvasHoldUsage ? { usage: CANVAS_HOLD_USAGE } : {}),
     });
 
     this._initialized = true;
@@ -128,6 +141,7 @@ export class Context {
         device,
         format: this._format,
         alphaMode: 'opaque',
+        ...(this._options.canvasHoldUsage ? { usage: CANVAS_HOLD_USAGE } : {}),
       });
     } catch (err) {
       // configure 失败：新设备未通过画布绑定，best-effort 释放（避免泄漏）并保持 deviceLost === true
@@ -297,10 +311,18 @@ export class Context {
   }
 
   /**
+   * Get the current swap chain texture for rendering to screen. 规范保证同一帧内重复调用返回同一张
+   * 纹理（直到它被呈现），所以 `getCurrentTextureView()` 之后同一帧再取仍是同一张（保持帧拷贝用）。
+   */
+  getCurrentTexture(): GPUTexture {
+    return this._context.getCurrentTexture();
+  }
+
+  /**
    * Get the current swap chain texture view for rendering to screen.
    */
   getCurrentTextureView(): GPUTextureView {
-    return this._context.getCurrentTexture().createView();
+    return this.getCurrentTexture().createView();
   }
 
   /**

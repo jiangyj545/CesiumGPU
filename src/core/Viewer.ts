@@ -1,7 +1,7 @@
 import { Context } from '../renderer/Context';
 import { detectWebGPUSupport, WebGPUInitError } from '../renderer/webgpuSupport';
 import type { WebGPUSupportInfo } from '../renderer/webgpuSupport';
-import { Scene } from '../scene/Scene';
+import { Scene, resolveGpuTimingStride } from '../scene/Scene';
 import { Cartesian3 } from '../math/Cartesian3';
 import { Camera } from '../scene/Camera';
 import type { PanState, TiltState } from '../scene/Camera';
@@ -44,6 +44,36 @@ export interface ViewerOptions {
    */
   gpuTiming?: boolean;
   /**
+   * GPU 帧计时采样步长（正整数，缺省 1 = 逐帧，行为与引入前逐字节相同；仅 `gpuTiming: true`
+   * 时有意义）。只有帧序号 `seq % gpuTimingStride === 0` 的帧才编码时间戳括号 / 回读 / 推入
+   * `scene.gpuFrameSamples`，非采样帧零命令、零 mapAsync；`scene._gpuTimingSeq` 仍逐帧自增。
+   * 非正整数在构造时抛 `RangeError`（校验先于创建画布与场景，不留半截 DOM / 状态）。
+   */
+  gpuTimingStride?: number;
+  /**
+   * GPU 背压感知帧门控（第四波 W4，缺省 `true`）。大白话：上一帧的 GPU 活还没干完、又已经排了
+   * 2 帧没消化时，这个 rAF 就不再往 GPU 嘴里塞新帧（跳过 `Scene.render`），等 GPU 干完再画——
+   * 主线程不再卡在交换链 `getCurrentTexture` 上等缓冲。
+   *
+   * 专业版：每帧 `Scene.render()` 提交后调 `queue.onSubmittedWorkDone()` 登记一个「在途帧」，
+   * 兑现即归还名额；在途帧数达到上限（2）时本 rAF 视为 `rendered = false`（帧间隔环 / FPS
+   * 不采样、自动画质按跳帧记录；`requestRenderMode` 下**不轮询也不消费**调度器脏标记，脏状态
+   * 保留到下一个空闲 rAF 补画）。跳帧的 rAF 用**保持帧**填上：一旦发现上一帧到下一个 rAF 仍未
+   * 干完，`Scene` 就在每帧末尾把交换链成品 `copyTextureToTexture` 进内部纹理，门控跳帧的 rAF
+   * 把它原样拷回交换链——合成器每个 rAF 都要拿到一张画布帧，整帧不出会让 Chrome 把无节流 rAF
+   * 节流到 ~30 ms 一拍（只留存显示帧：`render({ temporal: false })` 的 SensorCam 采集不覆盖保持帧）。
+   * 布防有滞回撤防（连续 120 个空闲 rAF 即停掉留存、释放纹理，一次主线程卡顿导致的偶然布防约
+   * 2 s@60Hz 后自动退场）；为此门控开启时画布配置多带 `COPY_SRC | COPY_DST` usage（渲染路径与
+   * 像素不变）。垂直同步页面里 GPU 远快于帧间隔时永不布防、行为与以往相同；无节流 rAF
+   * （`--disable-frame-rate-limit`）下提交速度超过 GPU 消化速度时才生效。
+   * 看门狗按**最早未兑现帧的提交时刻**计时：`onSubmittedWorkDone` 超过 2000 ms 未兑现则强制解锁并
+   * 只告警一次（`recover()` 换新设备后重置告警位；渲染不因异常队列停摆）；主线程长停顿（相邻 rAF
+   * 间隔 > 1000 ms：同步长任务 / 长 GC / 断点 / 系统睡眠）期间已完成的 Promise 兑现任务排不到前面，
+   * 停顿结束时在途帧的提交时刻整体平移到当前时刻重新计时（不把停顿算成「未兑现」，不误报）；
+   * `destroy()` / `recover()` 复位在途登记、撤防保持帧并丢弃迟到回调。`false` 关闭：行为与引入前逐字节相同。
+   */
+  gpuBackpressureGating?: boolean;
+  /**
    * P2-5 按需渲染（Cesium requestRenderMode 对齐）：场景静止时跳过
    * Scene.render 省 CPU。`scene.requestRender()` / 相机 / 实体 / 图元 /
    * 瓦片 / 特效 / resize 变化自动触发渲染。默认 false（每帧渲染）。
@@ -79,6 +109,15 @@ export interface ViewerDiagnosticsSnapshot {
     renderScale: number;
     /** 最近一次统计的 FPS（未出帧时 0）。 */
     fps: number;
+    /**
+     * GPU 背压感知帧门控是否生效：`ViewerOptions.gpuBackpressureGating` 未显式关闭，且运行时
+     * `queue.onSubmittedWorkDone` 可用（测试桩 / 旧实现缺它时自动停用）。
+     */
+    gpuBackpressureGating: boolean;
+    /** 因 GPU 在途帧已满而被门控跳过 `Scene.render` 的 rAF 帧数（destroy 后归零）。 */
+    gpuGatedFrames: number;
+    /** 被门控跳帧、改用保持帧（上一帧成品重放到交换链）填上的 rAF 帧数（destroy 后归零）。 */
+    gpuHeldFrames: number;
   };
   scene: SceneDiagnosticsSnapshot;
 }
@@ -95,6 +134,25 @@ interface PanDrag {
   /** P₀ 是否已定（GBuffer 回读到账，或首步已改用解析拾取 → 迟到的回读不再覆盖）。 */
   pickResolved: boolean;
 }
+
+/**
+ * GPU 背压帧门控允许同时在途（已提交、`onSubmittedWorkDone` 未兑现）的渲染帧数上限（第四波 W4）。
+ * 取 2 而不是 1：垂直同步 60 Hz 页面里 GPU 一帧 15 ms 加上完成回调的调度延迟就可能跨过下一个
+ * rAF，上限 1 会把临界场景从 60 fps 砍到 30 fps；上限 2 时只要 GPU 跟得上刷新率就永不跳帧，
+ * 而无节流 rAF 下队列深度被钉在 ≤ 2 帧，交换链不再被塞满、主线程不再阻塞在 `getCurrentTexture`。
+ */
+export const GPU_GATE_MAX_IN_FLIGHT = 2;
+/**
+ * 在途帧最长容忍时长（ms）：最早一帧提交后超过它仍未见 `onSubmittedWorkDone` 兑现（异常队列 /
+ * 测试桩返回永不兑现的 Promise）→ 强制解锁并 `console.warn`，渲染不会因此永久停摆。
+ */
+export const GPU_GATE_STALE_MS = 2000;
+/**
+ * 保持帧撤防滞回（第四波 W4）：布防后连续这么多个「在途帧为 0」的 rAF 就撤防（停止每帧留存拷贝、
+ * 释放保持帧纹理）。只在 rAF 真有空闲（GPU 每帧都在下一个 rAF 前干完）时才会累计到——一次主线程
+ * 卡顿导致的偶然布防约 2 s@60Hz 后自动退场；持续 GPU-bound 页面在途帧总 ≥1，不会累计也不会撤防。
+ */
+export const GPU_HOLD_DISARM_FRAMES = 120;
 
 /**
  * Viewer - The main CesiumGPU viewer class.
@@ -301,6 +359,35 @@ export class Viewer {
   private _autoQualityOpt: boolean | AutoQualityOptions | undefined;
   /** GPU 帧计时 opt-in（ViewerOptions.gpuTiming；initialize 据此申请 timestamp-query，传给 Scene）。 */
   private _gpuTimingEnabled = false;
+  // ── GPU 背压感知帧门控（第四波 W4；ViewerOptions.gpuBackpressureGating）──────────
+  /** 选项值（缺省 true）。 */
+  private _gpuGating = true;
+  /**
+   * 在途帧登记表：帧 id → 提交时刻（rAF 时间戳 ms）。`onSubmittedWorkDone` 兑现（或拒绝）时按 id
+   * 删除；看门狗取表内最早提交时刻判超时（不能只看「计数从 0 变 1 的时刻」：持续 GPU-bound 时
+   * 计数永远在 1↔2 之间摆动、从不到 0，那样会把正常兑现的帧误判成超时）。
+   */
+  private readonly _gpuInFlightAt = new Map<number, number>();
+  /** 在途帧自增 id（只用于登记表键）。 */
+  private _gpuFrameSeq = 0;
+  /** 门控代际：destroy / recover / 看门狗解锁时递增，迟到的兑现回调按代际丢弃、不再改计数。 */
+  private _gpuGateToken = 0;
+  /** 被门控跳过 Scene.render 的 rAF 帧数（诊断 / 基准留痕；destroy 归零）。 */
+  private _gpuGatedFrames = 0;
+  /** `onSubmittedWorkDone` 被拒绝只告警一次（设备丢失时的拒绝属预期，不逐帧刷屏）；复位时清零。 */
+  private _gpuGateWarned = false;
+  /** 看门狗超时告警只打一次（recover 换新设备后重置）；队列真挂死时只解锁不刷屏。 */
+  private _gpuGateStaleWarned = false;
+  /** 运行时探明队列没有 / 不返回 Promise 的 `onSubmittedWorkDone`（测试桩 / 旧实现）→ 永久停用门控。 */
+  private _gpuGateUnsupported = false;
+  /** 已让 Scene 留存保持帧（首次发现上一帧到下一 rAF 仍未完成时置位；连续空闲后撤防）。 */
+  private _holdArmed = false;
+  /** 布防后连续「在途帧为 0」的 rAF 计数；达到 GPU_HOLD_DISARM_FRAMES 即撤防保持帧。 */
+  private _holdIdleFrames = 0;
+  /** 上一次进 `_gpuGateBusy` 的 rAF 时间戳（-1 = 首个 rAF）；用于识别主线程长停顿（见 `_gpuGateBusy`）。 */
+  private _lastGateRafNow = -1;
+  /** 被门控跳过 Scene.render 但用保持帧重放填上的 rAF 帧数（诊断 / 基准留痕；destroy 归零）。 */
+  private _gpuHeldFrames = 0;
   /**
    * 渲染分辨率系数（自动画质经 scene.autoQuality.renderScale 下发；1 = 不缩放）。
    * 画布 dpr = min(devicePixelRatio, _dprCap) × _renderScale——系数为 1 时乘法精确，行为逐位不变。
@@ -320,6 +407,8 @@ export class Viewer {
   }
 
   constructor(containerOrId: string | HTMLElement, options: ViewerOptions = {}) {
+    // gpuTimingStride 先校验后写入：合法则透传 Scene，非法在创建画布 / 场景之前抛 RangeError
+    const gpuTimingStride = resolveGpuTimingStride(options.gpuTimingStride);
     if (typeof containerOrId === 'string') {
       const el = document.getElementById(containerOrId);
       if (!el) throw new Error(`Container element not found: ${containerOrId}`);
@@ -334,8 +423,10 @@ export class Viewer {
     this._container.appendChild(this._canvas);
 
     this._gpuTimingEnabled = options.gpuTiming === true;
+    // 缺省开启（true）；显式 false 关闭。校验无需抛错：非 false 一律按开启处理。
+    this._gpuGating = options.gpuBackpressureGating !== false;
     this._context = new Context(this._canvas);
-    this._scene   = new Scene(this._context, { gpuTiming: this._gpuTimingEnabled });
+    this._scene   = new Scene(this._context, { gpuTiming: this._gpuTimingEnabled, gpuTimingStride });
     this._tracker = new EntityTracker(this._scene.camera);
     this._clock   = options.clock ?? new Clock({ shouldAnimate: false });
     // P2-5 按需渲染：调度器 + scene.requestRender 钩子。
@@ -389,6 +480,9 @@ export class Viewer {
         requestRenderMode: this._requestRenderMode,
         renderScale: this._renderScale,
         fps: this._fps,
+        gpuBackpressureGating: !this._destroyed && this._gpuGating && !this._gpuGateUnsupported,
+        gpuGatedFrames: this._destroyed ? 0 : this._gpuGatedFrames,
+        gpuHeldFrames: this._destroyed ? 0 : this._gpuHeldFrames,
       },
       scene,
     };
@@ -409,10 +503,12 @@ export class Viewer {
     if (this._initPromise) return this._initPromise;
 
     this._initPromise = (async () => {
-      // 只有显式给了 autoQuality（truthy）或 gpuTiming 才申请 GPU 时间戳特性；缺省时 Context 收到的选项与以往相同
+      // 只有显式给了 autoQuality（truthy）或 gpuTiming 才申请 GPU 时间戳特性；缺省时 Context 收到的选项与以往相同。
+      // 门控开启时另带 canvasHoldUsage（交换链纹理允许拷出 / 拷入，供保持帧）；关闭时 Context 选项与以往相同。
       try {
         await this._context.initialize({
           optionalFeatures: (this._autoQualityOpt || this._gpuTimingEnabled) ? ['timestamp-query'] : undefined,
+          ...(this._gpuGating ? { canvasHoldUsage: true } : {}),
         });
       } catch (err) {
         // 容器内友好提示（按 WebGPUInitError.code 分档），原样 rethrow 供调用方处理
@@ -456,6 +552,10 @@ export class Viewer {
     this._destroyed = true;
     this._fps = 0;          // 诊断契约：销毁后 viewer 侧统计归零（getDiagnostics 反映真实状态）
     this._frameCount = 0;
+    this._gpuGatedFrames = 0;
+    this._gpuHeldFrames = 0;
+    this._gpuGateStaleWarned = false;
+    this._resetGpuGate();   // 在途计数归零、代际递增：设备销毁后队列兑现回调（含拒绝）不再改状态
     if (this._animFrameId !== null) cancelAnimationFrame(this._animFrameId);
     this._resizeObserver?.disconnect();
     this._resizeObserver = null;
@@ -540,6 +640,8 @@ export class Viewer {
       this._lastFrameTime = null; // 帧间隔统计不把恢复耗时算成慢帧
       this._lastInertiaTime = null;
       this._lastFrameNow = -1;
+      this._resetGpuGate(); // 旧设备队列的在途登记作废（新设备从 0 起；旧 Promise 迟到按代际丢弃）
+      this._gpuGateStaleWarned = false; // 新设备：看门狗超时告警位重置（新设备可再告警一次）
       this._container.querySelectorAll('[data-gpu-lost]').forEach((el) => el.remove());
       this._startRenderLoop();
 
@@ -747,6 +849,140 @@ export class Viewer {
     };
   }
 
+  /** 当前在途（已提交、`onSubmittedWorkDone` 尚未兑现）的渲染帧数；≥ GPU_GATE_MAX_IN_FLIGHT 即跳帧。 */
+  private get _gpuInFlight(): number {
+    return this._gpuInFlightAt.size;
+  }
+
+  /** 最早一个在途帧的提交时刻（rAF 时间戳 ms）；-1 = 无在途帧。看门狗据此判超时。 */
+  private get _gpuInFlightSince(): number {
+    let oldest = -1;
+    for (const t of this._gpuInFlightAt.values()) {
+      if (oldest < 0 || t < oldest) oldest = t;
+    }
+    return oldest;
+  }
+
+  /**
+   * GPU 背压门控（W4）：本 rAF 是否应跳过 `Scene.render`（在途帧数达到上限）。
+   * 兼做保持帧布防 / 撤防滞回与看门狗：最早一帧在途超过 GPU_GATE_STALE_MS（2000 ms）仍未兑现
+   *（异常队列 / 永不兑现的测试桩）→ 强制复位并告警一次，渲染不因此永久停摆。主线程长停顿
+   *（rAF 间隔 > 半阈值）后把在途帧提交时刻整体平移到 now 重新计时（见函数体内注释）。
+   */
+  private _gpuGateBusy(now: number): boolean {
+    if (!this._gpuGating || this._gpuGateUnsupported) return false;
+    // 主线程长停顿（> 半看门狗阈值：同步长任务 / 长 GC / 断点 / 系统睡眠）会让已完成的 Promise 兑现任务
+    // 排在下一个 rAF 之后：这一段 rAF 间隔不能算进「未兑现时长」——把表内提交时刻整体平移到 now，
+    // 给这批帧重新计时，避免误报「强制解锁」并白白消耗一次性告警位。
+    const gap = this._lastGateRafNow >= 0 ? now - this._lastGateRafNow : 0;
+    this._lastGateRafNow = now;
+    if (gap > GPU_GATE_STALE_MS / 2 && this._gpuInFlight > 0) {
+      for (const id of this._gpuInFlightAt.keys()) this._gpuInFlightAt.set(id, now);
+    }
+    if (this._gpuInFlight === 0) {
+      // 本 rAF 没有在途帧同时空闲：布防后连续 GPU_HOLD_DISARM_FRAMES 个这种 rAF → 撤防保持帧
+      //（回到零纹理 / 零拷贝；一次主线程卡顿导致的偶然布防自动退场）
+      if (this._holdArmed) {
+        this._holdIdleFrames++;
+        if (this._holdIdleFrames >= GPU_HOLD_DISARM_FRAMES) this._disarmHold();
+      }
+      return false;
+    }
+    // 看门狗：最早一帧在途超过 GPU_GATE_STALE_MS 仍未兑现（异常队列 / 永不兑现的测试桩）→ 强制复位并
+    // 告警一次（放在布防之前：超时帧不再先布防再立刻撤防空转）。
+    if (this._gpuInFlightSince >= 0 && now - this._gpuInFlightSince > GPU_GATE_STALE_MS) {
+      if (!this._gpuGateStaleWarned) {
+        this._gpuGateStaleWarned = true;
+        console.warn(
+          `[Viewer] GPU 背压门控：onSubmittedWorkDone 超过 ${GPU_GATE_STALE_MS} ms 未兑现，强制解锁（在途 ${this._gpuInFlight} 帧）`,
+        );
+      }
+      this._resetGpuGate();
+      return false;
+    }
+    this._holdIdleFrames = 0;
+    // 布防保持帧：上一个 rAF 提交的帧到本 rAF 还没干完 = GPU 可能成为瓶颈 → 让 Scene 从本帧起把
+    // 交换链成品留一份（首个被门控的 rAF 就有帧可重放）。GPU 每帧都在下一个 rAF 前干完的页面
+    //（垂直同步下的绝大多数页面）永不布防：Scene 不多编码任何命令、不多建任何纹理。
+    if (!this._holdArmed) {
+      this._holdArmed = true;
+      this._scene.retainPresentFrame(true);
+    }
+    return this._gpuInFlight >= GPU_GATE_MAX_IN_FLIGHT;
+  }
+
+  /**
+   * `Scene.render()` 提交后登记一个在途帧：`queue.onSubmittedWorkDone()` 兑现（或拒绝）时按帧 id 归还。
+   * 门控关闭 / 队列缺 `onSubmittedWorkDone`（测试桩、旧实现）/ 调用抛错或返回非 Promise → 不登记，
+   * 后者永久停用门控并复位门控状态（含撤防保持帧，不把纹理 / 每帧留存留在已停用的门控后面）。
+   * 拒绝只在第一次 `console.warn`（设备丢失导致的拒绝属预期）。
+   */
+  private _trackGpuFrame(now: number): void {
+    if (!this._gpuGating || this._gpuGateUnsupported) return;
+    const queue = this._context?.device?.queue as
+      | (GPUQueue & { onSubmittedWorkDone?: () => Promise<unknown> })
+      | undefined;
+    const done = queue?.onSubmittedWorkDone;
+    if (typeof done !== 'function') {
+      this._gpuGateUnsupported = true;
+      this._resetGpuGate();
+      return;
+    }
+    let p: Promise<unknown>;
+    try {
+      p = done.call(queue);
+    } catch (err) {
+      this._gpuGateUnsupported = true;
+      console.warn('[Viewer] GPU 背压门控：onSubmittedWorkDone 调用失败，已停用门控（渲染不受影响）', err);
+      this._resetGpuGate();
+      return;
+    }
+    if (!p || typeof p.then !== 'function') {
+      this._gpuGateUnsupported = true;
+      this._resetGpuGate();
+      return;
+    }
+    const id = ++this._gpuFrameSeq;
+    this._gpuInFlightAt.set(id, now);
+    const token = this._gpuGateToken;
+    p.then(
+      () => this._releaseGpuFrame(token, id),
+      (err: unknown) => {
+        if (token === this._gpuGateToken && !this._gpuGateWarned) {
+          this._gpuGateWarned = true;
+          console.warn('[Viewer] GPU 背压门控：onSubmittedWorkDone 被拒绝（设备丢失时属预期），归还名额继续渲染', err);
+        }
+        this._releaseGpuFrame(token, id);
+      },
+    );
+  }
+
+  /** 归还一个在途帧名额（迟到回调按代际丢弃：destroy / recover / 看门狗复位后不再改计数）。 */
+  private _releaseGpuFrame(token: number, id: number): void {
+    if (token !== this._gpuGateToken) return;
+    this._gpuInFlightAt.delete(id);
+  }
+
+  /** 撤防保持帧：Viewer 侧清标志 + 让 Scene 释放保持帧纹理并停止每帧留存。 */
+  private _disarmHold(): void {
+    this._holdArmed = false;
+    this._holdIdleFrames = 0;
+    this._scene.retainPresentFrame(false);
+  }
+
+  /**
+   * 复位门控状态并递增代际（destroy / recover / 看门狗解锁）；保持帧一并撤防（新场景重新布防）、
+   * 拒绝告警位清零（新设备可再告警一次）。看门狗超时告警位不在此清零（只告警一次，recover 重置）。
+   */
+  private _resetGpuGate(): void {
+    this._gpuGateToken++;
+    this._gpuInFlightAt.clear();
+    this._holdIdleFrames = 0;
+    this._lastGateRafNow = -1;
+    this._gpuGateWarned = false;
+    if (this._holdArmed) this._disarmHold();
+  }
+
   /** Cancel the pending animation frame so no further frames are rendered. */
   private _stopRenderLoop(): void {
     if (this._animFrameId !== null) {
@@ -870,8 +1106,19 @@ export class Viewer {
 
       // P2-5 按需渲染：静止场景跳过 Scene.render（相机/实体/图元/瓦片/
       // 特效/动态 Property 任一变化 → RenderScheduler 置脏）。
+      // GPU 背压门控（W4）：在途帧已满 → 本 rAF 不出帧；requestRenderMode 下连轮询与 shouldRender
+      // 都不碰——shouldRender 返回 true 会消费脏标记，消费了却不画就等于丢帧。
       let rendered = true;
-      if (this._requestRenderMode) {
+      const gpuBusy = this._gpuGateBusy(now);
+      if (gpuBusy) {
+        rendered = false;
+        this._gpuGatedFrames++;
+        // 保持帧重放：把上一帧成品拷回交换链并提交（不跑任何 pass）。合成器每个 rAF 都要拿到一张
+        // 画布帧——整帧不出会让 Chrome 把无节流 rAF 节流到 ~30 ms 一拍（真机对照：跳过出帧时
+        // 600 帧里 211 帧 rAF 间隔 >10 ms；每 rAF 都出帧后降到 12 帧）。尚无保持帧（首个被门控的
+        // rAF）或保持帧路径已停用 → 本帧不出（与纯跳帧相同）。
+        if (this._scene.presentHeldFrame()) this._gpuHeldFrames++;
+      } else if (this._requestRenderMode) {
         this._pollDirtySources(now / 1000);
         if (!this._scheduler.shouldRender(now / 1000)) rendered = false;
       }
@@ -881,6 +1128,7 @@ export class Viewer {
         // 时间戳；SensorCam 等一帧内的额外 scene.render() 拿不到点名、不计时。
         this._scene.autoQuality.armDisplayFrame();
         this._scene.render();
+        this._trackGpuFrame(now); // 提交后登记在途帧（门控关闭 / 不支持时首行即返回）
         // TAA 收敛尾帧（第 ② 波 S3）：按需渲染静止时 TAA 需要连续时域帧积累历史；
         // 未收敛 → 继续置脏出帧。TAA 关闭时 needsMoreFrames() 恒 false（零开销）。
         if (this._requestRenderMode && this._scene.taa.needsMoreFrames()) {
