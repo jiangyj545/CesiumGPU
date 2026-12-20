@@ -864,7 +864,7 @@ export class OverlayPass implements IPass {
           label: `Overlay.Billboard[${summarizeBillboardUrl(url).slice(0, 24)}]`,
           size: { width, height },
           format: 'rgba8unorm',
-          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
         });
         device.queue.copyExternalImageToTexture(
           { source: image },

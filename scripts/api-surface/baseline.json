@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "entry": "src/index.ts",
   "tsVersion": "5.9.3",
-  "generatedAt": "2026-12-20T08:24:48.827Z",
+  "generatedAt": "2026-12-20T17:57:53.503Z",
   "exportCount": 1819,
   "exports": [
     {
@@ -205,15 +205,15 @@
       "name": "AtmosphereSky",
       "kind": "class",
       "file": "src/effect/AtmosphereSky.ts",
-      "line": 112,
-      "fingerprint": "3af75e16bec1f2bb"
+      "line": 127,
+      "fingerprint": "d34f9e70dba18597"
     },
     {
       "name": "AtmosphereSkyOptions",
       "kind": "interface",
       "file": "src/effect/AtmosphereSky.ts",
-      "line": 78,
-      "fingerprint": "ad8be4d0e69041bb"
+      "line": 79,
+      "fingerprint": "4aad16e80ad5f2a2"
     },
     {
       "name": "AtmosphereState",
@@ -625,8 +625,8 @@
       "name": "BowSpray",
       "kind": "class",
       "file": "src/effect/BowSpray.ts",
-      "line": 125,
-      "fingerprint": "a1ff2eb0c0979cbc"
+      "line": 133,
+      "fingerprint": "4de9bf7c15088e5c"
     },
     {
       "name": "BowSprayBoatState",
@@ -640,7 +640,7 @@
       "kind": "interface",
       "file": "src/effect/BowSpray.ts",
       "line": 49,
-      "fingerprint": "237d96d476acf2f0"
+      "fingerprint": "3d70b0a1953b1011"
     },
     {
       "name": "BoxGeometry",
@@ -975,15 +975,15 @@
       "name": "CausticsFloor",
       "kind": "class",
       "file": "src/effect/CausticsFloor.ts",
-      "line": 56,
-      "fingerprint": "93ea389fab6d192d"
+      "line": 58,
+      "fingerprint": "cd8c9d3df45765ad"
     },
     {
       "name": "CausticsFloorOptions",
       "kind": "interface",
       "file": "src/effect/CausticsFloor.ts",
       "line": 12,
-      "fingerprint": "65af20489a0bc2b4"
+      "fingerprint": "41a16035a44ace18"
     },
     {
       "name": "Cesium3DTileFeature",
@@ -4048,7 +4048,7 @@
       "name": "OCEAN_FFT_SIZE",
       "kind": "const",
       "file": "src/effect/OceanFFTWater.ts",
-      "line": 32,
+      "line": 33,
       "fingerprint": "bd8b6bbebebc40d5"
     },
     {
@@ -4125,7 +4125,7 @@
       "name": "OceanCaustics",
       "kind": "class",
       "file": "src/effect/OceanCaustics.ts",
-      "line": 118,
+      "line": 121,
       "fingerprint": "4d0eb4ecae766652"
     },
     {
@@ -4139,14 +4139,14 @@
       "name": "OceanFFTWater",
       "kind": "class",
       "file": "src/effect/OceanFFTWater.ts",
-      "line": 314,
+      "line": 315,
       "fingerprint": "4e7f73eedd9fa7fc"
     },
     {
       "name": "OceanFFTWaterOptions",
       "kind": "interface",
       "file": "src/effect/OceanFFTWater.ts",
-      "line": 77,
+      "line": 78,
       "fingerprint": "a9a2b286978a8012"
     },
     {
@@ -7394,15 +7394,15 @@
       "name": "UnderwaterFog",
       "kind": "class",
       "file": "src/effect/UnderwaterFog.ts",
-      "line": 76,
-      "fingerprint": "73d594127725edea"
+      "line": 82,
+      "fingerprint": "fa9bba3abdea55ba"
     },
     {
       "name": "UnderwaterFogOptions",
       "kind": "interface",
       "file": "src/effect/UnderwaterFog.ts",
       "line": 46,
-      "fingerprint": "ba3eef36940665ed"
+      "fingerprint": "52f808f8ada6b6ff"
     },
     {
       "name": "UniformNeighborGrid",
@@ -9221,7 +9221,7 @@
       "name": "computeEmitDemand",
       "kind": "function",
       "file": "src/effect/BowSpray.ts",
-      "line": 104,
+      "line": 112,
       "fingerprint": "0e0b8d3439d20f39"
     },
     {
@@ -12231,7 +12231,7 @@
       "name": "sprayGate",
       "kind": "function",
       "file": "src/effect/BowSpray.ts",
-      "line": 94,
+      "line": 102,
       "fingerprint": "46f7dec44d52a4fd"
     },
     {
