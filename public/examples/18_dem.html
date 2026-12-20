@@ -121,7 +121,8 @@
       function calibrateAnchor() {
         const t = globe.terrainLayer;
         if (!t) return;
-        const CX = 112.5, CY = 30.9, R = 0.7, N = 15;
+        // 扫描中心与默认机位（神农架山区斜视）保持一致，±0.5° 覆盖相机周边已加载瓦片
+        const CX = 110.9, CY = 32.1, R = 0.5, N = 15;
         outer:
         for (let i = 0; i < N; i++) {
           for (let j = 0; j < N; j++) {
@@ -190,8 +191,14 @@
         result.textContent = lines.join('\n') + '\n（远点采样中…）';
       }
 
-      // ── 初始：开地形，视角定在湖北 ─────────────────────────────────
+      // ── 初始：开地形，默认机位神农架山区斜视 ───────────────────────
+      // 江汉平原（112.5,30.9）顶视只有农田色块、无起伏明暗；斜视山区才能看到
+      // 地形起伏与光照层次（与 14_terrain 同机位）。
       setTerrain(true);
+      viewer.camera.setView({
+        destination: { lon: 110.9, lat: 32.1, height: 24_000 },
+        orientation: { heading: 3.6, pitch: -0.55, roll: 0 },
+      });
       refresh();
       // 等首波瓦片落地后校准锚点，之后随加载推进重校
       setTimeout(calibrateAnchor, 8000);
@@ -205,7 +212,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [112.5, 30.9, 20_000],
+          view: [110.9, 32.1, 24_000],
           imagery: 'tianditu',
           title: '18 · 离线 DEM 地形加载',
         }));

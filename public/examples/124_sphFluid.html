@@ -103,17 +103,43 @@
 
     async function demo(viewer) {
       const $ = (id) => document.getElementById(id);
-      // ── 0. 天空：地平线以上（没有任何几何的像素）填天空蓝 ──
-      // 引擎缺省背景 = 光照 pass 的清屏色（近黑），地面机位看得见地平线时上方一片黑；
-      // scene.backgroundColor 只画在没有几何的像素上，不碰水体 / 线框。颜色是 sRGB 显示色：
-      // postProcess 关时原样上屏；开时 pass 内转线性，再由色调映射（缺省 ACES）+ gamma 压回显示域。
-      viewer.scene.backgroundColor = new engine.Color(0.53, 0.71, 0.92, 1);
+      // ── 0. 展厅背景：隐藏糊掉的近景卫星底图，换深蓝灰背景 + 自绘暗色地台 ──
+      // 原默认机位俯角 53°，画面全是放大发虚的遥感影像；改为无底图展厅，
+      // 水箱与水体落在深色地台上，主体成为唯一焦点（地平线以上由 backgroundColor 填色）。
+      viewer.globe.show = false;
+      viewer.scene.backgroundColor = new engine.Color(0.07, 0.095, 0.135, 1);
       // ── 1. 场景参考系：椭球面归一化 ECEF 作原点，基向量取引擎 ENU 矩阵的列 ──
       const origin = [0, 0, 0];
       engine.ecefFromLonLatHeight(SITE.lon, SITE.lat, 0, origin);
       const enu = engine.Transforms.eastNorthUpToFixedFrame(
         new engine.Cartesian3(origin[0] * SPH_EARTH_RADIUS_M, origin[1] * SPH_EARTH_RADIUS_M, origin[2] * SPH_EARTH_RADIUS_M));
       const frame = sphFrameFromMatrix(origin, enu);
+
+      // ── 1b. 暗色地台（半径 220 m 圆盘，RTC 相对 origin 建网格，贴 z=0 平面）──
+      {
+        const n = 64, radius = 220;
+        const verts = new Float32Array((n + 1) * 8);
+        const idx = new Uint32Array(n * 3);
+        const put = (k, x, y, z) => {
+          const p = sphLocalToEcef(frame, x, y, z);
+          const i8 = k * 8;
+          verts[i8] = p[0] - origin[0]; verts[i8 + 1] = p[1] - origin[1]; verts[i8 + 2] = p[2] - origin[2];
+          const len = Math.hypot(p[0], p[1], p[2]) || 1;
+          verts[i8 + 3] = p[0] / len; verts[i8 + 4] = p[1] / len; verts[i8 + 5] = p[2] / len;
+          verts[i8 + 6] = 0.5; verts[i8 + 7] = 0.5;
+        };
+        put(0, TANK_CENTER[0], TANK_CENTER[1], 0);
+        for (let i = 0; i < n; i++) {
+          const a = (i / n) * Math.PI * 2;
+          put(i + 1, TANK_CENTER[0] + Math.cos(a) * radius, TANK_CENTER[1] + Math.sin(a) * radius, 0);
+        }
+        for (let i = 0; i < n; i++) { idx[i * 3] = 0; idx[i * 3 + 1] = i + 1; idx[i * 3 + 2] = (i + 1) % n + 1; }
+        const stage = new engine.Primitive(viewer.context, {
+          vertices: verts, indices: idx, origin: [origin[0], origin[1], origin[2]],
+          color: new engine.Color(0.095, 0.115, 0.15, 1), unlit: true, groundDepthBias: true,
+        });
+        viewer.scene.addPrimitive(stage);
+      }
 
       // ── 2. 水箱线框 + 障碍墙线框 ──
       const tankColor = new engine.Color(0.62, 0.82, 1.0, 0.9);
@@ -137,8 +163,12 @@
       let sim = buildSim();
       sim.reset($('scenarioSel').value);
       const pass = new SphFluidPass(viewer.context, sim, frame, {
-        radiusM: 0.6 * sim.restSpacing, alpha: 0.8, speedRef: 6,
-        lightDir: [0.45, -0.35, 0.82],
+        // 液体质感：球径放大到 0.78Δ 让表面连成水膜；高光更强更锐（64 次幂）、
+        // 低速蓝 → 高速亮青白的对比更明显（speedRef 降到 3.2），漫反射与高光都抬高
+        radiusM: 0.78 * sim.restSpacing, alpha: 0.92,
+        color: [0.05, 0.28, 0.78], fastColor: [0.86, 0.97, 1.0],
+        speedRef: 3.2, opacity: 1.0, ambient: 0.34, diffuse: 0.88, specular: 0.95, shininess: 64,
+        lightDir: [0.35, -0.45, 0.82],
       });
       viewer.scene.effects.add(pass);
 
@@ -176,7 +206,7 @@
         const next = buildSim();
         next.reset($('scenarioSel').value);
         sim = next;
-        pass.radiusM = 0.6 * sim.restSpacing;
+        pass.radiusM = 0.78 * sim.restSpacing;
         pass.setFluid(sim);
         state.acc = 0;
         setObstacleVisible($('obstacleChk').checked);

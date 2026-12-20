@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>示例 107：局部光源 / SSAO / LUT 与传感器成像后期 - CesiumGPU</title>
+  <link rel="icon" href="data:," />
   <style>
     .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:340px;max-width:420px;
       padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
@@ -24,11 +25,11 @@
     <h1>107 局部光源 · SSAO · LUT · 传感器成像滤镜</h1>
     <h2>局部光照（逐像素：点光 / 聚光 / 半球光）</h2>
     <label><input type="checkbox" id="llChk" checked /> 启用局部光照 <code>scene.localLightingEnabled</code></label>
-    <label>点光强度<input type="range" id="ptInt" min="0" max="8" step="0.1" value="3" /><span class="val" id="ptIntVal">3.0</span></label>
-    <label>点光半径<input type="range" id="ptRange" min="50" max="600" step="10" value="260" /><span class="val" id="ptRangeVal">260 m</span></label>
+    <label>点光强度<input type="range" id="ptInt" min="0" max="8" step="0.1" value="3.6" /><span class="val" id="ptIntVal">3.6</span></label>
+    <label>点光半径<input type="range" id="ptRange" min="50" max="600" step="10" value="300" /><span class="val" id="ptRangeVal">300 m</span></label>
     <label>点光颜色<input type="range" id="ptHue" min="0" max="360" step="1" value="36" /><span class="val" id="ptHueVal">36°</span></label>
-    <label>聚光强度<input type="range" id="spInt" min="0" max="10" step="0.1" value="4" /><span class="val" id="spIntVal">4.0</span></label>
-    <label>半球光强度<input type="range" id="hemiInt" min="0" max="1.2" step="0.05" value="0.5" /><span class="val" id="hemiIntVal">0.50</span></label>
+    <label>聚光强度<input type="range" id="spInt" min="0" max="10" step="0.1" value="4.2" /><span class="val" id="spIntVal">4.2</span></label>
+    <label>半球光强度<input type="range" id="hemiInt" min="0" max="1.2" step="0.05" value="0.32" /><span class="val" id="hemiIntVal">0.32</span></label>
     <h2>级联阴影（楼宇投影）</h2>
     <label><input type="checkbox" id="shadowChk" checked /> 楼宇阴影 <code>scene.shadow.enabled</code></label>
     <h2>SSAO 屏幕空间环境光遮蔽</h2>
@@ -88,18 +89,20 @@
       const centerLon = 121.499, centerLat = 31.239;
       const EARTH_M = engine.Camera.EARTH_SCALE; // 米 → 归一化 ECEF 的换算基数（6378137）
       viewer.camera.setView({
-        destination: { lon: centerLon, lat: centerLat - 0.011, height: 900 },
-        orientation: { heading: 0, pitch: -0.5, roll: 0 },
+        // 拉近压低：楼群占幅更大，街谷、点光光晕与聚光光锥同框
+        destination: { lon: centerLon, lat: centerLat - 0.0085, height: 720 },
+        orientation: { heading: 0, pitch: -0.56, roll: 0 },
       });
 
-      // 黄昏氛围：太阳（方向光）调暗、环境分量抬高——局部光的光晕与 SSAO 的暗角才看得清
+      // 黄昏氛围（回调曝光）：上一轮 0.85 / 0.32 叠半球光 0.6 导致影像与楼顶洗白
+      //（lumMean 151、lum≥235 占 6.7%）；现在压回三暗部但仍保留黄昏暖调与局部光可读性
       const sun = viewer.scene.lights[0];
-      sun.intensity = 0.45;
-      sun.ambientIntensity = 0.22;
+      sun.intensity = 0.55;
+      sun.ambientIntensity = 0.24;
 
       // ── 楼群：灰色 ExtrudedGeometry 真实 3D 建筑，受光由 LightingPass 逐像素计算 ──
       // （不再 CPU 逐栋着色：楼面朝向 / 高度 / 与光源的距离不同，受光自然不同）
-      const buildingColor = new engine.Color(0.62, 0.66, 0.72, 1.0);
+      const buildingColor = new engine.Color(0.64, 0.62, 0.60, 1.0);
       const buildings = [];
       for (let gx = -2; gx <= 2; gx++) {
         for (let gy = -2; gy <= 2; gy++) {
@@ -137,17 +140,17 @@
       // ── 局部光源（scene.localLights，惰性管理器；单位 = 归一化 ECEF）──────────
       const lightMgr = viewer.scene.localLights;
       lightMgr.hemisphere = new engine.HemisphereLight({
-        skyColor: [0.35, 0.55, 0.95],
-        groundColor: [0.2, 0.16, 0.13],
-        intensity: 0.5,
+        skyColor: [0.58, 0.68, 0.92],
+        groundColor: [0.30, 0.21, 0.14],
+        intensity: 0.32,
       });
       // 暖色点光：沿两排楼之间的街道（gx = 0 与 1 之间）南北往返，高度 22 m
       const streetLon = centerLon + 0.0009;
       const ptLight = lightMgr.add(new engine.PointLight({
         position: toEcef(streetLon, centerLat, 22),
         color: hueToRgb(36),
-        intensity: 3,
-        range: 260 / EARTH_M,
+        intensity: 3.6,
+        range: 300 / EARTH_M,
       }));
       // 冷色聚光：悬在街口上空 300 m，沿当地天顶向下打（方向 = −天顶）
       const spotPos = toEcef(streetLon, centerLat + 0.0032, 300);
@@ -156,24 +159,81 @@
       const spotLight = lightMgr.add(new engine.SpotLight({
         position: spotPos,
         direction: spotDir,
-        color: [0.25, 0.85, 1.0],
-        intensity: 4,
+        color: [0.35, 0.88, 1.0],
+        intensity: 4.2,
         range: 700 / EARTH_M,
         innerConeRad: 0.2,
         outerConeRad: 0.45,
       }));
       viewer.scene.localLightingEnabled = true;
 
-      // 指示灯（点实体）跟随点光源；街道中线 polyline 标出运动路径
+      // ── 聚光锥可见化：从灯位（300 m 高空）沿 −天顶向下张开的淡青半透明锥面 ──
+      // 上一轮聚光只有看不见的光照响应；这里按 outerConeRad=0.45 rad 画出真实光锥
+      // （地面半径 R = 300·tan(0.45) ≈ 145 m），并在地面加一圈淡青落点光圈。
+      {
+        const H_M = 300, HALF = 0.45, R_M = H_M * Math.tan(HALF), SEG = 48, UNIT = 1 / EARTH_M;
+        const sp = [spotPos.x, spotPos.y, spotPos.z];
+        const inv = 1 / (Math.hypot(sp[0], sp[1], sp[2]) || 1);
+        const up = [sp[0] * inv, sp[1] * inv, sp[2] * inv];        // 当地天顶
+        // 切平面基：east = (0,0,1)×up 归一化；north = up×east
+        let ex = -up[1], ey = up[0], ez = 0;
+        const el = Math.hypot(ex, ey, ez) || 1; ex /= el; ey /= el; ez /= el;
+        const nx = up[1] * ez - up[2] * ey, ny = up[2] * ex - up[0] * ez, nz = up[0] * ey - up[1] * ex;
+        const cs = Math.cos(HALF), ss = Math.sin(HALF);
+        const vertices = new Float32Array((SEG + 1) * 8);
+        const indices = new Uint32Array(SEG * 3);
+        for (let i = 0; i < SEG; i++) {
+          const a = (i / SEG) * Math.PI * 2, ca = Math.cos(a), sa = Math.sin(a);
+          const dx = ex * ca + nx * sa, dy = ey * ca + ny * sa, dz = ez * ca + nz * sa;
+          vertices.set([
+            sp[0] - up[0] * H_M * UNIT + dx * R_M * UNIT,
+            sp[1] - up[1] * H_M * UNIT + dy * R_M * UNIT,
+            sp[2] - up[2] * H_M * UNIT + dz * R_M * UNIT,
+            dx * cs + up[0] * ss, dy * cs + up[1] * ss, dz * cs + up[2] * ss,
+            i / SEG, 0,
+          ], i * 8);
+        }
+        vertices.set([sp[0], sp[1], sp[2], up[0], up[1], up[2], 0.5, 1], SEG * 8); // 锥顶
+        for (let i = 0; i < SEG; i++) {
+          indices[i * 3] = SEG;
+          indices[i * 3 + 1] = i;
+          indices[i * 3 + 2] = (i + 1) % SEG;
+        }
+        const cone = new engine.Primitive(viewer.context, {
+          vertices, indices,
+          color: new engine.Color(0.45, 0.86, 1.0, 0.26),
+          translucent: true, unlit: true, alpha: 0.26,
+        });
+        viewer.scene.addTransparentPrimitive(cone);
+        const ringPts = [];
+        for (let i = 0; i <= 72; i++) {
+          const a = (i / 72) * Math.PI * 2, ca = Math.cos(a), sa = Math.sin(a);
+          const dx = ex * ca + nx * sa, dy = ey * ca + ny * sa, dz = ez * ca + nz * sa;
+          ringPts.push(new engine.Cartesian3(
+            sp[0] + dx * R_M * UNIT - up[0] * (H_M - 6) * UNIT,
+            sp[1] + dy * R_M * UNIT - up[1] * (H_M - 6) * UNIT,
+            sp[2] + dz * R_M * UNIT - up[2] * (H_M - 6) * UNIT));
+        }
+        viewer.scene.entities.add({
+          polyline: { positions: ringPts, width: 2.5, color: new engine.Color(0.45, 0.86, 1.0, 0.85) },
+        });
+      }
+
+      // 指示灯（点实体）跟随点光源：大光晕 + 亮芯两枚叠加，远处也一眼可见
+      const glowColor = new engine.Color(1.0, 0.72, 0.30, 0.34);
       viewer.scene.entities.add({
         position: new engine.CallbackProperty(() => ptLight.position),
-        point: { pixelSize: 10, color: new engine.Color(1.0, 0.85, 0.45, 1.0) },
+        point: { pixelSize: 44, color: glowColor },
+      });
+      viewer.scene.entities.add({
+        position: new engine.CallbackProperty(() => ptLight.position),
+        point: { pixelSize: 18, color: new engine.Color(1.0, 0.93, 0.62, 1.0) },
       });
       viewer.scene.entities.add({
         polyline: {
           positions: [toEcef(streetLon, centerLat - 0.0038, 22), toEcef(streetLon, centerLat + 0.0038, 22)],
-          width: 2,
-          color: new engine.Color(1.0, 0.75, 0.3, 0.8),
+          width: 4,
+          color: new engine.Color(1.0, 0.80, 0.38, 0.92),
         },
       });
 

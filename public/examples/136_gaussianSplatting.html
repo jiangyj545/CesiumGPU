@@ -58,7 +58,7 @@
       const site = engine.Cartesian3.fromDegrees(SITE.lon, SITE.lat, SITE.h);
       // 围巾正面（源坐标 +z）经 y-up 修正后朝南；相机放在南偏西、俯角 30°、距注视点 14 m
       viewer.camera.lookAt(site, new engine.HeadingPitchRange(
-        engine.CesiumMath.toRadians(210), engine.CesiumMath.toRadians(-30), 14));
+        engine.CesiumMath.toRadians(210), engine.CesiumMath.toRadians(-30), 11.5));
 
       // ── 摆放：RUB（x 右、y 上、z 后）→ ENU（x 东、y 北、z 上）────────────
       // 与 glTF 一样先做 y-up 修正（数据 +y → 天顶，数据 +z 正面 → 南），再绕天顶转 -60°：
@@ -79,6 +79,53 @@
       });
       await model.readyPromise;
       window.__splat = model;                   // 验收脚本用
+
+      // ── 暗色展厅背景 + 接触阴影（默认外观打磨）────────────────────────
+      // 原页在贴地机位下露出的是放大后发虚的卫星影像，围巾显得悬空。改为：
+      // 隐藏地球（globe.show=false）、深蓝灰底色、自绘暗色舞台圆盘，再叠两层
+      // 椭圆接触阴影，让围巾落在地面上、主体成为画面唯一焦点。
+      viewer.globe.show = false;
+      viewer.scene.backgroundColor = new engine.Color(0.055, 0.070, 0.095, 1);
+      const groundO = [0, 0, 0];
+      engine.ecefFromLonLatHeight(SITE.lon, SITE.lat, 0, groundO);
+      const mPerDegLat = 111320;
+      const mPerDegLon = 111320 * Math.cos(engine.CesiumMath.toRadians(SITE.lat));
+      // 相对 groundO 的 RTC 圆盘（世界米 → 经纬高，避免 f32 绝对坐标抖动）。
+      // 必须走不透明管线（addPrimitive）：SplatPass 在不透明 G-Buffer 之后合成且不写深度，
+      // 若用半透明圆盘会在透明 pass 里反盖住泼溅（实测整屏只剩暗圆盘）。
+      function addDisc(rxM, ryM, hM, rgb) {
+        const n = 48;
+        const verts = new Float32Array((n + 1) * 8);
+        const idx = new Uint32Array(n * 3);
+        const o = [0, 0, 0];
+        const put = (k, xM, yM) => {
+          engine.ecefFromLonLatHeight(SITE.lon + xM / mPerDegLon, SITE.lat + yM / mPerDegLat, hM, o);
+          const i8 = k * 8;
+          verts[i8] = o[0] - groundO[0]; verts[i8 + 1] = o[1] - groundO[1]; verts[i8 + 2] = o[2] - groundO[2];
+          const len = Math.hypot(o[0], o[1], o[2]) || 1;
+          verts[i8 + 3] = o[0] / len; verts[i8 + 4] = o[1] / len; verts[i8 + 5] = o[2] / len;
+          verts[i8 + 6] = 0.5; verts[i8 + 7] = 0.5;
+        };
+        put(0, 0, 0);
+        for (let i = 0; i < n; i++) {
+          const a = (i / n) * Math.PI * 2;
+          put(i + 1, Math.cos(a) * rxM, Math.sin(a) * ryM);
+        }
+        for (let i = 0; i < n; i++) {
+          idx[i * 3] = 0; idx[i * 3 + 1] = i + 1; idx[i * 3 + 2] = (i + 1) % n + 1;
+        }
+        const prim = new engine.Primitive(viewer.context, {
+          vertices: verts, indices: idx, origin: groundO.slice(),
+          color: new engine.Color(rgb[0], rgb[1], rgb[2], 1),
+          unlit: true, groundDepthBias: true,
+        });
+        viewer.scene.addPrimitive(prim);
+        return prim;
+      }
+      // 舞台：半径 1500 m 的暗蓝灰地台；阴影：外圈柔和半影 + 内圈深芯（按底色预混，不透明）
+      addDisc(1500, 1500, 0, [0.10, 0.12, 0.16]);
+      addDisc(7.6, 4.8, 0.04, [0.07, 0.084, 0.112]);
+      addDisc(4.9, 3.1, 0.07, [0.05, 0.06, 0.08]);
 
       // ── 控件 ────────────────────────────────────────────────────────
       const showBtn = document.createElement('button');

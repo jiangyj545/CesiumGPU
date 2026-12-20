@@ -65,7 +65,7 @@
         // 团呼吸：轻微径向起伏
         let breathe = 1.0 + 0.0004 * sin(u.params.x * 0.8 + dirPhase.z * 6.28);
         var vp = u.view * vec4<f32>(center * breathe, 1.0);
-        vp.xy += corner * (0.008 + rand.x * 0.010);
+        vp.xy += corner * (0.013 + rand.x * 0.016);
         var o : Out;
         o.pos = u.proj * vp;
         o.uv = corner * 0.5 + vec2<f32>(0.5, 0.5);
@@ -79,10 +79,10 @@
       @fragment fn main(@location(0) uv : vec2<f32>,
                         @location(1) alpha : f32) -> @location(0) vec4<f32> {
         let c = textureSample(tex, samp, uv);
-        // 自发光衰减：中心亮 → 边缘暗（d=0 中心 1.15x，d=1 边缘 0.72x）
+        // 自发光衰减：中心亮 → 边缘暗（中心 1.25x，边缘 0.70x，层次更强）
         let d = clamp(length(uv - vec2<f32>(0.5, 0.5)) * 2.0, 0.0, 1.0);
-        let shade = 1.15 - 0.43 * smoothstep(0.15, 1.0, d);
-        let a = c.a * alpha * (1.0 - 0.25 * smoothstep(0.35, 1.0, d));
+        let shade = 1.25 - 0.55 * smoothstep(0.10, 1.0, d);
+        let a = c.a * alpha * (1.0 - 0.3 * smoothstep(0.35, 1.0, d));
         return vec4<f32>(vec3<f32>(shade) * a, a);
       }
     `;
@@ -142,8 +142,8 @@
           const dx = -Math.sin(lonR), dy = Math.cos(lonR);
           for (let i = 0; i < MEMBERS_PER_CLUSTER; i++) {
             const s = k * 1000 + i;
-            const offLon = (rand(s + 1) + rand(s + 2) - 1) * 0.9;  // ≈±0.9° 团径
-            const offLat = (rand(s + 3) + rand(s + 4) - 1) * 0.7;
+            const offLon = (rand(s + 1) + rand(s + 2) - 1) * 1.4;  // ≈±1.4° 团径（加大云团）
+            const offLat = (rand(s + 3) + rand(s + 4) - 1) * 1.05;
             const mM = engine.Cartesian3.fromDegrees(clon + offLon, clat + offLat, 0);
             const off = [mM.x / EARTH - nx, mM.y / EARTH - ny, mM.z / EARTH - nz];
             const r1 = rand(s + 5), r2 = rand(s + 6);
@@ -297,7 +297,7 @@
       });
       btn.classList.add('active');
       addBtn('飞往南海', () => viewer.camera.flyTo({
-        destination: { lon: 115, lat: 20, height: 5_000_000 },
+        destination: { lon: 114.5, lat: 21.5, height: 3_600_000 },
       }));
 
       const bind = (id, prop, fmt) => {
@@ -330,7 +330,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [115, 20, 5_500_000],
+          view: [114.5, 21.5, 3_600_000],
           imagery: 'tianditu',
           title: '68 · 云集合 CloudCollection',
         }));

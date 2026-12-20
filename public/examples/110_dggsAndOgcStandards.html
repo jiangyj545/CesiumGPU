@@ -55,8 +55,9 @@
     }
 
     async function demo(viewer) {
+      // 观感整改：机位后退升高，让整片六角柱格网完整入画（原 34 km 贴边裁切）
       viewer.camera.setView({
-        destination: { lon: 114.30, lat: 30.36, height: 34000 },
+        destination: { lon: 114.30, lat: 30.12, height: 50000 },
         orientation: { heading: 0, pitch: -0.78, roll: 0 },
       });
 
@@ -83,6 +84,20 @@
 
         for (const c of cells) {
           const norm = c.count / maxCount;
+          // 观感整改：马卡龙线性平涂 → 按数据值的五段渐变（蓝→青→绿→黄→红）
+          const t = Math.sqrt(norm);
+          const STOPS = [
+            [0.0, 0.07, 0.25, 0.68],
+            [0.25, 0.0, 0.70, 0.90],
+            [0.5, 0.18, 0.86, 0.40],
+            [0.75, 1.0, 0.82, 0.10],
+            [1.0, 0.97, 0.20, 0.10],
+          ];
+          let seg = 0;
+          while (seg < STOPS.length - 2 && t > STOPS[seg + 1][0]) seg++;
+          const a = STOPS[seg], b = STOPS[seg + 1];
+          const k = Math.min(1, Math.max(0, (t - a[0]) / (b[0] - a[0])));
+          const rgb = [a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k, a[3] + (b[3] - a[3]) * k];
           const ring = c.polygon.slice(0, -1).map(([lon, lat]) => ({ lon, lat }));
           if (ring.length < 3) continue;
           const cLon = ring.reduce((s, p) => s + p.lon, 0) / ring.length;
@@ -99,8 +114,9 @@
           const prim = new engine.Primitive(viewer.context, {
             vertices: geo.vertices,
             indices: geo.indices,
-            color: new engine.Color(0.15 + 0.85 * norm, 0.85 - 0.55 * norm, 1.0 - 0.8 * norm, 1.0),
+            color: new engine.Color(rgb[0], rgb[1], rgb[2], 1.0),
             origin,
+            unlit: true, // 观感整改：不受光→渐变呈饱和原色（原受光冲成粉彩）
           });
           viewer.scene.addPrimitive(prim);
           cellPrims.push(prim);

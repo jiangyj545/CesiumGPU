@@ -38,6 +38,8 @@
 
     async function demo(viewer, engine) {
       const C3 = engine.Cartesian3;
+      // 观感整改：关闭太阳光照，整球均匀提亮（原固定太阳把边缘夜半球压暗）
+      if (viewer.globe) viewer.globe.enableLighting = false;
       const result = document.getElementById('result');
       const controls = document.getElementById('controls');
       function addBtn(label, onClick) {
@@ -105,38 +107,51 @@
       }
 
       function drawFlowLines() {
+        // 全体弧线先铺一层青色发光底描边（宽 +6px 低透明），再画渐变主体 → 飞线醒目
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        FLOWS.forEach(([fa, ta]) => {
+          const [p0, p1, p2] = arcCtrl(CITIES[fa], CITIES[ta]);
+          if (!p0 || !p1 || !p2) return;
+          ctx.strokeStyle = 'rgba(0,190,255,0.20)';
+          ctx.lineWidth = 7;
+          ctx.beginPath();
+          ctx.moveTo(p0[0], p0[1]);
+          ctx.quadraticCurveTo(p1[0], p1[1], p2[0], p2[1]);
+          ctx.stroke();
+        });
         FLOWS.forEach(([fa, ta, val], idx) => {
           const [p0, p1, p2] = arcCtrl(CITIES[fa], CITIES[ta]);
           if (!p0 || !p1 || !p2) return;
           const SEG = 16;
-          // 青蓝渐变弧线：线宽随流量
-          ctx.lineWidth = 1 + (val / 100) * 1.6;
+          // 青蓝渐变弧线：线宽随流量（2.2–4.4px），亮度提高
+          ctx.lineWidth = 2.2 + (val / 100) * 2.2;
           for (let i = 0; i < SEG; i++) {
             const t1 = (i + 1) / SEG;
             const q0 = bez(p0, p1, p2, i / SEG), q1 = bez(p0, p1, p2, t1);
-            // 青绿 → 蓝，透明度渐增（echarts lines effect 经典配色）
-            const r = Math.round(40 + 60 * t1);
-            const g = Math.round(220 - 120 * t1);
-            const b = Math.round(180 + 60 * t1);
-            ctx.strokeStyle = `rgba(${r},${g},${b},${(0.25 + 0.45 * t1).toFixed(3)})`;
+            // 亮青 → 天蓝（echarts lines effect 经典配色，整体提亮）
+            const r = Math.round(20 + 70 * t1);
+            const g = Math.round(255 - 105 * t1);
+            const b = Math.round(200 + 55 * t1);
+            ctx.strokeStyle = `rgba(${r},${g},${b},${(0.55 + 0.4 * t1).toFixed(3)})`;
             ctx.beginPath();
             ctx.moveTo(q0[0], q0[1]);
             ctx.lineTo(q1[0], q1[1]);
             ctx.stroke();
           }
-          // 双飞点（白色亮头 + 青色尾迹）
+          // 双飞点（白色亮头 + 青色尾迹），尺寸放大
           for (let k = 0; k < 2; k++) {
             const u = (elapsed * (0.08 + val / 1600) + idx * 0.27 + k * 0.5) % 1;
-            for (let s = 0; s < 10; s++) {
-              const uu = u - s * 0.014;
+            for (let s = 0; s < 11; s++) {
+              const uu = u - s * 0.013;
               if (uu < 0) continue;
               const q = bez(p0, p1, p2, uu);
-              const a = (1 - s / 10) * 0.95;
+              const a = (1 - s / 11) * 0.98;
               ctx.fillStyle = s === 0
                 ? `rgba(255,255,255,${a.toFixed(3)})`
-                : `rgba(120,230,255,${(a * 0.7).toFixed(3)})`;
+                : `rgba(130,235,255,${(a * 0.85).toFixed(3)})`;
               ctx.beginPath();
-              ctx.arc(q[0], q[1], Math.max(s === 0 ? 3.4 : 2.6 - s * 0.22, 0.5),
+              ctx.arc(q[0], q[1], Math.max(s === 0 ? 4.5 : 3.4 - s * 0.26, 0.5),
                 0, Math.PI * 2);
               ctx.fill();
             }
@@ -151,46 +166,68 @@
           if (!p) { i++; continue; }
           for (let k = 0; k < 3; k++) {           // 三圈相位差涟漪
             const phase = (elapsed * 0.55 + i * 0.21 + k / 3) % 1;
-            ctx.strokeStyle = `rgba(80,200,255,${(0.7 * (1 - phase)).toFixed(3)})`;
-            ctx.lineWidth = 1.4;
+            ctx.strokeStyle = `rgba(90,210,255,${(0.85 * (1 - phase)).toFixed(3)})`;
+            ctx.lineWidth = 1.9;
             ctx.beginPath();
-            ctx.arc(p[0], p[1], 3 + phase * 16, 0, Math.PI * 2);
+            ctx.arc(p[0], p[1], 4 + phase * 19, 0, Math.PI * 2);
             ctx.stroke();
           }
-          ctx.fillStyle = 'rgba(160,230,255,0.95)';
+          ctx.fillStyle = 'rgba(190,240,255,0.98)';
+          ctx.strokeStyle = 'rgba(0,20,40,0.85)';
+          ctx.lineWidth = 1.4;
           ctx.beginPath();
-          ctx.arc(p[0], p[1], 2.6, 0, Math.PI * 2);
+          ctx.arc(p[0], p[1], 3.4, 0, Math.PI * 2);
           ctx.fill();
-          ctx.fillStyle = 'rgba(220,245,255,0.85)';
-          ctx.font = '12px sans-serif';
-          ctx.fillText(name, p[0] + 7, p[1] - 7);
+          ctx.stroke();
+          // 深色描边 + 白字：亮底图上清晰可读
+          ctx.font = 'bold 13px sans-serif';
+          ctx.lineWidth = 3;
+          ctx.strokeStyle = 'rgba(0,12,30,0.85)';
+          ctx.lineJoin = 'round';
+          ctx.strokeText(name, p[0] + 9, p[1] - 8);
+          ctx.fillStyle = 'rgba(255,255,255,0.98)';
+          ctx.fillText(name, p[0] + 9, p[1] - 8);
           i++;
         }
       }
 
-      /** 左下角迷你流量柱图（echarts bar 近似，呼吸动画）——
+      /** 左下角流量柱图（echarts bar 近似，呼吸动画）——整体放大 1.5 倍，
        * 底部对齐：原左上 (16,26) 会被 .cg-panel 面板遮住 */
       function drawMiniChart() {
-        const x0 = 16, y0 = overlay.clientHeight - 118;
-        const bw = 16, gap = 8;
-        const maxH = 74;
-        ctx.fillStyle = 'rgba(8,14,24,0.55)';
-        ctx.fillRect(x0 - 8, y0 - 18, FLOWS.length * (bw + gap) + 14, maxH + 34);
-        ctx.fillStyle = 'rgba(140,220,255,0.9)';
-        ctx.font = '12px sans-serif';
-        ctx.fillText('线路流量 TOP', x0, y0 - 4);
+        const bw = 26, gap = 10;
+        const x0 = 26, maxH = 118;
+        const y0 = overlay.clientHeight - 26 - maxH;
+        const panelW = FLOWS.length * (bw + gap) - gap + 38;
+        // 面板底：深色圆角底板 + 细描边，柱子从底板上清晰突出
+        ctx.fillStyle = 'rgba(6,14,26,0.72)';
+        ctx.strokeStyle = 'rgba(110,200,255,0.35)';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.roundRect(x0 - 14, y0 - 30, panelW, maxH + 56, 8);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = 'rgba(170,230,255,0.95)';
+        ctx.font = 'bold 14px sans-serif';
+        ctx.fillText('线路流量 TOP', x0, y0 - 10);
         FLOWS.forEach(([, ta, val], i) => {
           const breathe = 0.9 + 0.1 * Math.sin(elapsed * 2 + i);
           const h = (val / 100) * maxH * breathe;
           const x = x0 + i * (bw + gap);
           const grad = ctx.createLinearGradient(0, y0 + maxH - h, 0, y0 + maxH);
-          grad.addColorStop(0, 'rgba(140,230,255,0.95)');
-          grad.addColorStop(1, 'rgba(40,110,220,0.55)');
+          grad.addColorStop(0, 'rgba(160,240,255,0.98)');
+          grad.addColorStop(1, 'rgba(30,120,235,0.85)');
           ctx.fillStyle = grad;
-          ctx.fillRect(x, y0 + maxH - h, bw, h);
-          ctx.fillStyle = 'rgba(200,235,255,0.75)';
-          ctx.font = '10px sans-serif';
-          ctx.fillText(ta, x - 1, y0 + maxH + 12);
+          ctx.beginPath();
+          ctx.roundRect(x, y0 + maxH - h, bw, h, [4, 4, 0, 0]);
+          ctx.fill();
+          // 柱顶数值
+          ctx.fillStyle = 'rgba(220,245,255,0.95)';
+          ctx.font = 'bold 11px sans-serif';
+          ctx.fillText(String(val), x + 2, y0 + maxH - h - 4);
+          ctx.fillStyle = 'rgba(205,238,255,0.9)';
+          ctx.font = '11px sans-serif';
+          const shortName = ta === '乌鲁木齐' ? '乌市' : ta === '哈尔滨' ? '哈市' : ta;
+          ctx.fillText(shortName, x + 1, y0 + maxH + 18);
         });
       }
 
@@ -232,7 +269,7 @@
       refresh();
 
       viewer.camera.setView({
-        destination: C3.fromDegrees(107, 35.5, 6_500_000),
+        destination: C3.fromDegrees(107, 35.5, 6_000_000),
       });
     }
 
@@ -242,7 +279,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [107, 35.5, 6_500_000],
+          view: [107, 35.5, 6_000_000],
           imagery: 'tianditu',
           title: '88 · echarts 飞线近似',
         }));

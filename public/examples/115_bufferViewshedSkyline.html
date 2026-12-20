@@ -114,6 +114,14 @@
     ];
     const VS_PITCH_DEG = -15;                                   // 垂直视场 < 180° 时的视轴俯仰
     const DEBOUNCE_MS = 120;                                    // 滑杆节流
+    /** 各模式配套机位（heading 0 = 正北）：buffer 机位 2.6 km 高、南偏 640 m 正对 BUF_POINT
+     *  （离地 ~1.9 km：再低就贴着山坡，影像纹理拉丝）；viewshed / skyline 分别拉远到刚好
+     *  包住 2 km 可视域半径 / 3 km 天际线射线。 */
+    const VIEWS = {
+      buffer: { destination: { lon: 114.316, lat: 30.5422, height: 2600 }, orientation: { heading: 0, pitch: -1.234, roll: 0 } },
+      viewshed: { destination: { lon: 114.308, lat: 30.4973, height: 4200 }, orientation: { heading: 0, pitch: -0.86, roll: 0 } },
+      skyline: { destination: { lon: 114.308, lat: 30.4834, height: 4800 }, orientation: { heading: 0, pitch: -0.75, roll: 0 } },
+    };
 
     function toUnit(lon, lat, hM = 0) {
       const o = [0, 0, 0];
@@ -135,10 +143,10 @@
 
     async function demo(viewer) {
       const $ = (id) => document.getElementById(id);
-      viewer.camera.setView({
-        destination: { lon: 114.310, lat: 30.496, height: 7000 },
-        orientation: { heading: 0, pitch: -0.72, roll: 0 },
-      });
+      // 观感整改：原 7 km 机位下默认点缓冲圆（半径 300 m）仅占 ~5% 幅面 → 降到 2.6 km、
+      // 南偏 640 m、俯角 -70.7° 正对 BUF_POINT：缓冲区圆约占画面高 4 成（1020 m 试过
+      // 贴山坡拉丝，弃用）
+      viewer.camera.setView(VIEWS.buffer);
 
       // ── 1. 真实地形层：离线合成 DEM（接线同 105 页）──
       const provider = new engine.SyntheticTerrainProvider({ heightFunction: engine.syntheticMountainDem, maximumLevel: ANALYZE_LEVEL });
@@ -208,8 +216,8 @@
       }
       function addObserverMarker(L, observer) {
         const top = toUnit(observer.lon, observer.lat, observer.heightM);
-        addEntity(L, { position: top, point: { pixelSize: 10, color: new engine.Color(1.0, 0.9, 0.3, 1.0) } });
-        addLine3D(L, [toUnit(observer.lon, observer.lat, observer.heightM - 400), top], new engine.Color(1.0, 0.9, 0.3, 0.8), 2);
+        addEntity(L, { position: top, point: { pixelSize: 14, color: new engine.Color(1.0, 0.9, 0.3, 1.0) } });
+        addLine3D(L, [toUnit(observer.lon, observer.lat, observer.heightM - 400), top], new engine.Color(1.0, 0.9, 0.3, 0.9), 3);
       }
       function setMetrics(mode, text) {
         metricsText[mode] = text;
@@ -242,36 +250,37 @@
         results.dissolved = dissolveBuffers([results.point, results.line, results.polygon]);
         const ms = performance.now() - t0;
         const wantUnion = $('bufUnionChk').checked;
-        const cyan = new engine.Color(0.25, 0.9, 1.0, 0.38);
-        const cyanLine = new engine.Color(0.25, 0.9, 1.0, 0.95);
-        const faint = new engine.Color(0.25, 0.9, 1.0, 0.45);
-        const white = new engine.Color(1.0, 1.0, 1.0, 0.95);
+        // 观感整改：原 α0.38 / 3px 线在亮地形上发淡 → 加饱和、提不透明度、加粗轮廓
+        const cyan = new engine.Color(0.10, 0.82, 1.0, 0.52);
+        const cyanLine = new engine.Color(0.40, 0.96, 1.0, 1.0);
+        const faint = new engine.Color(0.40, 0.96, 1.0, 0.65);
+        const white = new engine.Color(1.0, 1.0, 1.0, 1.0);
         // 非当前要素：淡轮廓；当前要素：填充 + 轮廓 + 原始要素
         for (const k of ['point', 'line', 'polygon']) {
           const parts = results[k].parts ?? [results[k]];
           const isActive = k === kind;
           for (const part of parts) {
             if (isActive) addGroundPolygon(L, part, cyan);
-            for (const h of part.holes) addGroundPolyline(L, h, isActive ? cyanLine : faint, isActive ? 3 : 1.5);
-            addGroundPolyline(L, part.outer, isActive ? cyanLine : faint, isActive ? 3 : 1.5);
+            for (const h of part.holes) addGroundPolyline(L, h, isActive ? cyanLine : faint, isActive ? 5 : 2.5);
+            addGroundPolyline(L, part.outer, isActive ? cyanLine : faint, isActive ? 5 : 2.5);
           }
         }
         if (kind === 'point') {
-          addEntity(L, { position: toUnit(BUF_POINT[0], BUF_POINT[1], heightAt(BUF_POINT[0], BUF_POINT[1]) + 3), point: { pixelSize: 9, color: white } });
+          addEntity(L, { position: toUnit(BUF_POINT[0], BUF_POINT[1], heightAt(BUF_POINT[0], BUF_POINT[1]) + 3), point: { pixelSize: 13, color: white } });
         } else if (kind === 'line') {
-          addGroundPolyline(L, BUF_LINE, white, 3, false);
+          addGroundPolyline(L, BUF_LINE, white, 4.5, false);
         } else {
-          addGroundPolyline(L, BUF_POLYGON, white, 3);
+          addGroundPolyline(L, BUF_POLYGON, white, 4.5);
         }
         // 融合结果
-        const orange = new engine.Color(1.0, 0.65, 0.23, 0.4);
-        const orangeLine = new engine.Color(1.0, 0.65, 0.23, 1.0);
+        const orange = new engine.Color(1.0, 0.55, 0.12, 0.52);
+        const orangeLine = new engine.Color(1.0, 0.62, 0.16, 1.0);
         let unionArea = 0;
         if (wantUnion) {
           for (const part of results.dissolved) {
             addGroundPolygon(L, part, orange);
-            addGroundPolyline(L, part.outer, orangeLine, 3.5);
-            for (const h of part.holes) addGroundPolyline(L, h, orangeLine, 2.5);
+            addGroundPolyline(L, part.outer, orangeLine, 5);
+            for (const h of part.holes) addGroundPolyline(L, h, orangeLine, 3.5);
             unionArea += part.areaM2;
           }
         } else {
@@ -307,7 +316,7 @@
           verticalFovDeg: vFov < 180 ? vFov : undefined,
           pitchDeg: VS_PITCH_DEG,
         });
-        const mesh = buildViewshedMesh(result, new engine.Color(0.25, 1.0, 0.45, 0.5), new engine.Color(1.0, 0.3, 0.25, 0.42), { liftM: 2 });
+        const mesh = buildViewshedMesh(result, new engine.Color(0.16, 1.0, 0.40, 0.62), new engine.Color(1.0, 0.26, 0.20, 0.55), { liftM: 2 });
         const ms = performance.now() - t0;
         for (const part of [mesh.visible, mesh.hidden]) {
           if (!part) continue;
@@ -329,13 +338,13 @@
           const a = (i * 2 * Math.PI) / 96;
           ring.push([observer.lon + (radiusM * Math.sin(a)) / M_PER_DEG_LON, observer.lat + (radiusM * Math.cos(a)) / M_PER_DEG]);
         }
-        addGroundPolyline(L, ring, new engine.Color(1.0, 0.9, 0.3, 0.8), 2);
+        addGroundPolyline(L, ring, new engine.Color(1.0, 0.9, 0.3, 0.9), 3);
         if (hFov < 360) {
           const az0 = Number($('vsAz').value) * Math.PI / 180;
           const half = (hFov * Math.PI) / 360;
           for (const s of [-1, 1]) {
             const a = az0 + s * half;
-            addGroundPolyline(L, [[observer.lon, observer.lat], [observer.lon + (radiusM * Math.sin(a)) / M_PER_DEG_LON, observer.lat + (radiusM * Math.cos(a)) / M_PER_DEG]], new engine.Color(1.0, 0.9, 0.3, 0.9), 2, false);
+            addGroundPolyline(L, [[observer.lon, observer.lat], [observer.lon + (radiusM * Math.sin(a)) / M_PER_DEG_LON, observer.lat + (radiusM * Math.cos(a)) / M_PER_DEG]], new engine.Color(1.0, 0.9, 0.3, 0.95), 3, false);
           }
         }
         addObserverMarker(L, observer);
@@ -518,6 +527,9 @@
       function applyMode() {
         const mode = $('modeSel').value;
         state.mode = mode;
+        // 观感整改：各模式配配套机位（缓冲区近景让默认圆占 ~1/4 幅面；可视域 / 天际线
+        // 拉远到刚好包住分析范围；切模式不再沿用上一模式的机位）
+        viewer.camera.setView(VIEWS[mode]);
         for (const [name, L] of Object.entries(layers)) setLayerVisible(L, name === mode);
         $('secBuffer').classList.toggle('hidden', mode !== 'buffer');
         $('secViewshed').classList.toggle('hidden', mode !== 'viewshed');

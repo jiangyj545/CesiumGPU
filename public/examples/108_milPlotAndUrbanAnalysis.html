@@ -61,10 +61,11 @@
     // - 钳击双箭头：[尾左, 尾右, 左翼终点, 右翼终点]
     // - 区域类（集结地/正多边形/弓形/扇形）：[中心或起点, 第二点, 第三点]
     // - 两点类（圆角矩形/三类旗标）：[对角点或旗杆底, 对角点或旗杆顶]
+    // 观感整改：主体脊线放大 ~2 倍，箭头一眼可见（原箭头短小散）
     const SPINE_CTRL = [
-      [114.2975, 30.5395],
-      [114.3035, 30.5445],
-      [114.3095, 30.5495],
+      [114.2900, 30.5370],
+      [114.3000, 30.5445],
+      [114.3100, 30.5520],
     ];
     const CTRL_BY_TYPE = {
       straight_arrow: SPINE_CTRL,
@@ -113,9 +114,10 @@
     ];
 
     async function demo(viewer) {
+      // 观感整改：机位对准「箭头 + 建筑 + 通视线」焦点区（居中放大，原偏南偏散）
       viewer.camera.setView({
-        destination: { lon: 114.308, lat: 30.528, height: 2400 },
-        orientation: { heading: 0, pitch: -0.78, roll: 0 },
+        destination: { lon: 114.305, lat: 30.518, height: 3200 },
+        orientation: { heading: 0, pitch: -0.85, roll: 0 },
       });
 
       const mgr = new engine.MilitaryPlotManager();
@@ -145,19 +147,23 @@
             polygon: {
               hierarchy: { positions: plotPositions.slice(0, -1) },
               height: 30 / 6378137,
-              color: new engine.Color(1.0, 0.28, 0.22, 0.62),
+              color: new engine.Color(1.0, 0.3, 0.18, 0.55),
             },
           });
         }
+        // 发光底描边 + 加粗主体描边
         viewer.scene.entities.add({
-          polyline: { positions: plotPositions, width: 3.5, color: new engine.Color(1.0, 0.88, 0.25, 1.0) },
+          polyline: { positions: plotPositions, width: 11, color: new engine.Color(1.0, 0.6, 0.15, 0.22) },
+        });
+        viewer.scene.entities.add({
+          polyline: { positions: plotPositions, width: 5.5, color: new engine.Color(1.0, 0.86, 0.2, 1.0) },
         });
 
         // 控高分析可视化（真 3D 拉伸建筑：红=超限，绿=合规）
         const hr = engine.computeHeightRestriction(BUILDINGS, limitH);
         const violIds = new Set(hr.violations.map((v) => v.id));
         for (const b of BUILDINGS) {
-          const d = 0.00085;
+          const d = 0.0011;
           const origin = [0, 0, 0];
           engine.ecefFromLonLatHeight(b.lon, b.lat, 0, origin);
           const geo = engine.ExtrudedGeometry.create({
@@ -197,7 +203,7 @@
           viewer.scene.entities.add({
             polyline: {
               positions: [toEcef(a.lon, a.lat, a.height), toEcef(b.lon, b.lat, b.height)],
-              width: 3,
+              width: 4,
               color: new engine.Color(0.2, 1.0, 0.45, 1),
             },
           });
@@ -206,7 +212,7 @@
           viewer.scene.entities.add({
             polyline: {
               positions: [toEcef(a.lon, a.lat, a.height), toEcef(b.lon, b.lat, b.height)],
-              width: 3,
+              width: 4,
               color: new engine.Color(1.0, 0.25, 0.25, 1),
             },
           });

@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>示例 79：淹没分析 SubmergeAnalysis - CesiumGPU</title>
+  <link rel="icon" href="data:," />
   <style>
     .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:330px;max-width:440px;
       padding:12px 14px;background:rgba(10,18,30,.82);border:1px solid rgba(120,180,255,.25);
@@ -32,12 +33,11 @@
   <div id="cesiumContainer"></div>
   <div class="cg-panel">
     <h1>79 淹没分析</h1>
-    <p class="desc">后台 DEM 高程阈值淹没：把分析区 bounds + 水位提交
-      <code>localhost:8892</code> 的 <code>/submerge</code> 接口，服务端基于 ASTER GDEM
-      逐像素做高程阈值判定，返回<b>淹没区 MultiPolygon</b>（统计用）、淹没面积与
-      地形高程范围；水面由 <code>FloodWater</code> 特效按水位渲染（与 92 同款，
-      uniform 直改零重建）。水位滑杆防抖 500ms 联动（只发最后一次请求）；
-      接口不可用时自动回退前端近似——网格采样估算淹没占比。</p>
+    <p class="desc">纯前端合成 DEM 高程阈值淹没（零网络依赖）：页面内置神农架风格山链 DEM
+      驱动地形与 <code>FloodWater</code> 水面，按水位逐像素判定淹没并估算淹没占比 /
+      面积；水位滑杆防抖 500ms 联动（uniform 直改，零重建）。可选勾选后台服务把
+      bounds + 水位提交 <code>localhost:8892</code> 的 <code>/submerge</code> 接口
+      （服务端 ASTER GDEM 返回 MultiPolygon / 淹没面积），离线自动回退前端近似。</p>
     <label>水位高程 <span id="levelVal">800</span> m</label>
     <input id="levelSlider" type="range" min="200" max="3000" step="20" value="800" />
     <div id="controls">
@@ -47,11 +47,17 @@
       <button data-level="2400">2400 m</button>
       <button id="btnFloodAll">淹没到 3000 m</button>
     </div>
+    <label style="margin-top:6px"><input type="checkbox" id="useBackendChk" /> 调用后台 /submerge（默认关，纯前端）</label>
     <div id="modeLine">模式：待分析</div>
     <div id="result">初始化中…</div>
-    <p class="warn">⚠ 后台空间分析服务：<code>http://localhost:8892</code>（ASTER GDEM 高程阈值），
-      离线时自动回退前端近似。前端近似还需要本地地形服务 <code>http://192.168.0.200:7777</code>
-      （terrain_hubei）在线，否则地形为 0 高，任意水位即全淹。</p>
+    <div style="margin-top:8px">
+      <div style="font-size:11px;color:#8fa8c8;margin-bottom:3px">淹没水深（浅 → 深）</div>
+      <div style="height:10px;border-radius:5px;border:1px solid rgba(120,180,255,.35);background:linear-gradient(90deg,#bfe3ff,#5aa8e0 35%,#2a6fb8 70%,#123f78)"></div>
+      <div style="display:flex;justify-content:space-between;font-size:10px;color:#8fa8c8;margin-top:2px"><span>0 m</span><span>100 m+</span></div>
+    </div>
+    <p class="warn">ℹ 默认纯前端运行（本地合成 DEM，零网络请求）。可选：勾选上方
+      「调用后台 /submerge」后访问 <code>http://localhost:8892</code> 空间分析服务，
+      服务离线时自动回退前端近似，不影响水面与统计。</p>
   </div>
   <div id="waterHud">
     <div id="waterLevel">800 m</div>
@@ -64,54 +70,74 @@
 
     const SC = window.SpatialClient;
 
+    // ── 页面本地合成 DEM（零网络依赖）──────────────────────────────────
+    // 2D value noise（整数哈希，确定性）：神农架风格山链，高程约 200–2750 m；
+    // 水位 500–3000 m 逐级给出由谷地向外扩张的有机（树枝状）淹没形态，
+    // 取代旧版对 7777 内网地形的硬依赖（离线 0 高 → 整块矩形直边全淹）。
+    function hash2(ix, iy, seed) {
+      let h = (Math.imul(ix, 374761393) + Math.imul(iy, 668265263) + Math.imul(seed, 2246822519)) | 0;
+      h = Math.imul(h ^ (h >>> 13), 1274126177);
+      h ^= h >>> 16;
+      return (h >>> 0) / 4294967295;
+    }
+    function vnoise(x, y, seed) {
+      const ix = Math.floor(x), iy = Math.floor(y);
+      const fx = x - ix, fy = y - iy;
+      const sx = fx * fx * (3 - 2 * fx), sy = fy * fy * (3 - 2 * fy);
+      const a = hash2(ix, iy, seed), b = hash2(ix + 1, iy, seed);
+      const c = hash2(ix, iy + 1, seed), d = hash2(ix + 1, iy + 1, seed);
+      return a + (b - a) * sx + (c - a) * sy + (a - b - c + d) * sx * sy;
+    }
+    /** 分析区 DEM（米）：三层 value-noise 山丘（主盆地 ~30 km / 支湾 ~14 km / 岸线细节
+     *  ~7 km）+ 微起伏 + n1⁴ 高峰项（只抬高峰、不改谷底形状）→ 高程 ~390–2170 m。
+     *  800 m 水位淹 ~19%（两片多湾湖：右上+中左，岸线被中高频噪声撕出港湾/半岛），
+     *  500/1000/1200/1500/≥2200 m 分别 ~3%/38%/62%/91%/100%，滑杆全程有可见变化。
+     *  相位 (1.82, 1.84) 为离线扫描选出（_dem79scan.cjs：淹没率 18–42%、≤3 块连片、
+     *  岸线周长/面积比最大）。u,v∈[0,1]（0.7°×0.5°）。
+     *  2026-12-21 踩坑：① 旧版 lon*240 域 → 山脊波长 ~470 m，整区椒盐细碎、水面散成小斑点；
+     *  ② 3.4×3.0 孤立山脊 blob → 只剩几块光滑椭圆大斑；③ 0.5 等值线带挖 1600 m 深谷 →
+     *  窄深黑色峡谷壁。最终取平滑山丘 + 多频岸线调制。 */
+    function pageDem(lon, lat) {
+      const u = (lon - 110.35) / 0.70, v = (lat - 31.05) / 0.50;
+      const n1 = vnoise(u * 2.6 + 1.82, v * 2.3 + 1.84, 11);
+      const n2 = vnoise(u * 5.7 + 3.1, v * 5.0 + 2.2, 23);
+      const n3 = vnoise(u * 11.5 + 0.5, v * 10.0 + 3.4, 31);
+      const micro = vnoise(u * 26 + 8.0, v * 23 + 1.1, 47);
+      return 40 + 1280 * n1 + 1050 * Math.pow(n1, 4)
+        + 460 * Math.pow(n2, 1.4) + 130 * n3 + 30 * micro;
+    }
+
     async function demo(viewer, engine) {
       const result = document.getElementById('result');
-
-      // ── 服务可用性探测（离线地形服务未启动时给出明确提示）──────────
-      DemoUtils.probeUrl('http://192.168.0.200:7777/api/v1/terrain-3d/tiles/terrain_hubei/layer.json')
-        .then(ok => {
-          if (!ok) {
-            result.insertAdjacentHTML('beforeend',
-              '\n⚠ 内网地形服务(192.168.0.200:7777)不可达');
-          }
-        });
       const levelSlider = document.getElementById('levelSlider');
       const levelVal = document.getElementById('levelVal');
       const waterLevel = document.getElementById('waterLevel');
       const waterSub = document.getElementById('waterSub');
 
-      // ── 1. 地形层（湖北 7777 内网；断网降级 0 高）────────────────────────
+      // ── 1. 地形层：本地合成山链 DEM（零网络依赖；接线同 105 页）──────────
       let terrainOk = false;
       try {
-        if (typeof engine.TerrainLayer === 'function') {
-          viewer.globe.setTerrainProvider(new engine.LocalQuantizedMeshProvider({
-            url: 'http://192.168.0.200:7777/api/v1/terrain-3d/tiles/terrain_hubei/{z}/{x}/{y}.terrain',
-            maximumLevel: 12, // 构建范围 max_zoom=12;14 会请求 z13/14 触发服务 429 限流→地形周期闪
-          }));
-          terrainOk = true;
-        }
-      } catch (err) { console.warn('[79] terrain init failed:', err.message); }
+        viewer.globe.setTerrainProvider(new engine.SyntheticTerrainProvider({
+          heightFunction: pageDem, maximumLevel: 11,
+        }));
+        terrainOk = true;
+      } catch (err) { console.warn('[79] 合成地形初始化失败，回退解析 DEM：', err.message); }
       const sampleHeight = terrainOk
         ? (lon, lat) => viewer.globe.terrainLayer.sampleHeight(lon, lat)
-        : () => 0;
-      if (!terrainOk) result.textContent = '（地形离线：0 高椭球模式）';
-      const deg = { west: 110.35, east: 111.05, south: 31.05, north: 31.55 }; // 湖北神农架—兴山，DEM 覆盖内
+        : (lon, lat) => pageDem(lon, lat);
+      const deg = { west: 110.35, east: 111.05, south: 31.05, north: 31.55 }; // 湖北神农架—兴山
 
-      // ── 1.5 预载分析区地形（2026-12-01）────────────────────────────────
-      // FloodWater 的顶点高程在**构造期一次性采样**：地形还没到就全采成 0 →
-      // 水面是一块平板、淹没统计恒 100%。先把分析区的 z10 瓦片（20 块，约 7 s）
-      // 拉下来并 pin 住（防 LRU 挤出），再建水面。失败不静默：记录后按已加载的
-      // 部分继续（地形服务离线时退化为 0 高平面，与此前行为一致）。
-      const ANALYSIS_LEVEL = 10;
+      // ── 1.5 预载分析区地形（合成源即时生成，~几十 ms）──────────────────
+      // FloodWater 的顶点高程在**构造期一次性采样**：先把分析区瓦片生成并 pin 住
+      //（防 LRU 挤出），再建水面；失败不静默：记录后按已加载部分继续。
+      const ANALYSIS_LEVEL = 11;
       if (terrainOk) {
-        result.textContent = '预载分析区地形（z10）…';
+        result.textContent = '预载分析区地形（z11，本地合成 DEM）…';
         try {
           await viewer.globe.terrainLayer.ensureRegion(deg, ANALYSIS_LEVEL);
           viewer.globe.terrainLayer.pinRegion(deg, ANALYSIS_LEVEL);
         } catch (err) {
           console.warn('[79] 分析区地形预载失败，按已加载部分继续：', err.message);
-          result.textContent = `⚠ 分析区地形预载不完整（${err.message}），水面与统计可能偏差。
-`;
         }
       }
 
@@ -126,16 +152,19 @@
         gridNX: 160, gridNY: 120,
         waterLevel: 800,
         camera: viewer.scene.camera,
+        // 观感打磨：FS 四段色带偏「油漆蓝」高饱和；color 取灰蓝 + alpha 0.46，
+        // 让水下地形透出来降饱和，同时保留成片水体的可辨识度；glint 收一档避免闪烁噪点；
+        // waveScale 保留水面波光起伏
+        color: [0.30, 0.42, 0.48, 0.46],
+        waveScale: 0.45, glint: 0.65,
       }));
 
-      // ── 2.5 后台 DEM 高程阈值淹没（共享客户端 window.SpatialClient）──
-      // SC.post('submerge', body, { signal })：后台离线时 0 ms 抛 'down'，
-      // 不再每次滑杆调整都等 30s 超时才见到水面。
+      // ── 2.5 可选后台 DEM 高程阈值淹没（共享客户端 window.SpatialClient）──
+      // 默认关闭：不 probe / 不 post，零网络请求、零控制台报错；勾选后才会探测
+      // localhost:8892 并调 /submerge，离线时自动回退前端近似。
       const modeLine = document.getElementById('modeLine');
+      const useBackendChk = document.getElementById('useBackendChk');
       function setMode(text, up) { SC.setMode(modeLine, `模式：${text}`, up); }
-
-      // 服务可达性探测（页面加载一次）：连接被拒/挂起时本会话直接走前端近似
-      const backendProbe = SC.probe();
 
       // region MultiPolygon 仅取块数用于显示：水面统一由 FloodWater 特效
       // 按水位渲染（实体半透明 polygon 通道在 WBOIT 管线下不显示，勿回退）。
@@ -159,8 +188,6 @@
             const lat = deg.south + (deg.north - deg.south) * ((iy + 0.5) / GY);
             const h = sampleHeight(lon, lat);
             land++;
-            // h===0 = 无地形数据（地形服务离线）：任意正水位即全淹（页面
-            // 自述约定）。地形可用时本区 DEM 高程恒 >0，与原 h>0 判定等价。
             if (h < levelM) flooded++;
           }
         }
@@ -180,10 +207,10 @@
         const s = floodStats(levelM);
         waterSub.textContent = `淹没 ${s.pct.toFixed(1)}%`;
         result.textContent =
-          `⚠ 后台分析服务不可用（${reason}），回退前端近似。\n` +
+          `模式：前端合成 DEM 高程阈值${reason ? `（${reason}）` : ''}\n` +
           `水位 ${levelM} m：分析区内 ${s.pct.toFixed(1)}% 陆地被淹没\n` +
           `估算淹没面积 ≈ ${Math.round(s.areaKm2).toLocaleString()} km²` +
-          (terrainOk ? '' : '\n（地形离线，统计无效）');
+          `（分析区 ${deg.west}-${deg.east}°E / ${deg.south}-${deg.north}°N）`;
       }
 
       async function runBackend(levelM, ctrl) {
@@ -218,10 +245,16 @@
       function fireBackend(levelM) {
         clearTimeout(debounceTimer);
         if (pendingCtrl) pendingCtrl.abort(); // 只保留最后一次请求
+        if (!useBackendChk.checked) { applyFallback(levelM, ''); return; }   // 默认纯前端
         if (!SC.isUp()) { applyFallback(levelM, '后台离线'); return; }
         pendingCtrl = new AbortController();
         runBackend(levelM, pendingCtrl);
       }
+      useBackendChk.addEventListener('change', () => {
+        const lv = Number(levelSlider.value);
+        if (useBackendChk.checked) SC.probe().then(() => apply(lv, true)); // 用户主动启用才探测
+        else apply(lv, true);
+      });
 
       function scheduleBackend(levelM, force) {
         clearTimeout(debounceTimer);
@@ -252,10 +285,8 @@
         orientation: { heading: 0, pitch: -1.22, roll: 0 },
       });
       result.textContent =
-        '默认分析区：神农架—兴山（110.35-111.05°E, 31.05-31.55°N，湖北 DEM 覆盖内）。\n' +
-        '拖动滑杆或点预设水位，触发后台 /submerge 分析，观察淹没区随水位扩张。';
-      // 先等加载时那次探测落地（≤1.5s），首次分析即可准确走 后台/前端近似 分支
-      await backendProbe;
+        '默认分析区：神农架—兴山（110.35-111.05°E, 31.05-31.55°N，本地合成 DEM）。\n' +
+        '拖动滑杆或点预设水位，前端按高程阈值实时更新淹没区与占比（可选勾选后台 /submerge）。';
       apply(800, true);
     }
 

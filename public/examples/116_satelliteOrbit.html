@@ -30,8 +30,8 @@
     </label>
     <label>视角
       <select id="viewSel">
-        <option value="global" selected>全球（含 GPS 轨道）</option>
-        <option value="leo">近地（ISS / 太阳同步）</option>
+        <option value="global">全球（含 GPS 轨道）</option>
+        <option value="leo" selected>近地（ISS / 太阳同步）</option>
       </select>
     </label>
     <div class="row">
@@ -76,6 +76,12 @@
     async function demo(viewer) {
       const $ = (id) => document.getElementById(id);
       const entities = viewer.scene.entities;
+
+      // ── 观感整改：太空视角几乎全黑（darkFrac 0.98）→ 关太阳光照，────────
+      // 地球整球均匀提亮（原固定太阳把可见半球压成夜面）。太空背景保持纯黑 +
+      // 彩色轨道环/星下点（AtmosphereSky 的 LUT 天空只适配大气内视角，深空
+      // 视角会渲染成整片灰底，不用）。
+      if (viewer.globe) viewer.globe.enableLighting = false;
 
       // 时间基准：页面启动时的 Date.now()（J2000 秒）
       const bootMs = Date.now();
@@ -131,26 +137,27 @@
       entities.add({
         name: '武汉（观测者）',
         position: engine.Cartesian3.fromDegreesNormalized(WUHAN.lon, WUHAN.lat, 0),
-        point: { pixelSize: 7, color: new engine.Color(0.3, 1.0, 0.5, 1.0) },
-        label: { text: '武汉 114.3°E 30.5°N', font: '12px sans-serif', fillColor: new engine.Color(0.6, 1.0, 0.7, 1.0), pixelOffset: new engine.Cartesian2(8, -10) },
+        point: { pixelSize: 9, color: new engine.Color(0.3, 1.0, 0.5, 1.0) },
+        label: { text: '武汉 114.3°E 30.5°N', font: 'bold 13px sans-serif', fillColor: new engine.Color(0.6, 1.0, 0.7, 1.0), outlineColor: new engine.Color(0, 0.08, 0.04, 0.9), outlineWidth: 2, pixelOffset: new engine.Cartesian2(10, -12) },
       });
 
       for (const s of sats) {
         s.ownEntities.push(entities.add({
           name: s.name,
           position: new engine.CallbackProperty(() => s.posNormalized),
-          point: { pixelSize: 9, color: s.color },
+          point: { pixelSize: 11, color: s.color },
           label: {
-            text: s.short, font: '13px sans-serif', fillColor: s.color,
-            pixelOffset: new engine.Cartesian2(10, -14),
+            text: s.short, font: 'bold 14px sans-serif', fillColor: s.color,
+            outlineColor: new engine.Color(0, 0.02, 0.08, 0.9), outlineWidth: 2,
+            pixelOffset: new engine.Cartesian2(12, -15),
           },
         }));
         s.ownEntities.push(entities.add({
           name: `${s.name} 轨道`,
           polyline: {
             positions: new engine.CallbackProperty(() => s.orbitPositions),
-            width: 2,
-            color: new engine.Color(s.color.red, s.color.green, s.color.blue, 0.75),
+            width: 3,
+            color: new engine.Color(s.color.red, s.color.green, s.color.blue, 0.95),
             maxEdgeLength: 0,
           },
         }));
@@ -209,7 +216,7 @@
               name: `${s.short} 星下点（${sunlit ? '日照' : '地影'}）`,
               polyline: {
                 positions: seg.map((lonLat) => engine.Cartesian3.fromDegreesNormalized(lonLat[0], lonLat[1], TRACK_LIFT_M)),
-                width: 2.5,
+                width: 3.5,
                 color: sunlit
                   ? new engine.Color(1.0, 0.29, 0.24, 1.0)
                   : new engine.Color(0.29, 0.53, 1.0, 1.0),
@@ -342,9 +349,10 @@
         updatePanel();
       };
 
-      // 初始几何 + 视角
+      // 初始几何 + 视角（观感整改：默认「近地」视角，地球占画面 ~70% 高度，
+      // 轨道环 / 星下点 / 卫星一眼可辨；「全球」含 GPS 轨道时地球会缩成小球）
       rebuildGeometry(true);
-      setViewMode('global');
+      setViewMode('leo');
 
       // ── 探针 ─────────────────────────────────────────────────────────────
       window.__sats = {

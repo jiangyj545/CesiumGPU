@@ -165,7 +165,8 @@
       addBtn('飞往神农架', () => {
         viewer.camera.flyTo({
           destination: { lon: 110.9, lat: 32.1, height: 24_000 },
-          orientation: { heading: 3.6, pitch: -0.5, roll: 0 },
+          // pitch 由 -0.5 改 -0.65（约 -37°）：更俯视，把远处低 LOD 雾化条带挤出画面
+          orientation: { heading: 3.6, pitch: -0.65, roll: 0 },
           duration: 3,
         });
         log('飞往神农架（地形起伏最显著区域，24 km 侧视）…');
@@ -185,7 +186,7 @@
         complete: () => {
           viewer.camera.flyTo({
             destination: { lon: 110.9, lat: 32.1, height: 24_000 },
-            orientation: { heading: 3.6, pitch: -0.5, roll: 0 },
+            orientation: { heading: 3.6, pitch: -0.65, roll: 0 },
             duration: 4,
           });
         },

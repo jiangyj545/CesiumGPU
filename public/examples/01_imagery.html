@@ -39,10 +39,44 @@
       const P = DemoUtils.IMAGERY_PRESETS;
       const layers = viewer.globe.layers;
 
+      // ── 深空星穹：AtmosphereSky 的 LUT 只适配大气内视角，万公里级深空会退化成
+      //    整幅常量灰并淹没地球蓝色 limb（见 116 页注释），故改用深蓝底 + 相机
+      //    跟随星点（44_spotRotation 同配方：0.85×far 在地球外，回调内刷新穹顶）
+      viewer.scene.backgroundColor = new engine.Color(0.030, 0.045, 0.100, 1);
+      (function addStars() {
+        let seed = 20261220;
+        const rand = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+        const cam = viewer.camera;
+        const dome = { x: 0, y: 0, z: 0, d: 0 };
+        function updateDome() {
+          void cam.viewProjectionMatrix; // 刷新近远裁与视投影
+          const p = cam.position, far = cam.frustum.far;
+          if (!Number.isFinite(p.x + p.y + p.z) || !(far > 0)) { dome.x = dome.y = dome.z = dome.d = 0; return; }
+          dome.x = p.x; dome.y = p.y; dome.z = p.z; dome.d = far * 0.85;
+        }
+        updateDome();
+        const ents = viewer.scene.entities;
+        for (let i = 0; i < 420; i++) {
+          const z = rand() * 2 - 1, phi = rand() * Math.PI * 2, r = Math.sqrt(1 - z * z);
+          const dir = { x: r * Math.cos(phi), y: r * Math.sin(phi), z };
+          const warm = rand(), size = rand() < 0.15 ? 3 : 2, alpha = 0.55 + rand() * 0.45;
+          ents.add({
+            name: 'deep-star-' + i,
+            position: new engine.CallbackProperty(() => {
+              updateDome();
+              return new engine.Cartesian3(dome.x + dir.x * dome.d, dome.y + dir.y * dome.d, dome.z + dir.z * dome.d);
+            }),
+            point: { pixelSize: size, color: new engine.Color(0.75 + warm * 0.25, 0.82 + warm * 0.12, 1.0 - warm * 0.2, alpha) },
+          });
+        }
+      })();
+
       // ── 四个影像图层：叠放顺序 = 添加顺序（后添加的在栈顶）────────────
       const satLayer = layers.addImageryProvider(new engine.XyzImageryProvider(P['gaode-sat']));
       const vecLayer = layers.addImageryProvider(new engine.XyzImageryProvider(P['gaode-vec']));
-      const osmLayer = layers.addImageryProvider(new engine.XyzImageryProvider(P.osm));
+      // OSM 官方瓦片 (*.tile.openstreetmap.org) 大陆网络普遍不可达：默认不建层
+      // （避免开屏即一串失败请求 + 破洞），首次点按钮时才创建——切过去仍能看到
+      // 网络不可达的破洞，教学语义不变（见下方 NAMES 中的延迟工厂）。
       // 天地图卫星影像（token 运行时注入；见 docs/guides/quick-start.md「底图 token 配置」）。
       // 未配置 token 时不传空串、不挂该层，给提示 + console.warn。
       const tdtToken = DemoUtils.resolveTiandituToken();
@@ -55,7 +89,11 @@
         DemoUtils.showNotice(msg);
       }
 
-      const NAMES = [[satLayer, '高德卫星'], [vecLayer, '高德矢量'], [osmLayer, 'OSM']];
+      const NAMES = [
+        [satLayer, '高德卫星'], [vecLayer, '高德矢量'],
+        // OSM 条目延迟创建：第 3 位存 make 工厂，首次点按钮才真正建层
+        [null, 'OSM', () => layers.addImageryProvider(new engine.XyzImageryProvider(P.osm))],
+      ];
       if (tdtLayer) NAMES.push([tdtLayer, '天地图卫星']);
       const nameOf = (l) => NAMES.find(([x]) => x === l)[1];
       const result = document.getElementById('result');
@@ -84,24 +122,27 @@
         }
       }
 
-      // ── 独显：只显示选中的图层 ──────────────────────────────────────
-      for (const [layer, label] of NAMES) {
+      // ── 独显：只显示选中的图层（OSM 条目为延迟层，首次点击时建层）────
+      for (const [, label] of NAMES) {
         addBtn(label, () => {
-          for (const [l] of NAMES) l.show = l === layer;
+          const entry = NAMES.find(([, n]) => n === label);
+          if (!entry[0] && entry[2]) entry[0] = entry[2]();
+          const layer = entry[0];
+          for (const [l] of NAMES) if (l) l.show = l === layer;
           refresh();
         }).dataset.layer = label;
       }
 
       // ── 叠加模式：全部可见（引擎渲染栈顶可见层）─────────────────────
       addBtn('叠加模式', () => {
-        for (const [l] of NAMES) l.show = true;
+        for (const [l] of NAMES) if (l) l.show = true;
         refresh();
       });
 
       // ── raiseToTop：把高德卫星提到栈顶（叠加模式下生效）─────────────
       addBtn('高德卫星置顶', () => {
         layers.raiseToTop(satLayer);
-        for (const [l] of NAMES) l.show = true;
+        for (const [l] of NAMES) if (l) l.show = true;
         refresh();
       });
 
@@ -125,7 +166,7 @@
 
       // 初始：独显天地图卫星（点其他按钮可切换对比）；无 token 时回退独显高德卫星
       const soloTarget = tdtLayer || satLayer;
-      for (const [l] of NAMES) l.show = l === soloTarget;
+      for (const [l] of NAMES) if (l) l.show = l === soloTarget;
       refresh();
     }
 

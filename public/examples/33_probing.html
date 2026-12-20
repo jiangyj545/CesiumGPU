@@ -112,11 +112,17 @@
         radarMarker = scene.entities.add(new engine.Entity({
           name: '雷达站',
           position: engine.Cartesian3.fromDegreesNormalized(radar.lon, radar.lat, 0),
-          point: { pixelSize: 14, color: new engine.Color(0.2, 1, 0.6, 1) },
+          point: {
+            pixelSize: 14, color: new engine.Color(0.2, 1, 0.6, 1),
+            outlineColor: new engine.Color(0.02, 0.1, 0.06, 0.95), outlineWidth: 2,
+          },
           label: {
             text: `雷达站 ${radar.lon.toFixed(3)}°E ${radar.lat.toFixed(3)}°N\n天线 ${radar.height} m`,
             font: 'bold 13px sans-serif',
             fillColor: engine.Color.WHITE,
+            // 深色描边 + 下移 50px：落在雷达点下方、C/D 标签上方，不再压住雷达点与目标点
+            outlineColor: new engine.Color(0.03, 0.06, 0.1, 0.95), outlineWidth: 2,
+            pixelOffset: new engine.Cartesian2(0, 50),
             show: true,
           },
         }));
@@ -130,7 +136,7 @@
         fxRipple = scene.effects.add(new engine.CircleScan(viewer.context, {
           center: { lon: radar.lon, lat: radar.lat },
           radius: rangeM,
-          color: [1.0, 0.25, 0.15, 0.5],
+          color: [1.0, 0.32, 0.2, 0.65],
           speed: 2.4,
           rings: 3,
         }));
@@ -260,30 +266,39 @@
             polygon: {
               hierarchy: { positions: sectorPositions(radar.lon, radar.lat, rangeM, 0, 60) },
               height: 3000 / engine.Camera.EARTH_SCALE,
-              color: new engine.Color(1, 0.35, 0.15, 0.30),
+              color: new engine.Color(1, 0.42, 0.2, 0.22),
             },
           }));
           sectorEdge = scene.entities.add(new engine.Entity({
             name: '扇形边线',
             polyline: {
               positions: sectorPositions(radar.lon, radar.lat, rangeM, 0, 60),
-              width: 2,
-              color: new engine.Color(1, 0.55, 0.3, 0.9),
+              width: 3,
+              color: new engine.Color(1, 0.62, 0.35, 0.95),
             },
           }));
-          // 目标点（分布在回退扇形半径内）
+          // 目标点（四象限分布、全部落在 10 km 探测半径内；offset 向外错开避免 155px 宽标签叠压）
           const TARGETS = [
-            { name: '目标 A（大型）', dLon: 0.12, dLat: 0.09, size: 18 },
-            { name: '目标 B（中型）', dLon: -0.10, dLat: 0.06, size: 14 },
-            { name: '目标 C（小型）', dLon: 0.05, dLat: -0.08, size: 11 },
-            { name: '目标 D（民航）', dLon: -0.06, dLat: -0.05, size: 12 },
+            { name: '目标 A（大型）', dLon: 0.080, dLat: 0.050, size: 18, off: [60, -26] },
+            { name: '目标 B（中型）', dLon: -0.090, dLat: 0.030, size: 14, off: [-78, -26] },
+            { name: '目标 C（小型）', dLon: 0.050, dLat: -0.070, size: 11, off: [64, 63] },
+            { name: '目标 D（民航）', dLon: -0.075, dLat: -0.060, size: 12, off: [-76, 73] },
           ];
           for (const t of TARGETS) {
+            const [ox, oy] = t.off;
             targetEntities.push(scene.entities.add(new engine.Entity({
               name: t.name,
               position: engine.Cartesian3.fromDegreesNormalized(radar.lon + t.dLon, radar.lat + t.dLat, 0),
-              point: { pixelSize: t.size, color: new engine.Color(1, 0.2, 0.15, 0.95) },
-              label: { text: t.name, font: '13px sans-serif', fillColor: engine.Color.WHITE, show: true },
+              point: {
+                pixelSize: t.size, color: new engine.Color(1, 0.2, 0.15, 0.96),
+                outlineColor: new engine.Color(0.12, 0.02, 0.02, 0.9), outlineWidth: 2,
+              },
+              label: {
+                text: t.name, font: 'bold 14px sans-serif',
+                fillColor: engine.Color.WHITE,
+                outlineColor: new engine.Color(0.03, 0.06, 0.1, 0.95), outlineWidth: 2,
+                pixelOffset: new engine.Cartesian2(ox, oy), show: true,
+              },
             })));
           }
         }
@@ -306,12 +321,12 @@
         sector.polygon = {
           hierarchy: { positions },
           height: 3000 / engine.Camera.EARTH_SCALE,
-          color: new engine.Color(1, 0.35, 0.15, 0.30),
+          color: new engine.Color(1, 0.42, 0.2, 0.22),
         };
         sectorEdge.polyline = {
           positions,
-          width: 2,
-          color: new engine.Color(1, 0.55, 0.3, 0.9),
+          width: 3,
+          color: new engine.Color(1, 0.62, 0.35, 0.95),
         };
       };
 
@@ -394,7 +409,8 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [112.0, 30.32, 120_000],
+          // 机位中心对准雷达（原 30.32 偏南 → 雷达与目标全挤在画面上部）
+          view: [112.0, 30.5, 120_000],
           imagery: 'tianditu',
           title: '33 · 雷达探测 Probing',
         }));

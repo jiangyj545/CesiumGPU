@@ -70,8 +70,9 @@
 
     async function demo(viewer) {
       viewer.camera.setView({
-        destination: { lon: 114.304, lat: 30.533, height: 1550 },
-        orientation: { heading: 0, pitch: -0.78, roll: 0 },
+        // 屏心落在测区中央（30.540–30.547°N）：原机位太近，测区下缘被裁出画面
+        destination: { lon: 114.304, lat: 30.5285, height: 1500 },
+        orientation: { heading: 0, pitch: -0.82, roll: 0 },
       });
 
       const $ = (id) => document.getElementById(id);
@@ -145,8 +146,100 @@
         const frustumEdges = engine.buildFrustumWireframePositions(projPose);
         for (const [p0, p1] of frustumEdges) {
           viewer.scene.entities.add({
-            polyline: { positions: [p0, p1], width: 1.8, color: new engine.Color(0.3, 1.0, 0.65, 0.9) },
+            polyline: { positions: [p0, p1], width: 2.0, color: new engine.Color(0.3, 1.0, 0.65, 0.9) },
           });
+        }
+
+        // ── 地面「视频画面」四边形：视锥四角射线与地平面求交 → 暖色程序纹理 ──
+        // 分诊：默认帧只有细线框，投影语义弱。与 buildProjectorBasis 同一套约定
+        // （ENU 航向顺时针起于北、俯角负值向下），把四角方向 r·(sx·tanX)+u·(sy·tanY)
+        // 延伸到场高地面（z=0→抬 2.5 m），铺一块 96×54 程序「画面」纹理（暖色渐变 +
+        // 扫描网格 + 边缘暗角模拟羽化），再叠一层白色边线框住画面。
+        {
+          const hRad = (projPose.headingDeg * Math.PI) / 180;
+          const pRad = (projPose.pitchDeg * Math.PI) / 180;
+          const fE = Math.sin(hRad) * Math.cos(pRad);
+          const fN = Math.cos(hRad) * Math.cos(pRad);
+          const fU = Math.sin(pRad);
+          const rE = fN, rN = -fE;                                   // right = forward × up_enu
+          const uE = -fE * fU, uN = -fN * fU, uU = fE * fE + fN * fN; // up_cam = right × forward
+          const tanY = Math.tan((projPose.fovYDeg * Math.PI) / 360);
+          const tanX = tanY * projPose.aspect;
+          const mPerDegLat = 111320;
+          const mPerDegLon = 111320 * Math.cos((firstWp.lat * Math.PI) / 180);
+          const lift = 2.5;
+          // 四角：图像空间 TL, TR, BR, BL（sx 右正、sy 上正）
+          const corners = [[-1, 1, 0, 1], [1, 1, 1, 1], [1, -1, 1, 0], [-1, -1, 0, 0]];
+          const origin = [0, 0, 0];
+          engine.ecefFromLonLatHeight(firstWp.lon, firstWp.lat, lift, origin);
+          const verts = new Float32Array(4 * 8);
+          const world = [];
+          let hits = true;
+          for (let k = 0; k < 4; k++) {
+            const [sx, sy, u, v] = corners[k];
+            const dx = fE + rE * sx * tanX + uE * sy * tanY;
+            const dy = fN + rN * sx * tanX + uN * sy * tanY;
+            const dz = fU + uU * sy * tanY;
+            if (dz >= -0.05) { hits = false; break; }               // 射线近似水平：打不到地面
+            const t = -projPose.height / dz;
+            const lon = firstWp.lon + (t * dx) / mPerDegLon;
+            const lat = firstWp.lat + (t * dy) / mPerDegLat;
+            const o = [0, 0, 0];
+            engine.ecefFromLonLatHeight(lon, lat, lift, o);
+            world.push(toEcef(lon, lat, lift));
+            verts[k * 8] = o[0] - origin[0];
+            verts[k * 8 + 1] = o[1] - origin[1];
+            verts[k * 8 + 2] = o[2] - origin[2];
+            const len = Math.hypot(o[0], o[1], o[2]) || 1;
+            verts[k * 8 + 3] = o[0] / len;
+            verts[k * 8 + 4] = o[1] / len;
+            verts[k * 8 + 5] = o[2] / len;
+            verts[k * 8 + 6] = u;
+            verts[k * 8 + 7] = v;
+          }
+          if (hits) {
+            const TW = 96, TH = 54;
+            const data = new Uint8Array(TW * TH * 4);
+            for (let ty = 0; ty < TH; ty++) {
+              for (let tx = 0; tx < TW; tx++) {
+                const nx = (tx + 0.5) / TW;
+                const ny = (ty + 0.5) / TH;
+                const vign = Math.min(1, Math.min(nx, 1 - nx, ny, 1 - ny) / 0.24);
+                const stripes = 0.14 * Math.sin(nx * Math.PI * 12) * Math.sin(ny * Math.PI * 9);
+                const lum = Math.max(0, 0.58 + 0.26 * (1 - ny) + stripes) * (0.30 + 0.70 * vign * vign);
+                const i4 = (ty * TW + tx) * 4;
+                data[i4] = Math.min(255, lum * 255);
+                data[i4 + 1] = Math.min(255, lum * 205);
+                data[i4 + 2] = Math.min(255, lum * 150);
+                data[i4 + 3] = 255;
+              }
+            }
+            const device = viewer.context.device;
+            const tex = device.createTexture({
+              label: 'drone109.videoFrame',
+              size: { width: TW, height: TH },
+              format: 'rgba8unorm',
+              usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+            });
+            device.queue.writeTexture({ texture: tex }, data, { bytesPerRow: TW * 4 }, { width: TW, height: TH });
+            const sampler = device.createSampler({
+              magFilter: 'linear', minFilter: 'linear',
+              addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge',
+            });
+            const quad = new engine.Primitive(viewer.context, {
+              vertices: verts,
+              indices: new Uint32Array([0, 1, 2, 0, 2, 3]),
+              origin: origin.slice(),
+              translucent: true, unlit: true, alpha: 0.62, groundDepthBias: true,
+            });
+            quad.setTexture(tex, sampler);
+            viewer.scene.addTransparentPrimitive(quad);
+            for (let k = 0; k < 4; k++) {
+              viewer.scene.entities.add({
+                polyline: { positions: [world[k], world[(k + 1) % 4]], width: 2.4, color: new engine.Color(1.0, 0.86, 0.45, 0.95) },
+              });
+            }
+          }
         }
 
         $('metrics').textContent =

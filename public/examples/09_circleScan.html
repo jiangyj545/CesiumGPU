@@ -47,7 +47,7 @@
       const beijingScan = new engine.CircleScan(viewer.context, {
         center: { lon: 116.4, lat: 39.9 },
         radius: 500_000,                       // 500 km
-        color: [0.2, 0.9, 1.0, 0.85],          // 青色
+        color: [0.25, 0.95, 1.0, 1.0],         // 青色（alpha 提到 1.0 增强辉光）
         speed: 2.5,                            // 2.5 s / 轮
         rings: 3,
       });
@@ -57,7 +57,7 @@
       const shanghaiScan = new engine.CircleScan(viewer.context, {
         center: { lon: 121.47, lat: 31.23 },
         radius: 250_000,                       // 250 km
-        color: [0.75, 0.08, 0.05, 0.95],       // Q4：深红（亮地表对比 ≥3:1）
+        color: [0.92, 0.16, 0.1, 1.0],         // 深红（提亮 + alpha 1.0，亮地表更可辨）
         speed: 1.6,
         rings: 2,
       });
@@ -90,9 +90,9 @@
       });
       shBtn.classList.add('active');
 
-      // 初始视角：拉近北京圈（Q4：扫描圈主体 ≥8% 画面）
+      // 初始视角：拉近并居中于京沪连线中点，让两枚扫描环都占足画面
       viewer.camera.setView({
-        destination: engine.Cartesian3.fromDegrees(117.6, 36.6, 2_800_000),
+        destination: engine.Cartesian3.fromDegrees(118.2, 36.2, 2_200_000),
       });
     }
 
@@ -102,7 +102,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [117.6, 36.6, 2_800_000],
+          view: [118.2, 36.2, 2_200_000],
           imagery: 'tianditu',
           title: '08 · 圆形扫描 CircleScan',
         }));

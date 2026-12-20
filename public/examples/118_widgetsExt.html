@@ -51,7 +51,7 @@
     } from '/src/ui/WidgetsExt.ts';
 
     const DEG = Math.PI / 180;
-    const HOME = { lon: 114.3, lat: 30.5, height: 50000 };
+    const HOME = { lon: 114.3, lat: 30.5, height: 14000 };
     // 卷帘右侧：高德矢量（与左侧天地图卫星影像对比明显）
     const GAODE_VEC = {
       url: 'https://webst0{s}.is.autonavi.com/appmaptile?style=7&x={x}&y={y}&z={z}',
@@ -270,7 +270,7 @@
 
     const { viewer } = await DemoUtils.startup({
       engine,
-      view: [114.3, 30.5, 50000],
+      view: [114.3, 30.5, 14000],
       imagery: 'tianditu',
       title: '118 · Widgets 扩展\n罗盘 / 刻度条 / 比例尺 / 信息栏 / 缩放\n遮罩 / 提示 / 卷帘 / 鹰眼 / 导览',
     });

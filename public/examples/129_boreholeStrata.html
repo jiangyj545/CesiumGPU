@@ -38,7 +38,7 @@
     <h1>129 钻孔地层（逐层拉伸体 · 剖切显示）</h1>
     <label>地层倾角 (°)<input type="range" id="dipRange" min="0" max="15" step="0.5" value="6" /><span class="val" id="dipVal">6.0</span></label>
     <label>倾向 (° 自北顺时针)<input type="range" id="azRange" min="0" max="360" step="5" value="135" /><span class="val" id="azVal">135</span></label>
-    <label>柱体半径 (m，夸大显示)<input type="range" id="rRange" min="4" max="16" step="0.5" value="8" /><span class="val" id="rVal">8.0</span></label>
+    <label>柱体半径 (m，夸大显示)<input type="range" id="rRange" min="4" max="16" step="0.5" value="12" /><span class="val" id="rVal">12.0</span></label>
     <div class="btns"><button id="resetBtn">重置视角</button><button id="pickBtn">拾取 ZK-05（演示）</button></div>
     <h2>图例</h2>
     <div class="legend" id="legend"></div>
@@ -91,7 +91,9 @@
       B('ZK-06', 150, 120, STRATA_C, 0),
     ];
     const VIEWS = {
-      oblique: { destination: { lon: SITE.lon + 300 / mLon, lat: SITE.lat - 520 / mLat, height: 400 }, orientation: { heading: -0.523, pitch: -0.585, roll: 0 } },
+      // 观感整改：机位正南 420 m / 高 245 m 俯角 30° 对准场地中心 —— 6 口井 + 标签全部入画，
+      // 俯角放平一些减小「竖线向天底汇聚」的倾斜感
+      oblique: { destination: { lon: SITE.lon + 20 / mLon, lat: SITE.lat - 420 / mLat, height: 245 }, orientation: { heading: 0, pitch: -0.528, roll: 0 } },
       north: { destination: { lon: SITE.lon + 120 / mLon, lat: SITE.lat - 700 / mLat, height: 300 }, orientation: { heading: -0.17, pitch: -0.38, roll: 0 } },
     };
 
@@ -114,17 +116,19 @@
       return { vertices: new Float32Array(v), indices: new Uint32Array([0, 1, 2, 0, 2, 3]) };
     }
 
-    function colorOf(c, a = 1) { return new engine.Color(c[0], c[1], c[2], a); }
+    function colorOf(c, a = 1) { return new engine.Color(Math.min(c[0] * 1.45, 1), Math.min(c[1] * 1.45, 1), Math.min(c[2] * 1.45, 1), a); }
 
     async function demo(viewer) {
       const $ = (id) => document.getElementById(id);
       const scene = viewer.scene;
       // 剖切显示：隐藏地球（地下部分才看得见），地面用半透明地块 + ENU 网格代替
       viewer.globe.show = false;
+      // 观感整改：纯黑底 → 深海军蓝棚拍底，衬托半透明地层柱
+      scene.backgroundColor = new engine.Color(0.07, 0.11, 0.19, 1);
       viewer.camera.setView(VIEWS.oblique);
 
       const center = boreholesCentroid(BOREHOLES);
-      const state = { dipDeg: 6, dipAzimuthDeg: 135, radiusM: 8, selectedId: null, view: 'oblique' };
+      const state = { dipDeg: 6, dipAzimuthDeg: 135, radiusM: 12, selectedId: null, view: 'oblique' };
       let columns = [];
       let columnPrims = [];
       let casingPrims = [];
@@ -132,11 +136,11 @@
       const primToWell = new Map();
 
       // ── 地块 + 网格线（ENU 每 100 m，±600 × ±450 m）──
-      const PLATE = { west: SITE.lon - 2000 / mLon, east: SITE.lon + 2000 / mLon, south: SITE.lat - 1500 / mLat, north: SITE.lat + 1500 / mLat };
-      const plate = new engine.Primitive(viewer.context, { ...buildPlate(PLATE, 0, 0), translucent: true, unlit: true, color: new engine.Color(0.16, 0.2, 0.16, 1), alpha: 0.55 });
+      const PLATE = { west: SITE.lon - 760 / mLon, east: SITE.lon + 760 / mLon, south: SITE.lat - 620 / mLat, north: SITE.lat + 620 / mLat };
+      const plate = new engine.Primitive(viewer.context, { ...buildPlate(PLATE, 0, 0), translucent: true, unlit: true, color: new engine.Color(0.33, 0.47, 0.41, 1), alpha: 0.72 });
       scene.addTransparentPrimitive(plate);
-      const gridColor = new engine.Color(0.35, 0.55, 0.7, 0.55);
-      const axisColor = new engine.Color(0.9, 0.85, 0.5, 0.9);
+      const gridColor = new engine.Color(0.55, 0.80, 1.0, 0.8);
+      const axisColor = new engine.Color(1.0, 0.92, 0.55, 0.95);
       for (let e = -600; e <= 600; e += 100) {
         scene.entities.add({ polyline: { positions: [toCart(SITE.lon + e / mLon, SITE.lat - 450 / mLat, 0.6), toCart(SITE.lon + e / mLon, SITE.lat + 450 / mLat, 0.6)], width: e === 0 ? 2.5 : 1.2, color: e === 0 ? axisColor : gridColor } });
       }
@@ -144,7 +148,7 @@
         scene.entities.add({ polyline: { positions: [toCart(SITE.lon - 600 / mLon, SITE.lat + n / mLat, 0.6), toCart(SITE.lon + 600 / mLon, SITE.lat + n / mLat, 0.6)], width: n === 0 ? 2.5 : 1.2, color: n === 0 ? axisColor : gridColor } });
       }
       // 地块边框
-      scene.entities.add({ polyline: { positions: [toCart(PLATE.west, PLATE.south, 0.8), toCart(PLATE.east, PLATE.south, 0.8), toCart(PLATE.east, PLATE.north, 0.8), toCart(PLATE.west, PLATE.north, 0.8), toCart(PLATE.west, PLATE.south, 0.8)], width: 2, color: new engine.Color(0.55, 0.75, 0.9, 0.9) } });
+      scene.entities.add({ polyline: { positions: [toCart(PLATE.west, PLATE.south, 0.8), toCart(PLATE.east, PLATE.south, 0.8), toCart(PLATE.east, PLATE.north, 0.8), toCart(PLATE.west, PLATE.north, 0.8), toCart(PLATE.west, PLATE.south, 0.8)], width: 2.5, color: new engine.Color(0.6, 0.82, 1.0, 0.95) } });
       scene.entities.add({ position: toCart(SITE.lon + 600 / mLon, SITE.lat, 2), label: { text: 'E 600 m', font: '12px system-ui', fillColor: new engine.Color(0.9, 0.85, 0.5, 1), disableDepthTestDistance: Number.POSITIVE_INFINITY } });
       scene.entities.add({ position: toCart(SITE.lon, SITE.lat + 450 / mLat, 2), label: { text: 'N 450 m', font: '12px system-ui', fillColor: new engine.Color(0.9, 0.85, 0.5, 1), disableDepthTestDistance: Number.POSITIVE_INFINITY } });
 
@@ -171,7 +175,7 @@
           const selected = state.selectedId === c.boreholeId;
           const p = new engine.Primitive(viewer.context, {
             vertices: g.vertices, indices: g.indices, origin: originByWell.get(c.boreholeId),
-            translucent: true, unlit: true, alpha: state.selectedId === null || selected ? 0.88 : 0.45, color: colorOf(c.color),
+            translucent: true, unlit: true, alpha: state.selectedId === null || selected ? 0.93 : 0.5, color: colorOf(c.color),
           });
           scene.addTransparentPrimitive(p);
           columnPrims.push(p);
@@ -189,7 +193,7 @@
           const b = BOREHOLES[c.boreholeIndex];
           labels.push(scene.entities.add({
             position: toCart(b.lon, b.lat, c.topHeightM + 3),
-            label: { text: `${b.id}  ${b.strata.length} 层 / ${b.strata[b.strata.length - 1].bottomM} m`, font: '13px system-ui', fillColor: new engine.Color(0.85, 0.95, 1, 1), showBackground: true, backgroundColor: new engine.Color(0.05, 0.1, 0.18, 0.7), disableDepthTestDistance: Number.POSITIVE_INFINITY, pixelOffset: [0, -16] },
+            label: { text: `${b.id}  ${b.strata.length} 层 / ${b.strata[b.strata.length - 1].bottomM} m`, font: 'bold 15px system-ui', fillColor: new engine.Color(0.92, 0.97, 1, 1), outlineColor: new engine.Color(0.02, 0.05, 0.1, 0.95), outlineWidth: 2, showBackground: true, backgroundColor: new engine.Color(0.05, 0.1, 0.18, 0.82), disableDepthTestDistance: Number.POSITIVE_INFINITY, pixelOffset: [0, -20] },
           }));
         }
         updateMetrics();
@@ -212,7 +216,7 @@
         state.selectedId = id;
         for (let i = 0; i < columns.length; i++) {
           const p = columnPrims[i];
-          p.alpha = id === null || columns[i].boreholeId === id ? 0.88 : 0.45;
+          p.alpha = id === null || columns[i].boreholeId === id ? 0.93 : 0.5;
         }
         if (id) showTable(id); else $('boreTable').style.display = 'none';
         updateMetrics();

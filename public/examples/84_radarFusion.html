@@ -83,11 +83,29 @@
       const stations = STATIONS.map((st) => {
         entities.add(new engine.Entity({
           position: lonLatH(st.lon, st.lat, 0),
-          point: { color: new engine.Color(st.rgb[0], st.rgb[1], st.rgb[2], 1), pixelSize: 11 },
+          point: { color: new engine.Color(st.rgb[0], st.rgb[1], st.rgb[2], 1), pixelSize: 14 },
           label: {
             text: `${st.name}站`,
-            font: '13px sans-serif',
+            font: '16px sans-serif',
             fillColor: engine.Color.WHITE,
+            outlineColor: new engine.Color(0.03, 0.08, 0.15, 0.95), outlineWidth: 3,
+            pixelOffset: new engine.Cartesian2(0, -20),
+          },
+        }));
+        // 探测圈描边（界定覆盖半径，同时充当颜色图例）
+        const ringPts = [];
+        const mPerDegLonR = 111_320 * Math.cos(st.lat * Math.PI / 180);
+        for (let i = 0; i <= 64; i++) {
+          const a = (i / 64) * Math.PI * 2;
+          ringPts.push(lonLatH(
+            st.lon + (Math.cos(a) * st.radius) / mPerDegLonR,
+            st.lat + (Math.sin(a) * st.radius) / 110_540,
+            400));
+        }
+        entities.add(new engine.Entity({
+          polyline: {
+            positions: ringPts, width: 2.5, blendOnTop: true,
+            color: new engine.Color(st.rgb[0], st.rgb[1], st.rgb[2], 0.9),
           },
         }));
         const slices = [];
@@ -106,7 +124,7 @@
       });
 
       function setSliceAlpha(ent, rgb, rank) {
-        const alpha = Math.max(0.5 - (0.42 / TAIL) * rank, 0.08);
+        const alpha = Math.max(0.62 - (0.5 / TAIL) * rank, 0.14);
         ent.polygon = {
           hierarchy: ent.polygon.hierarchy,
           color: new engine.Color(rgb[0], rgb[1], rgb[2], alpha),
@@ -120,9 +138,11 @@
       ];
       const targetEnts = TARGETS.map(([lon, lat]) => entities.add(new engine.Entity({
         position: lonLatH(lon, lat, 8000),
-        point: { color: engine.Color.YELLOW, pixelSize: 9 },
-        label: { text: 'TGT', font: '11px sans-serif',
-          fillColor: new engine.Color(1, 1, 0.4, 0.9) },
+        point: { color: engine.Color.YELLOW, pixelSize: 14 },
+        label: { text: 'TGT', font: '14px sans-serif',
+          fillColor: new engine.Color(1, 1, 0.4, 0.95),
+          outlineColor: new engine.Color(0.08, 0.05, 0.0, 0.95), outlineWidth: 3,
+          pixelOffset: new engine.Cartesian2(0, -18) },
       })));
 
       // ── 逐帧：各站独立旋转扫掠 + 目标闪烁 ──────────────────────────────
@@ -199,7 +219,7 @@
 
       // 俯视华北—渤海湾，三站覆盖交叠可见
       viewer.camera.setView({
-        destination: C3.fromDegrees(118.6, 36.2, 1_900_000),
+        destination: C3.fromDegrees(118.3, 37.0, 1_650_000),
       });
       refresh();
     }
@@ -210,7 +230,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [118.6, 36.2, 1_900_000],
+          view: [118.3, 37.0, 1_650_000],
           imagery: 'tianditu',
           title: '84 · 雷达融合',
         }));

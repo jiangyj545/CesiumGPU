@@ -66,6 +66,9 @@
       const MATH = engine.CesiumMath;
       const result = document.getElementById('result');
 
+      // 关 TAA：环绕逐帧 setView 会产生时域拖影（截帧右缘竖向模糊带的根因）
+      if (viewer.scene.taa) viewer.scene.taa.enabled = false;
+
       // ── 服务可用性探测（离线地形服务未启动时给出明确提示）──────────
       DemoUtils.probeUrl('http://192.168.0.200:7777/api/v1/terrain-3d/tiles/terrain_hubei/layer.json')
         .then(ok => {
@@ -172,20 +175,22 @@
       function polarPos(thetaDeg, hM) {
         const d = state.radiusKm * 1000;
         const th = MATH.toRadians(thetaDeg);
-        const lo = MATH.toRadians(pivot.lon), la = MATH.toRadians(pivot.lat);
-        const g = new C3(Math.cos(la) * Math.cos(lo), Math.cos(la) * Math.sin(lo), Math.sin(la));
-        const east = new C3(-g.y, g.x, 0);
-        const north = new C3(
-          g.y * east.z - g.z * east.y,
-          g.z * east.x - g.x * east.z,
-          g.x * east.y - g.y * east.x,
-        );
+        // 环绕圆心 = 真 WGS84 大地纬度椭球点（与轨迹环 / 标记同源 fromDegrees）。
+        // 旧写法把大地纬度当地心纬度求球面点，中纬度比真实椭球点偏北 ~21 km
+        // （大地纬度 vs 地心纬度差 0.19°）→ 相机绕着偏北的假圆心转，真目标被甩出画外。
+        const ecefM = engine.Cartesian3.fromDegrees(pivot.lon, pivot.lat, 0);
+        const g = new C3(ecefM.x / ES, ecefM.y / ES, ecefM.z / ES);
+        const enuM = engine.Transforms.eastNorthUpToFixedFrame(ecefM).values;
+        const east = new C3(enuM[0], enuM[1], enuM[2]);
+        const north = new C3(enuM[4], enuM[5], enuM[6]);
         const off = d / ES;
         const s = Math.sin(th) * off, n = Math.cos(th) * off;
         const dir = new C3(g.x + east.x * s + north.x * n, g.y + east.y * s + north.y * n,
           g.z + east.z * s + north.z * n);
         const m = C3.magnitude(dir);
-        const r = 1 + hM / ES;
+        // 高度基准是椭球面半径 |g|（WGS84 扁球在 30°N 的归一化半径 ≈0.99914，
+        // 比单位球小 ~5.5 km）；旧写法 1 + h/ES 实际离地 ~13.5 km → 俯角变大。
+        const r = C3.magnitude(g) + hM / ES;
         return new C3((dir.x / m) * r, (dir.y / m) * r, (dir.z / m) * r);
       }
       function applyPolar(thetaDeg) {
@@ -207,24 +212,51 @@
         return new C3(p.x / S, p.y / S, p.z / S);
       };
       let orbitEntity = null;
+      let pivotEnt = null;
+      let pivotHalo = null;
       function refreshOrbitRing() {
         if (orbitEntity) viewer.scene.entities.remove(orbitEntity);
-        const hM = Math.max(sampleHeight(pivot.lon, pivot.lat), 0) + 300;
+        if (pivotEnt) viewer.scene.entities.remove(pivotEnt);
+        if (pivotHalo) viewer.scene.entities.remove(pivotHalo);
+        const gH = Math.max(sampleHeight(pivot.lon, pivot.lat), 0);
+        const hM = gH + 2500;   // 抬到 2.5 km，避免贴地瓦片 z-fight 吞线
+        // 环半径取相机环绕半径的 0.42 倍：相机与环同半径时环全在视锥外（只剩
+        // 脚下近弧），缩到 0.42 倍后整圈以椭圆落在画面中、把目标点围在中央。
+        const ringR = state.radiusKm * 1000 * 0.42;
         const mPerDegLat = 110540;
         const mPerDegLon = 111320 * Math.cos(MATH.toRadians(pivot.lat));
         const pts = [];
         for (let i = 0; i <= 96; i++) {
           const a = (i / 96) * Math.PI * 2;
           pts.push(lonLatH(
-            pivot.lon + (state.radiusKm * 1000 * Math.sin(a)) / mPerDegLon,
-            pivot.lat + (state.radiusKm * 1000 * Math.cos(a)) / mPerDegLat,
+            pivot.lon + (ringR * Math.sin(a)) / mPerDegLon,
+            pivot.lat + (ringR * Math.cos(a)) / mPerDegLat,
             hM));
         }
         orbitEntity = viewer.scene.entities.add({
           name: '环绕轨迹',
-          polyline: { positions: pts, width: 3, color: new engine.Color(0.35, 0.9, 1.0, 0.95) },
+          polyline: { positions: pts, width: 5, color: new engine.Color(0.30, 0.95, 1.0, 1.0) },
+        });
+        // 目标点高亮（光环 + 核心 + 标签），让画面主体一眼可辨
+        const pPos = lonLatH(pivot.lon, pivot.lat, gH + 1200);
+        pivotHalo = viewer.scene.entities.add({
+          name: '环绕目标光晕',
+          position: pPos,
+          point: { color: new engine.Color(1.0, 0.78, 0.2, 0.3), pixelSize: 34 },
+        });
+        pivotEnt = viewer.scene.entities.add({
+          name: '环绕目标点',
+          position: pPos,
+          point: { color: new engine.Color(1.0, 0.82, 0.2, 1.0), pixelSize: 14 },
+          label: {
+            text: `目标 · ${pivot.name}`, font: '15px sans-serif',
+            fillColor: engine.Color.WHITE,
+            outlineColor: new engine.Color(0.03, 0.08, 0.15, 0.95), outlineWidth: 3,
+            pixelOffset: new engine.Cartesian2(0, -22),
+          },
         });
       }
+      refreshOrbitRing();   // 初始即建轨迹环与目标点标记（旧代码只在滑块/切目标时才建）
       // ── 巡航循环 ──────────────────────────────────────────────────
       function tick(now) {
         try {
@@ -249,7 +281,8 @@
           const r = C3.magnitude(viewer.camera.position);
           const camLon = (Math.atan2(viewer.camera.position.y, viewer.camera.position.x) * 180) / Math.PI;
           const camLat = (Math.asin(Math.max(-1, Math.min(1, viewer.camera.position.z / r))) * 180) / Math.PI;
-          const altKm = ((r - 1) * R) / 1000;
+          const pivotR = C3.magnitude(lonLatH(pivot.lon, pivot.lat, 0));   // 椭球面半径（非单位球）
+          const altKm = ((r - pivotR) * R) / 1000;
           result.textContent =
             `模式: ${state.mode === 'polar' ? '手动极坐标 setView' : '引擎 orbitAroundPivot'}\n` +
             `目标: ${pivot.name} (${pivot.lon.toFixed(3)}, ${pivot.lat.toFixed(3)})\n` +

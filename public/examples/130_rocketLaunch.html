@@ -180,6 +180,22 @@
       flame.addPoints(flamePos, flameColors, flameSizes);
       flame.setCount(0);
       scene.effects.add(flame);
+      // ── 外层光晕：第二组大尺寸低透明度暖橙点（叠加在尾焰周围形成 bloom 光晕）──
+      const GLOW_POINTS = 48;
+      const glow = new PointBatchGeometry(viewer.context, { capacity: GLOW_POINTS, refDistM: REF_RANGE_M, minPx: 2, maxPx: 64 });
+      const glowColors = new Float32Array(GLOW_POINTS * 4);
+      const glowSizes = new Float32Array(GLOW_POINTS);
+      const glowA = new Float32Array(GLOW_POINTS);
+      const glowPos = new Float32Array(GLOW_POINTS * 3);
+      for (let i = 0; i < GLOW_POINTS; i++) {
+        const a = (i + 0.5) / GLOW_POINTS;
+        glowA[i] = a;
+        glowColors.set([1.0, 0.60, 0.22, 0.10 - 0.06 * a], i * 4);      // 越靠近喷口越亮
+        glowSizes[i] = 58 - 34 * a;                                       // 喷口处最大、沿尾焰收细
+      }
+      glow.addPoints(glowPos, glowColors, glowSizes);
+      glow.setCount(0);
+      scene.effects.add(glow);
 
       const state = { t: 0, playing: false, speed: 3, follow: true, frame: 0, lastMs: 0 };
       const FOLLOW = { heading: 145 * DEG, pitch: -0.3 };
@@ -210,6 +226,7 @@
         const perp2 = [0, 1, 0];                            // ENU 北向
         const on = st.thrustOn;
         flame.setCount(on ? PLUME_POINTS : 0);
+        glow.setCount(on ? GLOW_POINTS : 0);
         if (on) {
           for (let i = 0; i < PLUME_POINTS; i++) {
             const a = flameA[i];
@@ -227,6 +244,17 @@
           }
           flame.updatePositions(flamePos, 0);
           flame.setSizeAttenuation(range, 1.5, 60);
+          // 外层光晕沿尾焰轴铺开（轻微抖动），与核心尾焰同步
+          for (let i = 0; i < GLOW_POINTS; i++) {
+            const along = glowA[i] * Lm * 0.85 * (0.85 + 0.3 * hash(i + 41, flick));
+            const e = -ax[0] * along;
+            const u = -ax[2] * along;
+            glowPos[i * 3] = posN.x + (EAST[0] * e + UP[0] * u) * INV_R;
+            glowPos[i * 3 + 1] = posN.y + (EAST[1] * e + UP[1] * u) * INV_R;
+            glowPos[i * 3 + 2] = posN.z + (EAST[2] * e + UP[2] * u) * INV_R;
+          }
+          glow.updatePositions(glowPos, 0);
+          glow.setSizeAttenuation(range, 2, 64);
         }
         if (state.frame % 6 === 0) {
           const kEnd = Math.min(traj.tS.length - 1, Math.max(0, Math.round(t / 0.5)));

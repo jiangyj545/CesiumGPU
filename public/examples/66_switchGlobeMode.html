@@ -73,6 +73,38 @@
       const graticule = buildGraticule(viewer, engine);
       for (const e of graticule) e.show = false;
 
+      // ── 大气天空 + 同源太阳方向：补地平线光学光晕、改善整体色调 ──────
+      const SUN = [-0.371, 0.762, 0.530];
+      try {
+        viewer.scene.lights[0].direction = [-SUN[0], -SUN[1], -SUN[2]];
+        const sky = new engine.AtmosphereSky(viewer.context, {
+          sunDirection: SUN, starIntensity: 0, sunIntensity: 8.5, sunDiskIntensity: 0.5,
+          mieG: 0.8, mieScale: 0.05, rayleighScale: 1.15,
+        });
+        sky.setDepthView(() => viewer.scene.gbufferPass ? viewer.scene.gbufferPass.getDepthView() : null);
+        viewer.scene.effects.add(sky);
+      } catch (err) { console.warn('AtmosphereSky 初始化失败', err); }
+
+      // ── 画布内模式指示标签（截图/DOM 面板隐藏时也能看清当前模式）──────
+      const MODE_CN = { solid: '实体球面', wire: '网格线框', alpha: '半透明球' };
+      let modeLabel = null;
+      function setModeLabel(key) {
+        if (modeLabel) viewer.scene.entities.remove(modeLabel);
+        const p = engine.Cartesian3.fromDegrees(105, 32, 0);
+        modeLabel = viewer.scene.entities.add(new engine.Entity({
+          name: 'mode-label',
+          position: new engine.Cartesian3(p.x / 6378137, p.y / 6378137, p.z / 6378137),
+          label: {
+            text: `当前模式：${MODE_CN[key]}`,
+            font: 'bold 22px "Microsoft YaHei", sans-serif',
+            fillColor: engine.Color.WHITE,
+            outlineColor: new engine.Color(0.02, 0.12, 0.24, 0.95), outlineWidth: 4,
+            disableDepthTestDistance: Number.POSITIVE_INFINITY,
+            pixelOffset: new engine.Cartesian2(0, -80),
+          },
+        }));
+      }
+
       const MODES = {
         solid: {
           btn: document.getElementById('m-solid'),
@@ -112,9 +144,11 @@
           current = key;
           for (const k of Object.keys(MODES)) MODES[k].btn.classList.toggle('active', k === key);
           MODES[key].apply();
+          setModeLabel(key);
           refresh();
         });
       }
+      setModeLabel('solid');
 
       function refresh() {
         result.textContent =

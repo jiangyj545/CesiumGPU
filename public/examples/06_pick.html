@@ -65,23 +65,47 @@
         for (const c of corners) push(c);
         const indices = [];
         for (let i = 1; i <= 4; i++) indices.push(0, i, (i % 4) + 1);
-        return new engine.Primitive(context, {
+        const prim = new engine.Primitive(context, {
           vertices: new Float32Array(verts),
           indices: new Uint32Array(indices),
           color,
           translucent: false,
         });
+        // 描边 + 标签：让纯色方块有轮廓与明暗层次
+        const lift = (p) => new engine.Cartesian3(p.x * (1 + 2500 / 6378137), p.y * (1 + 2500 / 6378137), p.z * (1 + 2500 / 6378137));
+        const rim = [corners[0], corners[1], corners[2], corners[3], corners[0]].map(lift);
+        viewer.scene.entities.add({
+          polyline: {
+            positions: rim, width: 3.5, blendOnTop: true,
+            color: new engine.Color(Math.min(1, color.red * 0.55 + 0.45),
+              Math.min(1, color.green * 0.55 + 0.45), Math.min(1, color.blue * 0.55 + 0.45), 0.95),
+          },
+        });
+        return { prim, center, centerLon, centerLat };
       }
+      const mkLabel = (lon, lat, text, color) => viewer.scene.entities.add({
+        position: (() => { const p = engine.Cartesian3.fromDegrees(lon, lat, 100_000);
+          return new engine.Cartesian3(p.x / S, p.y / S, p.z / S); })(),
+        point: { color, pixelSize: 8 },
+        label: { text, font: '16px sans-serif', fillColor: engine.Color.WHITE,
+          outlineColor: new engine.Color(0.05, 0.08, 0.14, 0.95), outlineWidth: 3,
+          // 标签与多边形同高 100 km：不关深度测试会被同深度多边形切掉半截
+          disableDepthTestDistance: Number.POSITIVE_INFINITY },
+      });
 
       const polyA = makeSurfacePolygon(viewer.context, 113.0, 42.8, 2.5, new engine.Color(1.0, 0.55, 0.10, 1.0));
       const polyB = makeSurfacePolygon(viewer.context, 119.8, 37.0, 2.5, new engine.Color(0.62, 0.30, 0.92, 1.0));
       const polyC = makeSurfacePolygon(viewer.context, 103.0, 36.5, 2.5, new engine.Color(0.20, 0.85, 0.55, 1.0));
-      viewer.scene.addPrimitive(polyA);
-      viewer.scene.addPrimitive(polyB);
-      viewer.scene.addPrimitive(polyC);
+      viewer.scene.addPrimitive(polyA.prim);
+      viewer.scene.addPrimitive(polyB.prim);
+      viewer.scene.addPrimitive(polyC.prim);
+      mkLabel(113.0, 42.8, 'A区', new engine.Color(1.0, 0.55, 0.10, 1));
+      mkLabel(119.8, 37.0, 'B区', new engine.Color(0.62, 0.30, 0.92, 1));
+      mkLabel(103.0, 36.5, 'C区', new engine.Color(0.20, 0.85, 0.55, 1));
 
       // ── 北京附近的 GLB 模型（可拾取对象）────────────────────────────────
-      const ecef = engine.Cartesian3.fromDegrees(116.4, 39.9, 0);
+      // 放在 A/B 两区方块的西北空隙，避免压住 B 区方块
+      const ecef = engine.Cartesian3.fromDegrees(115.9, 40.9, 0);
       const enu = engine.Transforms.eastNorthUpToFixedFrame(ecef);
       const yUpToZUp = engine.Matrix4.fromRotationX(Math.PI / 2);
       const placement = engine.Matrix4.multiply(enu, yUpToZUp, new engine.Matrix4());
@@ -92,7 +116,7 @@
         url: '/models/cone4-red.glb',
         scene: viewer.scene,
         modelMatrix: placement,
-        scale: 150_000 / S,
+        scale: 300_000 / S,
       });
 
       // ── primitive → 展示名映射（所有场景 primitive 自动可拾取）──────────
@@ -104,9 +128,9 @@
       // 旧写法只认 globe.primitive，于是落到「未知(id=N)」。
       const labels = new Map();
       for (const prim of viewer.scene.primitives) {
-        if (prim === polyA) labels.set(prim, '多边形 A');
-        else if (prim === polyB) labels.set(prim, '多边形 B');
-        else if (prim === polyC) labels.set(prim, '多边形 C');
+        if (prim === polyA.prim) labels.set(prim, '多边形 A');
+        else if (prim === polyB.prim) labels.set(prim, '多边形 B');
+        else if (prim === polyC.prim) labels.set(prim, '多边形 C');
         // 「GLB 模型」只认加载该 Model 期间新增的图元，不再给其它图元兜底
         else if (!primsBeforeModel.has(prim)) labels.set(prim, 'GLB 模型');
       }
@@ -214,7 +238,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [116.4, 39.9, 6_000_000],
+          view: [112.6, 39.6, 4_100_000],
           imagery: 'tianditu',
           title: '06 · GPU 拾取 Pick',
         }));

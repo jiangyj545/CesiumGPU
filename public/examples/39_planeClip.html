@@ -106,8 +106,21 @@
         return new engine.Primitive(viewer.context, {
           vertices: new Float32Array(verts),
           indices: new Uint32Array(idx),
-          color: new engine.Color(1.0, 0.35, 0.25, 0.42),
+          color: new engine.Color(0.50, 0.90, 1.0, 0.45),
           translucent: true,
+          unlit: true,   // 原色输出：默认 lit 管线按东向法线得到背光面→发暗
+        });
+      }
+      /** 剖切面 4 条亮色边框线（不依赖 ClippingPlane，强化剖面轮廓） */
+      function makeFrame(p1, p2, p3, p4) {
+        return viewer.scene.entities.add({
+          name: '剖切边框',
+          polyline: {
+            positions: [p1, p2, p3, p4, p1],
+            width: 4,
+            color: new engine.Color(0.78, 0.96, 1.0, 0.98),
+            blendOnTop: true,
+          },
         });
       }
 
@@ -116,28 +129,35 @@
       let wallOn = true;
       const STEPS = 21;                 // 预建 21 档墙，show 切换避免频繁增删
       let walls = [];
+      let frames = [];
 
       function buildWalls() {
         for (const w of walls) viewer.scene.primitives.remove(w);
+        for (const fr of frames) viewer.scene.entities.remove(fr);
         walls = [];
+        frames = [];
         for (let i = 0; i < STEPS; i++) {
           const f = i / (STEPS - 1);
-          let w;
+          let w, q1, q2, q3, q4;
           if (mode === 'v') {
             const off = -HALF + f * HALF * 2;              // 东西偏移 m
             const a = rel(off, -HALF), b = rel(off, HALF);
-            w = makeWall(toUnit(a.lon, a.lat, 0), toUnit(a.lon, a.lat, WALL_H),
-                         toUnit(b.lon, b.lat, WALL_H), toUnit(b.lon, b.lat, 0), EAST);
+            q1 = toUnit(a.lon, a.lat, 0); q2 = toUnit(a.lon, a.lat, WALL_H);
+            q3 = toUnit(b.lon, b.lat, WALL_H); q4 = toUnit(b.lon, b.lat, 0);
           } else {
             const h = f * WALL_H;                          // 扫掠高度 m
             const c1 = rel(-HALF, -HALF), c2 = rel(HALF, -HALF);
             const c3 = rel(HALF, HALF),   c4 = rel(-HALF, HALF);
-            w = makeWall(toUnit(c1.lon, c1.lat, h), toUnit(c2.lon, c2.lat, h),
-                         toUnit(c3.lon, c3.lat, h), toUnit(c4.lon, c4.lat, h), UP);
+            q1 = toUnit(c1.lon, c1.lat, h); q2 = toUnit(c2.lon, c2.lat, h);
+            q3 = toUnit(c3.lon, c3.lat, h); q4 = toUnit(c4.lon, c4.lat, h);
           }
+          w = makeWall(q1, q2, q3, q4, mode === 'v' ? EAST : UP);
           w.show = false;
           viewer.scene.addTransparentPrimitive(w);
           walls.push(w);
+          const fr = makeFrame(q1, q2, q3, q4);
+          fr.show = false;
+          frames.push(fr);
         }
         applySlice();
       }
@@ -146,6 +166,7 @@
         const f = Number(sliceR.value) / 100;
         const idx = Math.round(f * (STEPS - 1));
         walls.forEach((w, i) => { w.show = wallOn && i === idx; });
+        frames.forEach((fr, i) => { fr.show = wallOn && i === idx; });
         if (mode === 'v') {
           const off = -HALF + f * HALF * 2;
           const lonOff = off / 111_320 / Math.cos(CENTER.lat * Math.PI / 180);

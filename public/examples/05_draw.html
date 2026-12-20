@@ -108,30 +108,49 @@
         const p = engine.Cartesian3.fromDegrees(lon, lat, hM);
         return new engine.Cartesian3(p.x / S, p.y / S, p.z / S);
       };
+      const ptPos = deg(116.39, 39.9, 50_000);
+      viewer.scene.entities.add({
+        name: '演示点光晕',
+        position: ptPos,
+        point: { color: new engine.Color(1, 0.42, 0.3, 0.28), pixelSize: 24 },
+      });
       viewer.scene.entities.add({
         name: '演示点',
-        position: deg(116.39, 39.9, 50_000),
-        point: { color: new engine.Color(1, 0.35, 0.25, 1), pixelSize: 10 },
-        label: { text: '演示点', fillColor: engine.Color.WHITE },
+        position: ptPos,
+        point: { color: new engine.Color(1, 0.35, 0.25, 1), pixelSize: 13 },
+        label: { text: '演示点', font: '15px sans-serif', fillColor: engine.Color.WHITE,
+          outlineColor: new engine.Color(0.05, 0.08, 0.14, 0.95), outlineWidth: 3 },
       });
       viewer.scene.entities.add({
         name: '演示线',
         polyline: {
-          positions: [deg(115.2, 40.2, 100_000), deg(116.4, 40.8, 100_000), deg(117.6, 40.3, 100_000)],
-          width: 3, color: new engine.Color(0.3, 0.85, 1.0, 0.95),
+          positions: [deg(115.2, 41.05, 110_000), deg(116.4, 41.7, 110_000), deg(117.6, 41.1, 110_000)],
+          width: 4, color: new engine.Color(0.35, 0.9, 1.0, 0.98),
         },
       });
+      const TRI = [deg(115.6, 39.0, 0), deg(116.8, 38.7, 0), deg(116.6, 39.7, 0)];
       viewer.scene.entities.add({
         name: '演示面',
         polygon: {
-          hierarchy: { positions: [deg(115.6, 39.0), deg(116.8, 38.7), deg(116.6, 39.7)] },
-          color: new engine.Color(0.35, 1.0, 0.5, 0.45),
+          hierarchy: { positions: TRI },
+          color: new engine.Color(0.22, 0.95, 0.52, 0.62),
+        },
+      });
+      // 三角形描边（高亮边线，避免纯色平涂显生硬）
+      viewer.scene.entities.add({
+        name: '演示面描边',
+        polyline: {
+          positions: [...TRI, TRI[0]].map((p, i) => {
+            const k = 1 + 1500 / 6378137;
+            return new engine.Cartesian3(p.x * k, p.y * k, p.z * k);
+          }),
+          width: 3.5, color: new engine.Color(0.6, 1.0, 0.78, 0.98),
         },
       });
       drawn.push('#1 演示点', '#2 演示线', '#3 演示面');
 
       viewer.camera.setView({
-        destination: { lon: 116.39, lat: 39.9, height: 1_500_000 },
+        destination: { lon: 116.39, lat: 39.95, height: 1_150_000 },
       });
       refresh('提示：点击上方按钮进入绘制模式');
     }
@@ -142,7 +161,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [116.39, 39.9, 1_500_000],
+          view: [116.39, 39.95, 1_150_000],
           imagery: 'tianditu',
           title: '05 · 绘制交互 DrawHandler',
         }));

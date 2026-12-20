@@ -75,8 +75,7 @@
 
       viewer.scene.entities.add({
         name: style.name,
-        polyline: { positions: path, width: style.width ?? 2, color: new engine.Color(...style.baseColor) },
-      });
+        polyline: { positions: path, width: style.width ?? 2, color: new engine.Color(...style.baseColor) },      });
 
       const flows = [];
       function setCount(n) {
@@ -97,7 +96,7 @@
         for (let i = 0; i < flows.length; i++) {
           const s = (t * (style.speed ?? 0.12) + i / flows.length) % 1;
           flows[i].position = pointAt(s);
-          flows[i].point.pixelSize = 9 + 5 * Math.sin(Math.PI * s); // 两端小、中段大
+          flows[i].point.pixelSize = 16 + 10 * Math.sin(Math.PI * s); // 两端小、中段大
         }
       }
       return { setCount: (n) => { count = n; setCount(n); }, update, get count() { return count; } };
@@ -110,13 +109,13 @@
       const lines = [
         makeFlowLine(viewer, engine,
           [[31.23, 121.47], [31.30, 120.58], [31.57, 120.31], [32.06, 118.78], [31.86, 117.28]],
-          { name: '沪—合干线', baseColor: [0.25, 0.45, 0.65, 0.5], flowColor: [0.35, 0.9, 1.0, 1.0], width: 3, speed: 0.12 }),
+          { name: '沪—合干线', baseColor: [0.30, 0.55, 0.80, 0.9], flowColor: [0.35, 0.9, 1.0, 1.0], width: 6, speed: 0.12 }),
         makeFlowLine(viewer, engine,
           [[31.23, 121.47], [30.75, 120.76], [30.27, 120.15], [29.08, 119.65]],
-          { name: '沪—金线', baseColor: [0.55, 0.35, 0.2, 0.5], flowColor: [1.0, 0.65, 0.2, 1.0], width: 3, speed: 0.16 }),
+          { name: '沪—金线', baseColor: [0.95, 0.55, 0.25, 0.9], flowColor: [1.0, 0.65, 0.2, 1.0], width: 6, speed: 0.16 }),
         makeFlowLine(viewer, engine,
           [[32.06, 118.78], [31.33, 118.38], [30.53, 117.05]],
-          { name: '宁—安线', baseColor: [0.25, 0.55, 0.35, 0.5], flowColor: [0.3, 1.0, 0.5, 1.0], width: 3, speed: 0.1 }),
+          { name: '宁—安线', baseColor: [0.30, 0.75, 0.45, 0.9], flowColor: [0.3, 1.0, 0.5, 1.0], width: 6, speed: 0.1 }),
       ];
 
       // 城市节点标注
@@ -124,8 +123,11 @@
         .forEach(([lat, lon, name]) => {
           viewer.scene.entities.add({
             name, position: lonLat(lat, lon, 50_000),
-            point: { color: new engine.Color(1.0, 0.95, 0.6, 1.0), pixelSize: 6 },
-            label: { text: name, font: '13px sans-serif', fillColor: new engine.Color(0.9, 0.95, 1.0, 1.0) },
+            point: { color: new engine.Color(1.0, 0.95, 0.6, 1.0), pixelSize: 10 },
+            label: { text: name, font: '16px sans-serif',
+              fillColor: new engine.Color(0.95, 0.98, 1.0, 1.0),
+              outlineColor: new engine.Color(0.03, 0.08, 0.15, 0.95), outlineWidth: 3,
+              pixelOffset: new engine.Cartesian2(0, -18) },
           });
         });
 
@@ -165,7 +167,7 @@
       refresh();
     }
 
-    DemoUtils.startup({ engine, title: '49 · 流动线 FlowPolyline', view: [119.8, 30.9, 1_400_000], imagery: 'tianditu' })
+    DemoUtils.startup({ engine, title: '49 · 流动线 FlowPolyline', view: [120.0, 30.8, 1_300_000], imagery: 'tianditu' })
       .then(({ viewer }) => demo(viewer, engine))
       .then(() => { window.__DEMO_OK = true; return DemoUtils.showCode(demo); })
       .catch(e => DemoUtils.showError?.(e?.message || String(e)) ?? console.error(e));

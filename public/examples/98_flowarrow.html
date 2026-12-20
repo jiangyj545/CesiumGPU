@@ -42,8 +42,12 @@
         new engine.Entity({
           polyline: {
             positions: route,
-            width: 6, // CSS 像素（屏幕空间恒定宽，CesiumJS 语义）
-            material: { type: 'flow' },
+            width: 11, // CSS 像素（屏幕空间恒定宽，CesiumJS 语义）；加粗让箭头更醒目
+            material: {
+              type: 'flow',
+              color: [0.10, 0.72, 1.0, 0.38],
+              arrowColor: [0.55, 0.95, 1.0, 1.0],
+            },
           },
         }),
       );
@@ -54,11 +58,11 @@
         new engine.Entity({
           polyline: {
             positions: cities.map(([lon, lat]) => ll(lon, lat, 300_000)),
-            width: 8,
+            width: 10,
             material: {
               type: 'flow',
-              color: [1, 0.55, 0, 0.30],
-              arrowColor: [1, 0.5, 0, 0.95],
+              color: [1, 0.55, 0, 0.34],
+              arrowColor: [1, 0.64, 0.12, 1.0],
               repeatCount: 90, // 整条线 90 支箭头（hexapod repeatCount 语义；Q4 加密）
             },
           },
@@ -81,8 +85,8 @@
         new engine.Entity({
           polyline: {
             positions: dynamicRoute,
-            width: 6,
-            material: { type: 'flow', arrowColor: [1.0, 0.85, 0.2, 0.95], speed: 0.5 },
+            width: 9,
+            material: { type: 'flow', color: [1.0, 0.80, 0.2, 0.34], arrowColor: [1.0, 0.92, 0.35, 1.0], speed: 0.5 },
           },
         }),
       );

@@ -69,6 +69,20 @@
 
       const $ = (id) => document.getElementById(id);
 
+      // 单色系渐变（深蓝 → 天蓝 → 冰青）：按数值归一化取色，替代多色相彩虹热力色，
+      // 线色随数值连续过渡，画面更干净高级；仍保留高值更亮的可读性。
+      const RAMP = [[0.06, 0.26, 0.68], [0.13, 0.58, 0.94], [0.52, 0.90, 1.00]];
+      function valueRamp(t) {
+        const u = Math.max(0, Math.min(1, Number.isFinite(t) ? t : 0)) * (RAMP.length - 1);
+        const i = Math.min(RAMP.length - 2, Math.floor(u));
+        const f = u - i;
+        return new engine.Color(
+          RAMP[i][0] + (RAMP[i + 1][0] - RAMP[i][0]) * f,
+          RAMP[i][1] + (RAMP[i + 1][1] - RAMP[i][1]) * f,
+          RAMP[i][2] + (RAMP[i + 1][2] - RAMP[i][2]) * f,
+          0.95);
+      }
+
       function rebuild() {
         viewer.scene.entities.removeAll();
         const mode = $('vizMode').value;
@@ -88,9 +102,9 @@
               pts.push(new engine.Cartesian3(mesh.positions[idx * 3], mesh.positions[idx * 3 + 1], mesh.positions[idx * 3 + 2]));
               if (field.grid[idx] > maxT) maxT = field.grid[idx];
             }
-            const rgb = engine.sampleHeatRamp(maxT);
+            const t = (maxT - field.rawMin) / Math.max(1e-9, field.rawMax - field.rawMin);
             viewer.scene.entities.add({
-              polyline: { positions: pts, width: 3.2, color: new engine.Color(rgb.r, rgb.g, rgb.b, 0.95) },
+              polyline: { positions: pts, width: 3.2, color: valueRamp(t) },
             });
           }
           for (let ix = 0; ix < field.nx; ix += 2) {
@@ -101,9 +115,9 @@
               pts.push(new engine.Cartesian3(mesh.positions[idx * 3], mesh.positions[idx * 3 + 1], mesh.positions[idx * 3 + 2]));
               if (field.grid[idx] > maxT) maxT = field.grid[idx];
             }
-            const rgb = engine.sampleHeatRamp(maxT);
+            const t = (maxT - field.rawMin) / Math.max(1e-9, field.rawMax - field.rawMin);
             viewer.scene.entities.add({
-              polyline: { positions: pts, width: 2.6, color: new engine.Color(rgb.r, rgb.g, rgb.b, 0.88) },
+              polyline: { positions: pts, width: 2.6, color: valueRamp(t) },
             });
           }
           $('metrics').textContent =

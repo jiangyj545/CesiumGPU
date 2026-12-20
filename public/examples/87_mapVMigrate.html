@@ -40,6 +40,8 @@
 
     async function demo(viewer, engine) {
       const C3 = engine.Cartesian3;
+      // 观感整改：关闭太阳光照，整球均匀提亮（原固定太阳把西侧夜半球压暗）
+      if (viewer.globe) viewer.globe.enableLighting = false;
       const result = document.getElementById('result');
       const controls = document.getElementById('controls');
       function addBtn(label, onClick) {
@@ -115,8 +117,9 @@
       let elapsed = 0;
 
       function drawBorder() {
-        ctx.strokeStyle = 'rgba(90,160,255,0.5)';
-        ctx.lineWidth = 1;
+        ctx.strokeStyle = 'rgba(130,195,255,0.7)';
+        ctx.lineWidth = 1.3;
+        ctx.lineJoin = 'round';
         for (const ring of borderRings) {
           let pen = false;
           for (const [lon, lat] of ring) {
@@ -142,33 +145,74 @@
           a * p0[1] + b * p1[1] + c * p2[1]];
       };
 
+      /** 屏幕空间箭头（迁徙终点标记）：尖端在 (x,y)，方向 (dx,dy) 单位化。 */
+      function drawArrowHead(x, y, dx, dy, size) {
+        const len = Math.hypot(dx, dy) || 1;
+        const ux = dx / len, uy = dy / len, px = -uy, py = ux;
+        ctx.beginPath();
+        ctx.moveTo(x + ux * size, y + uy * size);
+        ctx.lineTo(x - ux * size * 0.55 + px * size * 0.62, y - uy * size * 0.55 + py * size * 0.62);
+        ctx.lineTo(x - ux * size * 0.55 - px * size * 0.62, y - uy * size * 0.55 - py * size * 0.62);
+        ctx.closePath();
+        ctx.fillStyle = 'rgba(255,205,70,0.98)';
+        ctx.strokeStyle = 'rgba(60,20,0,0.85)';
+        ctx.lineWidth = 1.4;
+        ctx.fill();
+        ctx.stroke();
+      }
+
       function drawArcs() {
+        // 先画全体发光底描边（宽 7px 低透明暖橙），再画渐变主体 → 弧线一眼可见
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        MIGRATIONS.forEach(([fa, ta]) => {
+          const [p0, p1, p2] = arcCtrl(CITIES[fa], CITIES[ta]);
+          if (!p0 || !p1 || !p2) return;
+          ctx.strokeStyle = 'rgba(255,150,50,0.20)';
+          ctx.lineWidth = 7;
+          ctx.beginPath();
+          ctx.moveTo(p0[0], p0[1]);
+          ctx.quadraticCurveTo(p1[0], p1[1], p2[0], p2[1]);
+          ctx.stroke();
+        });
         MIGRATIONS.forEach(([fa, ta], idx) => {
           const [p0, p1, p2] = arcCtrl(CITIES[fa], CITIES[ta]);
           if (!p0 || !p1 || !p2) return;          // 任一端在相机背后则跳过
-          const SEG = 14;
-          // 渐变弧线：黄 → 红 分段着色
+          const SEG = 16;
+          // 渐变弧线：亮黄 → 橙红 分段着色，线宽 2.8 + 发光底
           for (let i = 0; i < SEG; i++) {
             const t1 = (i + 1) / SEG;
             const q0 = bez(p0, p1, p2, i / SEG), q1 = bez(p0, p1, p2, t1);
-            const g = 0.85 - 0.65 * t1, b = 0.1 * (1 - t1);
-            ctx.strokeStyle = `rgba(255,${Math.round(g * 255)},${Math.round(b * 255)},0.75)`;
-            ctx.lineWidth = 1.6;
+            const g = 235 - 160 * t1, b = 90 * (1 - t1);
+            ctx.strokeStyle = `rgba(255,${Math.round(g)},${Math.round(b)},0.95)`;
+            ctx.lineWidth = 2.8;
             ctx.beginPath();
             ctx.moveTo(q0[0], q0[1]);
             ctx.lineTo(q1[0], q1[1]);
             ctx.stroke();
           }
+          // 起点标记（青白小环）与终点箭头（沿切线方向）
+          ctx.fillStyle = 'rgba(120,220,255,0.98)';
+          ctx.strokeStyle = 'rgba(0,20,40,0.85)';
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.arc(p0[0], p0[1], 3.6, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          const tx = p2[0] - p1[0], ty = p2[1] - p1[1];
+          drawArrowHead(p2[0], p2[1], tx, ty, 8.5);
           // 飞点粒子 ×3 + 尾迹
           for (let k = 0; k < 3; k++) {
             const u = (elapsed * 0.10 + idx * 0.13 + k / 3) % 1;
-            for (let s = 0; s < 8; s++) {
-              const uu = u - s * 0.012;
+            for (let s = 0; s < 10; s++) {
+              const uu = u - s * 0.011;
               if (uu < 0) continue;
               const q = bez(p0, p1, p2, uu);
-              const a = (1 - s / 8) * (1 - u * 0.3);
-              ctx.fillStyle = `rgba(255,${200 - s * 20},60,${a.toFixed(3)})`;
-              const size = 3.2 - s * 0.3;
+              const a = (1 - s / 10) * (1 - u * 0.25);
+              ctx.fillStyle = s === 0
+                ? `rgba(255,255,220,${a.toFixed(3)})`
+                : `rgba(255,${210 - s * 14},70,${a.toFixed(3)})`;
+              const size = s === 0 ? 4.4 : 3.4 - s * 0.3;
               ctx.beginPath();
               ctx.arc(q[0], q[1], Math.max(size, 0.6), 0, Math.PI * 2);
               ctx.fill();
@@ -183,18 +227,26 @@
           const p = toPixel(lonLat(lon, lat));
           if (!p) { i++; continue; }
           const phase = (elapsed * 0.7 + i * 0.37) % 1;
-          ctx.strokeStyle = `rgba(255,210,80,${(0.8 * (1 - phase)).toFixed(3)})`;
-          ctx.lineWidth = 1.5;
+          ctx.strokeStyle = `rgba(255,210,80,${(0.9 * (1 - phase)).toFixed(3)})`;
+          ctx.lineWidth = 2;
           ctx.beginPath();
-          ctx.arc(p[0], p[1], 4 + phase * 14, 0, Math.PI * 2);
+          ctx.arc(p[0], p[1], 5 + phase * 16, 0, Math.PI * 2);
           ctx.stroke();
-          ctx.fillStyle = 'rgba(255,230,140,0.95)';
+          ctx.fillStyle = 'rgba(255,235,150,0.98)';
+          ctx.strokeStyle = 'rgba(70,30,0,0.85)';
+          ctx.lineWidth = 1.4;
           ctx.beginPath();
-          ctx.arc(p[0], p[1], 3, 0, Math.PI * 2);
+          ctx.arc(p[0], p[1], 3.6, 0, Math.PI * 2);
           ctx.fill();
-          ctx.fillStyle = 'rgba(255,255,255,0.85)';
-          ctx.font = '12px sans-serif';
-          ctx.fillText(name, p[0] + 6, p[1] - 6);
+          ctx.stroke();
+          // 深色描边 + 白字：亮底图上仍清晰可读
+          ctx.font = 'bold 13px sans-serif';
+          ctx.lineWidth = 3;
+          ctx.strokeStyle = 'rgba(0,12,30,0.85)';
+          ctx.lineJoin = 'round';
+          ctx.strokeText(name, p[0] + 8, p[1] - 7);
+          ctx.fillStyle = 'rgba(255,255,255,0.98)';
+          ctx.fillText(name, p[0] + 8, p[1] - 7);
           i++;
         }
       }
@@ -235,7 +287,7 @@
       refresh();
 
       viewer.camera.setView({
-        destination: C3.fromDegrees(105, 36, 7_000_000),
+        destination: C3.fromDegrees(105, 35, 6_300_000),
       });
     }
 
@@ -245,7 +297,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [105, 36, 7_000_000],
+          view: [105, 35, 6_300_000],
           imagery: 'tianditu',
           title: '87 · mapV 迁徙图近似',
         }));

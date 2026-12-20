@@ -65,17 +65,17 @@
       // ── 两个 DynamicWall 实例（scene.effects 挂载，composite 后执行）─────
       const ringWall = viewer.scene.effects.add(new engine.DynamicWall(viewer.context, {
         positions: BEIJING_RING.map(([lon, lat]) => lonLat(lon, lat)),
-        height: 0.02,                       // 归一化高度 ≈ 127 km
-        color: [0.25, 0.75, 1.0, 0.9],      // 青蓝
+        height: 0.016,                      // 归一化高度 ≈ 102 km
+        color: [0.14, 0.55, 1.0, 0.46],     // 青蓝（叠加发光，压低 α 防过曝发白）
         speed: 0.5,
-        repeat: 3,
+        repeat: 2,
         camera: viewer.scene.camera,
       }));
 
       const borderWall = viewer.scene.effects.add(new engine.DynamicWall(viewer.context, {
         positions: BORDER_LINE.map(([lon, lat]) => lonLat(lon, lat)),
-        height: 0.012,                      // ≈ 76 km
-        color: [1.0, 0.45, 0.15, 0.85],     // 橙红
+        height: 0.010,                      // ≈ 64 km
+        color: [0.95, 0.36, 0.08, 0.5],     // 橙红
         speed: 0.8,
         repeat: 2,
         camera: viewer.scene.camera,
@@ -86,8 +86,8 @@
       let borderOn = true;
       function refresh() {
         result.textContent =
-          `环形墙: ${ringOn ? '开' : '关'}  (10 段, h≈127km, speed=0.5, repeat=3)\n` +
-          `折线墙: ${borderOn ? '开' : '关'}  (6 段, h≈76km, speed=0.8, repeat=2)\n` +
+          `环形墙: ${ringOn ? '开' : '关'}  (10 段, h≈102km, speed=0.5, repeat=2)\n` +
+          `折线墙: ${borderOn ? '开' : '关'}  (6 段, h≈64km, speed=0.8, repeat=2)\n` +
           '提示: 拖动旋转 / 滚轮缩放，转到地球背面侧墙段应被遮挡';
       }
       const ringBtn = addBtn('环形墙: 开', () => {
@@ -109,7 +109,7 @@
 
       // 相机拉近北京环形墙（Q4：墙主体 ≥10% 画面，光带渐变可辨）
       viewer.camera.setView({
-        destination: engine.Cartesian3.fromDegrees(116.7, 38.8, 380_000),
+        destination: engine.Cartesian3.fromDegrees(116.7, 39.15, 430_000),
       });
       refresh();   // ChkZ：初始化路径未调用 refresh，#result 滞留「初始化中…」
     }
@@ -120,7 +120,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [116.7, 38.8, 380_000],
+          view: [116.7, 39.15, 430_000],
           imagery: 'tianditu',
           title: '08 · 动态墙 DynamicWall',
         }));

@@ -72,7 +72,8 @@
       // 全部正确仍零片元，绝对坐标路径完美），故照 90 页先例实验开关化。
       const builder = new engine.WindFieldBuilder(field, {
         flattened: true,
-        arrowDim: 0.35,   // 静态箭头暗化成背景参考层（不透明暗色分层，粒子丝带突出）
+        bucketCount: 3,   // 观感整改：8 档彩虹色 → 3 档蓝→青渐变（低风速段同色系，画面统一不花）
+        arrowDim: 0.72,   // 观感整改：0.28/0.45 在亮城区图上像黑棍 → 0.72 让箭头呈饱和蓝青、与粒子丝带同色系
         ...(RTC_ON ? {} : { rtcOrigin: null }),
       });
       const prims = builder.build(viewer.context);
@@ -86,7 +87,10 @@
       if (PARTICLES_ON) {
         // 屏幕恒宽(Saltline 技巧 5):丝带宽按每粒相机距离缩放,远端不缩没。
         // viewportH 用画布设备像素,与 screenPxWidth 同单位。
-        windParts = new engine.WindParticles(builder, field, { screenPxWidth: 5 });
+        // 观感整改：1200 粒 × 5px 丝带过密成糊，减到 700 粒 / 4px 更见条理
+        windParts = new engine.WindParticles(builder, field, {
+          particleCount: 700, ribbonWidthM: 5, screenPxWidth: 4,
+        });
         windParts.setCameraProvider(() => {
           // Cartesian3 是 {x,y,z} 属性对象,无下标器——必须展开成数组
           // (check-p4 实证:直接传实例→索引 undefined→NaN→丝带静默全灭)。
@@ -113,11 +117,13 @@
       // ── 图例面板：8 档色带 + 速度范围（speed_max→45m 长度映射注记）──
       const legend = document.getElementById('legend');
       const sMin = builder.speedMin, sMax = builder.speedMax;
-      const step = (sMax - sMin) / RAMP.length;
+      // 图例档数与实际分档同源（bucketCount=3）
+      const ramp = RAMP.slice(0, builder.bucketCount);
+      const step = (sMax - sMin) / ramp.length;
       legend.innerHTML = '<div class="hd">风速 m/s（长度 8–45 m 线性）</div>' +
-        RAMP.map((c, i) => {
+        ramp.map((c, i) => {
           const lo = sMin + step * i;
-          const hi = i === RAMP.length - 1 ? sMax : sMin + step * (i + 1);
+          const hi = i === ramp.length - 1 ? sMax : sMin + step * (i + 1);
           return `<div class="row"><span class="sw" style="background:${cssRGB(c)}"></span>` +
             `<span class="lb">${lo.toFixed(2)} – ${hi.toFixed(2)}</span></div>`;
         }).join('');

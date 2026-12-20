@@ -48,6 +48,8 @@
     async function demo(viewer, engine) {
       const C3 = engine.Cartesian3;
       const result = document.getElementById('result');
+      // 关 TAA：飞行中逐帧移动相机时 TAA 时域累积产生大块拖影（截帧模糊斑根因）
+      if (viewer.scene.taa) viewer.scene.taa.enabled = false;
 
       // ── 服务可用性探测（离线地形服务未启动时给出明确提示）──────────
       DemoUtils.probeUrl('http://192.168.0.200:7777/api/v1/terrain-3d/tiles/terrain_hubei/layer.json')
@@ -92,8 +94,12 @@
       const pathPts = [];
       for (let i = 0; i <= 240; i++) pathPts.push(spline.evaluate((i / 240) * TOTAL));
       viewer.scene.entities.add({
+        name: 'roam-path-glow',
+        polyline: { positions: pathPts, width: 11, color: new engine.Color(0.2, 0.55, 1.0, 0.22) },
+      });
+      viewer.scene.entities.add({
         name: 'roam-path',
-        polyline: { positions: pathPts, width: 2.5, color: new engine.Color(0.3, 0.8, 1.0, 0.9) },
+        polyline: { positions: pathPts, width: 5, color: new engine.Color(0.25, 0.85, 1.0, 1.0) },
       });
       // Q4 精修：当前位置标记（随巡航推进）
       const curMarker = viewer.scene.entities.add({
@@ -105,14 +111,20 @@
           outlineColor: new engine.Color(1, 1, 1, 0.9),
           outlineWidth: 4,
         },
-        label: { text: '当前位置', fillColor: new engine.Color(1, 1, 1, 1) },
+        label: { text: '当前位置', font: '16px sans-serif',
+          fillColor: new engine.Color(1, 1, 1, 1),
+          outlineColor: new engine.Color(0.05, 0.1, 0.2, 0.95), outlineWidth: 3,
+          pixelOffset: new engine.Cartesian2(0, -30) },
       });
       WAYPOINTS.forEach((c) => {
         viewer.scene.entities.add({
           name: 'wp-' + c.name,
           position: toUnit(C3.fromDegrees(c.lon, c.lat, c.alt)),
-          point: { color: new engine.Color(1.0, 0.8, 0.2, 1.0), pixelSize: 11 },
-          label: { text: c.name, fillColor: new engine.Color(1, 1, 1, 1) },
+          point: { color: new engine.Color(1.0, 0.8, 0.2, 1.0), pixelSize: 15 },
+          label: { text: c.name, font: '15px sans-serif',
+            fillColor: new engine.Color(1, 1, 1, 1),
+            outlineColor: new engine.Color(0.05, 0.1, 0.2, 0.95), outlineWidth: 3,
+            pixelOffset: new engine.Cartesian2(0, -20) },
         });
       });
 

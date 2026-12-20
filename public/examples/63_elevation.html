@@ -89,8 +89,8 @@
       }
 
       // ── 2. 网格采样 + 分层设色点阵 ─────────────────────────────────
-      const BBOX = { lonMin: 109.7, lonMax: 110.5, latMin: 31.1, latMax: 32.1 }; // 神农架—大巴山（DEM 数据稠密区）
-      const COLS = 32, ROWS = 24;
+      const BBOX = { lonMin: 109.5, lonMax: 110.75, latMin: 30.95, latMax: 32.3 }; // 神农架—大巴山（DEM 数据稠密区）
+      const COLS = 38, ROWS = 28;
       const entities = viewer.scene.entities;
       let stat = { min: 0, max: 0, nonzero: 0 };
 
@@ -135,7 +135,13 @@
         let min = Infinity, max = -Infinity;
         for (const s of samples) { if (s[2] < min) min = s[2]; if (s[2] > max) max = s[2]; }
         const range = Math.max(max - min, 1);
+        const cxL = (BBOX.lonMin + BBOX.lonMax) / 2, cyL = (BBOX.latMin + BBOX.latMax) / 2;
+        const rxL = (BBOX.lonMax - BBOX.lonMin) / 2, ryL = (BBOX.latMax - BBOX.latMin) / 2;
         for (const [lon, lat, h] of samples) {
+          // 椭圆羽化：超出外圈不画，靠近边缘逐级缩小变淡，避免矩形硬边
+          const q = Math.hypot((lon - cxL) / rxL, (lat - cyL) / ryL);
+          if (q > 1) continue;
+          const edge = q < 0.72 ? 1 : 1 - (q - 0.72) / 0.28;
           const band = Math.min(7, Math.floor((h - min) / range * 8));
           const [cr, cg, cb] = BAND_COLORS[band];
           const m = engine.Cartesian3.fromDegrees(lon, lat, h + 1500); // 点阵抬升避免入地
@@ -143,8 +149,8 @@
             name: 'elev-point',
             position: new engine.Cartesian3(m.x / EARTH, m.y / EARTH, m.z / EARTH),
             point: {
-              color: new engine.Color(cr, cg, cb, 0.95),
-              pixelSize: 7,
+              color: new engine.Color(cr, cg, cb, 0.55 + 0.4 * edge),
+              pixelSize: 6 + 5 * edge,
               showPointOnTop: true,
             },
           }));
@@ -202,7 +208,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [110.1, 31.6, 380_000],
+          view: [110.12, 31.62, 260_000],
           imagery: 'tianditu',
           title: '63 · 高程分层设色 Elevation',
         }));

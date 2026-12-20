@@ -78,6 +78,8 @@
       const result   = document.getElementById('result');
       const modeLine = document.getElementById('modeLine');
       const setMode  = (t) => { modeLine.textContent = `模式：${t}`; };
+      // 观感整改：关太阳光照→底图整幅均匀提亮（原固定太阳把山体背阴面压黑、水色发闷）
+      if (viewer.globe) viewer.globe.enableLighting = false;
 
       // ── 1. 地形源探测：7777 在线用真地形，离线用合成盆地 DEM ──────────
       // 为什么要复核：实测该服务对 HEAD /layer.json 时好时坏（有时 405，GET 恒 200），只看 HEAD
@@ -180,6 +182,11 @@
         heightSampler: sampler,
         gridNX: 160, gridNY: 120, // ≈420 m 格距，与 z10 地形匹配（旧 48×32 岸线锯齿明显）
         waterLevel: 800, // 2026-12-01：500 m 只淹 5% 看不出效果，默认抬到 800 m
+        // 观感整改：亮蓝基色 + 更高透明度对比 + 加大波纹/流动（原偏暗的灰蓝贴图感）
+        color: [0.08, 0.46, 0.82, 0.82],
+        speed: 1.4,
+        waveScale: 0.45,
+        glint: 1.0,
         camera: viewer.scene.camera,
       }));
 
@@ -363,7 +370,9 @@
       viewer.camera.flyTo({
         // 2026-12-01：旧机位（区中心以南 0.15°、90 km、俯角 -40°）视线落点在区中心
         // 以北 ~100 km，分析区整体在画面下缘之外。改为贴着南缘、俯角 -70°。
-        destination: { lon: (deg.west + deg.east) / 2, lat: deg.south - 0.09, height: 72_000 },
+        // 观感整改：72 km 偏南 0.09° 时画面中心落在分析区南半、右上露出区外色差瓦片；
+        // 改为 52 km 高、机位落点对准分析区几何中心，分析区铺满画面
+        destination: { lon: (deg.west + deg.east) / 2, lat: (deg.south + deg.north) / 2 - 0.170, height: 52_000 },
         orientation: { heading: 0, pitch: -1.22, roll: 0 },
       });
       levelSlider.min = '0';

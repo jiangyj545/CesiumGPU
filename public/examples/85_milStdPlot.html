@@ -106,9 +106,10 @@
       const text = (lon, lat, t, dy = -0.16) => ({
         position: lonLatH(lon, lat + dy, 200),
         label: {
-          text: t, font: '16px sans-serif',
+          text: t, font: '18px sans-serif',
           fillColor: engine.Color.WHITE,
-          pixelOffset: new engine.Cartesian2(0, 14),
+          outlineColor: new engine.Color(0.03, 0.08, 0.15, 0.95), outlineWidth: 3,
+          pixelOffset: new engine.Cartesian2(0, 16),
         },
       });
 
@@ -193,10 +194,10 @@
       addBtn('清除全部', clearAll);
       addBtn('重置示例', () => {
         clearAll();
-        place('attack', 114.9, 38.0);
-        place('muster', 116.6, 39.4);
-        place('hq', 118.2, 38.1);
-        place('radar', 119.7, 39.5);
+        place('attack', 115.9, 37.75);
+        place('muster', 116.55, 38.9);
+        place('hq', 117.75, 37.9);
+        place('radar', 118.6, 38.95);
       });
 
       const handler = new engine.ScreenSpaceEventHandler(viewer.canvas);
@@ -223,11 +224,11 @@
         if (ll) place(selectedType, ll.lon, ll.lat);
       }, 'LEFT_CLICK');
 
-      // ── 初始示例态势（Q4：间距拉开 ≥150px @700km 视高）──────────────
-      place('attack', 114.9, 38.0);
-      place('muster', 116.6, 39.4);
-      place('hq', 118.2, 38.1);
-      place('radar', 119.7, 39.5);
+      // ── 初始示例态势（Q4：间距拉开 ≥150px @480km 视高）──────────────
+      place('attack', 115.9, 37.75);
+      place('muster', 116.55, 38.9);
+      place('hq', 117.75, 37.9);
+      place('radar', 118.6, 38.95);
 
       function refresh(note) {
         const counts = {};
@@ -243,7 +244,7 @@
       refresh();
 
       viewer.camera.setView({
-        destination: C3.fromDegrees(117.3, 38.7, 700_000),
+        destination: C3.fromDegrees(117.2, 38.4, 480_000),
       });
     }
 
@@ -253,7 +254,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [117.3, 38.7, 700_000],
+          view: [117.2, 38.4, 480_000],
           imagery: 'tianditu',
           title: '85 · 简版军标标绘',
         }));

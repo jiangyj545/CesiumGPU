@@ -54,6 +54,33 @@
       const statsEl  = document.getElementById('stats');
       const errorEl  = document.getElementById('error');
 
+      // 观感整改：物理大气天空（低机位斜视时地平线以上不再是纯黑太空）
+      // 太阳方向取「机位正前方偏高空」的 ECEF 方向（原取西北 76E/34N 时画面背阳→
+      // 天空整片发灰；再实测 (121.5,55)：太阳偏低+Mie 偏多 → 天顶灰蓝。改为更高太阳
+      // (121.5,60) + 压 Mie/抬 Rayleigh → 天顶蓝、地平线保留亮暖光带）
+      const sunDir = (() => {
+        const o = [0, 0, 0];
+        engine.ecefFromLonLatHeight(121.5, 60, 0, o);
+        const n = Math.hypot(o[0], o[1], o[2]);
+        return [o[0] / n, o[1] / n, o[2] / n];
+      })();
+      const sky = new engine.AtmosphereSky(viewer.context, {
+        sunDirection: sunDir,
+        starIntensity: 0,
+        sunIntensity: 5.0,
+        sunDiskIntensity: 0.5,
+        mieG: 0.8,
+        mieScale: 0.006,
+        rayleighScale: 2.6,
+      });
+      sky.setDepthView(() => (viewer.scene.gbufferPass ? viewer.scene.gbufferPass.getDepthView() : null));
+      viewer.scene.effects.add(sky);
+      // 观感整改：俯视平铺 → 低机位斜视陆家嘴，画面上方带天空与地平线
+      viewer.camera.setView({
+        destination: { lon: 121.4985, lat: 31.2240, height: 1500 },
+        orientation: { heading: 0.05, pitch: -0.22, roll: 0 },
+      });
+
       let google = null;
       let loaded = false;
 
@@ -136,7 +163,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [121.4985, 31.2300, 6000],
+          view: [121.4985, 31.2240, 1500],
           imagery: 'tianditu',
           title: '95 · Google 摄影实景 3DTiles',
         }));

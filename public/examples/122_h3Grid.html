@@ -38,7 +38,7 @@
     <label>机位<button id="camBtn" type="button">切到斜视</button></label>
     <section id="secGrid">
       <label>分辨率<input type="range" id="gridRes" min="6" max="10" step="1" value="8" /><span class="val" id="gridResVal">8</span></label>
-      <label><input type="checkbox" id="gridFill" /> 半透明填充（按父单元着色）</label>
+      <label><input type="checkbox" id="gridFill" checked /> 半透明填充（按父单元着色）</label>
     </section>
     <section id="secAgg">
       <label>聚合分辨率<input type="range" id="aggRes" min="7" max="10" step="1" value="9" /><span class="val" id="aggResVal">9</span></label>
@@ -74,7 +74,8 @@
       top: { destination: { lon: CENTER.lon, lat: CENTER.lat, height: 6000 }, orientation: { heading: 0, pitch: -1.5707963, roll: 0 } },
       tilt: { destination: { lon: CENTER.lon - 0.0025, lat: CENTER.lat - 0.004, height: 2400 }, orientation: { heading: 0.49, pitch: -1.2, roll: 0 } },
     };
-    const LINE_PALETTE = [[0x9f, 0xd0, 0xff], [0xff, 0x9a, 0x6b], [0x7f, 0xe0, 0xa0], [0xff, 0xd5, 0x4a], [0xd6, 0x9b, 0xff], [0xff, 0x7f, 0x7f], [0x5f, 0xc8, 0xff]].map((c) => c.map((v) => v / 255));
+    // 层级网格用「靛蓝 → 天青 → 冰蓝」单色系渐变（按父单元序分配），避免多色相撞色
+    const LINE_PALETTE = [[0.16, 0.34, 0.75], [0.17, 0.44, 0.83], [0.18, 0.55, 0.90], [0.20, 0.68, 0.96], [0.28, 0.80, 1.00], [0.44, 0.88, 1.00], [0.64, 0.94, 1.00]];
     const AGG_PALETTE = [[26, 150, 65], [166, 217, 106], [255, 255, 191], [253, 174, 97], [215, 25, 28], [120, 0, 10]].map((c) => c.map((v) => v / 255));
 
     async function demo(viewer) {
@@ -277,7 +278,7 @@
         let gi = 0;
         for (const [, list] of groups) {
           segments += addLines(L, list, LINE_PALETTE[gi % LINE_PALETTE.length], 6);
-          if ($('gridFill').checked) addFill(L, list, LINE_PALETTE[gi % LINE_PALETTE.length], 3.0, 0.28);
+          if ($('gridFill').checked) addFill(L, list, LINE_PALETTE[gi % LINE_PALETTE.length], 3.0, 0.30);
           gi++;
         }
         const bases = new Set(cells.map((c) => getBaseCellNumber(c)));

@@ -45,6 +45,38 @@
         return btn;
       }
 
+      // ── 深空星穹：AtmosphereSky 的 LUT 只适配大气内视角，万公里级深空会退化成
+      //    整幅常量灰并淹没地球蓝色 limb（见 116 页注释），故改用深蓝底 + 相机
+      //    跟随星点（44_spotRotation 同配方：0.85×far 在地球外，回调内刷新穹顶）
+      viewer.scene.backgroundColor = new engine.Color(0.030, 0.045, 0.100, 1);
+      (function addStars() {
+        let seed = 20261220;
+        const rand = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+        const cam = viewer.camera;
+        const dome = { x: 0, y: 0, z: 0, d: 0 };
+        function updateDome() {
+          void cam.viewProjectionMatrix; // 刷新近远裁与视投影
+          const p = cam.position, far = cam.frustum.far;
+          if (!Number.isFinite(p.x + p.y + p.z) || !(far > 0)) { dome.x = dome.y = dome.z = dome.d = 0; return; }
+          dome.x = p.x; dome.y = p.y; dome.z = p.z; dome.d = far * 0.85;
+        }
+        updateDome();
+        const ents = viewer.scene.entities;
+        for (let i = 0; i < 420; i++) {
+          const z = rand() * 2 - 1, phi = rand() * Math.PI * 2, r = Math.sqrt(1 - z * z);
+          const dir = { x: r * Math.cos(phi), y: r * Math.sin(phi), z };
+          const warm = rand(), size = rand() < 0.15 ? 3 : 2, alpha = 0.55 + rand() * 0.45;
+          ents.add({
+            name: 'deep-star-' + i,
+            position: new engine.CallbackProperty(() => {
+              updateDome();
+              return new engine.Cartesian3(dome.x + dir.x * dome.d, dome.y + dir.y * dome.d, dome.z + dir.z * dome.d);
+            }),
+            point: { pixelSize: size, color: new engine.Color(0.75 + warm * 0.25, 0.82 + warm * 0.12, 1.0 - warm * 0.2, alpha) },
+          });
+        }
+      })();
+
       const SHAPE_TYPE_NAMES = {
         0: 'Null Shape', 1: 'Point', 3: 'PolyLine', 5: 'Polygon',
         8: 'MultiPoint', 11: 'PointZ', 13: 'PolyLineZ', 15: 'PolygonZ',

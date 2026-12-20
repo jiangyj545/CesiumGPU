@@ -27,7 +27,7 @@
     <label>视场角 fov(°)<input type="range" id="fovSlider" min="30" max="90" step="1" value="60" /><span class="val" id="fovVal">60</span></label>
     <label>宽高比<input type="range" id="aspectSlider" min="1" max="2.5" step="0.05" value="1.78" /><span class="val" id="aspectVal">1.78</span></label>
     <label>航高(m)<input type="range" id="altSlider" min="500" max="6000" step="100" value="3000" /><span class="val" id="altVal">3000</span></label>
-    <div class="legend"><span><i style="background:#35e0a0"></i>A 东望</span><span><i style="background:#35a0ff"></i>B 西望</span><span><i style="background:#ff6fd8"></i>C 北望俯视</span></div>
+    <div class="legend"><span><i style="background:#2effa8"></i>A 东望</span><span><i style="background:#47a8ff"></i>B 西望</span><span><i style="background:#ff85ea"></i>C 北望俯视</span></div>
     <div class="metrics" id="metrics">初始化中…</div>
   </div>
   <script type="module">
@@ -36,9 +36,9 @@
 
     // 武汉 3 km 高三个云台机位：不同航向 / 俯仰偏置（度）
     const POSES = [
-      { id: 'A', name: '东望', lon: 114.285, lat: 30.548, headingDeg: 90, pitchOffset: 0, color: [0.21, 0.88, 0.63, 1], labelDx: -70, labelDy: 0 },
-      { id: 'B', name: '西望', lon: 114.315, lat: 30.548, headingDeg: 270, pitchOffset: 0, color: [0.21, 0.63, 1.0, 1], labelDx: 70, labelDy: 0 },
-      { id: 'C', name: '北望', lon: 114.300, lat: 30.522, headingDeg: 0, pitchOffset: -15, color: [1.0, 0.44, 0.85, 1], labelDx: 0, labelDy: 96 },
+      { id: 'A', name: '东望', lon: 114.285, lat: 30.548, headingDeg: 90, pitchOffset: 0, color: [0.18, 1.0, 0.66, 1], labelDx: -70, labelDy: 0 },
+      { id: 'B', name: '西望', lon: 114.315, lat: 30.548, headingDeg: 270, pitchOffset: 0, color: [0.28, 0.66, 1.0, 1], labelDx: 70, labelDy: 0 },
+      { id: 'C', name: '北望', lon: 114.300, lat: 30.522, headingDeg: 0, pitchOffset: -15, color: [1.0, 0.52, 0.92, 1], labelDx: 0, labelDy: 96 },
     ];
     const D2R = Math.PI / 180;
 
@@ -52,8 +52,8 @@
       const $ = (id) => document.getElementById(id);
       const scene = viewer.scene;
       viewer.camera.setView({
-        // 从南侧 18 km 高俯视：屏心落在 30.55°N 附近，三个机位（30.52–30.55°N）及足迹（±3 km）全在画面内
-        destination: { lon: 114.300, lat: 30.485, height: 18_000 },
+        // 从南侧 16 km 高俯视：屏心落在 30.55°N 附近，三个机位（30.52–30.55°N）及足迹（±3 km）全在画面内
+        destination: { lon: 114.300, lat: 30.488, height: 16_000 },
         orientation: { heading: 0, pitch: -68 * D2R, roll: 0 },
       });
       let ents = [];
@@ -124,13 +124,14 @@
           const cornerPts = fp.corners.map((c) => (c ? toEcef(c.lon, c.lat, c.heightM) : null));
           // 视锥线框：相机 → 四角 + 地面四边形轮廓（未命中为 null 的角跳过）
           for (const k of [0, 1, 2, 3]) {
-            if (cornerPts[k]) addLine([cam, cornerPts[k]], p.color, 1.6);
+            if (cornerPts[k]) addLine([cam, cornerPts[k]], p.color, 2.0);
             const nk = (k + 1) % 4;
-            if (cornerPts[k] && cornerPts[nk]) addLine([cornerPts[k], cornerPts[nk]], p.color, 2.4);
+            if (cornerPts[k] && cornerPts[nk]) addLine([cornerPts[k], cornerPts[nk]], p.color, 3.0);
           }
           // 中心视线（细）
-          if (fp.center) addLine([cam, toEcef(fp.center.lon, fp.center.lat, fp.center.heightM)], [...p.color.slice(0, 3), 0.55], 1);
-          footprintPrimitive(fp, p.color, 0.42, 3);
+          if (fp.center) addLine([cam, toEcef(fp.center.lon, fp.center.lat, fp.center.heightM)], [...p.color.slice(0, 3), 0.72], 1.4);
+          // 足迹填充降到 0.30：三视锥重叠区不再发浊，边界线更亮更清晰
+          footprintPrimitive(fp, p.color, 0.30, 3);
           const lab = scene.entities.add({
             position: cam,
             point: { pixelSize: 10, color: new engine.Color(...p.color) },

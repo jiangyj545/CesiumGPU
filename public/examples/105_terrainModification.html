@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>示例 105：地形开挖 / 压平 / 土方填挖方与衍生因子（真实 TerrainLayer） - CesiumGPU</title>
+  <link rel="icon" href="data:," />
   <style>
     .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:350px;max-width:430px;
       padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
@@ -56,6 +57,43 @@
       [114.298, 30.538], [114.324, 30.538], [114.324, 30.550],
       [114.310, 30.550], [114.310, 30.562], [114.298, 30.562],
     ];
+    /**
+     * 多边形向外偏移 dMeters（miter 斜接；自动按米制展平到当地切平面）。
+     * 用途：地形修改区取「向外扩一圈」的 MODIFIER_POLY —— 地形网格的边界斜坡
+     * （格内插值：外顶点原地表、内顶点坑底）落在坑壁外侧并被坑壁遮住，坑内不再出现
+     * 梳齿状拉伸黑竖条；坑体网格 / 轮廓 / 统计仍按 CONCAVE_POLY，语义不变。
+     */
+    function offsetPolygonOutward(poly, dMeters) {
+      const lat0 = poly.reduce((s, p) => s + p[1], 0) / poly.length;
+      const mPerLon = 111320 * Math.cos(lat0 * Math.PI / 180);
+      const mPerLat = 110540;
+      const pts = poly.map(([lon, lat]) => [lon * mPerLon, lat * mPerLat]);
+      let area2 = 0;
+      for (let i = 0; i < pts.length; i++) {
+        const a = pts[i], b = pts[(i + 1) % pts.length];
+        area2 += a[0] * b[1] - b[0] * a[1];
+      }
+      if (area2 < 0) pts.reverse();                              // 统一为逆时针
+      const n = pts.length;
+      const out = [];
+      for (let i = 0; i < n; i++) {
+        const p0 = pts[(i - 1 + n) % n], p1 = pts[i], p2 = pts[(i + 1) % n];
+        const e1x = p1[0] - p0[0], e1y = p1[1] - p0[1];
+        const e2x = p2[0] - p1[0], e2y = p2[1] - p1[1];
+        const l1 = Math.hypot(e1x, e1y) || 1, l2 = Math.hypot(e2x, e2y) || 1;
+        // 逆时针多边形的外侧法线 = 边方向顺时针转 90° → (ey, -ex)
+        const n1x = e1y / l1, n1y = -e1x / l1, n2x = e2y / l2, n2y = -e2x / l2;
+        let bx = n1x + n2x, by = n1y + n2y;
+        const bl = Math.hypot(bx, by);
+        if (bl < 1e-6) { bx = n1x; by = n1y; } else { bx /= bl; by /= bl; }
+        const cosHalf = Math.max(0.35, bx * n1x + by * n1y);
+        const s = dMeters / cosHalf;
+        out.push([(p1[0] + bx * s) / mPerLon, (p1[1] + by * s) / mPerLat]);
+      }
+      return out;
+    }
+    /** 地形修改区（坑外收边 70 m ≈ 2 倍 z14 格距）：坑壁外侧吞掉地形边界斜坡。 */
+    const MODIFIER_POLY = offsetPolygonOutward(CONCAVE_POLY, 70);
     /** 多边形下臂内的实测点（顶点均值恰落在缺口边界线上，内外有歧义，不能当中心用）。 */
     const PROBE = [114.306, 30.544];
     const GRID_N = 41;                                           // 衍生因子网格（41×41 ≈ 150 m 格距）
@@ -66,9 +104,9 @@
     // 叠加层（合成图元）参数
     const OVERLAY_LIFT_M = 2.5;                                  // 线抬离地表（米）：防与地形面共面闪烁
     const OVERLAY_FOLLOW_MS = 700;                               // 渲染集变化后重建叠加层的最小间隔
-    const CONTOUR_SURFACE_TOL_M = 25;                            // 等高线段中点处地形与高程层差超过它 → 该段不在面上（坑壁 / 陡坎），不画
+    const CONTOUR_SURFACE_TOL_M = 40;                            // 等高线段中点处地形与高程层差超过它 → 该段不在面上（坑壁 / 陡坎），不画（25→40 减少断线）
     const PALETTE_MAX = 64;                                      // 调色板纹理槽数（本页用色 ≤ 50）
-    const LINE_PX = { grid: 2.4, contour: 1.5 };                 // 线宽（屏幕像素，构建时按相机距离折成米）
+    const LINE_PX = { grid: 2.4, contour: 1.6 };                 // 线宽（屏幕像素，构建时按相机距离折成米；等高线 1.2→1.6 更连续）
     const FACTOR_MODES = ['slope', 'aspect', 'tri', 'twi', 'ridge'];
 
     /** 度制经纬度 → 归一化 ECEF（真 WGS84 椭球，与地形网格顶点同式）。 */
@@ -145,9 +183,9 @@
       // 滑杆只改参数 + refreshHeightModifier(bounds)（局部重建）；夸张倍率变了才
       // 重新 compose + setHeightModifier（全量重建）。
       const manager = new engine.TerrainFlattenManager();
-      const pitRegion = { id: 'pit', kind: 'excavate', polygon: CONCAVE_POLY, targetHeight: 0 };
+      const pitRegion = { id: 'pit', kind: 'excavate', polygon: MODIFIER_POLY, targetHeight: 0 };
       const padRegion = {
-        id: 'pad', kind: 'flatten', polygon: CONCAVE_POLY,
+        id: 'pad', kind: 'flatten', polygon: MODIFIER_POLY,
         targetHeight: Number($('targetSlider').value), featherMeters: Number($('featherSlider').value),
       };
       const regionsModifier = engine.createModificationHeightModifier([pitRegion, padRegion], { manager });
@@ -208,11 +246,68 @@
 
       // ── 3. 图元：坑壁 / 底面网格 ──
       let pitPrimitive = null;
+      let pitTexture = null;
       function clearPrimitives() {
         if (pitPrimitive) {
-          viewer.scene.primitives.remove(pitPrimitive);
+          viewer.scene.primitives.remove(pitPrimitive);              // remove() 会销毁图元
           pitPrimitive = null;
         }
+        if (pitTexture) {
+          pitTexture.destroy();
+          pitTexture = null;
+        }
+      }
+
+      /**
+       * 坑体高度渐变贴图（64×64）：v=0（坑底）深湿褐 → v=1（坑口）浅砂黄。
+       * 侧壁 uv.v 在 buildExcavationMesh 里已天然是「顶 1 / 底 0」；底面顶点把 v
+       * 压到 0.02–0.12 的深色带 → 坑底整体呈深褐、侧壁自下而上由深到浅，
+       * 取代旧版单色土黄「平涂一块」的观感。加确定性颗粒与细层理避免塑料感。
+       */
+      function makePitTexture() {
+        const W = 64, H = 64;
+        const data = new Uint8Array(W * H * 4);
+        const hash = (a, b, s) => {
+          let h = (Math.imul(a, 374761393) + Math.imul(b, 668265263) + Math.imul(s, 2246822519)) | 0;
+          h = Math.imul(h ^ (h >>> 13), 1274126177);
+          h ^= h >>> 16;
+          return (h >>> 0) / 4294967295;
+        };
+        for (let r = 0; r < H; r++) {
+          const v = (r + 0.5) / H;
+          for (let c = 0; c < W; c++) {
+            const u = (c + 0.5) / W;
+            let col;
+            if (v < 0.42) {
+              const k = v / 0.42;
+              col = [0.085 + 0.115 * k, 0.062 + 0.088 * k, 0.045 + 0.060 * k];
+            } else {
+              const k = (v - 0.42) / 0.58;
+              col = [0.20 + 0.13 * k, 0.15 + 0.10 * k, 0.105 + 0.075 * k];
+            }
+            const grain = 0.86 + 0.28 * hash(c, r, 7);
+            const strata = 1.0 + 0.09 * Math.sin(v * 42 + Math.sin(u * 7.0) * 1.4);
+            const m = grain * strata;
+            const o = (r * W + c) * 4;
+            data[o] = Math.max(0, Math.min(255, Math.round(col[0] * m * 255)));
+            data[o + 1] = Math.max(0, Math.min(255, Math.round(col[1] * m * 255)));
+            data[o + 2] = Math.max(0, Math.min(255, Math.round(col[2] * m * 255)));
+            data[o + 3] = 255;
+          }
+        }
+        const device = viewer.context.device;
+        const texture = device.createTexture({
+          label: 'terrain105.pitGradient',
+          size: { width: W, height: H },
+          format: 'rgba8unorm',
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+        });
+        device.queue.writeTexture({ texture }, data, { bytesPerRow: W * 4, rowsPerImage: H }, { width: W, height: H });
+        const sampler = device.createSampler({
+          magFilter: 'linear', minFilter: 'linear',
+          addressModeU: 'repeat', addressModeV: 'clamp-to-edge',
+        });
+        return { texture, sampler };
       }
 
       /**
@@ -238,14 +333,37 @@
             vertices[v * 8 + 3 + k] = exc.normals[v * 3 + k];
           }
           vertices[v * 8 + 6] = exc.uvs[v * 2];
-          vertices[v * 8 + 7] = exc.uvs[v * 2 + 1];
+          vertices[v * 8 + 7] = exc.uvs[v * 2 + 1];               // 侧壁：底 0 → 顶 1
         }
-        return new engine.Primitive(viewer.context, {
+        // 坑底（uv 为面内归一化经纬坐标）：按到坑心的径向距离铺 0.03..0.95 ——
+        // 坑心深湿褐 → 四周坑壁脚浅砂黄，俯视一眼看出「盆状深度渐变」；
+        // 旧版 0.02..0.12 只落在贴图最暗前段，光照下整块近乎平涂灰（check-g4 差距点）。
+        const cu = (centre[0] - BOUNDS.west) / (BOUNDS.east - BOUNDS.west);
+        const cv = (centre[1] - BOUNDS.south) / (BOUNDS.north - BOUNDS.south);
+        const rad = new Float32Array(vertexCount);
+        let maxR = 1e-6;
+        for (let v = wallVertexCount; v < vertexCount; v++) {
+          const dx = exc.uvs[v * 2] - cu, dy = exc.uvs[v * 2 + 1] - cv;
+          const r = Math.hypot(dx, dy);
+          rad[v] = r;
+          if (r > maxR) maxR = r;
+        }
+        for (let v = wallVertexCount; v < vertexCount; v++) {
+          vertices[v * 8 + 7] = 0.03 + 0.92 * Math.min(1, rad[v] / maxR);
+        }
+        const pitGrad = makePitTexture();
+        pitTexture = pitGrad.texture;
+        const prim = new engine.Primitive(viewer.context, {
           vertices,
           indices: exc.indices,
-          color: new engine.Color(0.80, 0.56, 0.34, 1.0),
+          // 贴图承载最终土色（v=0 深湿褐 → v=1 浅砂黄）；旧版单色 (0.66,0.47,0.30) 仅作回退
+          color: new engine.Color(0.50, 0.36, 0.23, 1.0),
           origin,
+          // 坑壁/坑底与地形共面打架（陡坎处三角面穿插 → 梳齿状黑竖条）：深度朝相机偏几个步长
+          groundDepthBias: true,
         });
+        prim.setTexture(pitGrad.texture, pitGrad.sampler);
+        return prim;
       }
 
       /** 设计面薄板（原生实体半透明多边形，抬离同高程地形面 2 m 防共面闪烁）。 */
@@ -503,7 +621,7 @@
        */
       function addContours(ov, factors, widthM) {
         const contours = engine.extractContours(factors.heights, factors.nx, factors.ny, BOUNDS, CONTOUR_INTERVAL);
-        const color = new engine.Color(1.0, 0.96, 0.72, 1.0);
+        const color = new engine.Color(1.0, 0.97, 0.82, 1.0);
         let drawn = 0;
         let dropped = 0;
         for (const level of contours) {
@@ -536,7 +654,7 @@
         viewer.scene.entities.add({
           polyline: {
             positions: pts.map(([lon, lat]) => toEcef(lon, lat, heightAt(lon, lat) + 1.5)),
-            width: 4,
+            width: 3,
             color: new engine.Color(1.0, 0.85, 0.18, 1.0),
           },
         });
