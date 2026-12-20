@@ -1,10 +1,8 @@
 # 更新日志
 
-本项目**尚未在 npm 首次发布**：`0.1.0` 是首个发布版本的预留版本号，`[Unreleased]` 中的条目将随首次发布一并对外；真正发布时由 owner 按 [docs/releasing.md](docs/releasing.md) 把 `[Unreleased]` 改为带实际发布日期的 `[0.1.0]` 段。格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本（SemVer）。
+本项目首个版本 `0.1.0` 的条目已于 2026-12-20 定格；后续改动记入新的 `[Unreleased]` 段。格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本（SemVer）。
 
-<!-- 版本对比链接占位：首次发布打 tag v0.1.0 后补充（本仓库此前无 tag）；发布步骤见 docs/releasing.md -->
-
-## [Unreleased]
+## [0.1.0] - 2026-12-20
 
 ### Added
 
