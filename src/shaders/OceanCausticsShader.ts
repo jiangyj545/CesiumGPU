@@ -205,6 +205,8 @@ struct FloorParams {
   seabed_uv: vec4<f32>,  // @112
   /** swashUv 仿射（P[32..35]）：swash 纹理米域 → [0,1]；scale 0 = 未绑定 → 解析路径。 */
   swash_uv : vec4<f32>,  // @128
+  /** gain.x：焦散增益（<=0 视为 1 旧值；96 页水下视图设 0.6 防沙面焦散过曝发白）。 */
+  gain     : vec4<f32>,  // @144
 }
 
 @group(0) @binding(0) var<uniform> camera : CameraUniforms;
@@ -318,7 +320,9 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
   let texelM = floorParams.spacing.x / max( dim.x, 1.0 );
   let mag = texelM / max( footM, 1e-4 );
   let lodMag = clamp( log2( max( mag, 1.0 ) ), 0.0, 1.2 );
-  let lodMin = clamp( log2( 1.0 / max( min( mag, 1.0 ), 1e-4 ) ), 0.0, 2.0 );
+  // W4-look R4：mip 链扩到 6 级（0..5）→ lodMin 上限 2→5（vista 600 m 处足迹
+  // 1.3 m / texel 0.12 m = mag 0.09 → 需求 lod 3.4，旧上限 2 欠滤 2.7× → 白盘盐椒点）
+  let lodMin = clamp( log2( 1.0 / max( min( mag, 1.0 ), 1e-4 ) ), 0.0, 5.0 );
   let lod = max( lodMag, lodMin );
   let c = textureSampleLevel( causticsTex, smp, uv, lod );
 
@@ -391,6 +395,8 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
     cNet = mix( cNet, cNetNear, min( kN * 1.4, 1.0 ) );
   }
 
+  cNet *= select( 1.0, floorParams.gain.x, floorParams.gain.x > 0.0 );
+
   // 沙色 × 焦散 + 深水衰减蓝（红先被吸收，越深越偏蓝）
   var col = floorParams.sandCol.rgb * cNet;
 
@@ -426,6 +432,17 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
   let wetK = smoothstep( 1.7, 0.5, seabedH + nz * 0.3 ) * shoreStrength * mottle * shoreFade;
   col = mix( col, col * select( 0.58, 0.85, uwCam ) * vec3<f32>( 0.97, 0.98, 1.0 ),
              select( wetK, min( wetK, 0.5 ), uwCam ) );
+
+  // ── W4-look R4 水上远距沙洲去过曝（vista 350 m / widebase 800 m 俯视）──────
+  // 焦散值经 mip 滤波取均值 ~0.78，但凸曲线 cNet=0.015+4.9·t^2.1 把均值映射到
+  // 2.2 → 沙色 1.7 线性，tonemap 肩部裁成白盘（>240 占 50%）。远场把沙色收敛
+  // 到 0.42–0.72 的柔和斑驳（跟随平滑后的焦散值），180→520 m 过渡；水下相机
+  // （uwFog 统一处理）与近岸（<180 m）路径逐字节不变。
+  if ( ! uwCam ) {
+    let farSandK = smoothstep( 180.0, 520.0, distM );
+    let cFar = 0.42 + 0.30 * smoothstep( 0.55, 1.05, causticTex );
+    col = mix( col, floorParams.sandCol.rgb * cFar, farSandK );
+  }
 
   // ── 水上见底水深门（2026-10-08 水上焦散网纹根治）──────────────────────
   // 旧路径 alpha = depths.w(0.92)×edge×(1-fog·0.85) 只按 12km 距离雾衰减，

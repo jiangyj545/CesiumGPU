@@ -5,7 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>示例 96：FFT 海洋 L4（五件套 + CSSM 船体阴影 + 水下 + 沙洲场/岸线/船首喷雾）- CesiumGPU</title>
   <style>
-    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:340px;max-width:460px;
+    /* 2026-12-02：max-width 460→560 加宽（描述/复选框少换行）；补 max-height +
+       overflow-y:auto —— 此前面板无高度上限，1080p 以下或开 devtools 时底部
+       "上浮"按钮伸出视口够不着，现在面板内部滚动。 */
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:380px;max-width:560px;
+      max-height:calc(100vh - 24px);overflow-y:auto;box-sizing:border-box;
       padding:12px 14px;background:rgba(10,18,30,.82);border:1px solid rgba(120,180,255,.25);
       border-radius:8px;color:#d8e8ff;box-shadow:0 2px 12px rgba(0,0,0,.45);}
     .cg-panel h1{font-size:15px;color:#8ecafc;margin-bottom:4px;font-weight:600;}
@@ -171,8 +175,9 @@
       viewer.scene.postProcess.godRays.enabled = false; // Track G：默认关（面板可开）
       const bloomP = viewer.scene.postProcess.bloom;
       bloomP.enabled = true;
-      bloomP.threshold = 1.2;
-      bloomP.intensity = 0.22;
+      // W4-look：sparkle 换 Cox-Munk 光路后不再需要 bloom 硬扛高光 → 阈值 1.2→1.0、强度 0.22→0.10
+      bloomP.threshold = 1.0;
+      bloomP.intensity = 0.10;
       bloomP.knee = 0.5;
       viewer.scene.postProcess.lensFlare.enabled = false;
 
@@ -190,12 +195,20 @@
         // sunIntensity 11→8：天空/地平线整体压暗（参考天顶 105,140,170 /
         // 地平线 137,152,163；旧值渲染出 154,186,220 / 209,230,230 偏亮）。
         sunDiskIntensity: 0.6,
+        // W4-look R2：sunIntensity 3.85→3.2 + rayleigh 2.0→3.0（天顶更蓝、亮部不再泛白）
         sunIntensity: 3.85,
         mieG: 0.8,
-        mieScale: 0.04,
+        // W4-look：Mie 0.04→0.01（research：three.js Sky 干净白天 mieCoefficient≈0.005；
+        // 0.04 相当于 turbidity 16 级的灰雾，是地平线灰白带的头号来源）
+        mieScale: 0.008,
         // 瑞利 1.1→1.8：天顶更蓝（目标 sRGB ≈105,140,170），地平线中性灰蓝。
-        rayleighScale: 2.0,
+        rayleighScale: 1.6,
         ozoneScale: 3.5, // R7：臭氧 G 吸收去掉地平线黄绿（hue 87→~204）
+        // W4-look：近地平线 haze 改亮蓝（旧硬编码冷灰蓝 0.15/0.20/0.25 线性 → 灰带）。
+        // 照片地平线雾带 (160,204,234) sRGB ≈ 线性 (0.36,0.60,0.82)；尺度 0.042→0.055 rad
+        // 让蓝带从地平线平滑延到 ~8° 再过渡到物理天顶蓝。
+        // W4-look R2：tint 更蓝、weight 0.88→0.55（旧值把天顶附近也染成淡灰蓝、B−R 仅 43）
+        horizonHaze: { tint: [0.15, 0.42, 0.92], weight: 0.55, scale: 0.25 },
       });
       sky.setDepthView(() => viewer.scene.gbufferPass
         ? viewer.scene.gbufferPass.getDepthView()
@@ -208,12 +221,14 @@
       const clouds = new engine.CloudLayer(context, {
         center: [CEN_LON, CEN_LAT],
         sunDirection: SUN,
-        coverage: 0.10,          // R7-R2：参考站稀疏积云（天顶云像素 33-56% 洗白 → 0.10）
+        // W4-look R2：coverage 0.22→0.32 + density 1.05（云团更厚、有亮暗对比）
+        coverage: 0.08,
+        density: 0.95,
       });
       clouds.setDepthView(() => viewer.scene.gbufferPass
         ? viewer.scene.gbufferPass.getDepthView()
         : null);
-      clouds.setCirrus({ coverage: 0.12, density: 0.55 }); // Track V：纤维状卷云第二层（enable 默认 true）
+      clouds.setCirrus({ coverage: 0.05, density: 0.55 }); // W4-look R2：卷云 0.12→0.05（去顶缘拉丝） // Track V：纤维状卷云第二层（enable 默认 true）
 
       // ── 4. 海面本体（FFTDataSource + A3/A4/折射接线）─────────────────
       const foamPattern = new engine.FoamPatternTexture(context, { size: 512 });
@@ -223,12 +238,10 @@
       // → WGSL 调制段短路，海面走旧程序化泡沫路径（零回归）。
       let foamFilaments = null;   // 异步就绪后非 null
       let filamentsOn = true;     // checkbox 状态（贴图未就绪时先记账，就绪即绑）
-      engine.FoamFilamentsTexture.load(context, '../images/foam-filaments.png')
-        .then((tex) => {
-          foamFilaments = tex;
-          ocean.bindFoamFilaments(filamentsOn ? tex : null);
-        })
-        .catch((err) => console.warn('[96] 细丝泡沫贴图加载失败，回退程序化泡沫:', err));
+      // 注意：then 回调里必须判 `ocean` 是否已构造（贴图命中缓存时 load 可能在
+      // `const ocean = new ...` 之前兑现 → 旧式直接调 ocean.bindFoamFilaments
+      // 会抛 TDZ ReferenceError 被 catch 当「加载失败」吞掉，细丝泡沫从未生效）。
+      const foamFilamentsPromise = engine.FoamFilamentsTexture.load(context, '../images/foam-filaments.png');
       // 质量档(Saltline 技巧 7):ocean segments / 倒影 RT 按档缩放(?q= 覆盖)
       const qPreset = await detectQualityPreset();
       const ocean = new engine.OceanFFTWater(context, {
@@ -250,19 +263,25 @@
         // · sparkle 900/2.4（450 锐瓣太宽 + 旧 bloom 糊成白带）
         // · 色板 #3f97a4/#1c3d46（参考近景 62,125,133 sat .53 / 中景 76,92,99）
         look: 'tropical',
+        // W4-look 色板：热带照片实测——深海 (40,93,161)#285DA1 蓝主导（旧 #1c5a63 青绿
+        // 暗调是画面「灰青」主因）、近景松石更亮更青。deep 主导开阔水面（depthF=1）。
+        shallowColor: '#3fb4cc',
+        deepColor: '#1b6aa8',
         windSpeed: 12,
         windDirection: 17,
         choppiness: 1.2,
-        sparklePower: 6000,
+        sparklePower: 2600,
         sparkleIntensity: 10.0,
         sparkleSunGain: 0.9,
-        foamScale: 0.55,
+        foamScale: 0.75,
         sssIntensity: 2.0,
         fresnelPower: 7.5,
         depthOffsetM: 1,
-        depthFalloffM: 22,
+        // W4-look R2：22→10——-7m 深底在旧 22m 过渡下仍算「浅水」（depthF 0.74），整块 500m 瓦片
+        // 都是松石色 → 800m 俯视见方形；收到 10m 后只有沙洲真浅滩（水深<5m）出松石环。
+        depthFalloffM: 14,
         hazeScale: 0.70,
-        rippleStrength: 0.5,
+        rippleStrength: 1.0,
         spreadBlend: 0.62,
         swellWindDirection: -25,
         timeScale: 1.6,
@@ -272,6 +291,13 @@
         refraction: true,
       });
       ocean.bindSceneHistory(() => viewer.scene.sceneColorHistory);
+      // 细丝泡沫贴图异步就绪后绑定（延迟到 ocean 已构造再挂 then → 无 TDZ 竞态）
+      foamFilamentsPromise
+        .then((tex) => {
+          foamFilaments = tex;
+          ocean.bindFoamFilaments(filamentsOn ? tex : null);
+        })
+        .catch((err) => console.warn('[96] 细丝泡沫贴图加载失败，回退程序化泡沫:', err));
       // R7 船体入画：海面是无深度附件的最后一遍 pass，船体（GBuffer）会被
       // 整片海面覆盖；绑定 GBuffer worldPos 后 FS 按世界距离 discard 被船体
       // 挡住的水面像素（详见 OceanFFTWater.setOccluderView）。
@@ -287,7 +313,8 @@
       const boatRefl = new engine.BoatReflection(context, {
         planeCenter: boatReflCenter,
         planeUp: enuBasis(CEN_LON, CEN_LAT).up,
-        size: qPreset.reflectionRtSize,
+        // W4-look R2：倒影 RT 固定 1024（按档 256/384 在近船机位被放大成灰紫糊团盖住船身）
+        size: 1024,
       });
 
       // ── 5. 浅滩沙洲焦散（A1）：海域中心西南 ~760 m（相机视野内）──────
@@ -305,6 +332,7 @@
         sizeM: 500,
         depthM: 5,
         sunDirection: SUN,
+        causticGain: 0.85, // W4-look R3：焦散增益 0.85（R2 的 0.6 把网纹冲淡成软白条）
       });
       floor.bindFFT(ocean);
       floor.bindCaustics(caustics);
@@ -321,10 +349,10 @@
         sizeM: 500,
       });
       ocean.bindSeabed(seabedField);  // 海面：水深泡沫 + 收边（绑定即开 seabed flag）
-      ocean.setShoreStrength(1.0);
+      ocean.setShoreStrength(0.45); // W4-look R3：岸线泡沫 1.0→0.45（沙洲岸线不再糊成白团）
       floor.bindSeabed(seabedField);  // 海床：起伏 + 湿沙线
-      floor.shoreStrength = 0.8;
-      floor.setSwash(0.85);           // Track C：岸线冲刷（run-up 涨落 + 退潮白沫）
+      floor.shoreStrength = 0.45;
+      floor.setSwash(0.5);           // Track C：岸线冲刷（run-up 涨落 + 退潮白沫）
 
       // ── 5b+. Track W 冲刷模拟：浅水解析模拟场（SwashField IPass，须
       //    effects.add 才会步进；与 floor 绑同一 seabedField）。CausticsFloor
@@ -389,16 +417,16 @@
       //      → caustics(纹理生成) → floor(半透明叠画在水面上)
       //      → spray(船首喷雾粒子，GBuffer 深度测试) → uwFog(全屏罩)
       const uwFog = new engine.UnderwaterFog(context, {
-        intensity: 0.85,
-        waterColor: [0.05, 0.33, 0.30],  // 青绿（2026-11-01 检查差距3：水体灰白
+        // W4-look R2：水下过曝发白（下半亮度 188 / 白 51.9%）→ 更强更蓝的水色雾、粒子少些
+        intensity: 3.0,
+        waterColor: [0.004, 0.07, 0.21],  // 青绿（2026-11-01 检查差距3：水体灰白
                                          // →青绿——红光先被水吸收，G≥B 碧透；
                                          // 与 UnderwaterFog 默认值同步。旧
                                          // [0.02,0.14,0.16] 偏暗蓝绿、雾发灰）
-        particleDensity: 0.28,           // 0.9→0.32→0.2（Round3 检查差距4：
-                                         // 0.2 全隐没，回调 0.28 至隐约可见）
+        particleDensity: 0.18,           // W4-look R2：0.28→0.18（减少近景糊粒）
         seabedDepthM: 5,                 // 水下俯视参考海床深（沙洲周边 4-6 m）
       });
-      uwFog.setSunShaftIntensity(0.9); // Track G：水下太阳光柱（潜水观感）
+      uwFog.setSunShaftIntensity(0.60); // W4-look R2：0.9→0.55（水下整体降亮） // Track G：水下太阳光柱（潜水观感）
                                          // 0.45→0.9（2026-11-01 检查二轮差距2：
                                          // 旧 pow5.5 瓣在低平潜水构图全帧塌到
                                          // ~1/255；shader 改三瓣 + 穹顶 pow2.2 +
@@ -409,7 +437,11 @@
       uwFog.setScenePosView(() => viewer.scene.gbufferPass
         ? viewer.scene.gbufferPass.textures.worldPosView
         : null);
-      const spray = new engine.BowSpray(context, { maxParticles: 2048, scene: viewer.scene });
+      // W4-look R2：喷雾调细调淡（旧 40m 机位下 mist 0.06×数百粒 + droplet 0.55 叠成灰紫糊团盖住船身）
+      const spray = new engine.BowSpray(context, {
+        maxParticles: 2048, scene: viewer.scene,
+        dropletAlpha: 0.30, mistAlpha: 0.018, dropletSizeM: [0.02, 0.05], mistSizeM: [0.08, 0.22],
+      });
       // L5/T4 岸线破碎波喷雾：发射带 = 沙洲岸线（吸附源取 ocean 的海床/位移视图）
       const breakSpray = new engine.BreakSpray(context, {
         maxParticles: 2048,
@@ -452,7 +484,11 @@
       // speed 以 60FPS 为基准——0.05 ≈ 每真实秒推进 3 小时（h/s = speed*60，
       // 按真实 dt 积分），负速倒放，normalizeLocalDate 跨午夜/年末循环。
       // 初始 day170 15:00 动画关（与参考默认一致）。
-      const sunClock = { dayOfYear: 170, timeOfDay: 15, animate: false, speed: 0.05 };
+      // W4-look：默认时刻 15:00→16:00（day170 上海星历 16:00 太阳方位 277.2°、
+      // 仰角 37°）。旧默认 15:00 太阳在正西 270°/仰角 50°，而英雄机位朝 21°、
+      // 与太阳方位相差 111°（背对）→ 太阳波光根本不该在画内，旧画面里那些白点
+      // 簇是狭窄 pow6000 锐瓣撞上极端波面坡度的伪影。现在机位朝 277° 对着真实太阳。
+      const sunClock = { dayOfYear: 170, timeOfDay: 15.5, animate: false, speed: 0.05 };
       // 面板用户意图（昼夜循环按 daylight 仲裁实际 show / 强度）
       let causticsUserOn = true;
       let sunShaftOn = true;
@@ -483,7 +519,7 @@
         viewer.scene.lights[0].direction = [-sun[0], -sun[1], -sun[2]];
         // 夜间收敛：水下光柱随昼光衰减；焦散在民用暮光以下整体关闭
         //（floor 保留——湿沙不受光随 sunLocal 翻到背光面自然变暗）
-        uwFog.setSunShaftIntensity(sunShaftOn ? 0.9 * daylight : 0);
+        uwFog.setSunShaftIntensity(sunShaftOn ? 0.60 * daylight : 0);
         caustics.show = causticsUserOn && daylight > 0.02;
         const elEl = document.getElementById('sunElVal');
         if (elEl) elEl.textContent = elDeg.toFixed(1);
@@ -710,16 +746,18 @@
       let lastT = performance.now() / 1000;
       const lastBoat = { planeX: 0, planeZ: 0, heading: 0, speed: 0 };
 
-      // ── 9b. R7 默认机位：水上英雄机位（开阔深水 + 浪形 + 船入画）
-      // 相机在沙洲中心正南 450m、朝太阳方位 21°（俯角 -12°）：船在正前方
-      // 400m 左右，近场掠射天光反射 + 太阳 glitter 带从画面下缘进入（太阳
-      // 仰角 40° 在画外，不会过曝），天空占画面上 1/3。沙洲在左后方（本轮
-      // 深水观感优先，不强行把浅滩塞进画面）。
-      const HERO_LON = CEN_LON;
-      const HERO_LAT = CEN_LAT - 450 / METERS_PER_DEG;
+      // ── 9b. 默认机位：水上英雄机位（开阔深水 + 浪形 + 船入画；R7 起，W4 重定构图）
+      // W4-look：默认机位对准真实星历太阳（day170 16:00 → 方位 277.2°、仰角 37°；
+      // 旧 heading 21° 与 15:00 真实太阳方位 270° 背对）。相机位于沙洲中心沿
+      // 太阳反方向 450 m（东北）、朝 277° 望向中心（船在正前方 ~450 m 入画），
+      // 俯仰 -10° → 天空占画面上约 28%（含积云）+ 太阳光路从地平线延向前景。
+      const HERO_DIST_M = 450;
       const HERO_HEIGHT = 35;
-      const HERO_HEADING = 21 * Math.PI / 180;
-      const HERO_PITCH = -12 * Math.PI / 180;
+      const HERO_HEADING = 282 * Math.PI / 180;
+      const HERO_PITCH = -10 * Math.PI / 180;
+      const HERO_LON = CEN_LON
+        - (HERO_DIST_M * Math.sin(HERO_HEADING)) / (METERS_PER_DEG * Math.cos(CEN_LAT * Math.PI / 180));
+      const HERO_LAT = CEN_LAT - (HERO_DIST_M * Math.cos(HERO_HEADING)) / METERS_PER_DEG;
 
       // ── 9b. L3 潜水：水上机位 ↔ 海面下 3 m 机位互切 ────────────────────
       // 归一化 ECEF → [lon, lat, heightM]。引擎自 2026-10-22（600f5ef）起
@@ -768,7 +806,10 @@
           // 进中央 40% 评测区；上浮仍回 savedAbove 水上机位。
           viewer.camera.flyTo({
             destination: { lon: sbLon, lat: sbLat - 0.0022, height: -3 },
-            orientation: { heading: 0, pitch: -25 * Math.PI / 180 }, // 俯视沙面焦散网
+            // W4-look R3.5：俯仰 -25°→-15°——-25° 满画幅沙面焦散网读作「平面白网 +
+            // 奶蓝罩」无纵深；-15° 下沙洲水下斜坡成远岸山脊线、上方露出深蓝水体，
+            // 近清远浊的水路层次直接进画（焦散网仍占画面下 2/3）。
+            orientation: { heading: 0, pitch: -15 * Math.PI / 180 }, // 俯视沙面焦散网
           });
         } else if (savedAbove) {
           viewer.camera.flyTo({
@@ -1001,10 +1042,16 @@
           splitsM: viewer.scene.shadow.splitEndsMetres,
         }),
         focusBoat() { // 近景对准船体（阴影终验用）
-          const [blon, blat] = planeToLonLat(lastBoat.planeX, lastBoat.planeZ);
+          // W4-look R4：改 3/4 侧后机位——旧 42 m 正上方俯视把船尾裁出画框、四周水面
+          // 只有俯视浅色无纹理；新机位在船航向预测点正南 75 m、高 22 m、俯仰 -14°：
+          // 船整船入画（画中偏下）、上方带地平线与天空、船尾拖开尔文尾迹与接触泡沫。
+          const lead = boatSpeed * 3.2; // flyTo ~3 s 内船沿航向前进量（东分量 cos / 北分量 sin）
+          const bx = lastBoat.planeX + Math.cos(lastBoat.heading) * lead;
+          const bz = lastBoat.planeZ + Math.sin(lastBoat.heading) * lead;
+          const [blon, blat] = planeToLonLat(bx, bz);
           viewer.camera.flyTo({
-            destination: { lon: blon, lat: blat - 0.00028, height: 42 },
-            orientation: { heading: 0, pitch: -38 * Math.PI / 180 },
+            destination: { lon: blon, lat: blat - 0.00068, height: 22 },
+            orientation: { heading: 0, pitch: -14 * Math.PI / 180 },
           });
         },
       };

@@ -21,6 +21,7 @@ import { CAMERA_UBO_SIZE, writeCameraUniforms } from '../renderer/CameraUniforms
 import { SHADOW_RECEIVER_UBO_SIZE } from '../shadow/ShadowMap';
 import type { ShadowReceiverBinding } from '../shadow/ShadowMap';
 import { CLOUD_SHADOW_PARAMS_UBO_BYTES } from '../shaders/CloudShader';
+import { SKY_PARAMS_UBO_BYTES } from '../shaders/AtmosphereSkyShader';
 import type { CloudShadowInfo } from './CloudLayer';
 import type { FoamPatternTexture } from './FoamPatternTexture';
 import type { FoamFilamentsTexture } from './FoamFilamentsTexture';
@@ -51,7 +52,7 @@ const METERS_PER_DEG = 111320;
 const N_OVER_16 = N / 16;
 const N_OVER_32 = N / 32;
 
-/** AtmosphereParams/SkyParams UBO 字节（64B each，布局单一来源 AtmosphereSkyShader.ts）。 */
+/** AtmosphereParams UBO 字节（64B，布局单一来源 AtmosphereSkyShader.ts）。 */
 const ATMO_UBO_BYTES = 64;
 
 /** 归一化 ECEF：1 内部单位 = 6378137 米（Camera.EARTH_SCALE 同值）。 */
@@ -195,7 +196,7 @@ export interface OceanAtmosphereBinding {
   transmittance: GPUTextureView | null;
   /** AtmosphereParams UBO 64B（`AtmosphereSky.atmosphereParamsBuffer`）。 */
   atmosphereParams: GPUBuffer | null;
-  /** SkyParams UBO 64B（`AtmosphereSky.skyParamsBuffer`）。 */
+  /** SkyParams UBO 96B（`AtmosphereSky.skyParamsBuffer`；W4 由 64 扩到 96 加 haze 参数）。 */
   skyParams: GPUBuffer | null;
 }
 
@@ -977,6 +978,11 @@ export class OceanFFTWater implements IPass {
 
     // ── 渲染参数动态段：flags + 船迹窗口 uv 映射（每帧写）────────────────
     const RP = this._renderParamsF32;
+    // 太阳方向每帧从 _sunDir 重写（RP[0..2] = sunDir xyz，RP[3] = w 保留 0）：
+    // setSunDirection（昼夜循环 / 预设切时刻）只改成员，旧实现只在首次建资源时
+    // 写一次 UBO → 天空/云/阴影已换太阳而海面高光仍停在初始方向（不一致 bug）。
+    // 太阳从未变过时写入字节与首帧相同 → 零回归。
+    RP[0] = this._sunDir[0]; RP[1] = this._sunDir[1]; RP[2] = this._sunDir[2]; RP[3] = 0;
     RP[12] = this._foamPattern && this._foamPattern.view ? 1 : 0;
     // L96 细丝泡沫开关（lookParamsC.w = RP[55]，UBO @220）：绑定了贴图才置 1
     RP[55] = this._foamFilaments && this._foamFilaments.view ? 1 : 0;
@@ -1497,9 +1503,11 @@ export class OceanFFTWater implements IPass {
 
       // L5 大气 fallback UBO（64B 全零，binding 17/18 共用；LUT 复用上方 1×1 黑
       // rgba16float——不写即全零 → featureFlags 相应位短路，零回归）
+      // W4-look R3：binding 17（AtmosphereParams 64B）与 18（SkyParams 96B）共用本占位缓冲 →
+      // 必须 ≥ 96B（旧 64B 在关掉大气反射 skyReflectToggle 时触发 bind group 校验失败并停帧）。
       this._atmoFallbackUBO ??= device.createBuffer({
         label: 'OceanFFTAtmoFallbackUBO',
-        size: ATMO_UBO_BYTES,
+        size: Math.max(ATMO_UBO_BYTES, SKY_PARAMS_UBO_BYTES),
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
       });
       // T4 破碎波 UBO（64B）
@@ -1544,7 +1552,7 @@ export class OceanFFTWater implements IPass {
           { binding: 15, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
           { binding: 16, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
           { binding: 17, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform', minBindingSize: ATMO_UBO_BYTES } },
-          { binding: 18, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform', minBindingSize: ATMO_UBO_BYTES } },
+          { binding: 18, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform', minBindingSize: SKY_PARAMS_UBO_BYTES } },
           // T4 破碎波参数（VS 波形变形 + FS 花边/内卷水幕 → 双阶段）
           { binding: 19, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform', minBindingSize: OCEAN_BREAK_PARAMS_UBO_BYTES } },
           // Track C 云影（FRAGMENT 专用）：影贴图 rgba8unorm + 96B

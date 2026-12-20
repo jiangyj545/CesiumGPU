@@ -54,7 +54,7 @@ interface Harness {
   target: GPUTextureView;
 }
 
-function makeHarness(maxParticles?: number): Harness {
+function makeHarness(maxParticles?: number, extra: Record<string, unknown> = {}): Harness {
   const buffers: Array<{ label: string; size: number }> = [];
   const renderPipelines: Array<Record<string, unknown>> = [];
   const renderPasses: Array<Record<string, unknown>> = [];
@@ -117,6 +117,7 @@ function makeHarness(maxParticles?: number): Harness {
   const spray = new BowSpray(context as unknown as Context, {
     scene: scene as never,
     ...(maxParticles !== undefined ? { maxParticles } : {}),
+    ...extra,
   });
   return { spray, buffers, renderPipelines, renderPasses, uniforms, drawArgs, encoder, target };
 }
@@ -173,6 +174,31 @@ describe('setBoat 未调用时 execute', () => {
     const sim = h.uniforms.get('BowSpray.SimParams')!;
     expect(sim[11]).toBe(computeEmitDemand(6));
     expect(sim[11]).toBeGreaterThan(0);
+  });
+
+  it('W4-look：droplet/mist 的 alpha 与尺寸区间可经选项覆写（缺省 = 导出常量）；SimParams 对应槽位生效', () => {
+    // 槽位：P_SPAWN=20（dropletAlpha #22 / mistAlpha #23）、P_DROPLET=24（size #26/#27）、P_MIST=28（size #30/#31）
+    const def = makeHarness();
+    def.spray.execute(def.encoder, def.target, 1.0);
+    const d = def.uniforms.get('BowSpray.SimParams')!;
+    expect(d[22]).toBeCloseTo(DROPLET_ALPHA, 6);
+    expect(d[23]).toBeCloseTo(MIST_ALPHA, 6);
+    expect(d[26]).toBeCloseTo(DROPLET_SIZE_M[0], 5);
+    expect(d[27]).toBeCloseTo(DROPLET_SIZE_M[1], 5);
+    expect(d[30]).toBeCloseTo(MIST_SIZE_M[0], 5);
+    expect(d[31]).toBeCloseTo(MIST_SIZE_M[1], 5);
+
+    const cus = makeHarness(undefined, {
+      dropletAlpha: 0.3, mistAlpha: 0.018, dropletSizeM: [0.02, 0.05], mistSizeM: [0.08, 0.22],
+    });
+    cus.spray.execute(cus.encoder, cus.target, 1.0);
+    const c = cus.uniforms.get('BowSpray.SimParams')!;
+    expect(c[22]).toBeCloseTo(0.3, 6);
+    expect(c[23]).toBeCloseTo(0.018, 6);
+    expect(c[26]).toBeCloseTo(0.02, 5);
+    expect(c[27]).toBeCloseTo(0.05, 5);
+    expect(c[30]).toBeCloseTo(0.08, 5);
+    expect(c[31]).toBeCloseTo(0.22, 5);
   });
 
   it('speed=2 的船也零发射（CPU 预算已为 0）', () => {

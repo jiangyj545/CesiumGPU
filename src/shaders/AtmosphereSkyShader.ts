@@ -17,12 +17,15 @@
  *   @16 groundAlbedo (vec3f)      @28 viewHeight (km, r = RG + h)
  *   @32 sunIlluminance (vec3f)    @48 sunDir (vec3f，本地系：y = 太阳仰角)
  *
- * SkyParams（64 B，uniform）：
+ * SkyParams（96 B，uniform；2026-12-20 扩容 64→96：近地平线 haze 参数化）：
  *   @0  moonDir (vec3f, ECEF 世界系)  @12 starIntensity
  *   @16 sunDir  (vec3f, ECEF 世界系)  @28 moonOn (0/1)
  *   @32 sunDiskIntensity              @36 time (秒，星光闪烁)
  *   @40 nightK (CPU 预算，夜系数)     @44 tonemapK (1 = Reinhard+gamma)
  *   @48 moonUpK (月亮本地仰角，CPU 预算)
+ *   @64 hazeTint (vec3f, 线性 RGB)    @76 hazeWeight  @80 hazeScale (rad)
+ *   —— 近地平线 haze 混入参数（`AtmosphereSkyOptions.horizonHaze`）；缺省值
+ *   = 旧硬编码常量（ATMO_HORIZON_HAZE_DEFAULTS），未配置时天空逐字节不变。
  *
  * 外部绑定符号约定（skyRadianceWGSL 供海面反射拼接时遵守）：
  *   var<uniform> atmosphereParams : AtmosphereParams   —— 64 B，布局同上
@@ -54,8 +57,17 @@ export const ATMO_SKYVIEW_SIZE = { width: 384, height: 216 } as const;
 
 /** AtmosphereParams uniform 字节数。 */
 export const ATMO_PARAMS_UBO_BYTES = 64;
-/** SkyParams uniform 字节数。 */
-export const SKY_PARAMS_UBO_BYTES = 64;
+/** SkyParams uniform 字节数（64B 原字段 + @64 hazeTint / @76 hazeWeight / @80 hazeScale → 96B）。 */
+export const SKY_PARAMS_UBO_BYTES = 96;
+/** 近地平线 haze 缺省（= 扩容前硬编码常量；未配置 `horizonHaze` 时逐字节零回归）。 */
+export const ATMO_HORIZON_HAZE_DEFAULTS = Object.freeze({
+  /** 混入色（线性 RGB）：冷灰蓝。 */
+  tint: Object.freeze([0.15, 0.20, 0.25] as [number, number, number]),
+  /** 仰角 0° 处的最大混入权重。 */
+  weight: 0.94,
+  /** 权重指数衰减尺度（rad）：0.042 ≈ 2.4°。 */
+  scale: 0.042,
+});
 
 /** 数字 → 合法 WGSL f32 字面量（整数字面量在 WGSL 是 i32，必须带小数点）。 */
 function fx(x: number): string {
@@ -96,6 +108,9 @@ struct SkyParams {
   nightK           : f32,    // @40
   tonemapK         : f32,    // @44
   moonUpK          : f32,    // @48
+  hazeTint         : vec3f,  // @64 近地平线 haze 混入色（线性 RGB，占 64..76）
+  hazeWeight       : f32,    // @76 仰角 0° 处最大权重
+  hazeScale        : f32,    // @80 权重指数衰减尺度（rad）
 }
 `;
 
@@ -183,7 +198,15 @@ fn atmDitherNoise(p: vec3f) -> f32 {
   return fract((q.x + q.y) * q.z);
 }
 
-fn atmSkyLuminance(dirL: vec3f, sunL: vec3f) -> vec3f {
+// 参数化版本：hazeTint / hazeWeight / hazeScale 由调用方给出（天空 pass 与海面反射
+// 读 SkyParams @64/@80/@84，缺省值即旧常量）。
+fn atmSkyLuminanceHaze(
+  dirL: vec3f,
+  sunL: vec3f,
+  hazeTint: vec3f,
+  hazeWeight: f32,
+  hazeScale: f32,
+) -> vec3f {
   let viewH = atmosphereParams.viewHeight;
   let vHorizon = sqrt(max(viewH * viewH - ATMO_RG * ATMO_RG, 0.0));
   let beta = acos(vHorizon / viewH);
@@ -211,12 +234,18 @@ fn atmSkyLuminance(dirL: vec3f, sunL: vec3f) -> vec3f {
   // 在 1.4° 内恒 1，造成地平线上方 22-30 行同一 RGB 的死平带（检查员阻断项）。
   // 指数衰减让每行颜色都随仰角连续变化；再叠逐像素蓝噪抖动。
   let elev = asin(clamp(dirL.y, -1.0, 1.0));
-  let hazeW = 0.94 * exp(-max(elev, 0.0) / 0.042);
+  let hazeW = hazeWeight * exp(-max(elev, 0.0) / max(hazeScale, 1e-3));
   let skyL = textureSampleLevel(atmSkyViewLUT, atmLinearClamp, suv, 0.0).rgb;
-  var L = mix(skyL, vec3f(0.15, 0.20, 0.25), hazeW);
+  var L = mix(skyL, hazeTint, hazeW);
   let jit = (atmDitherNoise(dirL * 900.0) - 0.5) * 0.008;
   L = L + vec3f(jit * 0.7, jit, jit * 1.2);
   return L;
+}
+
+// 旧签名包装：硬编码 haze 常量（= ATMO_HORIZON_HAZE_DEFAULTS）。aerial 地形雾等
+// 未绑定 SkyParams 的拼接方（LightingPass AP 变体）沿用，逐字节零回归。
+fn atmSkyLuminance(dirL: vec3f, sunL: vec3f) -> vec3f {
+  return atmSkyLuminanceHaze(dirL, sunL, vec3f(0.15, 0.20, 0.25), 0.94, 0.042);
 }
 `;
 
@@ -615,7 +644,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   // 以及地形空洞会把这条深色带露出来（96 页海天交界深色硬线根因）。
   // 地形正常覆盖时该区域不可见（零回归）。
   let dirLh = normalize(vec3f(dirL.x, max(upY, 0.0015), dirL.z));
-  var L = atmSkyLuminance(dirLh, sunL);
+  var L = atmSkyLuminanceHaze(dirLh, sunL, skyParams.hazeTint, skyParams.hazeWeight, skyParams.hazeScale);
   if (skyParams.starIntensity > 0.001) {
     L = L + skyMoonSky(dirL, skyParams.moonUpK, skyParams.nightK)
           + skyStars(dir, upY, sunL.y, skyParams.time);
@@ -680,7 +709,7 @@ fn atmSkyReflectionRadiance(
   // 反射方向钳到地平线上方 0.1°（保留方位角），水面镜面永远是天空辐射。
   let dirLr = normalize(vec3f(dirL.x, max(dirL.y, 0.002), dirL.z));
   let upY = dirLr.y;
-  var L = atmSkyLuminance(dirLr, sunL);
+  var L = atmSkyLuminanceHaze(dirLr, sunL, skyParams.hazeTint, skyParams.hazeWeight, skyParams.hazeScale);
   if (skyParams.starIntensity > 0.001) {
     L = L + skyMoonSky(dirL, dot(moonDirWorld, up), 1.0 - smoothstep(-0.16, -0.04, sunL.y))
           + skyStars(dirWorld, upY, sunL.y, time) * 0.08;

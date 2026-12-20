@@ -68,7 +68,10 @@ const BROAD_CASCADE = 2;
  * 0.49m ≈ quad 尺度 = 4× 盒滤恰好平均 quad 级残差）。每帧生成 pass 后
  * 在同一 encoder 上 blit 两级（双线性降采样），显存 +128/4+128/16≈42MB。
  */
-const CAUSTICS_MIPS = 3;
+// W4-look R4：3 → 6（level 0..5，mip5 texel = 500m/128 ≈ 3.9 m）——vista/widebase
+// 600–800 m 俯视足迹 ~1.3 m 需要 lod 3.4，旧 3 级链封顶 2 → 欠滤白盘盐椒噪点。
+// 多出的 level 2..5 仅 2048/1024/512/256/128 像素，逐帧 blit 成本可忽略。
+const CAUSTICS_MIPS = 6;
 
 /** mip blit：全屏三角采样上一级写下一级（MipmapGenerator 同款渲染式降采样）。 */
 const CAUSTICS_MIP_BLIT_WGSL = /* wgsl */`

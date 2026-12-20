@@ -54,6 +54,14 @@ export interface BowSprayOptions {
   scene: Scene;
   /** 粒子池容量（向上取整到 workgroup 倍数）。默认 2048。 */
   maxParticles?: number;
+  /** droplet 基础 alpha（缺省 DROPLET_ALPHA）；96 页调低防糊住船身。 */
+  dropletAlpha?: number;
+  /** mist 基础 alpha（缺省 MIST_ALPHA）。 */
+  mistAlpha?: number;
+  /** droplet 尺寸区间 [min,max] 米（缺省 DROPLET_SIZE_M）。 */
+  dropletSizeM?: readonly [number, number];
+  /** mist 尺寸区间 [min,max] 米（缺省 MIST_SIZE_M）。 */
+  mistSizeM?: readonly [number, number];
 }
 
 // ── 发射/粒子常数（CPU 填 uniform + 测试断言共用）───────────────────────────
@@ -159,6 +167,10 @@ export class BowSpray implements IPass {
   private _destroyed = false;
   /** gbuffer 缺失警告只发一次（幂等标志位，不刷屏）。 */
   private _gbufferWarned = false;
+  private _dropletAlpha: number;
+  private _mistAlpha: number;
+  private _dropletSizeM: readonly [number, number];
+  private _mistSizeM: readonly [number, number];
 
   constructor(context: Context, options: BowSprayOptions) {
     if (!context.initialized) {
@@ -170,6 +182,10 @@ export class BowSpray implements IPass {
 
     this._context = context;
     this._scene = options.scene;
+    this._dropletAlpha = options.dropletAlpha ?? DROPLET_ALPHA;
+    this._mistAlpha = options.mistAlpha ?? MIST_ALPHA;
+    this._dropletSizeM = options.dropletSizeM ?? DROPLET_SIZE_M;
+    this._mistSizeM = options.mistSizeM ?? MIST_SIZE_M;
     // 单帧发射上限为 SPRAY_EMIT_CAP：池小于它时，一帧的发射窗口回绕即可覆盖全池，
     // 全部槽位同帧重生（喷雾瞬间铺满）——故强制下限。
     const requested = options.maxParticles ?? 2048;
@@ -398,12 +414,12 @@ export class BowSpray implements IPass {
     s[P_MISC + 1] = this._frame;           // hash seed — varies every frame
     s[P_MISC + 3] = MIST_RATIO;
     s[P_SPAWN + 1] = SPRAY_RAISE_M;
-    s[P_SPAWN + 2] = DROPLET_ALPHA;
-    s[P_SPAWN + 3] = MIST_ALPHA;
+    s[P_SPAWN + 2] = this._dropletAlpha;
+    s[P_SPAWN + 3] = this._mistAlpha;
     s[P_DROPLET + 0] = DROPLET_LIFE_S[0]; s[P_DROPLET + 1] = DROPLET_LIFE_S[1];
-    s[P_DROPLET + 2] = DROPLET_SIZE_M[0]; s[P_DROPLET + 3] = DROPLET_SIZE_M[1];
+    s[P_DROPLET + 2] = this._dropletSizeM[0]; s[P_DROPLET + 3] = this._dropletSizeM[1];
     s[P_MIST + 0] = MIST_LIFE_S[0]; s[P_MIST + 1] = MIST_LIFE_S[1];
-    s[P_MIST + 2] = MIST_SIZE_M[0]; s[P_MIST + 3] = MIST_SIZE_M[1];
+    s[P_MIST + 2] = this._mistSizeM[0]; s[P_MIST + 3] = this._mistSizeM[1];
     s[P_MISC2 + 0] = SPRAY_GRAVITY_MPS2;
     s[P_MISC2 + 1] = SPRAY_DRAG_TAU_S;
     this._context.writeBuffer(this._simParamsBuffer, 0, s);

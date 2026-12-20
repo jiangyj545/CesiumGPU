@@ -7,6 +7,7 @@ import {
 } from '../../src/shaders/OceanFFTShader';
 import {
   ATMO_PARAMS_UBO_BYTES,
+  ATMO_HORIZON_HAZE_DEFAULTS,
   SKY_PARAMS_UBO_BYTES,
 } from '../../src/shaders/AtmosphereSkyShader';
 import type { Camera } from '../../src/scene/Camera';
@@ -197,7 +198,10 @@ describe('T1 未绑定 bindAtmosphere（零回归路径）', () => {
     expect((bgEntry(h, 17) as { buffer: { label: string } }).buffer.label).toBe('OceanFFTAtmoFallbackUBO');
     expect((bgEntry(h, 18) as { buffer: { label: string } }).buffer.label).toBe('OceanFFTAtmoFallbackUBO');
     const fallbackUbo = h.buffers.find((b) => b.label === 'OceanFFTAtmoFallbackUBO');
-    expect(fallbackUbo?.size).toBe(64);
+    // W4-look R3：17（AtmosphereParams 64B）/ 18（SkyParams 96B）共用占位 → ≥ 96B
+    //（旧 64B 在解绑大气（关「大气反射」）后 bind group 校验失败并停帧）
+    expect(fallbackUbo?.size).toBe(SKY_PARAMS_UBO_BYTES);
+    expect(fallbackUbo!.size).toBeGreaterThanOrEqual(64);
   });
 
   it('BGL 14-19 声明：LUT float / filtering sampler / 64B uniform ×3', () => {
@@ -211,7 +215,9 @@ describe('T1 未绑定 bindAtmosphere（零回归路径）', () => {
     expect(bgl.entries[15]).toMatchObject({ binding: 15, sampler: { type: 'filtering' } });
     expect(bgl.entries[16]).toMatchObject({ binding: 16, texture: { sampleType: 'float' } });
     expect(bgl.entries[17]).toMatchObject({ binding: 17, buffer: { type: 'uniform', minBindingSize: 64 } });
-    expect(bgl.entries[18]).toMatchObject({ binding: 18, buffer: { type: 'uniform', minBindingSize: 64 } });
+    // SkyParams：W4-look 扩容 64→96B（@64 hazeTint / @80 hazeWeight / @84 hazeScale）
+    expect(bgl.entries[18]).toMatchObject({ binding: 18, buffer: { type: 'uniform', minBindingSize: SKY_PARAMS_UBO_BYTES } });
+    expect(SKY_PARAMS_UBO_BYTES).toBe(96);
     expect(bgl.entries[14].visibility).toBe(STAGE_FRAGMENT);
     expect(bgl.entries[19].visibility).toBe(STAGE_VERTEX | STAGE_FRAGMENT);
   });
@@ -388,6 +394,31 @@ describe('T0 AtmosphereSky 绑定资源 getter', () => {
     expect(sky.skyParamsBuffer).toBeNull();
     expect(sky.transmittanceTexture).toBeNull();
     expect(sky.skyViewTexture).toBeNull();
+  });
+
+  it('W4-look：horizonHaze 选项写入 SkyParams @64/@76/@80（skyData[16..20]）；缺省 = 旧硬编码常量', () => {
+    // WGSL uniform 布局：hazeTint(vec3f) @64 → hazeWeight @76（f32 #19）→ hazeScale @80（#20）
+    //（vec3f 占 12B 后紧排 f32；不是 @80/@84 的手算槽位——写错时 hazeWeight 读成 0，
+    //  旧 shader 的合法 hardcoded haze 就会静默失效）。
+    const read = (opts: ConstructorParameters<typeof AtmosphereSky>[1]) => {
+      const { ctx } = makeSkyHarness();
+      const sky = new AtmosphereSky(ctx, opts);
+      return Array.from((sky as unknown as { _skyData: Float32Array })._skyData.slice(16, 21));
+    };
+    const def = read({});
+    [ATMO_HORIZON_HAZE_DEFAULTS.tint[0], ATMO_HORIZON_HAZE_DEFAULTS.tint[1], ATMO_HORIZON_HAZE_DEFAULTS.tint[2],
+      ATMO_HORIZON_HAZE_DEFAULTS.weight, ATMO_HORIZON_HAZE_DEFAULTS.scale].forEach((v, i) => expect(def[i]).toBeCloseTo(v, 6));
+    const custom = read({ horizonHaze: { tint: [0.28, 0.55, 0.9], weight: 0.65, scale: 0.055 } });
+    expect(custom[0]).toBeCloseTo(0.28, 6);
+    expect(custom[1]).toBeCloseTo(0.55, 6);
+    expect(custom[2]).toBeCloseTo(0.9, 6);
+    expect(custom[3]).toBeCloseTo(0.65, 6);
+    expect(custom[4]).toBeCloseTo(0.055, 6);
+    // 部分覆盖：只给 weight，其余回落缺省
+    const partial = read({ horizonHaze: { weight: 0.5 } });
+    expect(partial[0]).toBeCloseTo(ATMO_HORIZON_HAZE_DEFAULTS.tint[0], 6);
+    expect(partial[3]).toBeCloseTo(0.5, 6);
+    expect(partial[4]).toBeCloseTo(ATMO_HORIZON_HAZE_DEFAULTS.scale, 6);
   });
 });
 

@@ -243,6 +243,21 @@ describe( 'OceanFFTWater look=tropical UBO 注入', () => {
     expect( rp[55] ).toBe( 0 );
   } );
 
+  it( 'W4-look：setSunDirection 后下一帧 execute 重写 RP[0..2]（修昼夜循环切时刻海面太阳不同步）', () => {
+    // 红-proof 变异点：删 execute 里的 RP[0..2] 重写 → setSunDirection 后 RP 仍是旧太阳，红。
+    const h = makeHarness();
+    const ocean = makeOcean( h.ctx );
+    ocean.updateCamera( makeCamera() );
+    ocean.execute( encoder, {} as GPUTextureView, 0.016 );
+    ocean.setSunDirection( [ 0.1, -0.5, 0.86 ] );
+    ocean.execute( encoder, {} as GPUTextureView, 0.032 );
+    const rp = rpAt( h, -1 );
+    expect( rp[0] ).toBeCloseTo( 0.1, 3 );
+    expect( rp[1] ).toBeCloseTo( -0.5, 3 );
+    expect( rp[2] ).toBeCloseTo( 0.86, 3 );
+    expect( rp[3] ).toBe( 0 );
+  } );
+
   it( '细粒度覆盖：sRGB 分量覆盖 + 标量覆盖写入 UBO', () => {
     const h = makeHarness();
     const ocean = new OceanFFTWater( h.ctx, {
@@ -339,7 +354,10 @@ describe( 'OCEAN_FFT_RENDER_SHADER T-TROPICAL 源串', () => {
     // R4 差距3：SSS distanceFade 放宽 fadeEnd 600→1500（透光延伸到中景）
     expect( s ).toContain( '1.0-smoothstep(80.0,1500.0,distM)' );
     // T-C3 sparkle（pow 600 锐瓣 + 泡沫抑制）+ R4 坡度调制（亮带扭曲断续）
-    expect( s ).toContain( 'pow(max(dot(nLit,hvT),0.0),renderParams.lookParamsA.y)' );
+    // W4-look R2：锐瓣指数加宽瓣抗混叠（6000/(rough*widen)）+ 1/sqrt(widen) 稀释
+    expect( s ).toContain( 'letspExp=renderParams.lookParamsA.y/(rough*widen);' );
+    expect( s ).toContain( 'pow(max(dot(nLit,hvT),0.0),spExp)' );
+    expect( s ).toContain( '(1.3/sqrt(widen))*renderParams.lookParamsA.z*renderParams.lookTrans.x' );
     expect( s ).toContain( '(1.0-foamMask*0.7)' );
     // R5 回调：0.55+0.9×K2.0 杀闪点过头（c>200 17008→96），基线 0.82 温和调制
     expect( s ).toContain( '(0.82+0.6*sat(slopeAmp*1.4))' );
@@ -355,13 +373,39 @@ describe( 'OCEAN_FFT_RENDER_SHADER T-TROPICAL 源串', () => {
     expect( s ).toContain( 'letfoamScaleT=select(1.0,renderParams.lookParamsA.w,renderParams.lookShallow.x>0.5)' );
     expect( s ).toContain( 'foamMask*0.92*foamScaleT*foamErode' );
     expect( s ).toContain( 'varfoamErode=1.0;' );
-    expect( s ).toContain( 'smoothstep(0.30,0.72,p.r*0.6+p.g*0.4)*0.85+0.15' );
+    // W4-look R2：tropical 侵蚀改 2.2m 级低频软噪声
+    expect( s ).toContain( '0.35+0.65*smoothstep(0.25,0.75,vnoise(advXZ*0.45))' );
     // R3 俯视治疗：hazeScale 视线天顶角加权雾压制 + rippleShade 波痕明暗
     expect( s ).toContain(
       'select(1.0,renderParams.lookParamsC.x,renderParams.lookShallow.x>0.5)' );
     expect( s ).toContain( 'col=mix(col,fogCol,fog*0.96*hazeScale)' );
     expect( s ).toContain( 'slopeToSun*renderParams.lookParamsC.y' );
     expect( s ).toContain( 'mix(renderParams.lookShallow.yzw,renderParams.lookDeep.yzw,depthF)*rippleShade' );
+  } );
+
+  it( 'W4-look 源串：Cox-Munk 光路 / Hs 白冠 / 高太阳 sunTint 中性 / 海床边界渐隐 / 倒影扰动收小', () => {
+    expect( s ).toContain( 'letpathP=exp(-0.5*(mU*mU/sU2+mC*mC/sC2));' );
+    expect( s ).toContain( 'pow(pathP,1.2)*glitterGain*(0.24+0.60*glint)' );
+    expect( s ).toContain( 'letHsW=4.0*sqrt(0.303*hzAlpha*96.2361/(hzWp*hzWp*hzWp*hzWp));' );
+    // W4-look R4.5：远场门限放宽 + farOpaque 1.7（wide 俯视白帽从淡蓝抹痕变真白）
+    expect( s ).toContain( 'crownFoam=smoothstep(crMin,crMax,crown)*farFoamFade*0.80*laceMix*patMix*farGate*nearCrownCut*farOpaque;' );
+    expect( s ).toContain( 'letfarOpaque=mix(1.0,2.9,farK);' );
+    // R3：遮挡 worldPos 采样 UV y 翻转（修船被水盖/镜像天窗）
+    expect( s ).toContain( 'vec2<f32>(input.screenUV.x,1.0-input.screenUV.y)*vec2<f32>(opDim)' );
+    expect( s ).toContain( 'letsunL=vec3<f32>(dot(sunDir,ocean.eastDir),dot(sunDir,ocean.upDir),dot(sunDir,ocean.northDir));' );
+    expect( s ).toContain( 'sunTint=mix(vec3<f32>(1.0),sunTint,lowSunK);' );
+    expect( s ).toContain( 'letedgeW=select(1.0,' );
+    expect( s ).toContain( 'letreflW=max(fresnel,objRefl*select(0.48,0.13,renderParams.lookShallow.x>0.5)*exp(-distM*select(0.002,0.006,renderParams.lookShallow.x>0.5)));' );
+  } );
+
+  it( 'W4-look R4 源串：fN 远距淡出 / foamLod 上限 4 / 双尺度蕾丝 / farGate 0.92 / ripple 800–3000 / 闪点 pathP 门', () => {
+    expect( s ).toContain( 'letfN=select(fNHigh,mix(0.5,fNHigh,1.0-smoothstep(150.0,500.0,distM)),lookT);' );
+    expect( s ).toContain( 'clamp(log2(max(footM*(512.0/FOAM_TILE_M),1.0)),0.0,4.0)' );
+    expect( s ).toContain( 'letlacy=mix(lacyFine,lacyMid,smoothstep(150.0,450.0,distM));' );
+    expect( s ).toContain( 'letfarGate=mix(1.0,0.92,smoothstep(200.0,500.0,distM));' );
+    expect( s ).toContain( 'mix(1.0,0.55+0.45*swellBand,smoothstep(250.0,800.0,distM))' );
+    expect( s ).toContain( 'letrippleFade=1.0-smoothstep(800.0,3000.0,distM);' );
+    expect( s ).toContain( 'letspark=glitter+sparkleNarrow*pixMatch*0.55*pow(pathP,0.5);' );
   } );
 
   it( 'default 档零回归：旧路径钉串全部保留 + T3 SSS tropical 短路门', () => {

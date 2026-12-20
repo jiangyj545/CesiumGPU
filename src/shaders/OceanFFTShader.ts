@@ -701,13 +701,16 @@ fn vnoise( p : vec2<f32> ) -> f32 {
 // 3 层加权泡沫图案采样：坐标先加 choppiness 水平位移（图案钉在变形后
 // 波面上随浪移动，而非钉在网格平面）；2/3 层再做 vnoise 域扭曲（打破
 // 各层自身周期性——旋转+倍频只能打散形状对齐，域扭曲才彻底去平铺）。
-fn foamPattern( advXZ : vec2<f32> ) -> vec4<f32> {
+fn foamPattern( advXZ : vec2<f32>, lod : f32 ) -> vec4<f32> {
   let k = 1.0 / FOAM_TILE_M;
   let w1 = advXZ + vec2<f32>( vnoise( advXZ * 0.05 ), vnoise( advXZ * 0.05 + vec2<f32>( 17.3, 9.1 ) ) ) * 5.0;
   let w2 = advXZ + vec2<f32>( vnoise( advXZ * 0.031 + vec2<f32>( 4.7, 8.2 ) ), vnoise( advXZ * 0.031 + vec2<f32>( 25.1, 3.3 ) ) ) * 7.0;
-  let p1 = textureSampleLevel( foamTex, smp, rot2( advXZ, 0.757 ) * k, 0.0 );
-  let p2 = textureSampleLevel( foamTex, smp, rot2( w1 + vec2<f32>( 13.7, 5.1 ), -0.532 ) * ( k * 0.61 ), 0.0 );
-  let p3 = textureSampleLevel( foamTex, smp, rot2( w2 + vec2<f32>( -7.3, 11.9 ), 1.169 ) * ( k * 1.47 ), 0.0 );
+  // W4-look R3.5：lod 由调用方按屏幕 footprint 给出（texel = 28/512 m ≈ 5.5 cm）。
+  // 旧式恒 LOD0：>50 m 后每像素覆盖 5–30 个纹素，阈值化成白噪声「雪花」。
+  // 三层尺度不同（k / 0.61k / 1.47k → 特征越大 LOD 越低），逐层偏置。
+  let p1 = textureSampleLevel( foamTex, smp, rot2( advXZ, 0.757 ) * k, lod );
+  let p2 = textureSampleLevel( foamTex, smp, rot2( w1 + vec2<f32>( 13.7, 5.1 ), -0.532 ) * ( k * 0.61 ), max( lod - 0.71, 0.0 ) );
+  let p3 = textureSampleLevel( foamTex, smp, rot2( w2 + vec2<f32>( -7.3, 11.9 ), 1.169 ) * ( k * 1.47 ), lod + 0.56 );
   return p1 * 0.55 + p2 * 0.30 + p3 * 0.15;
 }
 
@@ -945,8 +948,10 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
   // 水下模式（!uw 门）与海面自身不被误杀。default 档不采样（零回归）。
   if ( lookT && !uw ) {
     let opDim = textureDimensions( scenePosTex, 0 );
+    // W4-look R3：screenUV 是 NDC y-up，G-Buffer worldPos 纹理行 0 在屏幕顶部 → y 翻转。
+    // 旧式漏翻：真实船位读到镜像位置（无水→水盖住船），镜像位置读到船（挖出船形天窗）。
     let opTc = clamp(
-      vec2<i32>( input.screenUV * vec2<f32>( opDim ) ),
+      vec2<i32>( vec2<f32>( input.screenUV.x, 1.0 - input.screenUV.y ) * vec2<f32>( opDim ) ),
       vec2<i32>( 0 ), vec2<i32>( opDim ) - vec2<i32>( 1 ) );
     let opPos = textureLoad( scenePosTex, opTc, 0 ).rgb;
     // 背景 worldPos = 0（未写）/ 退化 → 不做遮挡
@@ -994,7 +999,7 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
   // 海平线白噪带（40-60px）：远场欠采样 glitter 在雾带内碎成噪点——
   // 2.5-8km 距离门把高光在进雾带前压掉 55%（中近场零回归）。
   spec *= 1.0 - 0.55 * smoothstep( 2500.0, 8000.0, distM );
-  spec = select( spec, spec * 0.35, uw );
+  spec = select( spec, spec * select( 0.35, 0.20, lookT ), uw );
   // T-TROPICAL：旧双瓣 spec（硬边色阶方块观感来源）由下方 Blinn-Phong
   // sparkle（pow 600 锐瓣 + bloom）整体替代，避免双高光叠加；default 档不动。
   if ( renderParams.lookShallow.x > 0.5 && ! uw ) {
@@ -1022,7 +1027,11 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
   }
 
   // 泡沫遮罩：A3 图案阈值化（绑定图案且开关开启）或原 hash 噪声调制（零回归回退）
-  let fN = vnoise( input.planeXZ * 1.7 ) * 0.6 + vnoise( input.planeXZ * 5.3 ) * 0.4;
+  let fNHigh = vnoise( input.planeXZ * 1.7 ) * 0.6 + vnoise( input.planeXZ * 5.3 ) * 0.4;
+  // W4-look R4：tropical 档高频 fN（0.19–0.6 m 特征）150–500 m 淡到常数 0.5——
+  // 远处亚像素采样阈值化成盐椒颗粒（泡沫反照率 0.75+0.25·fN / 岸线 0.15+0.85·fN
+  // 的逐像素抖动源）。default 档 fN 逐位不变（零回归）。
+  let fN = select( fNHigh, mix( 0.5, fNHigh, 1.0 - smoothstep( 150.0, 500.0, distM ) ), lookT );
 
   // L4-A 岸线泡沫：seabed 高度场（R = 海拔米）+ 波面高 varying → 瞬时水深。
   // flag 关闭时三分量保持初值，下游公式逐项退化回原路径
@@ -1039,12 +1048,19 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
       let tc = clamp( vec2<i32>( suv * vec2<f32>( dim ) ), vec2<i32>( 0 ), vec2<i32>( dim ) - vec2<i32>( 1 ) );
       seabedH = textureLoad( seabedTex, tc, 0 ).r;
     }
+    // W4-look：海床瓦片边界渐隐（tropical 档）。瓦片内缘 -7m 深底 → depthF≈0.24
+    // 混浅水青绿，瓦片外哨兵 1000 → depthF=1 深水：边界两侧突变成硬边方块。
+    // 按到瓦片边缘的 uv 距离（0–0.35，即 175 m）把 depth 平滑推回哨兵值，颜色连续过渡；
+    // 沙洲本体（岸线半径 ~110m，瓦片 500m）远离边缘不受影响。default 档 edgeW=1 零回归。
+    let edgeW = select( 1.0,
+      smoothstep( 0.0, 0.35, min( min( suv.x, 1.0 - suv.x ), min( suv.y, 1.0 - suv.y ) ) ),
+      renderParams.lookShallow.x > 0.5 );
     let depth = input.waveH - seabedH;        // 瞬时水深（米）
     // R7（散落深色斑块真凶）：场外 seabedH = -1000 哨兵 → depth ≈ 1000 + waveH；
     // 波谷（waveH < -1m）时 998 会击穿下游 shoreDepth < 999 的「有海床」判定，
     // 整片深海被当成 ~1km 水柱走三色混合（深斑）与浅水色/折射分支。场外显式
     // 回写哨兵 1000（默认档同修，行为一致）。
-    shoreDepth = select( 1000.0, depth, seabedH > -999.0 );
+    shoreDepth = select( 1000.0, mix( 1000.0, depth, edgeW ), seabedH > -999.0 );
     // 2026-09-30 差距8「泡沫大片团块」：破碎带 7→3m 收窄到 5→1.2m 贴岸，
     // 噪声调制 0.75+0.5fN → 0.45+0.55fN（低基高调）——碎浪线细碎断续
     let surf = smoothstep( 5.0, 1.2, depth );
@@ -1125,6 +1141,7 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
   foamMask = clamp( foamMask, 0.0, 1.0 );
   var fineGlow = 0.0;
   var albedoJit = 1.0;
+  var foamPat = 0.5;
   // R4 T-TROPICAL 泡沫碎化系数（pattern 高频侵蚀；default/无图案恒 1 零回归）
   var foamErode = 1.0;
   if ( renderParams.flags.x > 0.5 ) {
@@ -1133,17 +1150,31 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
     // 2026-10-09：①3 层旋转域采样破平铺（见 foamPattern）；②采样坐标加
     // dispXZ（随波）；③阈值 0.85→0.70 覆盖回落（平静海面白斑大幅减少）。
     let advXZ = input.planeXZ + input.dispXZ * 0.85;
-    let p = foamPattern( advXZ );
+    // W4-look R3.5：按屏幕 footprint 手选 mip（像素足迹 / 纹素 5.5 cm）；
+    // default 档 lod 恒 0（逐字节零回归）。足迹解析式（不用 fwidth：主 FS 的
+    // 遮挡 discard 在前，仓库守卫禁止 discard 后调用导数内建）：
+    //   像素张角 ≈ 1 / (projMatrix[1][1] · 360)（宽高 16:9 下按 720 行估），
+    //   掠射乘 1/|viewDir·up| 拉长（下限 0.15 防地平线发散）。
+    let footM = distM / max( camera.projMatrix[1][1] * 360.0 * clamp( dot( viewDir, ocean.upDir ), 0.15, 1.0 ), 1.0 );
+    let foamLod = select( 0.0,
+      clamp( log2( max( footM * ( 512.0 / FOAM_TILE_M ), 1.0 ) ), 0.0, 4.0 ),
+      lookT );
+    let p = foamPattern( advXZ, foamLod );
+    foamPat = p.r;
     let t = 1.0 - coverage * select( 0.70, 1.30, lookT );
-    foamMask = clamp( smoothstep( t - 0.04, t + 0.04, p.r ) + ( p.a - 0.5 ) * 0.2, 0.0, 1.0 );
+    // W4-look R2：tropical 档阈值软边 ±0.04→±0.12（硬阈值在 0.3m 级细纹理上切出等大白点同时又在压缩动态域
+    // 上恰好落在中间灰；软边保留过渡，default 档 thW=0.04 逐字节不变）。
+    let thW = select( 0.04, 0.12, lookT );
+    foamMask = clamp( smoothstep( t - thW, t + thW, p.r ) + ( p.a - 0.5 ) * 0.2, 0.0, 1.0 );
     fineGlow = p.g * coverage;
     albedoJit = 1.0 + ( p.b - 0.5 ) * 0.2;
     // R4 泡沫碎化（检查差距1「横贯画面的均匀实心白条」）：pattern 高频通道
     //（R 密度 0.6 + G 细泡 worley 0.4）smoothstep 侵蚀 foamMask——pattern 谷处
     // 白沫蚀刻掉、峰处保留丝缕（×0.85+0.15 不归零），实心条带 → 斑驳蚀刻
     // 碎点；default 档 lookShallow.x ≤0.5 → select 恒 1 零回归。
+    // W4-look R2：tropical 档侵蚀改 2.2m 级低频软噪声（旧 p.r/p.g 高频侵蚀在近景把白沫蚀成等大碎点）。
     foamErode = select( 1.0,
-      smoothstep( 0.30, 0.72, p.r * 0.6 + p.g * 0.4 ) * 0.85 + 0.15,
+      0.35 + 0.65 * smoothstep( 0.25, 0.75, vnoise( advXZ * 0.45 ) ),
       renderParams.lookShallow.x > 0.5 );
   }
 
@@ -1173,6 +1204,19 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
       mat2x2<f32>( 0.8, -0.6, 0.6, 0.8 ) * foamUV * vec2<f32>( 0.17, 0.13 ) + vec2<f32>( 0.37 ) ).r;
     foamMask *= filaments * mix( 0.85, 1.0, detail );
   }
+  // W4-look R3：近景泡沫抑制 + 细碎调制——大波包等值环上的同心「指纹环」是近场
+  // J 泡沫 + 白冠软 alpha 成像：dist<90m 渐压 0.8，并乘 1.4m 级噪声打碎环状连续。
+  if ( lookT && ! uw ) {
+    let nearFoamCut = 1.0 - 0.8 * ( 1.0 - smoothstep( 25.0, 90.0, distM ) );
+    let lacyFine = smoothstep( 0.25, 0.75, vnoise( input.planeXZ * 0.7 + vec2<f32>( 5.5, 2.2 ) ) );
+    // R4：远场换 14 m 级（0.07/m）大尺度 lacy（4–15 m 特征在 800 m 俯视仍可辨），
+    // 150–450 m 过渡、900–2500 m 淡出（亚像素闪烁只在公里级出现）；
+    // 旧式 150–600 m 淡尽 → 远场泡沫无花纹、糊成平滑浅蓝抹痕。
+    let lacyMid = smoothstep( 0.25, 0.75, vnoise( input.planeXZ * 0.07 + vec2<f32>( 5.5, 2.2 ) ) );
+    let lacy = mix( lacyFine, lacyMid, smoothstep( 150.0, 450.0, distM ) );
+    let lacyFade = 1.0 - smoothstep( 900.0, 2500.0, distM );
+    foamMask *= nearFoamCut * mix( 1.0, mix( 0.40, 1.0, lacy ), lacyFade );
+  }
 
   // R7-R2 T-TROPICAL 白冠重做：检查员实锤「灰色半透明奶膜 4.8-13.9%、均值仅
   // 158-176」。旧程序化泡沫是低频大面（crest×patch 的 smoothstep 宽过渡），
@@ -1189,15 +1233,59 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
       let cwuv = input.planeXZ * renderParams.wakeUv.zw + renderParams.wakeUv.xy;
       crownH -= textureSampleLevel( wakeTex, clampSmp, cwuv, 0.0 ).r;
     }
-    let crestH = smoothstep( 0.55, 1.15, crownH );
-    let steepS = clamp( length( vec2<f32>( slopeX, slopeZ ) ) * 6.0, 0.0, 1.0 );
-    let patchN = smoothstep( 0.58, 0.72,
-      vnoise( input.planeXZ * 0.012 + vec2<f32>( 3.1, 7.7 ) ) );
-    // 0.67m 级高频纹理：中景 2-6px 的白冠碎块（不是 20-50m 的奶膜）
-    let fineN = smoothstep( 0.52, 0.72, vnoise( input.planeXZ * 3.2 ) );
-    let crown = crestH * ( 0.30 + 0.70 * steepS ) * patchN * fineN;
+    // W4-look：波峰门改按有效波高 Hs 归一（旧式固定 0.55–1.15 m 在 12 m/s 风速
+    // 下几乎不触发 → 全图 0 白帽）。Hs 由 JONSWAP 谱矩反解：m0 = 0.303·α·g²·ωp⁻⁴
+    //（γ=3.3，与 CPU _updateSpectrumUniforms 同参）→ Hs = 4√m0；12 m/s ≈ 2.6 m。
+    // 白冠目标覆盖率 ~1–3%（Monahan 1980：W = 3.84e-6·U^3.41，12 m/s ≈ 1.8%）：
+    // 波峰（>0.30–0.52 Hs）× 陡度 × 大尺度群带 patchN × 0.3 m 级碎块 fineN。
+    let hzAlpha = max( ocean.sysB[ 0 ].x, 1e-5 );
+    let hzWp = max( ocean.sysB[ 0 ].y, 1e-3 );
+    let HsW = 4.0 * sqrt( 0.303 * hzAlpha * 96.2361 / ( hzWp * hzWp * hzWp * hzWp ) );
+    let crestGate = smoothstep( 0.36 * HsW, 0.62 * HsW, crownH );
+    let steepS = clamp( length( vec2<f32>( slopeX, slopeZ ) ) * 4.5, 0.0, 1.0 );
+    // W4-look R2：白冠形状改沿风向拉长的群带（噪声 uv 随风向旋转、沿风向频率减半），
+    // 不再各向同性圆点簇。
+    let wcUp = vec2<f32>( cos( ocean.sysA[ 0 ].y ), sin( ocean.sysA[ 0 ].y ) );
+    let wcXZ = vec2<f32>( dot( input.planeXZ, vec2<f32>( - wcUp.y, wcUp.x ) ),
+      dot( input.planeXZ, wcUp ) );
+    let patchN = smoothstep( 0.46, 0.80,
+      vnoise( wcXZ * vec2<f32>( 0.045, 0.010 ) + vec2<f32>( 3.1, 7.7 ) ) );
+    // 细碎边只做边缘调制（不再做二值门限——0.3m 级 vnoise 阈值化会切出等大白点）：
+    // ~1.1m 周期，150–400m 外淡出成常数 1（远处亚像素）。
+    let fineN = vnoise( input.planeXZ * 0.9 + vec2<f32>( 4.2, 1.7 ) ) * 0.65
+      + vnoise( input.planeXZ * 2.7 + vec2<f32>( 9.1, 3.3 ) ) * 0.35;
+    let fineFade = 1.0 - smoothstep( 150.0, 400.0, distM );
+    let fineMix = mix( 1.0, 0.45 + 0.55 * fineN, fineFade );
+    // 远场（>250m）改由涌浪群带 swellBand 排列（成排破碎线）而非散点。
+    // R4：远场群带门底 0.35→0.55（远海俯视白冠不再被群带谷压灭）
+    let farArr = mix( 1.0, 0.55 + 0.45 * swellBand, smoothstep( 250.0, 800.0, distM ) );
+    let crown = crestGate * ( 0.52 + 0.48 * steepS ) * ( 0.38 + 0.62 * patchN ) * fineMix * farArr;
     let farFoamFade = 1.0 - smoothstep( 1200.0, 3000.0, distM );
-    crownFoam = smoothstep( 0.475, 0.615, crown ) * farFoamFade * 0.92;
+    // W4-look R4.5：远场（350→750 m）白冠门限放宽 + 整体 ×farOpaque 1.7——
+    // 800 m 俯视时 crown 典型 0.3–0.5，旧 smoothstep(0.28,0.74)×0.80×farGate0.92
+    // 得 alpha 仅 0.15–0.39（淡蓝半透明抹痕，不计白）；放宽后蕾丝芯 alpha
+    // 0.4–0.8 = 真白帽，蕾丝孔洞仍透蓝。
+    // W4-look R3：白冠不再是均匀白纸片——pattern 高频孔洞（foamPat）+ 1.1–3.7m 蕾丝
+    // 噪声打碎内部与边缘；近景（<70m）压 0.7、远场（200–500m）半透明化（0.55）。
+    let laceFine = vnoise( input.planeXZ * 1.7 + vec2<f32>( 2.3, 8.1 ) ) * 0.55
+      + vnoise( input.planeXZ * 4.1 + vec2<f32>( 7.7, 1.3 ) ) * 0.45;
+    // W4-look R4：远场（150–450 m 过渡）换 4–9 m 尺度蕾丝（0.11 / 0.23 per m）——
+    // 1.1–3.7 m 细蕾丝在 300–600 m 亚像素化 → 只剩哑光平片；蕾丝保持到 900 m、
+    // 2500 m 淡出（旧 fineFade 150–400 m 就归零 = 远场无蕾丝）。
+    let laceMid = vnoise( input.planeXZ * 0.11 + vec2<f32>( 1.3, 4.9 ) ) * 0.60
+      + vnoise( input.planeXZ * 0.23 + vec2<f32>( 8.4, 2.6 ) ) * 0.40;
+    let laceN = mix( laceFine, laceMid, smoothstep( 150.0, 450.0, distM ) );
+    let laceMix = mix( 1.0, 0.30 + 0.70 * smoothstep( 0.30, 0.72, laceN ),
+      1.0 - smoothstep( 900.0, 2500.0, distM ) );
+    let patMix = 0.35 + 0.65 * smoothstep( 0.30, 0.70, foamPat );
+    // R4：远场不透明度下限 0.55→0.92（旧式远海白冠只有 ~0.44 alpha = 灰色半透明）
+    let farGate = mix( 1.0, 0.92, smoothstep( 200.0, 500.0, distM ) );
+    let nearCrownCut = 1.0 - 0.7 * ( 1.0 - smoothstep( 20.0, 70.0, distM ) );
+    let farK = smoothstep( 400.0, 780.0, distM );
+    let crMin = mix( 0.28, 0.15, farK );
+    let crMax = mix( 0.74, 0.55, farK );
+    let farOpaque = mix( 1.0, 2.9, farK );
+    crownFoam = smoothstep( crMin, crMax, crown ) * farFoamFade * 0.80 * laceMix * patMix * farGate * nearCrownCut * farOpaque;
     // 残留 FFT 泡沫（船迹/岸线）保留，但不再叠加大面程序化膜
   }
 
@@ -1218,7 +1306,8 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
   // 2.2-0.5m（waterline 泛绿只在极浅），权重 0.55→0.45；中景沙洲外缘水深
   // >2.2m 区域零回归（原本就不该 lime，青蓝 shallow 基色还原）。
   baseCol = mix( baseCol, lime, smoothstep( 2.2, 0.5, shoreDepth ) * 0.45 );
-  let uwWater = vec3<f32>( 0.05, 0.24, 0.34 );
+  // W4-look R2：tropical 水下更深蓝青（旧值对亮 Snell 窗对比不足 → 乳白雾）。
+  let uwWater = select( vec3<f32>( 0.05, 0.24, 0.34 ), vec3<f32>( 0.02, 0.15, 0.29 ), lookT );
   let waterTint = select( baseCol, uwWater, uw );
 
   // ── L5 物大气视觉：逐像素天空反射（T1）/ 太阳高光染色（T2）/ SSS（T3）──
@@ -1234,6 +1323,13 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
   var sunTint = vec3<f32>( 1.0 );
   if ( flagSpecTint > 0.5 || flagSss > 0.5 ) {
     sunTint = atmosphereSampleTransmittance( atmosphereParams.viewHeight, clamp( dot( sunDir, atmUp ), -1.0, 1.0 ) );
+  }
+
+  if ( lookT && ! uw ) {
+    // W4-look：高太阳时太阳透射色趋近白；旧式直接乘进 sparkle 在中高太阳下把
+    // 波光染成灰紫。只在低太阳（仰角 < ~20°）保留暖金染色。
+    let lowSunK = 1.0 - smoothstep( 0.34, 0.55, dot( sunDir, atmUp ) );
+    sunTint = mix( vec3<f32>( 1.0 ), sunTint, lowSunK );
   }
 
   // T1 逐像素天空反射：反射向量（ECEF）直接与相机天顶基点积转本地系
@@ -1259,7 +1355,8 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
     // 扰动方向 = 视线系切向（参考 mat3(viewMatrix)*(normal-up).xy）；WebGPU
     // 纹理 v 轴向下（GL 相反）→ y 取负
     let tv = camera.viewMatrix * vec4<f32>( nLit - atmUp, 0.0 );
-    let perturb = vec2<f32>( tv.x, - tv.y ) * ( 0.035 + 0.18 / max( distM, 8.0 ) );
+    // W4-look R2：tropical 档倒影扰动收小（旧 (0.035+0.18/dist) 在 40m 处 ~25px 涂抹 → 灰紫糊团盖住船身）
+    let perturb = vec2<f32>( tv.x, - tv.y ) * select( 0.035 + 0.18 / max( distM, 8.0 ), 0.005 + 0.02 / max( distM, 8.0 ), renderParams.lookShallow.x > 0.5 );
     let reflUV = clamp(
       mc.xy * invW * vec2<f32>( 0.5, -0.5 ) + vec2<f32>( 0.5 ) + perturb,
       vec2<f32>( 0.001 ), vec2<f32>( 0.999 ) );
@@ -1298,7 +1395,9 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
     // R7-R3：反射随掠射角压暗（ndv→0 时 0.58，ndv≥0.6 时 0.9）——参考远场水
     // (80,108,130)/104 比天空暗 21；旧式全反射 + 亮雾让远场出现比天空亮的
     // 「亮水边倒挂」（检查员阻断项 4）。
-    skyRad = skyRad * mix( 0.58, 0.90, ndv );
+    // W4-look：反射压暗回调（旧 0.58–0.90 是按 pow6000 闪光时代压的；glitter 换
+    // Cox-Munk 光路后波谷里的天空/云对比需要回来一些）→ 0.70–0.95。
+    skyRad = skyRad * mix( 0.70, 0.95, ndv );
     // T-C1 三色水深混合：surfing smoothstep(depthOffset, depthFalloff, 水深)。
     // R7 深水观感（检查实锤「浅水青绿铺满=塑料板」）：开阔水域没有海床数据 →
     // 恒为深水（effDepth 远大于 depthFalloff，depthF=1），青绿只出现在有沙底
@@ -1318,7 +1417,9 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
       / max( length( vec2<f32>( sunE, sunN ) ), 1e-4 );
     // R7：波痕明暗随距离淡出 150–600m（中远场坡度趋 0，继续按坡度算会把
     // 残差放大成沿浪脊的细长深色「虫状」条带），clamp 幅度 ±0.28。
-    let rippleFade = 1.0 - smoothstep( 150.0, 600.0, distM );
+    // W4-look：波痕淡出 150–600 → 250–1000 m（近中景更多浪的立体感；远场仍压 0
+    // 防虫状条带）。
+    let rippleFade = 1.0 - smoothstep( 800.0, 3000.0, distM );
     let rippleShade = clamp(
       1.0 + slopeToSun * renderParams.lookParamsC.y * rippleFade
         - length( vec2<f32>( nLocal.x, nLocal.z ) ) * renderParams.lookParamsC.y * 0.3 * rippleFade,
@@ -1358,16 +1459,43 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
     //（峰值仍 1.42）恢复 glitter 密度、保留宽窄变化。
     let hvT = normalize( viewDir + sunDir );
     let slopeAmp = length( vec2<f32>( slopeX, slopeZ ) );
-    let spark = pow( max( dot( nLit, hvT ), 0.0 ), renderParams.lookParamsA.y )
-      * renderParams.lookParamsA.z * renderParams.lookTrans.x
+    // 细闪点（保留原锐瓣）：只在太阳光路概率高的区域出现（乘 pathP 包络），幅度降为点缀
+    // W4-look R2：细闪点复用宽瓣抗混叠 widen（足迹变宽时指数降、峰值 1/sqrt 稀释）：
+    // 近场仍是碎闪，远场不再缩成 1–3px 硬边白方块。
+    let spExp = renderParams.lookParamsA.y / ( rough * widen );
+    let sparkleNarrow = pow( max( dot( nLit, hvT ), 0.0 ), spExp )
+      * ( 1.3 / sqrt( widen ) ) * renderParams.lookParamsA.z * renderParams.lookTrans.x
       * ( 0.82 + 0.6 * sat( slopeAmp * 1.4 ) )
-      // R7：8m 处的近距离硬门（2→8m step）在前景留下一圈可见的 spark 环，
-      // 改为 1→30m 连续渐入；远场同样平滑淡出。
-      // R7-R2：远场掠射 sparkle 在 c3 地平线下 20px 出 1-2px 白短划混叠 →
-      // 600/2000 提前到 400/1200（远场关 sparkle）。power 1500 让近场是
-      // 锐利碎闪而非 8-15px 软团。
-      * smoothstep( 1.0, 30.0, distM ) * ( 1.0 - smoothstep( 400.0, 1200.0, distM ) )
+      * smoothstep( 1.0, 30.0, distM ) * ( 1.0 - smoothstep( 250.0, 700.0, distM ) )
       * ( 1.0 - foamMask * 0.7 );
+    // ── W4-look：Cox-Munk 坡度统计太阳光路（替代逐像素锐瓣当主高光）──────────
+    // 太阳波光是「能把太阳反射进眼睛的波面坡度分布」现象（Cox & Munk 1954）：半向量 H
+    // 要求的水面坡度 mReq 落在上下风 / 侧风 RMS 坡度 σ 内的概率 → 沿风向拉长的光路。
+    // 像素坡度 mPix 吃掉一部分分布；σ² 随风速 U 增大（U 由谱峰频率反解，同 CPU 式）。
+    // R2：σ×0.45 收窄、pow(pathP,1.6) 削平肩部、乘像素级 glint（可见波面取向匹配，
+    // σ≈2.9°）+ 0.30 平滑底 —— 光路是「碎闪 + 淡底」，不再整片奶白板；峰值不饱和。
+    let sunL = vec3<f32>( dot( sunDir, ocean.eastDir ), dot( sunDir, ocean.upDir ), dot( sunDir, ocean.northDir ) );
+    let viewL = vec3<f32>( dot( viewDir, ocean.eastDir ), dot( viewDir, ocean.upDir ), dot( viewDir, ocean.northDir ) );
+    let hL = normalize( sunL + viewL );
+    let mReq = vec2<f32>( - hL.x / max( hL.y, 1e-4 ), - hL.z / max( hL.y, 1e-4 ) );
+    let wU = clamp( ( 96.2361 / 120000.0 ) * pow( max( ocean.sysB[ 0 ].y, 1e-4 ) / 22.0, - 3.0303 ), 1.0, 40.0 );
+    let sU2 = ( 0.003 + 1.92e-3 * wU ) * 0.45;
+    let sC2 = ( 0.003 + 1.007e-3 * wU ) * 0.45;
+    let upw = vec2<f32>( cos( ocean.sysA[ 0 ].y ), sin( ocean.sysA[ 0 ].y ) );
+    let crw = vec2<f32>( - upw.y, upw.x );
+    let mEff = mReq - vec2<f32>( slopeX, slopeZ ) * 0.28;
+    let mU = dot( mEff, upw );
+    let mC = dot( mEff, crw );
+    let pathP = exp( - 0.5 * ( mU * mU / sU2 + mC * mC / sC2 ) );
+    let mPixD = mReq - vec2<f32>( slopeX, slopeZ );
+    let glint = exp( - 0.5 * dot( mPixD, mPixD ) / 0.006 );
+    // R4.6：近场光路核心亮度收 13%（mid 底部 61–135 m 白占比 6.4% 偏挤，给远场白帽腾余量）
+    let glitterGain = renderParams.lookParamsA.z * renderParams.lookTrans.x * 0.052;
+    let glitter = pow( pathP, 1.2 ) * glitterGain * ( 0.24 + 0.60 * glint )
+      * smoothstep( 2.0, 20.0, distM ) * ( 1.0 - foamMask * 0.85 );
+    let pixMatch = exp( - 0.5 * dot( mPixD, mPixD ) / 0.0036 );
+    // R4：细闪点乘 pathP^0.5 包络（旧式只在光路外也能 1–2 px 命中 → 孤立白色碎点）
+    let spark = glitter + sparkleNarrow * pixMatch * 0.55 * pow( pathP, 0.5 );
     // T-C5 合成对齐 surfing：反射走 T1 skyView LUT 同源辐射（bandCalm 群谷压
     // 镜像、阴影/云影同乘保留）。R8 船体倒影：反射色先混入倒影 RT 采样（染压
     // 后 skyRad 与 boatCol 按 objRefl 权重），混合权重参考 oceanFragment 的
@@ -1375,7 +1503,7 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
     // fresnel（掠射不足也可见），远处 exp 衰减回纯菲涅尔。未绑定时 objRefl=0
     // → 两项都退化回原式（逐字节零回归）。
     let reflMix = mix( skyRad, boatCol, objRefl );
-    let reflW = max( fresnel, objRefl * 0.48 * exp( - distM * 0.002 ) );
+    let reflW = max( fresnel, objRefl * select( 0.48, 0.13, renderParams.lookShallow.x > 0.5 ) * exp( - distM * select( 0.002, 0.006, renderParams.lookShallow.x > 0.5 ) ) );
     col = mix( waterSSS, reflMix * bandCalm * shadowF * cloudF, reflW )
       + vec3<f32>( spark ) * mix( vec3<f32>( 1.0 ), sunTint, flagSpecTint ) * shadowF * cloudF;
   }
@@ -1465,6 +1593,12 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
       fogDirL, atmUp, normalize( skyParams.sunDir ), normalize( skyParams.moonDir ),
       renderParams.underwater.y );
   }
+  // W4-look：远海雾色压深压蓝。雾色 = 地平线上方 0.7° 的天空（浅蓝亮带），8 km
+  // 外海面 fog≈0.9 直接变成亮浅蓝 → 与天空混成一片、无地平线。真实热带远海是
+  // 深蓝 (40,93,161) 级、比天际线暗一档 → 乘深蓝系数，海天交界出现清晰对比。
+  if ( lookT && ! uw ) {
+    fogCol = fogCol * vec3<f32>( 0.30, 0.52, 0.86 );
+  }
   let apStrength = renderParams.shoreParams.z;
   // T-TROPICAL 不消费旧「常量雾色 × 透射染色」路径（低太阳时会把海天交界染成
   // 黄绿）；tropical 雾色改由下方 skyView LUT 同源采样接管。
@@ -1540,7 +1674,7 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
       if ( dot( refrDir, refrDir ) > 0.0 ) {
         skyThrough = atmSkyReflectionRadiance(
           refrDir, atmUp, normalize( skyParams.sunDir ), normalize( skyParams.moonDir ),
-          renderParams.underwater.y ) * 1.35;
+          renderParams.underwater.y ) * select( 1.35, 1.0, lookT );
       }
     }
     // 窗内提亮 0.75→0.92 + 逐通道色散权重（R 窗最宽 → 缘带 R-G-B 依次
@@ -1683,7 +1817,7 @@ fn peel_fs( input : PeelVSOut ) -> @location(0) vec4<f32> {
   let fN = vnoise( input.planeXZ * 1.7 ) * 0.6 + vnoise( input.planeXZ * 5.3 ) * 0.4;
   var dens = 0.9 + 0.1 * fN;
   if ( renderParams.flags.x > 0.5 ) {
-    let p = foamPattern( input.planeXZ + input.dispXZ * 0.85 );
+    let p = foamPattern( input.planeXZ + input.dispXZ * 0.85, 0.0 );
     dens = clamp( p.r + p.g * 0.3 * input.curlW, 0.35, 1.0 );
   }
   var col = mix( vec3<f32>( 0.9, 0.94, 0.97 ),

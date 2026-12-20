@@ -10,6 +10,7 @@ import {
   ATMO_SKYVIEW_SIZE,
   ATMO_PARAMS_UBO_BYTES,
   SKY_PARAMS_UBO_BYTES,
+  ATMO_HORIZON_HAZE_DEFAULTS,
   ATMO_TRANSMITTANCE_KERNEL_WGSL,
   ATMO_MULTISCAT_KERNEL_WGSL,
   ATMO_SKYVIEW_KERNEL_WGSL,
@@ -96,6 +97,20 @@ export interface AtmosphereSkyOptions {
   sunDiskIntensity?: number;
   /** 月亮方向（归一化 ECEF），null 关月亮。Default: `null` */
   moonDirection?: [number, number, number] | null;
+  /**
+   * 近地平线 haze（仰角 0° 处混入 `tint`，随仰角按 `scale` 指数衰减）。
+   * 缺省 = 旧硬编码常量（`ATMO_HORIZON_HAZE_DEFAULTS`：冷灰蓝 0.15/0.20/0.25、
+   * 权重 0.94、尺度 0.042 rad）；写入 SkyParams @64/@76/@80，天空 pass 与海面
+   * 反射/雾同源消费（`atmSkyLuminanceHaze`）。传部分字段只覆写给出的项。
+   */
+  horizonHaze?: {
+    /** 混入色（线性 RGB）。 */
+    tint?: [number, number, number];
+    /** 仰角 0° 处最大混入权重（0 = 关）。 */
+    weight?: number;
+    /** 权重指数衰减尺度（rad）。 */
+    scale?: number;
+  };
 }
 
 /** 一个 compute pipeline + 配套 bind group（每 kernel 一份）。 */
@@ -201,6 +216,16 @@ export class AtmosphereSky implements IPass {
     if (this._moonDir) { s[0] = this._moonDir[0]; s[1] = this._moonDir[1]; s[2] = this._moonDir[2]; }
     else { s[0] = 0; s[1] = 1; s[2] = 0; }
     s[11] = this.toneMapped ? 1 : 0;
+    // 近地平线 haze：缺省 = 旧硬编码常量 → 未配置时逐字节零回归。
+    // WGSL uniform 布局：hazeTint(vec3f) @64（占 64..76）→ hazeWeight @76（f32 #19）
+    // → hazeScale @80（f32 #20）；注意 vec3f 后紧排 f32（不是 @80/@84 的手算槽位）。
+    const hz = opts.horizonHaze ?? {};
+    const hzTint = hz.tint ?? ATMO_HORIZON_HAZE_DEFAULTS.tint;
+    const hzWeight = hz.weight ?? ATMO_HORIZON_HAZE_DEFAULTS.weight;
+    const hzScale = hz.scale ?? ATMO_HORIZON_HAZE_DEFAULTS.scale;
+    s[16] = hzTint[0]; s[17] = hzTint[1]; s[18] = hzTint[2];
+    s[19] = hzWeight;
+    s[20] = hzScale;
   }
 
   // ── 公开 API ───────────────────────────────────────────────────────────────

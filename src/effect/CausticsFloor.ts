@@ -24,6 +24,8 @@ export interface CausticsFloorOptions {
   shoreStrength?: number;
   /** swash 岸线冲刷强度（0=关，1=全效果；setSwash 同款语义）。Default: `0` */
   swash?: number;
+  /** 焦散增益（FloorParams gain.x；缺省 1 = 旧值；96 页水下视图设 0.6 防过曝发白）。 */
+  causticGain?: number;
 }
 
 /** 每纬度度数对应米数（小范围线性换算，与 OceanFFTWater 一致）。 */
@@ -83,6 +85,7 @@ export class CausticsFloor implements IPass {
   private readonly _centerLat: number;
   private readonly _sizeM: number;
   private readonly _depthM: number;
+  private readonly _causticGain: number;
   private _sunLocal: [number, number, number];
   private readonly _upDir: [number, number, number];
   /** ENU east/north 基（每米归一化 ECEF 增量，构造期缓存，bindSeabed uv 仿射用）。 */
@@ -129,6 +132,7 @@ export class CausticsFloor implements IPass {
     this._centerLat = lat;
     this._sizeM = options.sizeM ?? 400;
     this._depthM = options.depthM ?? 6;
+    this._causticGain = Number.isFinite(options.causticGain) ? Math.max(0, options.causticGain as number) : 1;
     this.shoreStrength = options.shoreStrength ?? 0;
     this.swash = options.swash ?? 0;
 
@@ -441,6 +445,7 @@ export class CausticsFloor implements IPass {
     P.set(SAND_COLOR, 16);
     P.set(SKY_COLOR, 20);
     P[24] = Number.isFinite(this.shoreStrength) ? Math.max(0, this.shoreStrength) : 0; // wet.x 湿沙强度（0=关）
+    P[36] = this._causticGain;                             // gain.x 焦散增益（1=旧值）
     P[25] = time;                                          // wet.y 效果时间（s，浪痕呼吸）
     P[26] = this._seabed ? 1.0 : 0.0;                      // wet.z 高度模式（1=ECEF 已含海拔）
     P[27] = Number.isFinite(this.swash) ? Math.min(1, Math.max(0, this.swash)) : 0; // wet.w swash 冲刷强度（0=关）
