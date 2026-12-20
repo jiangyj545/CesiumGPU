@@ -95,7 +95,7 @@
     },
     "points-1m": {
       "minValidSamples": {
-        "gpu": 50
+        "gpu": 100
       },
       "limits": {
         "gpu.medianMs": {

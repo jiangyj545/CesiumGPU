@@ -111,7 +111,16 @@ function renderScene(scene) {
   lines.push(metricRow('cpu', m.cpu, scene, 'cpu.medianMs'));
   lines.push(metricRow('frame', m.frame, scene, 'frame.medianMs'));
   lines.push('');
-  lines.push(`- fps（1000 / frame.median）: ${fmt(m.fps, 1)}`);
+  // 门控下 frame.median 是去节流 rAF 节拍（0.2–0.9 ms），1000/median 会显示数千，≠ 有效渲染帧率
+  const st = scene.state && typeof scene.state === 'object' ? scene.state : {};
+  const gatedFrames = finiteOrNull(st.gpuGatedFrames) ?? 0;
+  const sw = st.samplingWindow && typeof st.samplingWindow === 'object' ? st.samplingWindow : null;
+  if (gatedFrames > 0) {
+    const win = sw ? `采样窗真渲染 ${fmt(sw.renderedFrames, 0)} / ${fmt(sw.rafFrames, 0)} rAF` : 'samplingWindow 未上报';
+    lines.push(`- fps（1000 / frame.median；**门控生效时为 rAF 节拍 fps**，gpuGatedFrames=${gatedFrames} 为启动以来累计值，${win}；有效渲染帧率 ≠ 此行）: ${fmt(m.fps, 1)}`);
+  } else {
+    lines.push(`- fps（1000 / frame.median）: ${fmt(m.fps, 1)}`);
+  }
   lines.push(`- workload: \`${esc(JSON.stringify(scene.workload ?? {}))}\``);
   const p = scene.probes || {};
   lines.push(`- probes: nonBgRatio ${fmt(p.nonBgRatio)}，variance ${fmt(p.variance, 1)}，points ${Array.isArray(p.points) ? p.points.length : 0}` +

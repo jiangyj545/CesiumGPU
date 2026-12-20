@@ -512,7 +512,8 @@ export function buildSideResult({ readyInfo, sample, pageErrors, cdpErrors }) {
     },
     workload: s.workload || null,
     probes: s.probes || null,
-    state: s.state || null,
+    // samplingWindow（真渲染帧 / rAF 帧数 / 兜底标记）并入 state：与 scripts/bench/scenes/*.mjs 同口径，CAVEATS 指向它
+    state: (s.state || s.samplingWindow) ? { ...(s.state || {}), samplingWindow: s.samplingWindow || null } : null,
     pageErrors: Array.isArray(pageErrors) ? pageErrors : (s.pageErrors || []),
     cdpErrors: Array.isArray(cdpErrors) ? cdpErrors : [],
   };
@@ -781,6 +782,7 @@ export const CAVEATS = [
   'cpu.medianMs 定义：CesiumGPU = Scene.render() 同步耗时（页面包裹）；CesiumJS = scene.preRender→scene.postRender 事件间耗时——口径近似而非恒等。performance.now() 在非跨源隔离页面分辨率为 0.1 ms，CesiumGPU 单帧同步耗时贴近该量化下限（0.1–0.3 ms 量级）时首位小数即噪声量级。',
   'frame.medianMs 两侧同法：独立 rAF 时间戳间隔；Chrome 以 --disable-frame-rate-limit --disable-gpu-vsync --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows 启动，但无头 Chrome 下 rAF 仍可能被合成器节拍或同机并发负载钳制——因此主对比指标为 cpu.medianMs 与 load.ms，frame 只作参考（repeat>1 时取各次中位的中位并给范围）。',
   'cmp-points-1m 点尺寸映射近似：引擎 pointSizePx=2 为固定 quad 半径（4×4 设备像素）；CesiumJS pointCloudShading.attenuation=false 使用其默认点尺寸——填充率不可直接比。',
+  '引擎侧 GPU 背压感知帧门控（ViewerOptions.gpuBackpressureGating，缺省开启）：无节流下 GPU 在途帧达上限时该 rAF 不重绘、改把上一帧保持帧拷回交换链——GPU-bound 场景（points-1m）的 cpuMs / frameMs 因此不含交换链等待，且被门控的 rAF 数见结果 state.gpuGatedFrames（**Viewer 启动以来的累计值**，含 ready / 预热阶段，不能与采样窗 rAF 帧数相减；窗内实际渲染帧数看 state.samplingWindow.renderedFrames / rafFrames）；引擎对比页的采样窗按真渲染帧计（state.samplingWindow 记 renderedFrames / rafFrames / capped / warmupCapped），frameMs 仍是期间每个 rAF 的间隔。CesiumJS 侧无等价机制，GPU-bound 时其 rAF 会被交换链阻塞。帧间隔 / CPU p95 列须按此口径读，两侧渲染帧率不可直接用 frame.medianMs 反推。',
   '同资产同机位、各引擎自有 LOD 选择：CesiumJS 可见瓦片/选中瓦片数非公开 API；若两侧 workload 表里三角数/点数差 >20%，须先看 workload 再解读帧时。',
   'load.ms 含各自库加载与解码路径差异（CesiumJS 的 pnts 解码可能走 Worker，CesiumGPU 解码在主线程），属真实差异但受缓存与 JIT 抖动影响。',
   '单次实测仅代表当前环境（CPU/GPU/驱动/Chrome 版本/同机负载）；结论只陈述本次实测，禁止无口径的「快 X 倍」。',
@@ -808,7 +810,7 @@ export function buildCompareMarkdown(compare) {
   }
   if (c.cesium) L.push(`- CesiumJS：${c.cesium.version}（来源 ${c.cesium.source || 'n/a'}，integrity ${c.cesium.integrity || 'n/a'}）`);
   if (c.config) {
-    L.push(`- 口径：warmup 缺省按场景，采样 ${c.config.sampleFrames} 帧，repeat=${c.config.repeat}，视口 ${c.config.viewport.width}×${c.config.viewport.height} dpr=${c.config.viewport.dpr}，无头 Chrome`);
+    L.push(`- 口径：warmup 缺省按场景，采样 ${c.config.sampleFrames} 帧（引擎侧按真渲染帧计窗：WARMUP rAF 后再等 max(60, WARMUP/4) 次 Scene.render，采样等 ${c.config.sampleFrames} 次 Scene.render；CesiumJS 侧无门控，按 rAF 帧计，详见 docs/perf/README.md 4.1），repeat=${c.config.repeat}，视口 ${c.config.viewport.width}×${c.config.viewport.height} dpr=${c.config.viewport.dpr}，无头 Chrome`);
     L.push('- 主对比指标：cpu.medianMs 与 load.ms；frame.* 在无头 Chrome 下可能被刷新节拍钳制，仅作参考');
   }
   if (c.skipped) {

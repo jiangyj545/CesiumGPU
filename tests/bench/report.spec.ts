@@ -75,6 +75,25 @@ describe('bench/lib/report', () => {
     expect(md).toContain('check: **FAIL**');
   });
 
+  it('门控生效（state.gpuGatedFrames>0）时 fps 行改标 rAF 节拍并给出采样窗真渲染帧数（防误读为有效渲染帧率）；未门控保持旧文案', () => {
+    // 红-proof 变异点：report.mjs 无条件走旧 fps 文案 → 本断言 red。
+    const md = renderReport(makeResult({
+      detailsOver: {
+        state: {
+          width: 1280, height: 720, gpuBackpressureGating: true, gpuGatedFrames: 900, gpuHeldFrames: 880,
+          samplingWindow: { targetRenderedFrames: 300, renderedFrames: 300, rafFrames: 1200, capped: false, warmupCapped: false },
+        },
+      },
+      check: false,
+    }));
+    expect(md).toContain('门控生效时为 rAF 节拍 fps');
+    expect(md).toContain('gpuGatedFrames=900');
+    expect(md).toContain('采样窗真渲染 300 / 1200 rAF');
+    const plain = renderReport(makeResult({ check: false }));
+    expect(plain).toContain('- fps（1000 / frame.median）:');
+    expect(plain).not.toContain('门控生效时为 rAF 节拍 fps');
+  });
+
   it('空场景列表也能渲染（环境不可用时的失败结果）', () => {
     const md = renderReport({
       schemaVersion: 1, runId: 'x', startedAt: '2026-12-18T00:00:00.000Z', durationMs: 0,

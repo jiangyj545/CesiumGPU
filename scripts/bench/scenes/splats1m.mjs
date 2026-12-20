@@ -102,7 +102,7 @@ function assembleVariantDetails(sample, opts) {
     pageErrors: Array.isArray(sample.pageErrors) ? sample.pageErrors : [],
     cdpErrors: opts.cdpErrors || [],
   };
-  details.state = sample.state || {};
+  details.state = { ...(sample.state || {}), samplingWindow: sample.samplingWindow || null };
   details.memory = sample.memory || { jsHeapMB: null, vramEstimateMB: null, note: 'no sample' };
   return details;
 }

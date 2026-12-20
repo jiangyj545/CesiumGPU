@@ -24,8 +24,8 @@ export const DEFAULT_STATE = Object.freeze({
   width: 1280, height: 720, autoQuality: false, taa: false, postProcess: false, shadows: false, requestRenderMode: false,
 });
 /** 参与「判定值」与基线写入的指标路径（设计稿 §4）。 */
-export const BUDGET_METRICS = Object.freeze(['gpu.medianMs', 'gpu.p95Ms', 'cpu.medianMs', 'load.ms']);
-export const REPEAT_VALUE_METRICS = Object.freeze(['gpu.medianMs', 'gpu.p95Ms', 'cpu.medianMs', 'load.ms', 'frame.medianMs']);
+export const BUDGET_METRICS = Object.freeze(['gpu.medianMs', 'gpu.p95Ms', 'cpu.medianMs', 'cpu.p95Ms', 'frame.p95Ms', 'load.ms']);
+export const REPEAT_VALUE_METRICS = Object.freeze(['gpu.medianMs', 'gpu.p95Ms', 'cpu.medianMs', 'cpu.p95Ms', 'load.ms', 'frame.medianMs', 'frame.p95Ms']);
 export const MEMORY_DEFAULT = Object.freeze({ jsHeapMB: null, vramEstimateMB: null, note: 'Chromium performance.memory / 估算' });
 export const BUDGET_VERDICTS = Object.freeze(['pass', 'fail', 'skipped']);
 /**
@@ -301,7 +301,9 @@ function repeatMetricValue(s, metric) {
     case 'gpu.medianMs': return s.gpu ? s.gpu.medianMs : null;
     case 'gpu.p95Ms': return s.gpu ? s.gpu.p95Ms : null;
     case 'cpu.medianMs': return s.cpu ? s.cpu.medianMs : null;
+    case 'cpu.p95Ms': return s.cpu ? s.cpu.p95Ms : null;
     case 'frame.medianMs': return s.frame ? s.frame.medianMs : null;
+    case 'frame.p95Ms': return s.frame ? s.frame.p95Ms : null;
     case 'load.ms': return s.load ? s.load.ms : null;
     default: return null;
   }
@@ -832,6 +834,10 @@ export function evaluateSceneBudget(scene, {
   } else {
     warnings.push(`cleanup-missing:${scene.name}`);
   }
+  // 4b) 采样窗兜底触顶（真渲染帧没等够 FRAMES 就撞到 200000 rAF / 60 s，或预热等待撞 30 s）→ 告警
+  const sw = scene.state && typeof scene.state === 'object' && isObj(scene.state.samplingWindow) ? scene.state.samplingWindow : null;
+  if (sw && sw.capped === true) warnings.push(`sampling-window-capped:${scene.name}`);
+  if (sw && sw.warmupCapped === true) warnings.push(`sampling-warmup-capped:${scene.name}`);
   // 5) 有效样本数 + GPU 计时回退
   const gpu = isObj(scene.metrics?.gpu) ? scene.metrics.gpu : null;
   if (!gpu) {
@@ -1004,7 +1010,7 @@ export function computeExitCode({ envUnavailable = false, okSceneCount = 0, scen
  */
 export function buildBaselineEntry(scene) {
   const out = {};
-  for (const metric of [...BUDGET_METRICS, 'frame.medianMs', 'frame.p95Ms']) {
+  for (const metric of [...BUDGET_METRICS, 'frame.medianMs']) {
     const v = resolveMetricValue(scene, metric);
     if (v !== null) out[metric] = v;
   }

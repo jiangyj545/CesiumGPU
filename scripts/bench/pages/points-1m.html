@@ -22,6 +22,11 @@ const numParam = (name, dflt) => {
 };
 const WARMUP = Math.max(1, Math.floor(numParam('warmup', 120)));
 const FRAMES = Math.max(10, Math.floor(numParam('frames', 300)));
+// GPU 时间戳 stride（?gpuStride=正整数，缺省 1 = 逐渲染帧采样；points1m.mjs 第四波起传 1，第三波曾传 4）。非法值不静默回落：
+// 原样交给 ViewerOptions.gpuTimingStride 校验抛 RangeError，由 boot().catch 记进 window.__errors。
+const GPU_STRIDE = q.get('gpuStride') === null ? 1 : Number(q.get('gpuStride'));
+// GPU 背压门控开关（ViewerOptions.gpuBackpressureGating）：?gating=0 关闭，其余 = 开启（与引擎缺省一致）。
+const GATING = q.get('gating') !== '0';
 const ENGINE_URL = q.get('engineUrl');
 const FIXTURE = q.get('fixture') || '/fixtures/points-1m/tileset.json';
 const CAM = (() => {
@@ -45,6 +50,7 @@ let rejectReady = null;
 const readyPromise = new Promise((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
 let sampling = false;
 const cpuSamples = [];
+let renderedTotal = 0; // 真渲染帧计数（Scene.render 调用次数；门控下 rAF 帧 ≠ 渲染帧）
 let viewer = null;
 let scene = null;
 let tileset = null;
@@ -76,7 +82,10 @@ async function boot() {
     }
   }
   if (!engine) engine = await import('@engine');
-  viewer = new engine.Viewer('cesiumContainer', { autoQuality: false, requestRenderMode: false, gpuTiming: true });
+  viewer = new engine.Viewer('cesiumContainer', {
+    autoQuality: false, requestRenderMode: false, gpuTiming: true, gpuTimingStride: GPU_STRIDE,
+    gpuBackpressureGating: GATING,
+  });
   await viewer.initialize();
   scene = viewer.scene;
   const device = viewer.context && viewer.context.device;
@@ -96,11 +105,13 @@ async function boot() {
     },
   });
 
-  // CPU 计时：包一层 Scene.render() 同步耗时（与设计 T2 cpuMs 同口径）。
+  // CPU 计时：包一层 Scene.render() 同步耗时（与设计 T2 cpuMs 同口径）；同时数「真渲染帧」——
+  // GPU 背压门控下 rAF 帧 ≠ 渲染帧（门控会跳过大部分 rAF 的 Scene.render），采样窗与预热按真渲染帧计。
   const origRender = scene.render.bind(scene);
   scene.render = function wrappedRender() {
     const t0 = performance.now();
     const r = origRender.apply(scene, arguments);
+    renderedTotal++;
     if (sampling) cpuSamples.push(performance.now() - t0);
     return r;
   };
@@ -147,6 +158,9 @@ function lastGpuSeq() {
 
 // Next encoded GPU frame seq: Scene._gpuTimingSeq is incremented synchronously inside
 // Scene.render() when gpuTiming is active. Returns null when unavailable (caller falls back).
+// With gpuTimingStride > 1 it still increments every rendered frame (seq = rendered-frame index), so the
+// [seqMark, seqMarkEnd] window below is unchanged; only seq % stride === 0 frames yield samples.
+// GPU 背压门控跳过的 rAF 不调 Scene.render、不推进 seq：窗口按真渲染帧计，不是按 rAF。
 function nextGpuSeq() {
   if (!bench.gpuSupported) return null;
   return typeof scene._gpuTimingSeq === 'number' ? scene._gpuTimingSeq : null;
@@ -162,33 +176,48 @@ function rafDelay(n) {
   });
 }
 
-function rafIntervals(n, out) {
-  return new Promise((resolve) => {
-    let prevTs = null;
-    let got = 0;
-    requestAnimationFrame(function tick(ts) {
-      if (prevTs !== null) {
-        out.push(ts - prevTs);
-        got++;
-        if (got >= n) { resolve(); return; }
-      }
-      prevTs = ts;
-      requestAnimationFrame(tick);
-    });
-  });
-}
 async function sample() {
   await rafDelay(WARMUP);
+  // 预热再加真渲染帧数：门控下 WARMUP 个 rAF 可能只含十几次 Scene.render，冷 JIT 会污染窗口开头几帧
+  const warmRenders = Math.max(60, Math.floor(WARMUP / 4));
+  const warmStart = renderedTotal;
+  const warmT0 = performance.now();
+  let warmCapped = false; // true = 撞到 30 s 兜底（异常信号）
+  await new Promise((resolve) => {
+    requestAnimationFrame(function tick() {
+      if (renderedTotal - warmStart >= warmRenders) resolve();
+      else if (performance.now() - warmT0 >= 30000) { warmCapped = true; resolve(); }
+      else requestAnimationFrame(tick);
+    });
+  });
   const frameMs = [];
   // L17: bound the GPU sample window by encoded frame seq, not by arrived samples. Samples are
   // pushed asynchronously on readback (lastGpuSeq() lags by frames and can even be -1 when rAF
   // outruns readback); _gpuTimingSeq is the seq the next Scene.render() will take, so the
   // sampling window is [seqStart, seqEnd] = [nextAtStart, nextAtEnd - 1]. The probe's frameHook
   // copy renders 1-3 extra frames afterwards (seq > seqEnd) which must not be counted in gpuMs.
+  // 采样窗 = FRAMES 个真渲染帧（门控下 rAF 可能多出几十倍；rAF 间隔照记进 frameMs）：
+  // 上限 200000 rAF / 60 s 兜底，正常机器上永远先满足渲染帧数。
   const nextAtStart = nextGpuSeq();
   const seqMark = nextAtStart !== null ? nextAtStart - 1 : lastGpuSeq();
   sampling = true;
-  await rafIntervals(FRAMES, frameMs);
+  const baseRenders = renderedTotal;
+  // 以 renderedTotal 增量驱动结束条件：用同一个计数变量
+  const win = await new Promise((resolve) => {
+    let prevTs = null;
+    let rafs = 0;
+    const t0 = performance.now();
+    requestAnimationFrame(function tick(ts) {
+      if (prevTs !== null) frameMs.push(ts - prevTs);
+      prevTs = ts;
+      rafs++;
+      if (renderedTotal - baseRenders >= FRAMES || rafs >= 200000 || performance.now() - t0 >= 60000) {
+        resolve({ rafs, timeout: rafs >= 200000 || performance.now() - t0 >= 60000 });
+        return;
+      }
+      requestAnimationFrame(tick);
+    });
+  });
   sampling = false;
   const nextAtEnd = nextGpuSeq();
   const seqMarkEnd = nextAtEnd !== null ? nextAtEnd - 1 : lastGpuSeq();
@@ -202,6 +231,13 @@ async function sample() {
   }
   return {
     frameMs,
+    samplingWindow: {
+      targetRenderedFrames: FRAMES,
+      renderedFrames: cpuSamples.length,
+      rafFrames: win.rafs, // 窗口内 rAF 帧数（门控下远大于 renderedFrames）
+      capped: win.timeout, // true = 撞到 200000 rAF / 60 s 兜底（异常信号）
+      warmupCapped: warmCapped, // true = 预热等待撞到 30 s 兜底（异常信号）
+    },
     cpuMs: cpuSamples.slice(),
     cpuSource: 'scene.render-wrap',
     gpuMs: gpuMs,
@@ -232,7 +268,7 @@ async function runProbe() {
       device: device,
       format: format,
       alphaMode: 'opaque',
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST,
     });
     buf = device.createBuffer({ size: bytesPerRow * H, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
     let copied = false;
@@ -346,6 +382,11 @@ function collectState() {
     // Real runtime values (L11): diag.scene.taa only means "TaaController instance exists";
     // the actual enabled flags come from the live controllers.
     autoQuality: !!(scene && scene.autoQuality && scene.autoQuality.enabled === true),
+    gpuTimingStride: GPU_STRIDE,
+    // GPU 背压门控留痕：是否生效 / 被门控跳过的 rAF 帧数（0 = 门控未触发，数字与关闭门控同口径）
+    gpuBackpressureGating: viewerDiag ? viewerDiag.gpuBackpressureGating : null,
+    gpuGatedFrames: viewerDiag ? viewerDiag.gpuGatedFrames : null,
+    gpuHeldFrames: viewerDiag ? viewerDiag.gpuHeldFrames : null,
     renderScale: viewerDiag ? viewerDiag.renderScale : null,
     requestRenderMode: viewerDiag ? viewerDiag.requestRenderMode : null,
     taa: !!(scene && scene.taa && scene.taa.enabled === true),

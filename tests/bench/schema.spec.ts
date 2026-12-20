@@ -244,6 +244,67 @@ describe('bench/lib/schema：repeat 聚合', () => {
     // gpu.medianMs 两 run 2→4：spread = (4-2)/3 × 100 = 66.7；load 两 run 相同 = 0 → 兼容字段取最大
     expect(b.p95SpreadPct).toBeCloseTo(66.6667, 3);
   });
+
+  it('W4 硬指标进门禁：基线写入 cpu.p95Ms / frame.p95Ms（含 spread），limits 与 regression 对两者生效（超限 fail、达标 pass）', () => {
+    // 红-proof 变异点：REPEAT_VALUE_METRICS / repeatMetricValue 去掉 cpu.p95Ms → repeatValues 缺键、spread 为 0，红；
+    //                 buildBaselineEntry 不写 cpu.p95Ms → 回归判定变 skip（baseline-metric-missing），红。
+    const fp = 'nvidia-blackwell-chrome158-1280x720';
+    const [ok] = aggregateRepeats('demo', [
+      details({ cpuMs: [0.2, 0.2, 0.2, 0.5], frameMs: [0.3, 0.3, 0.3, 1.0] }),
+      details({ cpuMs: [0.2, 0.2, 0.2, 0.7], frameMs: [0.3, 0.3, 0.3, 1.4] }),
+    ], { budgetKey: 'demo' });
+    // repeatValues 逐次记录（n=4 → nearest-rank p95 = 第 4 个 = 最大值）
+    expect(ok.repeatValues['cpu.p95Ms']).toEqual([0.5, 0.7]);
+    expect(ok.repeatValues['frame.p95Ms']).toEqual([1.0, 1.4]);
+    const b = buildBaselineEntry(ok);
+    expect(b['cpu.p95Ms']).toBeCloseTo(0.6, 6);
+    expect(b['frame.p95Ms']).toBeCloseTo(1.2, 6);
+    expect(b.spreadPct['cpu.p95Ms']).toBeCloseTo(33.3333, 3); // (0.7-0.5)/0.6
+    expect(b.spreadPct['frame.p95Ms']).toBeCloseTo(33.3333, 3); // (1.4-1.0)/1.2
+    const budgets = {
+      defaults: { minValidSamples: 1, maxBaselineSpreadPct: 50 },
+      referenceMachine: { gpuFingerprintPrefix: 'nvidia-', browserMajor: 158 },
+      scenes: {
+        demo: {
+          limits: { 'cpu.p95Ms': { max: 0.6 }, 'frame.p95Ms': { max: 1.2 } },
+          regression: { 'cpu.p95Ms': { pct: 25, minAbsMs: 0.15 }, 'frame.p95Ms': { pct: 25, minAbsMs: 0.2 } },
+        },
+      },
+    };
+    const baselines = { [fp]: { demo: b } };
+    const limitOf = (budget, metric) => budget.checks.find((c) => c.metric === metric && c.kind === 'limit');
+    const regOf = (budget, metric) => budget.checks.find((c) => c.metric === metric && c.kind === 'regression');
+    const pass = evaluateSceneBudget(ok, { budgets, baselines, gpuFingerprint: fp, check: true }).budget;
+    expect(limitOf(pass, 'cpu.p95Ms').verdict).toBe('pass');
+    expect(limitOf(pass, 'frame.p95Ms').verdict).toBe('pass');
+    expect(regOf(pass, 'cpu.p95Ms').verdict).toBe('pass');
+    expect(pass.verdict).toBe('pass');
+    // 超限：cpu.p95Ms 0.9 > 0.6、frame.p95Ms 2.0 > 1.2 → 两条 limit 都 fail，且相对回归也判到（非 skip）
+    const [over] = aggregateRepeats('demo', [details({ cpuMs: [0.2, 0.2, 0.2, 0.9], frameMs: [0.3, 0.3, 0.3, 2.0] })], { budgetKey: 'demo' });
+    const fail = evaluateSceneBudget(over, { budgets, baselines, gpuFingerprint: fp, check: true }).budget;
+    expect(limitOf(fail, 'cpu.p95Ms').verdict).toBe('fail');
+    expect(limitOf(fail, 'frame.p95Ms').verdict).toBe('fail');
+    expect(regOf(fail, 'cpu.p95Ms').verdict).toBe('fail');
+    expect(regOf(fail, 'frame.p95Ms').verdict).toBe('fail');
+    expect(fail.verdict).toBe('fail');
+  });
+
+  it('采样窗兜底触顶 → 进 check warnings：capped（采样 200000 rAF / 60 s）与 warmupCapped（预热 30 s）；正常窗不告警', () => {
+    // 红-proof 变异点：删掉 evaluateSceneBudget 里 capped / warmupCapped 两个分支 → warnings 缺该条，红。
+    const swState = (samplingWindow) => ({ state: { width: 1280, height: 720, samplingWindow } });
+    const [capped] = aggregateRepeats('demo', [details(swState({ targetRenderedFrames: 300, renderedFrames: 60, rafFrames: 200000, capped: true, warmupCapped: false }))], { budgetKey: 'demo' });
+    const r1 = evaluateSceneBudget(capped, { budgets: BUDGETS, baselines: {}, check: false });
+    expect(r1.warnings).toContain('sampling-window-capped:demo');
+    expect(r1.warnings).not.toContain('sampling-warmup-capped:demo');
+    const [warm] = aggregateRepeats('demo', [details(swState({ targetRenderedFrames: 300, renderedFrames: 300, rafFrames: 900, capped: false, warmupCapped: true }))], { budgetKey: 'demo' });
+    const r2 = evaluateSceneBudget(warm, { budgets: BUDGETS, baselines: {}, check: false });
+    expect(r2.warnings).toContain('sampling-warmup-capped:demo');
+    expect(r2.warnings).not.toContain('sampling-window-capped:demo');
+    const [normal] = aggregateRepeats('demo', [details(swState({ targetRenderedFrames: 300, renderedFrames: 300, rafFrames: 900, capped: false, warmupCapped: false }))], { budgetKey: 'demo' });
+    const r3 = evaluateSceneBudget(normal, { budgets: BUDGETS, baselines: {}, check: false });
+    expect(r3.warnings.some((w) => w.startsWith('sampling-'))).toBe(false);
+    expect(r3.budget.verdict).toBe('pass');
+  });
 });
 
 describe('bench/lib/schema：结构校验与注册表', () => {

@@ -69,6 +69,9 @@
 4. **预热与采样**：ready 后再跑预热帧（`--warmup`，缺省城市场景 240 帧、点云 120 帧），
    随后采样 `--frames` 帧（缺省 300）。`--repeat N`（缺省 1）表示每个场景每一侧各起一次
    全新浏览器 profile 重复实测，汇总时对每次的中位数再取中位数，并给出 min–max 范围。
+   **引擎侧按「真渲染帧」计窗**（第四波 W4 起，见 4.1）：预热再等到至少 `max(60, WARMUP/4)` 次 `Scene.render`，
+   采样等到 `--frames` 次 `Scene.render`（兜底 200000 rAF / 60 s），`state.samplingWindow` 留痕；CesiumJS 侧没有
+   GPU 背压门控、rAF 帧 = 渲染帧，仍按 rAF 帧计（与旧口径等价）。
 5. **浏览器**：本机 Chrome，`--headless=new`、`--disable-frame-rate-limit`、`--disable-gpu-vsync`、
    `--disable-background-timer-throttling`、`--disable-renderer-backgrounding`、`--disable-backgrounding-occluded-windows`、
    `--enable-unsafe-webgpu`、`--force-device-scale-factor=1`、`--window-size=1280,720`，每侧独立 `--user-data-dir`，
@@ -85,6 +88,92 @@
 | `gpu` | 引擎对比页已启用 `ViewerOptions.gpuTiming: true`，适配器支持 timestamp-query 时从 `scene.gpuFrameSamples` 报出中位数（否则 `null`）；无节流下 GPU 回读延迟导致部分帧无样本（256 槽环形缓冲），报告以 `N=` 标注样本数；CesiumJS 侧恒为 `null`（不可比）。 | **不进入对比表**，只在报告里单列并注明不可对比。 |
 | `load.ms` | 导航到 ready 的墙钟耗时（见第 3 节判据）。 | **主对比指标**；含各自库加载与解码路径差异，受缓存与 JIT 抖动影响。 |
 | workload 与像素探针 | 两侧各自记录可见/选中瓦片、三角数、点数、`tileset.statistics` 等；中心 64×64 像素的非背景占比、亮度方差、均值（两侧同一公式）。 | 用于核对两侧确实在渲染同一负载；LOD 选择差异 > 20% 时必须先解释再谈帧时。 |
+
+### 4.1 GPU 时间戳 stride 采样与「真渲染帧」采样窗：`N` 的统计口径
+
+`ViewerOptions.gpuTimingStride`（`Scene` 构造选项同名；正整数，缺省 `1` = 逐帧采样，命令流与引入前
+逐字节相同）：`Scene._gpuTimingSeq` 每次渲染帧自增（seq = 渲染帧序号），只有 `seq % stride === 0` 的帧才
+编码起止时间戳括号（2 个空 compute pass + `resolveQuerySet` + `copyBufferToBuffer` + `mapAsync`）；非采样帧
+零时间戳命令、零 `mapAsync`、不写待配对 cpuMs 表。非正整数在 `Viewer` / `Scene` 构造时抛 `RangeError`。
+
+- **`N` 的统计口径 = 抽帧真值，不是均值、不是外推**：采样窗 `(seqMark, seqMarkEnd]` 内每个采样帧
+  产出一个真实的逐帧 `gpuMs`；报告里的 `N=` 是窗内**成功回读**的样本个数，中位数 / p95 直接对这
+  批样本求分位。非采样帧没有样本、不插值、也不记 0。stride>1 时 N 的理论上限是采样帧数
+  （≈ 窗内渲染帧数 / stride），**不能把 stride 当成「样本数不变」的压缩**。
+- **采样窗由 `scene._gpuTimingSeq` 界定**：页面在采样开始 / 结束时读 `_gpuTimingSeq`（每次 `Scene.render`
+  自增；门控跳过的 rAF 不调 `Scene.render`、不推进），按 `(seqMark, seqMarkEnd]` 过滤样本；stride
+  只改变窗内样本密度，不改变窗口边界语义。
+- **采样窗按「真渲染帧」计（第四波 W4 起，全部引擎基准页）**：GPU 背压门控下 rAF 帧 ≠ 渲染帧——无节流 rAF
+  只有 0.2–0.9 ms，而 `onSubmittedWorkDone` 的兑现延迟约 2 ms（同机负载高时更久），连 GPU 只要 0.06 ms 的轻场景
+  也会被门控节到只有 ~5–10% 的 rAF 真渲染（实测 city-tiles 300 rAF 帧只剩 20 次 `Scene.render`；points-1m 300 渲染 / 4728 rAF）。按 rAF 帧数定窗
+  会让 `N` 与 JIT 预热都随机器负载漂移，所以引擎基准页（`city-tiles` / `gltf-model` / `points-1m` / `splats-1m` /
+  `terrain-imagery` 与对比页引擎侧）的 `sample()` 改为：预热 = `WARMUP` 个 rAF 且再等 `max(60, WARMUP/4)` 次
+  真渲染（兜底 30 s）；采样窗 = 等 **`FRAMES`（300）次 `Scene.render`** 再收窗（兜底 200000 rAF / 60 s），期间每个
+  rAF 间隔照记进 `frameMs`（`frame.*` 仍是 rAF 参考口径）。`state.samplingWindow` 记 `targetRenderedFrames /
+  renderedFrames / rafFrames / capped / warmupCapped`；`capped: true`（采样窗撞 200000 rAF / 60 s 兜底）或
+  `warmupCapped: true`（预热等待撞 30 s 兜底）会进 `check.warnings`（`sampling-window-capped:<场景>` /
+  `sampling-warmup-capped:<场景>`，不单独判失败——样本数门槛仍须满足）。门控关闭 / 垂直同步页面 rAF 帧 = 渲染帧，与旧 rAF 口径逐帧等价。
+- **points-1m 用 stride=1（缺省）**：门控 + 保持帧把提交速率钉在 GPU 消化速率上（在途 ≤ 2 帧），时间戳
+  回读不再被饿死（真机回读到达率 100%），`N = 300 / 1 = 300`，硬门槛 `minValidSamples.gpu = 100` 留 3× 余量。
+  第三波曾用 `gpuStride=4` 对抗无门控时的回读饿死（N 67–81），现在不再需要；stride 机制保留（页面
+  `?gpuStride=` / `diag.mjs --gpu-stride` / 单测），供需要稀疏采样的场景或 A/B 对照使用。所有引擎基准页
+  `stride=1`。
+- **`N` 与 `frame` 样本数**：CPU / GPU 样本数 = 渲染帧数 = `FRAMES`（300，GPU 再 ÷ stride）；`frame` 样本数 =
+  窗内 rAF 间隔数（门控下可达数千——`minValidSamples.frame = 60` 恒满足，但 `frame.*` 分位描述的是 rAF 节拍、
+  不是出帧率；有效渲染帧率要看「渲染帧数 / 窗口墙钟」）。
+
+### 4.2 GPU 背压感知帧门控：`ViewerOptions.gpuBackpressureGating`（缺省开启）
+
+大白话：GPU 像一个排队机，`Scene.render()` 每画一帧就往队伍里放一帧活；如果 GPU 还没干完、队伍里
+已经排了 2 帧没消化，这个 rAF 就不再塞新帧（跳过 `Scene.render`），而是把上一帧的「复印件」原样放回
+画布，等 GPU 干完一帧再真画。以前的做法是硬塞——塞到交换链没缓冲时 `getCurrentTexture()` 直接把主线程
+卡住，CPU 侧量到的 `render` 耗时里混进了「等 GPU」的时间（points-1m 的 CPU p95 尖峰 0.9–1.2 ms、单次
+最长 160 ms 全是这个）。
+
+- **机制**：`Scene.render()` 提交后调 `queue.onSubmittedWorkDone()` 登记一个「在途帧」，Promise 兑现即
+  归还；在途帧数 ≥ 2（`GPU_GATE_MAX_IN_FLIGHT`）时本 rAF 记 `rendered=false`：不进帧间隔环 / FPS
+  计数、自动画质按跳帧记录；`requestRenderMode` 下**不轮询也不消费**调度器脏标记（`shouldRender`
+  返回 true 会清脏，清了不画 = 丢帧），脏状态保留到下一个空闲 rAF 补画。
+- **为什么跳帧还要「保持帧重放」**：Chrome 的合成器要求每个 rAF 都交出一张画布帧。真机对照（points-1m，
+  门控跳帧但不出帧）：600 个 rAF 里 211 个 rAF 间隔 >10 ms（p95 28.8 ms、中位 1.7 ms）——跳过出帧
+  让 Chrome 把无节流 rAF 节流到 ~30 ms 一拍，比阻塞还糟；改成每个 rAF 都交帧后降到 12 个（p95 4.4 ms，
+  含同机并发负载）。所以门控一旦发现「上一帧到下一个 rAF 还没干完」，就让 `Scene` 在每帧末尾把交换链
+  成品 `copyTextureToTexture` 进内部「保持帧」纹理，被门控跳过的 rAF 把它原样拷回交换链再提交
+  （`Scene.presentHeldFrame()`，不跑任何 pass）。像素 = 上一帧成品逐字节拷贝。只留存**显示帧**：
+  `render({ temporal: false })`（SensorCam 非显示采集直接渲染主画布）不留存，保持帧不会被传感器机位
+  画面覆盖。布防有**滞回撤防**：布防后连续 120 个空闲 rAF（`GPU_HOLD_DISARM_FRAMES`，此时在途帧为 0）
+  即停掉留存并释放纹理——一次主线程卡顿导致的偶然布防约 2 s@60Hz 后自动退场。
+- **上限为什么是 2 不是 1**：垂直同步 60 Hz 页面里 GPU 一帧 15 ms 加完成回调的调度延迟就可能跨过下
+  一个 rAF，上限 1 会把临界场景从 60 fps 砍到 30 fps；上限 2 时只要 GPU 跟得上刷新率就永不跳帧。
+  无节流 rAF（基准用 `--disable-frame-rate-limit --disable-gpu-vsync`）下提交速度远超 GPU 消化速度，
+  队列深度被钉在 ≤ 2 帧——门控只在「GPU-bound + 去节流」这种组合下生效；GPU 每帧都在下一个 rAF 前
+  干完的页面（垂直同步下的绝大多数页面）**永不布防**：`Scene` 不多编码任何命令、不多建任何纹理。
+- **画布 usage**：门控开启时 `Context` 配置画布多带 `COPY_SRC | COPY_DST`（`ContextOptions.canvasHoldUsage`，
+  供交换链 ↔ 保持帧互拷）；渲染路径与像素不受 usage 影响。页面若自行 `gpuCanvas.configure(...)` 覆盖了
+  usage（示例页 / 基准页的像素探针会这么做），拷贝会被校验拒绝 → 保持帧**自动停用**并 `console.warn`
+  一次（门控退化为纯跳帧，不抛、不刷 uncapturederror）。探针 reconfigure 时应带上
+  `RENDER_ATTACHMENT | COPY_SRC | COPY_DST`。
+- **兜底**：看门狗按**最早未兑现帧的提交时刻**（每个在途帧记自己的提交时刻，不是「计数从 0 变 1 的
+  时刻」——持续 GPU-bound 时计数永远在 1↔2 之间摆动、不会归零）：最早一帧超过 2000 ms 仍未兑现 →
+  强制解锁并 `console.warn` 只告警一次（`recover()` 换新设备后重置告警位；渲染不会因异常队列停摆）；
+  主线程长停顿（相邻 rAF 间隔 > 1000 ms：同步长任务 / 长 GC / 断点 / 系统睡眠）不算「未兑现时长」——停顿
+  结束时在途帧的提交时刻整体平移到当前时刻、看门狗从停顿结束后再计 2000 ms（不误报；代价：GPU 真挂死
+  且 rAF 被拖到 > 1 s 一拍时看门狗不触发，那种页面本就冻结，只能靠 `device.lost` / TDR 路径）；
+  `destroy()` / `recover()` 复位在途登记、撤防保持帧、以代际 token 丢弃迟到回调，recover 后保持帧
+  停用位也重置（旧设备的瞬态失败不永久连坐新设备）；队列没有 `onSubmittedWorkDone`（测试桩 / 旧实现）
+  → 自动停用门控。`gpuBackpressureGating: false` 关闭后画布配置、命令流与引入前逐字节相同。
+- **对基准口径的影响**：`cpuMs`（`Scene.render` 同步耗时）不再含交换链等待——这是本波 points-1m
+  CPU p95 下降的来源；被门控的 rAF 只付一次纹理拷贝的 CPU（≈0.05 ms）且不计入 `cpuMs`（它没调
+  `Scene.render`）；`frameMs` 仍是 rAF 时间戳间隔（页面侧 `rafIntervalsUntilRenders` 逐 rAF 记，与出帧无关）。GPU 时间戳
+  只量 GPU 忙碌时间，布防后的帧多一次保持帧拷贝（计入 `gpuMs`，1280×720 bgra8unorm 约 0.02–0.05 ms）。
+  `viewer.getDiagnostics().viewer` 给出 `gpuBackpressureGating`（是否生效）、`gpuGatedFrames`（被门控跳过
+  的 rAF 数）与 `gpuHeldFrames`（其中用保持帧填上的帧数），基准页把它们写进 `state`——**报告必须同时
+  给出 gpuGatedFrames**：为 0 说明门控未触发、数字与关闭门控同口径；非 0 说明 CPU / 帧间隔指标是在
+  门控下测得，门控跳过的 rAF 不含场景渲染。基准页采样窗因此按真渲染帧计（300 次 `Scene.render`，
+  `state.samplingWindow` 给出 `renderedFrames / rafFrames / capped / warmupCapped`；见 4.1）。报告里 `fps` 行
+  在门控生效（`state.gpuGatedFrames > 0`）时改标为「rAF 节拍 fps」并附采样窗真渲染帧数——它**不是**有效渲染
+  帧率（有效渲染帧率 = `renderedFrames` / 采样窗墙钟）。CesiumJS 侧没有等价机制（GPU-bound
+  时它的 rAF 会被交换链阻塞），对比页的帧间隔 / CPU p95 列须按 `CAVEATS` 读。
 
 ## 5. 实测报告模板
 
@@ -153,6 +242,7 @@ LOD 差异：<占位：若两侧三角数/点数差 > 20%，写明「同资产�
 7. **LOD 选择差异**：同资产同机位、各引擎自有 LOD 选择；CesiumJS 可见/选中瓦片数不是公开 API；若 workload 表里三角数/点数差 > 20%，须先看 workload 再解读帧时。
 8. **load.ms 含库加载与解码路径差异**：CesiumJS 的 pnts 解码可能走 Worker、引擎在主线程——属真实差异但受缓存与 JIT 抖动影响。
 9. **单次实测只代表当前环境**：结论只陈述本次实测，禁止无口径的「快 X 倍」。
+10. **引擎侧 GPU 背压感知帧门控**：`ViewerOptions.gpuBackpressureGating`（缺省开启）在无节流下 GPU 在途帧达上限的 rAF 不重绘、改把上一帧保持帧拷回交换链——`cpuMs` / `frameMs` 因此不含交换链等待，被门控跳过的 rAF 数见结果 `state.gpuGatedFrames`（Viewer 启动以来的累计值，含 ready / 预热阶段，不能与采样窗 rAF 帧数相减；窗内实际渲染帧数看 `state.samplingWindow.renderedFrames` / `rafFrames`）；CesiumJS 侧无等价机制。帧间隔 / CPU p95 列须按 `docs/perf/README.md` 4.2 读，两侧渲染帧率不可直接用 `frame.medianMs` 反推。
 
 ## 7. 复现命令
 
@@ -230,8 +320,9 @@ npm run bench:compare -- --fixtures-dir .omc/tmp/bench/fixtures
 - **`--compare <prev.json>`**：`result.json` 里带上本次与上次逐场景关键指标（`gpu.medianMs` / `gpu.p95Ms` /
   `cpu.medianMs` / `cpu.p95Ms` / `frame.medianMs` / `load.ms`）的 Δ 与 Δ%，`report.md` 末尾输出对比表；
   **仅信息展示**，不参与预算判定与退出码，上次文件缺失 / 非法只记警告。
-- **`minValidSamples` 按指标覆写**：`budgets.json` 中可写 `{ "gpu": 50 }` 这类对象，只放宽指定指标，未写的沿用
-  `defaults` / 统一值（默认 60）；数值写法等价于三指标统一。`points-1m.minValidSamples.gpu = 50` 是帧计时 stride
-  改动落地前的保守暂定值（实测 `points-1m` 的 GPU 有效样本 67–80）；`splats-1m:lodOrbit` / `splats-1m:budget200kOrbit`
-  的 `limits` 已按真机实测标定（见 `budgets.json` 的 `calibrated.note`）。
+- **`minValidSamples` 按指标覆写**：`budgets.json` 中可写 `{ "gpu": 100 }` 这类对象，只覆写指定指标，未写的沿用
+  `defaults` / 统一值（默认 60）；数值写法等价于三指标统一。第四波（W4）起 `points-1m.minValidSamples.gpu = 100`
+  （硬指标 N ≥ 100）：该场景采样窗按 300 次真渲染帧计（见 4.1）且 `gpuStride=1`，N = 300，门槛留 3× 余量
+  （旧口径 50 / stride=4 已过时）；
+  `splats-1m:lodOrbit` / `splats-1m:budget200kOrbit` 的 `limits` 已按真机实测标定（见 `budgets.json` 的 `calibrated.note`）。
 

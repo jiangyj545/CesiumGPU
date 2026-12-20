@@ -50,6 +50,12 @@ async function withTimeout(promise, ms, what) {
   }
 }
 
+// GPU timestamp stride for the points-1m page (ViewerOptions.gpuTimingStride). 第四波（W4）起取 1（逐渲染帧采样）：
+// GPU 背压门控 + 保持帧把提交速率钉在 GPU 消化速率上（在途 ≤ 2 帧），时间戳回读不再被饿死（实测回读到达率 100%），
+// 且采样窗按「真渲染帧数」计（page 侧 renderedTotal 计数，见 points-1m.html sample()）：N = FRAMES / stride = 300。
+// stride > 1 机制保留（页面 ?gpuStride / diag --gpu-stride / stride 单测），points-1m 不再需要它来换样本数。
+const GPU_STRIDE = 1;
+
 function buildPagePath(ctx) {
   const qs = new URLSearchParams({
     engineUrl: engineUrl(),
@@ -57,6 +63,7 @@ function buildPagePath(ctx) {
     frames: String(ctx.frames),
     fixture: '/fixtures/points-1m/tileset.json',
     cam: `${CAMERA.lon},${CAMERA.lat},${CAMERA.height},${CAMERA.headingDeg},${CAMERA.pitchDeg}`,
+    gpuStride: String(GPU_STRIDE),
   });
   return `${PAGE_URL}?${qs}`;
 }
@@ -85,7 +92,7 @@ function assembleDetails(outcome, cdpErrors) {
       pageErrors: Array.isArray(sample.pageErrors) ? sample.pageErrors : [],
       cdpErrors: cdpErrors,
     },
-    state: sample.state || {},
+    state: { ...(sample.state || {}), samplingWindow: sample.samplingWindow || null },
     memory: sample.memory || { jsHeapMB: null, vramEstimateMB: null, note: 'no sample' },
   };
 }

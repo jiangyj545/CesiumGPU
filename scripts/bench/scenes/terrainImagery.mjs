@@ -89,7 +89,7 @@ function assembleDetails(outcome, cdpErrors) {
       pageErrors: Array.isArray(sample.pageErrors) ? sample.pageErrors : [],
       cdpErrors: cdpErrors,
     },
-    state: sample.state || {},
+    state: { ...(sample.state || {}), samplingWindow: sample.samplingWindow || null },
     memory: sample.memory || { jsHeapMB: null, vramEstimateMB: null, note: 'no sample' },
   };
 }

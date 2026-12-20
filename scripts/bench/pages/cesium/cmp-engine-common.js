@@ -8,6 +8,8 @@
 
 export async function bootEngineBench(sceneKind) {
   const q = new URLSearchParams(location.search);
+  // GPU 背压门控开关（ViewerOptions.gpuBackpressureGating）：?gating=0 关闭，其余 = 开启（与引擎缺省一致）。
+  const GATING = q.get('gating') !== '0';
   const numParam = (name, dflt) => {
     const v = parseFloat(q.get(name));
     return Number.isFinite(v) ? v : dflt;
@@ -38,6 +40,7 @@ export async function bootEngineBench(sceneKind) {
   });
   let sampling = false;
   const cpuSamples = [];
+  let renderedTotal = 0; // 真渲染帧计数（Scene.render 调用次数；GPU 背压门控下 rAF 帧 ≠ 渲染帧，预热与采样窗都按它计）
 
   const bench = {
     gpuSupported: false,
@@ -70,7 +73,7 @@ export async function bootEngineBench(sceneKind) {
   async function boot() {
     if (!CAM || !FIXTURE || !ENGINE_URL) throw new Error('missing cam/fixture/engineUrl query params');
     const engine = await import(ENGINE_URL);
-    viewer = new engine.Viewer('cesiumContainer', { autoQuality: false, requestRenderMode: false, gpuTiming: true });
+    viewer = new engine.Viewer('cesiumContainer', { autoQuality: false, requestRenderMode: false, gpuTiming: true, gpuBackpressureGating: GATING });
     // 与 CesiumJS 参照页对齐的「两侧共同设定」：引擎缺省没有天空盒/大气/雾/太阳/月亮 pass。
     // 椭球面必须无光照并置黑（引擎 Globe 缺省 enableLighting=true + 蓝色 baseColor，否则探针
     // 均值是受光蓝椭球）；必须在 initialize() 之前赋值：Globe.initialize() 创建椭球图元时
@@ -108,6 +111,7 @@ export async function bootEngineBench(sceneKind) {
     scene.render = function wrappedRender() {
       const t0 = performance.now();
       const r = origRender.apply(scene, arguments);
+      renderedTotal++;
       if (sampling) cpuSamples.push(performance.now() - t0);
       return r;
     };
@@ -170,28 +174,46 @@ export async function bootEngineBench(sceneKind) {
     });
   }
 
-  function rafIntervals(n, out) {
+
+  // 门控下 rAF 帧 ≠ 渲染帧：等到「真渲染帧」达到 target 再放行（兜底 maxMs，正常路径不会触到）。
+  function waitForRenders(target, maxMs) {
     return new Promise((resolve) => {
+      const start = renderedTotal;
+      const t0 = performance.now();
+      requestAnimationFrame(function tick() {
+        if (renderedTotal - start >= target || performance.now() - t0 >= maxMs) resolve(renderedTotal - start >= target);
+        else requestAnimationFrame(tick);
+      });
+    });
+  }
+  // 记录每个 rAF 间隔进 out，直到窗口内真渲染帧达到 target（或撞到 maxRafFrames / maxMs 兜底）。
+  function rafIntervalsUntilRenders(target, out, maxRafFrames, maxMs) {
+    return new Promise((resolve) => {
+      const start = renderedTotal;
       let prevTs = null;
-      let got = 0;
+      let rafs = 0;
+      const t0 = performance.now();
       requestAnimationFrame(function tick(ts) {
-        if (prevTs !== null) {
-          out.push(ts - prevTs);
-          got++;
-          if (got >= n) { resolve(); return; }
-        }
+        if (prevTs !== null) out.push(ts - prevTs);
         prevTs = ts;
+        rafs++;
+        if (renderedTotal - start >= target || rafs >= maxRafFrames || performance.now() - t0 >= maxMs) {
+          resolve({ rafs, timeout: rafs >= maxRafFrames || performance.now() - t0 >= maxMs });
+          return;
+        }
         requestAnimationFrame(tick);
       });
     });
   }
-
   async function sample() {
     await rafDelay(WARMUP);
+    // 门控下 WARMUP 个 rAF 可能只含少量 Scene.render（冷 JIT 会污染窗口）：再等到至少 max(60, WARMUP/4) 次真渲染（兜底 30 s）
+    const warmOk = await waitForRenders(Math.max(60, Math.floor(WARMUP / 4)), 30000); // false = 撞到 30 s 兜底（异常信号）
     const frameMs = [];
     const gpuStart = scene.gpuTimingSupported === true && Array.isArray(scene.gpuFrameSamples) ? scene.gpuFrameSamples.length : -1;
     sampling = true;
-    await rafIntervals(FRAMES, frameMs);
+    // 采样窗 = FRAMES 次真渲染帧（GPU 背压门控跳过的 rAF 不调 Scene.render；rAF 间隔照记进 frameMs）；兜底 200000 rAF / 60 s
+    const win = await rafIntervalsUntilRenders(FRAMES, frameMs, 200000, 60000);
     sampling = false;
     // L17：探针帧不属于采样区间——GPU 样本在 runProbe() 之前切片（探针的 copyTextureToBuffer
     // 会额外产生 GPU 帧/样本）；先让出事件循环片刻，等在途的 mapAsync 回读回调把样本推入。
@@ -206,6 +228,7 @@ export async function bootEngineBench(sceneKind) {
     const probe = await runProbe();
     return {
       frameMs: frameMs,
+      samplingWindow: { targetRenderedFrames: FRAMES, renderedFrames: cpuSamples.length, rafFrames: win.rafs, capped: win.timeout, warmupCapped: !warmOk },
       cpuMs: cpuSamples.slice(),
       cpuSource: 'scene.render-wrap',
       gpuMs: gpuMs,
@@ -236,7 +259,7 @@ export async function bootEngineBench(sceneKind) {
         device: device,
         format: format,
         alphaMode: 'opaque',
-        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST,
       });
       buf = device.createBuffer({ size: bytesPerRow * H, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
       let copied = false;
@@ -350,6 +373,10 @@ export async function bootEngineBench(sceneKind) {
       dpr: window.devicePixelRatio,
       renderScale: diag ? diag.viewer.renderScale : null,
       requestRenderMode: diag ? diag.viewer.requestRenderMode : null,
+      // GPU 背压门控留痕：是否生效 / 被门控跳过的 rAF 帧数（0 = 门控未触发，数字与关闭门控同口径）
+      gpuBackpressureGating: diag ? diag.viewer.gpuBackpressureGating : null,
+      gpuGatedFrames: diag ? diag.viewer.gpuGatedFrames : null,
+      gpuHeldFrames: diag ? diag.viewer.gpuHeldFrames : null,
       // Scene.getDiagnostics().scene.taa 的语义是「TaaController 已创建」而非「已启用」；
       // 这里直接读控制器 enabled，原诊断字段改名 taaControllerExists 保留以免再误读。
       taa: scene && scene.taa ? scene.taa.enabled === true : null,

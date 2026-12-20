@@ -105,10 +105,10 @@ npm run build:lib && npm run e2e         # 与 e2e.yml 的步骤一致
   要求 `--repeat >= 3`（否则需 `--force`）。新变体（如 `splats-1m:lodOrbit`、`splats-1m:budget200kOrbit`）
   首次真机标定后才会出现在本机指纹的基线里；在标定前 `--check` 只会告警、不会拿错键比。
 - **阈值覆写**：`scripts/bench/budgets.json` 的 `defaults.minValidSamples` / 场景段 `minValidSamples`
-  既可以是数字（三指标共用旧行为），也可以是 `{ "gpu": 50 }` 这类按指标对象（缺省指标回落到上一层的统一值，
-  合并顺序：硬缺省 60 → `defaults` → 场景段）。当前 `points-1m.minValidSamples.gpu = 50` 是
-  `gpuTimingStride`（帧计时采样步长）落地前的保守暂定值（实测 `points-1m` 的 GPU 有效样本 67–80）；引擎侧 stride
-  改动本轮 deferred，落地后应重写该值（并同步 `calibrated.note`）。`splats-1m:lodOrbit` / `splats-1m:budget200kOrbit`
+  既可以是数字（三指标共用旧行为），也可以是 `{ "gpu": 100 }` 这类按指标对象（缺省指标回落到上一层的统一值，
+  合并顺序：硬缺省 60 → `defaults` → 场景段）。第四波（W4）起 `points-1m.minValidSamples.gpu = 100`：引擎侧
+  `gpuTimingStride` 与 GPU 背压门控已落地，所有引擎基准页 `gpuStride=1` 且采样窗按 `FRAMES` 次**真渲染帧**计（门控下 rAF 帧 ≠
+  渲染帧；页面 `state.samplingWindow` 记 `renderedFrames / rafFrames / capped / warmupCapped`；`capped` / `warmupCapped` 进 `check.warnings`），points-1m 的 N = 300。`splats-1m:lodOrbit` / `splats-1m:budget200kOrbit`
   的 `limits` 已按真机实测标定（`runId 20261219-080043`）。
 - **与上次对比（信息展示）**：在 `run.mjs` 任意一次运行加 `--compare <上次 result.json>`，
   报告的 `## 与上次对比（--compare）` 段会输出逐场景关键指标（`gpu.medianMs` / `gpu.p95Ms` / `cpu.medianMs` /
@@ -116,6 +116,8 @@ npm run build:lib && npm run e2e         # 与 e2e.yml 的步骤一致
   **不参与预算判定与退出码**；上次文件缺失/不是 bench result 只记警告并在段内说明，不中断运行。
   例：`node scripts/bench/run.mjs --check --repeat 3 --compare .omc/tmp/bench/<上次>/result.json`。
   `bench.yml` 当前未自动传 `--compare`（artifact 里保留历次 `run-<run_id>/result.json`，可在手动触发时自行对比）。
+- **归因诊断**：某场景超预算时跑 `node scripts/bench/diag.mjs --scene <场景> --profile`（不改引擎的逐帧分段计时 + CDP CPU Profile，
+  输出 `.omc/tmp/perf-diag/<runId>/`；说明见 `scripts/bench/README.md`「归因工具 diag.mjs」）。
 
 ## 7. 两个 workflow 的固定事实（不要按记忆改脚本）
 

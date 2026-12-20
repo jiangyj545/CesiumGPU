@@ -31,7 +31,7 @@ npm run bench:compare              # CesiumJS 1.148.1 同机对比（需缓存�
 |---|---|---|
 | `city-tiles` | 3D Tiles b3dm 城市（scale 2，160 瓦片 / 5120 栋），固定斜俯视 | `city-tiles.html` |
 | `gltf-model` | 80×CesiumMilkTruck + 40×groundvehicle（120 实例） | `gltf-model.html` |
-| `points-1m` | 3D Tiles pnts 点云 4×262144 = 1,048,576 点 | `points-1m.html` |
+| `points-1m` | 3D Tiles pnts 点云 4×262144 = 1,048,576 点；GPU-bound 场景：所有引擎页采样窗按 300 次**真渲染帧**计（GPU 背压门控下 rAF 帧 ≠ 渲染帧），`gpuStride=1` 逐渲染帧采样 GPU 时间戳（见 `docs/perf/README.md` 4.1 / 4.2） | `points-1m.html` |
 | `splats-1m` | 1,000,000 高斯 PLY；`variants`: `full` / `fullOrbit` / `lod` / `budget200k` / `lodOrbit` / `budget200kOrbit`（展开为 `splats-1m:<variant>`；`*Orbit` = 相机绕视点 heading 每帧 +0.5°。LOD 不可用时只测 `full` / `fullOrbit`，看 `lod.supported`） | `splats-1m.html` |
 | `terrain-imagery` | 程序化 DEM + 本地单图影像（fidelity 降级说明见报告） | `terrain-imagery.html` |
 
@@ -48,13 +48,15 @@ npm run bench:compare              # CesiumJS 1.148.1 同机对比（需缓存�
 - **主指标 = `gpu.medianMs` / `cpu.medianMs`**；`frame` 是 rAF 间隔参考（已加 `--disable-frame-rate-limit --disable-gpu-vsync`，无头下仍可能被合成器节拍卡住）。
 - **GPU 样本可信度护栏**：有效样本中 `gpuMs <= 0` 占比 >50%，或中位 `gpuMs > max(frame 中位 × 1.5 + 0.5 ms, 50 ms)`（绝对值下限 50 ms：去帧率限制后 GPU-bound 帧的 GPU 耗时本就可大于 rAF 间隔，不按帧时倍数误伤）→ 丢弃 GPU 样本、`timingSource = raf-fallback`、`gpuFallbackReason = implausible-gpu-samples`（硬失败）。
 - **硬失败（任何机器、任何模式）**：场景 error、`pageErrors` / `cdpErrors` 非空、探针 `nonBgRatio` / `variance` 低于阈值或缺失、cleanup 不净、有效样本 < `minValidSamples`、GPU 计时回退。
+- **GPU 时间戳 stride 采样**：`ViewerOptions.gpuTimingStride`（正整数，缺省 `1` = 逐渲染帧采样）；`points-1m` 第四波起也用 `stride=1`（门控 + 保持帧下回读到达率 100%，不再需要抽帧），`?gpuStride=` / `diag.mjs --gpu-stride` 保留做 A/B。有效样本 `N` 是采样窗内成功回读的**抽帧真值**个数（不插值、不按窗内帧数外推，理论上限 ≈ 窗内渲染帧数 / stride）。所有引擎基准页的采样窗按**真渲染帧**计（页面等 `FRAMES` 次 `Scene.render` 再收窗，兜底 200000 rAF / 60 s；预热再等 `max(60, WARMUP/4)` 次真渲染）——门控跳过的 rAF 不渲染，rAF 帧数不再代表渲染帧数；`state.samplingWindow` 记 `targetRenderedFrames / renderedFrames / rafFrames / capped / warmupCapped`（`capped` / `warmupCapped` 为 true → `check.warnings` 的 `sampling-window-capped` / `sampling-warmup-capped`）；详见 `docs/perf/README.md` 4.1。
+- **GPU 背压感知帧门控**（`ViewerOptions.gpuBackpressureGating`，缺省开启）：GPU 在途帧达 2 帧时该 rAF 跳过 `Scene.render`，改把上一帧保持帧拷回交换链（不跑 pass）；垂直同步下 GPU 跟得上刷新率的页面永不布防（命令流逐字节不变）。CPU / 帧间隔指标因此不含「等交换链」的时间，被门控的 rAF 不计入 `cpuMs`；基准页把 `state.gpuBackpressureGating` / `state.gpuGatedFrames` / `state.gpuHeldFrames` 写进结果（报告须给出）。`?gating=0` 关闭；`diag.mjs --gating 0|1` 做 A/B；详见 `docs/perf/README.md` 4.2。
 - 环境指纹 `env.gpuFingerprint = <vendor>-<architecture>-chrome<major>-<W>x<H>`（viewport 经 CDP `Emulation.setDeviceMetricsOverride` 强制 1280×720，`env.viewportOverride` 记成功/false）；探测失败用 `unknown-…` 占位，永不为 null。
 
 ## 预算与判定（`scripts/bench/budgets.json`）
 
 - `defaults`：`warmupFrames` / `sampleFrames` / `repeat` / `minValidSamples` / `maxBaselineSpreadPct` / `probes`。
-- `minValidSamples` 写法：数值（如 `60`）= `gpu` / `cpu` / `frame` 三指标统一门槛；对象 `{ gpu?, cpu?, frame? }` = 按指标覆写，未写的指标沿用统一值。合并顺序：硬缺省 60 → `defaults.minValidSamples` → 场景段 `minValidSamples`（非法/缺失忽略回落）。当前 `points-1m` 用 `{ "gpu": 50 }`（引擎帧计时 stride 落地前的保守暂定值，待真机重标）。
-- `scenes.<key>`：`warmupFrames`、`limits.max`（绝对上限，**仅参考机**：指纹前缀/浏览器主版本匹配 `referenceMachine` 才判，否则记 `limits-skipped-nonreference` 警告）、`regression`（`pct` + `minAbsMs`，判据 `delta > base × pct% 且 delta > minAbsMs`）、`probes`。
+- `minValidSamples` 写法：数值（如 `60`）= `gpu` / `cpu` / `frame` 三指标统一门槛；对象 `{ gpu?, cpu?, frame? }` = 按指标覆写，未写的指标沿用统一值。合并顺序：硬缺省 60 → `defaults.minValidSamples` → 场景段 `minValidSamples`（非法/缺失忽略回落）。当前 `points-1m` 用 `{ "gpu": 100 }`（第四波硬指标 N ≥ 100；该场景采样窗 = 300 次真渲染帧、`gpuStride=1` → N = 300，门槛留 3× 余量）。
+- `scenes.<key>`：`warmupFrames`、`limits.max`（绝对上限，**仅参考机**：指纹前缀/浏览器主版本匹配 `referenceMachine` 才判，否则记 `limits-skipped-nonreference` 警告）、`regression`（`pct` + `minAbsMs`，判据 `delta > base × pct% 且 delta > minAbsMs`）、`probes`。可判指标：`gpu.medianMs` / `gpu.p95Ms` / `cpu.medianMs` / `cpu.p95Ms` / `frame.p95Ms` / `load.ms`（`BUDGET_METRICS`；基线条目写 `cpu.p95Ms` / `frame.p95Ms` 及各自 `spreadPct`，第四波硬指标即通过 `limits` 进门禁）。
 - `--check` 追加：机器指纹匹配基线（`scripts/bench/baselines.json`）时判相对回归与参考机上限；不匹配只 warning `baseline-missing`（`--require-baseline` 升级为失败）；按指标噪声护栏——基线 `spreadPct[metric]` > `maxBaselineSpreadPct` 时只把该指标的回归失败降为 warning（旧基线单 `p95SpreadPct` 字段兼容读取）。
 - 真实场景注册表必须全部登记在 `budgets.json`，缺段启动即报错。
 
@@ -80,9 +82,48 @@ node scripts/bench/run.mjs --repeat 3 --write-baseline [--force]
 3. 页面放 `scripts/bench/pages/<name>.html`，通过 `withBenchSession` 起会话（见 `scripts/bench/lib/session.mjs`）；
 4. `npm run bench:list` 确认 `[ready]`，真机标定后 `--write-baseline`。
 
+## 归因工具 diag.mjs（逐帧分段计时 + 可选 CPU Profile）
+
+大白话：`run.mjs` 只回答「一帧几毫秒、超没超预算」；`diag.mjs` 回答「这几毫秒花在哪一段代码、尖峰帧是哪一段突然变慢」。
+它**不改引擎、不改基准页面**：页面 ready 后经 CDP `Runtime.evaluate` 注入一段自包含脚本，把 `Scene.render()` 调用链上的方法
+（globe / terrainLayer / 影像层 update 与 `_flushUploads`、`_syncTilePrimitives` / `_syncTerrainPrimitives`、阴影、各 pass 的 `updateCamera` / `execute`、
+effects、TAA / 后处理入口、GPU 时间戳 `beginFrame` / `endFrame` / `readback`、`Context.getCurrentTextureView` / `submit` / `writeBuffer`、
+Viewer 循环里的 `preRender` / `clock.tick` / `_applyInertia` / `autoQuality.*`）逐个包一层 `performance.now()` 差值、按帧累加，
+同时记 rAF 间隔与 longtask；`--profile` 时再用 CDP `Profiler`（100 µs 采样）采 `.cpuprofile` 并聚合 self / inclusive / GC 占比。
+
+```bash
+node scripts/bench/diag.mjs                                           # 两个场景，600 帧，120 帧预热
+node scripts/bench/diag.mjs --scene points-1m --profile --frames 400  # 带 CPU Profile
+node scripts/bench/diag.mjs --scene points-1m --gpu-stride 4           # 与第三波旧口径（stride 4）对比时间戳回读挤压；缺省已是 1
+node scripts/bench/diag.mjs --scene points-1m --gating 0                # 关闭 GPU 背压门控做 A/B（缺省不传 = 页面缺省开启）
+node scripts/bench/diag.mjs --repeat 2 --json > diag.json              # stdout 只出最终 JSON（日志走 stderr）
+```
+
+- 输出：`.omc/tmp/perf-diag/<runId>/<scene>[-r<k>]/{frames.json（逐帧表）, segments.json（分段统计 + 未命中清单）, profile.cpuprofile（--profile）, summary.md}`
+  + 总 `summary.md` + `diag.json`（与 `--json` 同构）。
+- 口径：帧边界 = Viewer 循环首步 `clock.tick`（无 clock 时退回 `viewer.preRender`；两者都链式包住、不改页面）；`preRender` 段 = 页面
+  `viewer.preRender` 回调耗时（points-1m 的 `tileset.update` 落在里面）；`render` 段 = `Scene.render()`
+  同步耗时（与 bench `cpuMs` 同口径）；尖峰帧 = `render ≥ p95`（nearest-rank），`summary.md` 给 spike vs normal 各段中位对比（Δ / Δ% / 倍数），
+  `rafInterval` 同样切一遍。
+- 实例捕获：页面里 `viewer / scene / tileset` 是 `<script type="module">` 的模块作用域变量、**不在 `window` 上**；注入脚本用与页面相同的模块
+  URL 加载引擎（`import()`，失败则回退 `<script type="module">`；同一模块实例），临时包 `Viewer.prototype._applyInertia` /
+  `Scene.prototype.updateDynamicEntities` /
+  `Tileset3D.prototype.update` 捕获实例后立即还原原型，再在实例上挂计时。拿不到的对象（TAA / SSAO / postProcess 惰性创建、未挂地形 /
+  影像）进「未命中」清单并给出路径，不猜路径。
+- 退出码：0 成功｜1 场景失败 / 注入或捕获失败 / 页面或 CDP 报错 / 清理不净｜2 用法。独立入口，不影响 `npm run bench` / `--check`。
+
+局限：方法包裹每段约 0.3 µs 开销（30+ 段 ≈ 10 µs/帧，远小于毫秒级指标，但别拿它和 bench 的绝对值逐位比）；分段嵌套（parent 段 inclusive
+含子段，各段之和可 > render）；Profiler 100 µs 采样对 < 100 µs 的段只能看量级；`(program)` / `(idle)` 等 V8 伪帧单列、不进函数榜；
+rAF 间隔来自注入脚本的独立 rAF tick，与帧序最多差一帧；聚合逻辑在 `scripts/bench/lib/diag.mjs`（纯函数，单测 `tests/bench/diag.spec.ts`）。
+
 ## 局限
 
 - 无头 Chrome 的 rAF 节拍与调度抖动仍存在：门禁用 `--repeat 3` 取中位、按指标离散度护栏、相对回归为主。
 - 只在本机同指纹下可横比；不同 GPU / 驱动 / 浏览器 / 视口的数字不可直接比较。
 - `terrain-imagery` 用本地单图影像（非多级瓦片流送），属 fidelity 降级。
 - 跨引擎对比（WebGPU vs WebGL2）见 `scripts/bench/compare-cesium.mjs` 与 `docs/perf/README.md` 的口径差异清单。
+- **GPU 背压门控下的读数**：门控跳过的 rAF 不调 `Scene.render`，所以 `cpuMs` 只含真渲染帧、被门控的 rAF 只付一次保持帧拷贝；
+  `frameMs` 仍是每个 rAF 的间隔（与出帧无关）。结果 `state.gpuGatedFrames / gpuHeldFrames / samplingWindow`
+  （渲染帧数、窗口内 rAF 帧数）必须随数字一起读——GPU-bound 场景的有效渲染帧率 ≠ 1000 / frame.median（报告 `fps` 行在门控生效时会改标为「rAF 节拍 fps」并附采样窗真渲染帧数）。
+  `diag.mjs` 同样按 rAF 记帧：被门控的 rAF 记为 render=0，会拉低 render 的 p50/p95，summary 头会打印门控留痕，
+  看真渲染帧耗时请用分段表与 bench 的 cpuMs。

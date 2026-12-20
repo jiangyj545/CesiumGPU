@@ -24,6 +24,8 @@
  * LOD feature detect: typeof engine.SplatLayer?.fromDataAsync === 'function'.
  */
 const q = new URLSearchParams(location.search);
+// GPU 背压门控开关（ViewerOptions.gpuBackpressureGating）：?gating=0 关闭，其余 = 开启（与引擎缺省一致）。
+const GATING = q.get('gating') !== '0';
 const numParam = (name, dflt) => {
   const v = parseFloat(q.get(name));
   return Number.isFinite(v) ? v : dflt;
@@ -69,6 +71,7 @@ let rejectReady = null;
 const readyPromise = new Promise((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
 let sampling = false;
 const cpuSamples = [];
+let renderedTotal = 0; // 真渲染帧计数（Scene.render 调用次数；GPU 背压门控下 rAF 帧 ≠ 渲染帧，预热与采样窗都按它计）
 let viewer = null;
 let scene = null;
 let engineRef = null;
@@ -142,7 +145,7 @@ async function boot() {
   }
   if (!engine) engine = await import('@engine');
   engineRef = engine;
-  viewer = new engine.Viewer('cesiumContainer', { autoQuality: false, requestRenderMode: false, gpuTiming: true });
+  viewer = new engine.Viewer('cesiumContainer', { autoQuality: false, requestRenderMode: false, gpuTiming: true, gpuBackpressureGating: GATING });
   await viewer.initialize();
   scene = viewer.scene;
   const device = viewer.context && viewer.context.device;
@@ -168,6 +171,7 @@ async function boot() {
   scene.render = function wrappedRender() {
     const t0 = performance.now();
     const r = origRender.apply(scene, arguments);
+    renderedTotal++;
     if (sampling) cpuSamples.push(performance.now() - t0);
     return r;
   };
@@ -306,24 +310,41 @@ function rafDelay(n) {
   });
 }
 
-function rafIntervals(n, out) {
+
+// 门控下 rAF 帧 ≠ 渲染帧：等到「真渲染帧」达到 target 再放行（兜底 maxMs，正常路径不会触到）。
+function waitForRenders(target, maxMs) {
   return new Promise((resolve) => {
+    const start = renderedTotal;
+    const t0 = performance.now();
+    requestAnimationFrame(function tick() {
+      if (renderedTotal - start >= target || performance.now() - t0 >= maxMs) resolve(renderedTotal - start >= target);
+      else requestAnimationFrame(tick);
+    });
+  });
+}
+// 记录每个 rAF 间隔进 out，直到窗口内真渲染帧达到 target（或撞到 maxRafFrames / maxMs 兜底）。
+function rafIntervalsUntilRenders(target, out, maxRafFrames, maxMs) {
+  return new Promise((resolve) => {
+    const start = renderedTotal;
     let prevTs = null;
-    let got = 0;
+    let rafs = 0;
+    const t0 = performance.now();
     requestAnimationFrame(function tick(ts) {
-      if (prevTs !== null) {
-        out.push(ts - prevTs);
-        got++;
-        if (got >= n) { resolve(); return; }
-      }
+      if (prevTs !== null) out.push(ts - prevTs);
       prevTs = ts;
+      rafs++;
+      if (renderedTotal - start >= target || rafs >= maxRafFrames || performance.now() - t0 >= maxMs) {
+        resolve({ rafs, timeout: rafs >= maxRafFrames || performance.now() - t0 >= maxMs });
+        return;
+      }
       requestAnimationFrame(tick);
     });
   });
 }
-
 async function sample() {
   await rafDelay(WARMUP);
+  // 门控下 WARMUP 个 rAF 可能只含少量 Scene.render（冷 JIT 会污染窗口）：再等到至少 max(60, WARMUP/4) 次真渲染（兜底 30 s）
+  const warmOk = await waitForRenders(Math.max(60, Math.floor(WARMUP / 4)), 30000); // false = 撞到 30 s 兜底（异常信号）
   const frameMs = [];
   // L17: bound the GPU sample window by encoded frame seq, not by arrived samples. Samples are
   // pushed asynchronously on readback (lastGpuSeq() lags by frames and can even be -1 when rAF
@@ -333,7 +354,8 @@ async function sample() {
   const nextAtStart = nextGpuSeq();
   const seqMark = nextAtStart !== null ? nextAtStart - 1 : lastGpuSeq();
   sampling = true;
-  await rafIntervals(FRAMES, frameMs);
+  // 采样窗 = FRAMES 次真渲染帧（GPU 背压门控跳过的 rAF 不调 Scene.render；rAF 间隔照记进 frameMs）；兜底 200000 rAF / 60 s
+  const win = await rafIntervalsUntilRenders(FRAMES, frameMs, 200000, 60000);
   sampling = false;
   const nextAtEnd = nextGpuSeq();
   const seqMarkEnd = nextAtEnd !== null ? nextAtEnd - 1 : lastGpuSeq();
@@ -347,6 +369,7 @@ async function sample() {
   }
   return {
     frameMs,
+    samplingWindow: { targetRenderedFrames: FRAMES, renderedFrames: cpuSamples.length, rafFrames: win.rafs, capped: win.timeout, warmupCapped: !warmOk },
     cpuMs: cpuSamples.slice(),
     cpuSource: 'scene.render-wrap',
     gpuMs: gpuMs,
@@ -379,7 +402,7 @@ async function runProbe() {
       device: device,
       format: format,
       alphaMode: 'opaque',
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST,
     });
     buf = device.createBuffer({ size: bytesPerRow * H, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
     let copied = false;
@@ -491,6 +514,10 @@ function collectState() {
     autoQuality: !!(scene && scene.autoQuality && scene.autoQuality.enabled === true),
     renderScale: viewerDiag ? viewerDiag.renderScale : null,
     requestRenderMode: viewerDiag ? viewerDiag.requestRenderMode : null,
+    // GPU 背压门控留痕：是否生效 / 被门控跳过的 rAF 帧数（0 = 门控未触发，数字与关闭门控同口径）
+    gpuBackpressureGating: viewerDiag ? viewerDiag.gpuBackpressureGating : null,
+    gpuGatedFrames: viewerDiag ? viewerDiag.gpuGatedFrames : null,
+    gpuHeldFrames: viewerDiag ? viewerDiag.gpuHeldFrames : null,
     taa: !!(scene && scene.taa && scene.taa.enabled === true),
     taaController: sceneDiag ? sceneDiag.taa : null,
     shadows: sceneDiag ? sceneDiag.shadow : null,
