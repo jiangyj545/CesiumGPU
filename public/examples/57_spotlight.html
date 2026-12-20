@@ -93,18 +93,19 @@ struct VSOut {
   }
 
   if (input.uv.y < 1.5) {
-    // 锥面：旋转光束条纹 + 顶部亮、底部散
+    // 锥面：柔和旋转光束 + 顶部亮、底部渐散（边缘 smoothstep 收口避免硬直边）
     let v    = input.uv.y;
     let ang  = input.uv.x * 6.2831853;
-    let beam = pow(0.5 + 0.5 * sin(ang * 3.0 - spot.time * spot.speed), 2.0);
-    let alpha = spot.color.a * pow(1.0 - v, 1.25) * (0.22 + 0.78 * beam);
-    return vec4<f32>(spot.color.rgb * alpha * 1.8, alpha);
+    let beam = 0.66 + 0.34 * sin(ang * 3.0 - spot.time * spot.speed);
+    let edge = smoothstep(0.0, 0.06, v) * (1.0 - smoothstep(0.86, 1.0, v));
+    let alpha = spot.color.a * pow(1.0 - v, 1.05) * beam * edge * 0.62;
+    return vec4<f32>(spot.color.rgb * alpha * 1.15, alpha);
   } else {
-    // 地面光斑：径向辉光 + 脉动
+    // 地面光斑：径向柔和辉光（中心不过曝、边缘平滑归零）+ 轻微脉动
     let r     = input.uv.x;
-    let glow  = pow(1.0 - r, 2.2);
-    let pulse = 0.78 + 0.22 * sin(spot.time * 2.2);
-    let alpha = spot.color.a * glow * pulse * 0.85;
+    let glow  = pow(max(1.0 - r, 0.0), 3.0) * (0.75 + 0.25 * (1.0 - smoothstep(0.7, 1.0, r)));
+    let pulse = 0.88 + 0.12 * sin(spot.time * 2.2);
+    let alpha = spot.color.a * glow * pulse * 0.42;
     return vec4<f32>(spot.color.rgb * alpha, alpha);
   }
 }
@@ -261,14 +262,22 @@ struct VSOut {
 
     async function demo(viewer, engine) {
       const info = document.getElementById('info');
+      // 黄昏基调：压低太阳光让城市变暗，探照灯与地面波纹才有对比（留 0.55 保住底图可读性）
+      if (viewer.scene.lights[0]) viewer.scene.lights[0].intensity = 0.55;
+      viewer.scene.backgroundColor = new engine.Color(0.02, 0.03, 0.06, 1);
+      // 斜侧视角：相机退到南侧 60 km 高、俯角 -0.66，两盏灯的光锥（含灯点 apex）与地面光环完整入画
+      viewer.camera.setView({
+        destination: { lon: 116.41, lat: 38.8, height: 110_000 },
+        orientation: { heading: 0, pitch: -0.66 },
+      });
 
       // ── 两盏探照灯（北京城区，双色）──────────────────────────────────
       const lampA = new Spotlight(viewer.context, viewer.camera, {
-        lat: 39.909, lon: 116.397, hMeters: 26_000, baseKm: 13,
+        lat: 39.909, lon: 116.397, hMeters: 26_000, baseKm: 11,
         color: [0.2, 0.85, 1.0, 0.85],
       });
       const lampB = new Spotlight(viewer.context, viewer.camera, {
-        lat: 39.92, lon: 116.43, hMeters: 32_000, baseKm: 16,
+        lat: 39.92, lon: 116.43, hMeters: 32_000, baseKm: 13,
         color: [1.0, 0.75, 0.25, 0.85],
       });
       viewer.scene.effects.add(lampA);
@@ -277,7 +286,7 @@ struct VSOut {
       // 地面波纹（引擎 CircleScan 配合）
       const scan = new engine.CircleScan(viewer.context, {
         center: { lon: 116.41, lat: 39.915 },
-        radius: 22_000, color: [0.3, 0.8, 1.0, 0.5], speed: 2.2, rings: 3,
+        radius: 18_000, color: [0.3, 0.8, 1.0, 0.5], speed: 2.2, rings: 3,
       });
       scan.setCamera(viewer.camera);
       viewer.scene.effects.add(scan);
@@ -321,7 +330,7 @@ struct VSOut {
       refresh();
     }
 
-    DemoUtils.startup({ engine, title: '57 · 聚光探照灯 Spotlight', view: [116.41, 39.86, 120_000], imagery: 'tianditu' })
+    DemoUtils.startup({ engine, title: '57 · 聚光探照灯 Spotlight', view: [116.41, 39.86, 120_000], imagery: 'gaode-sat' })
       .then(({ viewer }) => demo(viewer, engine))
       .then(() => { window.__DEMO_OK = true; return DemoUtils.showCode(demo); })
       .catch(e => DemoUtils.showError?.(e?.message || String(e)) ?? console.error(e));

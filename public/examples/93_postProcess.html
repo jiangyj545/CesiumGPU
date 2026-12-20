@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>示例 93：独立后处理管线 PostProcess - CesiumGPU</title>
+  <link rel="icon" href="data:," /><!-- 抑制 favicon.ico 404（保持 console 零错误） -->
   <style>
     .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:340px;max-width:400px;
       padding:12px 14px;background:rgba(10,18,30,.82);border:1px solid rgba(120,180,255,.25);
@@ -23,11 +24,11 @@
   <div id="cesiumContainer" style="position:absolute;inset:0"></div>
   <div class="cg-panel">
     <h1>93 独立后处理管线（Bloom / LensFlare / HDR）</h1>
-    <label><input type="checkbox" id="ppEnabled" /> 启用后处理（关闭 = 旧 swapChain 直渲）</label>
+    <label><input type="checkbox" id="ppEnabled" checked /> 启用后处理（关闭 = 旧 swapChain 直渲）</label>
     <fieldset>
       <legend>Bloom</legend>
-      <label>threshold<input type="range" id="bThreshold" min="0" max="2" step="0.05" value="0.8" /><span class="val" id="bThresholdV">0.80</span></label>
-      <label>intensity<input type="range" id="bIntensity" min="0" max="3" step="0.05" value="1" /><span class="val" id="bIntensityV">1.00</span></label>
+      <label>threshold<input type="range" id="bThreshold" min="0" max="2" step="0.05" value="0.35" /><span class="val" id="bThresholdV">0.35</span></label>
+      <label>intensity<input type="range" id="bIntensity" min="0" max="3" step="0.05" value="2.4" /><span class="val" id="bIntensityV">2.40</span></label>
       <label>levels&nbsp;&nbsp;&nbsp;&nbsp;<input type="range" id="bLevels" min="4" max="6" step="1" value="5" /><span class="val" id="bLevelsV">5</span></label>
       <label><input type="checkbox" id="bEnabled" checked /> bloom 叠加</label>
     </fieldset>
@@ -49,32 +50,53 @@
   <script type="module">
     import * as engine from '/src/index.ts';
 
-    /** 太阳方向（太阳→地球，DirectionalLight 语义）驱动日照。 */
+    /** 太阳方向（太阳→地球，DirectionalLight 语义）驱动日照。
+     *  固定取上海正午（2026-06-21 04:00 UTC）：wall-clock 夜晚时原地表
+     *  luminance 只有个位数（原截图 lum 18 的根因）；固定时刻保证默认白昼。 */
+    const SUN_TIME = new Date('2026-06-21T04:00:00Z');
     function applySun(viewer) {
-      const sunDir = engine.SunPosition.computeSunDirection(engine.JulianDate.now());
+      const sunDir = engine.SunPosition.computeSunDirection(engine.JulianDate.fromDate(SUN_TIME));
       const light = viewer.scene.lights[0];
       if (light) {
         light.direction = sunDir;
-        light.intensity = 1.6;
-        light.ambientIntensity = 0.06;
+        light.intensity = 2.0;
+        light.ambientIntensity = 0.18;
       }
     }
 
     async function demo(viewer) {
-      // ── 发光主体：上海圆形扫描（bloom 阈值提取的明显目标）─────────────
+      // ── 机位：上海偏西（121.33, 31.23）正上方 140 km（pitch -90），扫描圆盘
+      //    70 km 纵横铺满画面；避开东侧低缩放白色海面，整幅是通透的城市影像。──
+      const SCAN_LON = 121.12, SCAN_LAT = 31.28;
+      viewer.camera.setView({
+        destination: engine.Cartesian3.fromDegrees(SCAN_LON, SCAN_LAT, 140_000),
+        orientation: { heading: 0, pitch: -Math.PI / 2 },
+      });
+
+      // ── 发光主体：城市圆形扫描（bloom 阈值提取的明显目标）─────────────
       const scan = new engine.CircleScan(viewer.context, {
-        center: { lon: 121.47, lat: 31.23 },
-        radius: 60_000,
-        color: [1.0, 0.85, 0.3, 1.0],
-        speed: 3,
-        rings: 2,
+        center: { lon: SCAN_LON, lat: SCAN_LAT },
+        radius: 32_000,
+        color: [1.0, 0.72, 0.18, 1.0],
+        speed: 1.2,
+        rings: 3,
       });
       viewer.scene.effects.add(scan);
+      scan.setCamera(viewer.camera); // 相机矩阵每帧由 setCamera 注入（漏掉 = 扫描盘不画）
 
       applySun(viewer);
 
-      // ── UI 面板 ⇄ postProcess 直改（下一帧生效，无需重建资源）────────
+      // ── 后处理默认开启：Bloom 提亮扫描波前 + ACES 色调映射 ────────────
       const pp = viewer.scene.postProcess;
+      pp.enabled = true;
+      pp.toneMapping = 'aces';
+      pp.exposure = 0.40; // ACES 对亮卫星影像收一档，避免过曝发白
+      pp.bloom.enabled = true;
+      pp.bloom.threshold = 0.35;
+      pp.bloom.intensity = 2.4;
+      pp.lensFlare.enabled = true;
+
+      // ── UI 面板 ⇄ postProcess 直改（下一帧生效，无需重建资源）────────
       const $ = (id) => document.getElementById(id);
       const bind = (id, vid, fmt, apply) => {
         const el = $(id);
@@ -84,6 +106,10 @@
           if (vid) $(vid).textContent = fmt(v);
         });
       };
+      $('bThreshold').value = String(pp.bloom.threshold);
+      $('bThresholdV').textContent = pp.bloom.threshold.toFixed(2);
+      $('bIntensity').value = String(pp.bloom.intensity);
+      $('bIntensityV').textContent = pp.bloom.intensity.toFixed(2);
 
       $('ppEnabled').checked = pp.enabled;
       $('ppEnabled').addEventListener('change', (e) => {
@@ -102,7 +128,7 @@
       $('toneMode').addEventListener('change', (e) => { pp.toneMapping = e.target.value; });
 
       $('cg-status').textContent =
-        `后处理就绪（enabled=${pp.enabled}）· 勾选总开关查看 Bloom/Flare/ACES`;
+        `后处理已开启（enabled=${pp.enabled}）· Bloom 提亮扫描波前 + ACES 色调映射`;
     }
 
     // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return）────────
@@ -112,8 +138,8 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [121.47, 31.23, 900_000],
-          imagery: 'tianditu',
+          view: [121.12, 31.28, 140_000],
+          imagery: 'gaode-sat', // 高德卫星：低缩放级拼接一致（天地图 L9 海域/云块有错位拼片）
           title: '93 · 独立后处理管线 PostProcess',
         }));
       } catch (err) {

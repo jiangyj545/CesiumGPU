@@ -88,8 +88,8 @@
         },
       }));
 
-      // ── 多边形：华北半透明区域面 ───────────────────────────────────
-      const REGION = [[110.0, 33.0], [120.0, 33.0], [120.0, 40.0], [110.0, 40.0]];
+      // ── 多边形：华北半透明区域面（缩小到 ~5°×3°，描边 polyline 同步）──
+      const REGION = [[112.5, 35.5], [117.5, 35.5], [117.5, 38.5], [112.5, 38.5]];
       entities.add(new engine.Entity({
         name: '华北区域（半透明）',
         polygon: {
@@ -103,8 +103,8 @@
         },
       }));
 
-      // ── 矩形：经纬对齐矩形面（四川一带）───────────────────────────
-      const RECT = [[100.0, 28.0], [104.0, 28.0], [104.0, 32.0], [100.0, 32.0]];
+      // ── 矩形：经纬对齐矩形面（苏北，移到画面右下角不再出画）─────────
+      const RECT = [[118.2, 33.4], [120.2, 33.4], [120.2, 35.2], [118.2, 35.2]];
       entities.add(new engine.Entity({
         name: '经纬矩形',
         polygon: {
@@ -124,6 +124,12 @@
         destination: { lon: 115, lat: 36.5, height: 2_500_000 }, duration: 2,
       }));
 
+      // ── 默认机位：斜视（pitch -70°）完整收进区域面+航线+矩形+京沪 ────
+      viewer.camera.setView({
+        destination: engine.Cartesian3.fromDegrees(115.3, 34.4, 950_000),
+        orientation: { heading: 0, pitch: engine.CesiumMath.toRadians(-70) },
+      });
+
       result.textContent =
         `实体总数: ${entities.length}\n` +
         `点 ×${CITIES.length}（5 色）+ 航线折线 ×1 + 区域面 ×1 + 矩形面 ×1`;
@@ -135,7 +141,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [111.0, 34.5, 1_300_000],
+          view: [115.3, 34.4, 950_000],
           imagery: 'tianditu',
           title: '04 · 手工构造几何体实体',
         }));

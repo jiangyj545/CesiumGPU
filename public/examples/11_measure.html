@@ -105,10 +105,77 @@
         refresh('已清空所有量测');
       });
 
+      // ── 默认演示：加载后自动画一条测距折线 + 一块测面积多边形 ─────────
+      function addDemoMeasurement() {
+        const fromLL = (lon, lat) => engine.Cartesian3.fromDegreesNormalized(lon, lat, 0);
+        // 测距示例线（北京北郊，约 70 km）
+        const linePos = [
+          [115.95, 39.78], [116.18, 39.92], [116.42, 39.84], [116.70, 39.96],
+        ].map(([lon, lat]) => fromLL(lon, lat));
+        const distText = engine.MeasureCollection.formatDistance(engine.Measure.distance(linePos));
+        viewer.scene.entities.add({
+          name: '量测演示-距离-发光底衬',
+          polyline: { positions: linePos, width: 14, color: new engine.Color(0.1, 0.75, 1.0, 0.35), disableDepthTestDistance: 1e7 },
+        });
+        viewer.scene.entities.add({
+          name: '量测演示-距离主线',
+          polyline: { positions: linePos, width: 5, color: new engine.Color(1.0, 0.78, 0.2, 1.0), disableDepthTestDistance: 1e7 },
+        });
+        linePos.forEach((p, i) => viewer.scene.entities.add({
+          name: `量测演示-节点${i + 1}`,
+          position: p,
+          point: { pixelSize: 12, color: new engine.Color(1.0, 0.86, 0.28, 1.0), disableDepthTestDistance: 1e7 },
+        }));
+        viewer.scene.entities.add({
+          name: '量测演示-距离标签',
+          position: linePos[1],
+          label: {
+            text: `距离: ${distText}`,
+            font: 'bold 22px sans-serif',
+            fillColor: new engine.Color(1.0, 0.93, 0.6, 1.0),
+            outlineColor: new engine.Color(0.02, 0.05, 0.1, 1.0),
+            outlineWidth: 4,
+            disableDepthTestDistance: 1e7,
+          },
+        });
+        records.push(`#1 距离 ${distText}  (演示 ${linePos.length} 点)`);
+        // 测面积示例多边形（约 38 km × 35 km）
+        const cLon = 116.36, cLat = 39.60, rLon = 0.22, rLat = 0.16;
+        const ring = [
+          [cLon - rLon, cLat - rLat * 0.6], [cLon, cLat - rLat],
+          [cLon + rLon, cLat - rLat * 0.5], [cLon + rLon * 0.9, cLat + rLat * 0.7],
+          [cLon, cLat + rLat], [cLon - rLon * 0.9, cLat + rLat * 0.6],
+        ].map(([lon, lat]) => fromLL(lon, lat));
+        const areaText = engine.MeasureCollection.formatArea(engine.Measure.area(ring));
+        viewer.scene.entities.add({
+          name: '量测演示-面积面',
+          polygon: { hierarchy: { positions: ring }, height: 0.0004, color: new engine.Color(0.15, 0.95, 0.75, 0.35) },
+        });
+        viewer.scene.entities.add({
+          name: '量测演示-面积边线',
+          polyline: { positions: [...ring, ring[0]], width: 5, color: new engine.Color(0.2, 1.0, 0.8, 1.0), disableDepthTestDistance: 1e7 },
+        });
+        viewer.scene.entities.add({
+          name: '量测演示-面积标签',
+          position: anchorOf(ring, true),
+          label: {
+            text: `面积: ${areaText}`,
+            font: 'bold 22px sans-serif',
+            fillColor: new engine.Color(0.6, 1.0, 0.86, 1.0),
+            outlineColor: new engine.Color(0.02, 0.05, 0.1, 1.0),
+            outlineWidth: 4,
+            disableDepthTestDistance: 1e7,
+          },
+        });
+        records.push(`#2 面积 ${areaText}  (演示 ${ring.length} 点)`);
+      }
+      addDemoMeasurement();
+
       viewer.camera.setView({
-        destination: { lon: 116.39, lat: 39.9, height: 1_500_000 },
+        destination: { lon: 116.35, lat: 39.49, height: 112_000 },
+        orientation: { heading: 0, pitch: -Math.PI / 2 * 0.86 },
       });
-      refresh('提示：点击「测距离」或「测面积」开始');
+      refresh('已加载演示：1 条测距 + 1 块测面积；点击按钮可继续绘制');
     }
 
     // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return）────────

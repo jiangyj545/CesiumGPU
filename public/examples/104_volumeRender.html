@@ -101,17 +101,17 @@
 
     const SCENES = {
       ocean: {
-        label: '东海陆架 · 海洋温盐深 TSD',
+        label: '南海东北部 · 海洋温盐深 TSD',
         bounds: {
-          minLon: 122.0, maxLon: 125.0,
-          minLat: 29.0,  maxLat: 31.5,
-          minHeight: 500, maxHeight: 55_000,
+          minLon: 112.6, maxLon: 113.6,
+          minLat: 18.4,  maxLat: 19.2,
+          minHeight: 500, maxHeight: 40_000,
         },
-        view: { lon: 123.5, lat: 26.9, height: 290_000, heading: 0, pitch: -0.58 },
-        colorMap: 'ocean',
+        view: { lon: 113.1, lat: 16.91, height: 250_000, heading: 0, pitch: -0.84 },
+        colorMap: 'viridis',
         mode: 'raymarch',
-        isoThreshold: 0.08,
-        opacityScale: 0.48,
+        isoThreshold: 0.10,
+        opacityScale: 0.50,
         build: (field) => generateOceanTsdVolume(48, 48, 32, field || 'temperature'),
       },
       radar: {
@@ -283,7 +283,7 @@
         ({ viewer } = await DemoUtils.startup({
           engine,
           view: [123.5, 26.8, 320_000],
-          imagery: 'tianditu',
+          imagery: 'gaode-sat',
           title: '104 · WebGPU 3D 体渲染 VolumeRenderer',
         }));
       } catch (err) {

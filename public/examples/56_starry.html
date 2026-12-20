@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <title>56 星空 Starry · CesiumGPU 示例</title>
+  <link rel="icon" href="data:," /><!-- 抑制 favicon.ico 404（保持 console 零错误） -->
   <style>
     .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:260px;max-width:350px;
       padding:12px 14px;background:rgba(10,18,30,.82);border:1px solid rgba(120,180,255,.25);
@@ -21,7 +22,7 @@
   <div id="cesiumContainer"></div>
   <div class="cg-panel">
     <h1>56 星空 Starry</h1>
-    <p class="desc">程序生成星空（无外部贴图）：相机相对天球（半径取远裁剪面的 85%，星点始终在可视距离内、且位于地表与地球盘面之后）上均匀散布 320 星 + 银河带 260 星（倾斜大圆高斯散布）+ 20 亮星，北斗七星连线和 30 颗闪烁星。方位/高度角以北京为参考点。point 实体即时渲染驱动闪烁。</p>
+    <p class="desc">程序生成星空（无外部贴图）：相机相对天球（半径取远裁剪面的 85%，星点始终在可视距离内、且位于地表与地球盘面之后）上散布 1400 均匀星 + 1500 银河带星（穿过默认视场大圆高斯散布）+ 56 亮星，北斗七星/仙后座连线与标注、银河标注及 120 颗闪烁星。方位/高度角以北京为参考点。point 实体即时渲染驱动闪烁。</p>
     <div id="controls">
       <button id="btnGround" class="active">地表仰望</button>
       <button id="btnSpace">太空环视</button>
@@ -74,69 +75,93 @@
       //    不会跑到地球前面，地表/地球盘面照常遮挡地平线以下的星点；
       //  · 星点是方向量，随相机走没有视差，与真实星空一致。
       const SKY_FAR_RATIO = 0.85;
-      function skyDome() {
+      let dome = { x: 0, y: 0, z: 0, d: 0 };      // 每帧刷新一次，供全部星点共用
+      function updateDome() {
         const cam = viewer.camera;
         void cam.viewProjectionMatrix;            // 相机移动后先刷新 near/far
         const p = cam.position, far = cam.frustum.far;
         // 相机尚未就绪（NaN）时给有限坐标：NaN 顶点会让 WebGPU 图元静默全灭
-        if (!Number.isFinite(p.x + p.y + p.z) || !(far > 0)) return { x: 0, y: 0, z: 0, d: 0 };
-        return { x: p.x, y: p.y, z: p.z, d: far * SKY_FAR_RATIO };
+        if (!Number.isFinite(p.x + p.y + p.z) || !(far > 0)) { dome = { x: 0, y: 0, z: 0, d: 0 }; return; }
+        dome = { x: p.x, y: p.y, z: p.z, d: far * SKY_FAR_RATIO };
       }
+      updateDome();
       function skyAnchor(dir) {                   // 实体 position：逐帧采样的 Property
-        return new engine.CallbackProperty(() => {
-          const c = skyDome();
-          return new engine.Cartesian3(c.x + dir.x * c.d, c.y + dir.y * c.d, c.z + dir.z * c.d);
-        });
+        return new engine.CallbackProperty(() =>
+          new engine.Cartesian3(dome.x + dir.x * dome.d, dome.y + dir.y * dome.d, dome.z + dir.z * dome.d));
       }
       const twinkleStars = [];      // 参与闪烁的星
+      const norm = (v) => { const l = Math.hypot(v.x, v.y, v.z) || 1; return new engine.Cartesian3(v.x / l, v.y / l, v.z / l); };
 
-      // ── 均匀星空 320 颗（全向球面均匀）────────────────────────────────
-      for (let i = 0; i < 320; i++) {
+      // ── 均匀星空 1400 颗（全向球面均匀）────────────────────────────────
+      // 夜空主体：2–4 px 圆点 + 近满亮度，暖白/冷白混色；太暗太小的星在
+      // 截帧里与黑底无差别（原 320 颗×1–2 px×半透明 → 几乎不可见）。
+      for (let i = 0; i < 1400; i++) {
         const az = rand() * 360;
         const alt = Math.asin(rand() * 2 - 1) / D2R;    // 均匀球面
-        const mag = rand();
+        const mag = rand() * rand();                     // 偏暗分布：少数亮星
+        const warm = rand();
         const e = viewer.scene.entities.add({
           name: 'star' + i, position: skyAnchor(skyDir(az, alt)),
           point: {
-            color: new engine.Color(0.85 + mag * 0.15, 0.85 + mag * 0.1, 0.9, 0.5 + mag * 0.5),
-            pixelSize: 1 + Math.round(mag * 1.6),
+            color: new engine.Color(
+              0.86 + warm * 0.14, 0.88 + (1 - Math.abs(warm - 0.5)) * 0.10, 1.0 - warm * 0.10,
+              0.78 + mag * 0.22),
+            pixelSize: 2 + Math.round(mag * 2),
           },
         });
-        if (i % 10 === 0) twinkleStars.push({ e, base: e.point.pixelSize, ph: rand() * 6.28 });
+        if (i % 14 === 0) twinkleStars.push({ e, base: e.point.pixelSize, ph: rand() * 6.28 });
       }
 
-      // ── 银河带 260 颗（倾斜 62° 大圆，高斯带宽 ±7°）──────────────────
-      const BAND_AZ = 130, BAND_TILT = 62;
-      for (let i = 0; i < 260; i++) {
-        const along = rand() * 360;
-        const gauss = (rand() + rand() + rand() - 1.5) / 1.5;      // 近似高斯 [-1,1]
-        const alt = Math.max(-88, Math.min(88,
-          BAND_TILT * Math.sin((along + BAND_AZ) * D2R) + gauss * 7));
-        const az = along + BAND_AZ * Math.cos(along * D2R) * 0.3;
-        const mag = rand() * 0.8;
-        viewer.scene.entities.add({
-          name: 'mw' + i, position: skyAnchor(skyDir(az, alt)),
-          point: {
-            color: new engine.Color(0.75 + mag * 0.2, 0.78 + mag * 0.15, 0.9, 0.28 + mag * 0.4),
-            pixelSize: 1 + Math.round(mag * 1.2),
+      // ── 银河带 1500 颗：过默认视场中心（方位 57°、仰角 50°）的大圆，
+      //    沿屏幕右下→左上斜穿；带宽高斯 σ≈5°，核心更密更亮。──────────
+      const V_C = skyDir(57, 50);
+      const V_R = skyDir(147, 0);                       // 屏幕水平右切向
+      const V_UP = skyDir(57, 80);                      // 仰角增大方向切向
+      const V_T = norm(new engine.Cartesian3(
+        V_R.x * 0.82 + V_UP.x * 0.45, V_R.y * 0.82 + V_UP.y * 0.45, V_R.z * 0.82 + V_UP.z * 0.45));
+      const V_N = norm(new engine.Cartesian3(
+        V_C.y * V_T.z - V_C.z * V_T.y, V_C.z * V_T.x - V_C.x * V_T.z, V_C.x * V_T.y - V_C.y * V_T.x));
+      for (let i = 0; i < 1500; i++) {
+        const t = (rand() * 2 - 1) * 1.15;              // 沿带参数（约 ±66°）
+        const core = Math.exp(-(t * t) / 0.25);         // 带中心更密更亮
+        const sigma = 0.055 + 0.05 * rand();
+        const g = ((rand() + rand() + rand()) / 1.5 - 1) * sigma * 2.2;
+        const ct = Math.cos(t), st = Math.sin(t);
+        const dir = norm(new engine.Cartesian3(
+          V_C.x * ct + V_T.x * st + V_N.x * g,
+          V_C.y * ct + V_T.y * st + V_N.y * g,
+          V_C.z * ct + V_T.z * st + V_N.z * g));
+        const dust = rand() < 0.45;                     // 细尘星：1 px 低透明铺出雾带感
+        const mag = rand() * (0.35 + 0.65 * core);
+        const e = viewer.scene.entities.add({
+          name: 'mw' + i, position: skyAnchor(dir),
+          point: dust ? {
+            color: new engine.Color(0.66 + mag * 0.2, 0.74 + mag * 0.16, 0.95, 0.34 + mag * 0.35),
+            pixelSize: 1 + Math.round(mag),
+          } : {
+            color: new engine.Color(0.80 + mag * 0.18, 0.84 + mag * 0.13, 1.0, 0.62 + mag * 0.38),
+            pixelSize: 2 + Math.round(mag * 1.6),
           },
         });
+        if (!dust && i % 18 === 0) twinkleStars.push({ e, base: e.point.pixelSize, ph: rand() * 6.28 });
       }
 
-      // ── 亮星 20 颗 ───────────────────────────────────────────────────
+      // ── 亮星 56 颗（大而亮，带色温）──────────────────────────────────
       const brightColors = [
-        [1.0, 0.95, 0.85], [0.85, 0.9, 1.0], [1.0, 0.85, 0.7], [0.9, 1.0, 0.95],
+        [1.0, 0.95, 0.82], [0.82, 0.90, 1.0], [1.0, 0.84, 0.64], [0.88, 1.0, 0.94], [1.0, 1.0, 1.0],
       ];
-      for (let i = 0; i < 20; i++) {
+      for (let i = 0; i < 56; i++) {
         const az = rand() * 360;
-        const alt = rand() * 160 - 80;
+        const alt = rand() * 150 - 60;
         const c = brightColors[i % brightColors.length];
         const e = viewer.scene.entities.add({
           name: 'bright' + i, position: skyAnchor(skyDir(az, alt)),
-          point: { color: new engine.Color(c[0], c[1], c[2], 1.0), pixelSize: 3 + Math.round(rand() * 2) },
+          point: { color: new engine.Color(c[0], c[1], c[2], 1.0), pixelSize: 4 + Math.round(rand() * 3) },
         });
         twinkleStars.push({ e, base: e.point.pixelSize, ph: rand() * 6.28 });
       }
+      // 星点总数过多时闪烁只取前 120 颗，避免每帧改太多属性
+      if (twinkleStars.length > 120) twinkleStars.length = 120;
 
       // ── 北斗七星（天球固定方位，放在东北方高仰角便于查看）──────────────
       const dipper = [
@@ -147,9 +172,18 @@
         const dir = skyDir(az, alt);
         viewer.scene.entities.add({
           name: '北斗' + (i + 1), position: skyAnchor(dir),
-          point: { color: new engine.Color(1.0, 0.98, 0.85, 1.0), pixelSize: 5 },
+          point: { color: new engine.Color(1.0, 0.98, 0.86, 1.0), pixelSize: 6 },
         });
         dStarIdx.push(dir);
+      });
+      // 星座名标注（引擎标签统一烘焙 24 px，只放一个避免压星点）
+      viewer.scene.entities.add({
+        name: '北斗七星标注', position: skyAnchor(skyDir(57, 61)),
+        label: { text: '北斗七星', font: '14px sans-serif', fillColor: new engine.Color(1.0, 0.93, 0.72, 0.92) },
+      });
+      viewer.scene.entities.add({
+        name: '银河标注', position: skyAnchor(skyDir(24, 33)),
+        label: { text: '银河', font: '14px sans-serif', fillColor: new engine.Color(0.78, 0.86, 1.0, 0.85) },
       });
       // 连线是世界空间折线（半透明图元），端点须跟随星点所在的穹顶。引擎对
       // 动态 positions 每换一次数组就销毁重建图元，所以只在相机平移 / 远平面
@@ -158,7 +192,7 @@
       function dipperLine(a, b) {
         let last = null, cache = null;
         return new engine.CallbackProperty(() => {
-          const c = skyDome();
+          const c = dome;
           const eps = c.d * LINE_EPS;
           if (!last ||
               Math.abs(c.x - last.x) > eps || Math.abs(c.y - last.y) > eps ||
@@ -177,8 +211,34 @@
           name: '北斗连线' + i,
           polyline: {
             positions: dipperLine(dStarIdx[i], dStarIdx[i + 1]),
-            width: 1.5,
-            color: new engine.Color(0.7, 0.85, 1.0, 0.55),
+            width: 2.4,
+            color: new engine.Color(0.62, 0.82, 1.0, 0.85),
+          },
+        });
+      }
+
+      // ── 仙后座（W 形 5 星，右下区域）────────────────────────────────
+      const cassiopeia = [[62, 44], [67, 38], [72, 44], [77, 39], [82, 45]];
+      const cStarIdx = [];
+      cassiopeia.forEach(([az, alt], i) => {
+        const dir = skyDir(az, alt);
+        viewer.scene.entities.add({
+          name: '仙后' + (i + 1), position: skyAnchor(dir),
+          point: { color: new engine.Color(0.92, 0.96, 1.0, 1.0), pixelSize: 5 },
+        });
+        cStarIdx.push(dir);
+      });
+      viewer.scene.entities.add({
+        name: '仙后座标注', position: skyAnchor(skyDir(66, 34)),
+        label: { text: '仙后座', font: '14px sans-serif', fillColor: new engine.Color(0.82, 0.9, 1.0, 0.9) },
+      });
+      for (let i = 0; i < cStarIdx.length - 1; i++) {
+        viewer.scene.entities.add({
+          name: '仙后连线' + i,
+          polyline: {
+            positions: dipperLine(cStarIdx[i], cStarIdx[i + 1]),
+            width: 2.0,
+            color: new engine.Color(0.6, 0.78, 1.0, 0.8),
           },
         });
       }
@@ -189,11 +249,14 @@
         const now = performance.now();
         t += (now - last) / 1000;
         last = now;
+        updateDome();                                 // 星点穹顶每帧刷新一次（共用缓存）
         if (!twinkle) return;
         for (const s of twinkleStars) {
-          s.e.point.pixelSize = Math.max(1, s.base * (0.75 + 0.35 * Math.sin(t * 2.4 + s.ph)));
+          s.e.point.pixelSize = Math.max(1, s.base * (0.72 + 0.38 * Math.sin(t * 2.4 + s.ph)));
         }
       };
+      // 夜空底色：深海军蓝而非纯黑（纯黑底在截帧里读作「无内容」）
+      viewer.scene.backgroundColor = new engine.Color(0.030, 0.046, 0.098, 1);
 
       // ── 视角 ─────────────────────────────────────────────────────────
       const btnGround = document.getElementById('btnGround');
@@ -234,8 +297,9 @@
 
       function refresh() {
         info.textContent =
-          `星点: 320 均匀 + 260 银河 + 20 亮星 + 北斗 7 星\n` +
-          `闪烁: ${twinkle ? '开' : '关'}（30 颗参与）   底图: 关（纯星空）`;
+          `星点: 1400 均匀 + 1500 银河 + 56 亮星 + 北斗 7 星 + 仙后 5 星\n` +
+          `闪烁: ${twinkle ? '开' : '关'}（${twinkleStars.length} 颗参与）   底图: 关（纯星空）\n` +
+          `底色: 深空蓝   标注: 北斗七星 / 仙后座 / 银河`;
       }
       refresh();
       applyGround();                               // 默认即「地表仰望」星空

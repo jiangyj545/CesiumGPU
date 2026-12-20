@@ -93,10 +93,29 @@
         }
       }
 
+      // ── 面边框高亮：polygon 本身无描边，用一条独立 polyline 描边（随拖拽同步）──
+      let outlineEntity = null;
+      function syncOutline() {
+        if (outlineEntity) { scene.entities.remove(outlineEntity); outlineEntity = null; }
+        if (!session.shape || !session.shape.polygon) return;
+        const pts = getPositions(session.shape);
+        if (pts.length < 3) return;
+        outlineEntity = scene.entities.add(new engine.Entity({
+          name: 'shape-outline',
+          polyline: {
+            positions: [...pts, pts[0]].map(p => engine.Cartesian3.clone(p)),
+            width: 3.5,
+            color: new engine.Color(0.55, 0.85, 1.0, 0.95),
+            blendOnTop: true,
+          },
+        }));
+      }
+
       // ── 顶点 handle 重建 ──────────────────────────────────────────
       function rebuildHandles() {
         for (const h of session.handles) scene.entities.remove(h);
         session.handles = [];
+        syncOutline();
         if (!session.shape) return;
         const positions = getPositions(session.shape);
         positions.forEach((p, i) => {
@@ -123,6 +142,7 @@
         positions[session.dragIdx] = world;
         setPositions(session.shape, positions.slice());
         session.handles[session.dragIdx].position = engine.Cartesian3.clone(world);
+        syncOutline();
         refresh();
       }
       function onClick(pos) {
@@ -172,22 +192,27 @@
         refresh(`绘制模式：${type}（左键加点，右键/双击结束）`);
       }
 
-      // ── 预置五边形（可立即编辑）───────────────────────────────────
+      // ── 预置五边形（可立即编辑）：缩小到 ~29km 宽 + 浅色描边，主体占幅 ~40%──
       const pentagon = scene.entities.add(new engine.Entity({
         name: '预置五边形',
         polygon: {
           hierarchy: {
             positions: [
               [0, 1], [0.951, 0.309], [0.588, -0.809], [-0.588, -0.809], [-0.951, 0.309],
-            ].map(([u, v]) => engine.Cartesian3.fromDegreesNormalized(116.4 + u * 0.6, 39.9 + v * 0.5, 0)),
+            ].map(([u, v]) => engine.Cartesian3.fromDegreesNormalized(116.4 + u * 0.16, 39.9 + v * 0.13, 0)),
           },
           height: 500 / engine.Camera.EARTH_SCALE,
-          color: new engine.Color(0.3, 0.6, 0.95, 0.45),
+          color: new engine.Color(0.25, 0.56, 0.95, 0.42),
         },
       }));
       session.shape = pentagon;
       session.type = 'polygon';
       rebuildHandles();
+      // 默认斜视机位：南侧 29km、高 20km、俯仰 -30° → 五边形居中留出底图环境
+      viewer.camera.setView({
+        destination: engine.Cartesian3.fromDegrees(116.4, 39.64, 20000),
+        orientation: { heading: 0, pitch: engine.CesiumMath.toRadians(-30) },
+      });
 
       addBtn('绘制多边形', () => startDraw('polygon'));
       addBtn('绘制折线', () => startDraw('polyline'));
@@ -197,12 +222,15 @@
       });
       addBtn('清除全部形状', () => {
         if (session.shape) scene.entities.remove(session.shape);
+        if (outlineEntity) { scene.entities.remove(outlineEntity); outlineEntity = null; }
         for (const h of session.handles) scene.entities.remove(h);
         session.shape = null; session.handles = []; session.dragIdx = -1; session.type = null;
         refresh('已清除。点击「绘制多边形 / 折线」新建。');
       });
       addBtn('复位视角', () => viewer.camera.flyTo({
-        destination: { lon: 116.4, lat: 39.88, height: 130_000 }, duration: 2,
+        destination: engine.Cartesian3.fromDegrees(116.4, 39.64, 20000),
+        orientation: { heading: 0, pitch: engine.CesiumMath.toRadians(-30) },
+        duration: 2,
       }));
 
       function refresh(extra) {

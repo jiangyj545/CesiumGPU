@@ -52,8 +52,9 @@
         id: 'demo-line', name: 'CZML 线',
         polyline: {
           positions: { cartographicDegrees: [116.38, 39.88, 0, 116.42, 39.88, 0, 116.42, 39.9, 0] },
-          width: 4,
+          width: 6,
           material: { solidColor: { color: { rgba: [80, 200, 255, 255] } } },
+          clampToGround: true,
         },
       },
       {
@@ -61,7 +62,7 @@
         availability: '2026-01-01T00:00:00Z/2026-01-01T00:02:00Z',
         polygon: {
           positions: { cartographicDegrees: [116.38, 39.91, 0, 116.4, 39.91, 0, 116.4, 39.93, 0, 116.38, 39.93, 0] },
-          material: { solidColor: { color: { rgba: [120, 255, 120, 140] } } },
+          material: { solidColor: { color: { rgba: [140, 235, 190, 105] } } },
         },
       },
       {
@@ -81,8 +82,8 @@
       '<kml xmlns="http://www.opengis.net/kml/2.2">',
       '<Document>',
       '<name>141 示例 KML</name>',
-      '<Style id="lineRed"><LineStyle><color>ff0000ff</color><width>4</width></LineStyle></Style>',
-      '<Style id="polyGreen"><PolyStyle><color>8000ff00</color></PolyStyle></Style>',
+      '<Style id="lineRed"><LineStyle><color>ff3030ff</color><width>9</width></LineStyle></Style>',
+      '<Style id="polyGreen"><PolyStyle><color>66b4eb96</color></PolyStyle></Style>',
       '<Style id="labelWhite"><LabelStyle><color>ffffffff</color></LabelStyle></Style>',
       '<Placemark id="kml-point"><name>KML 标签点</name><styleUrl>#labelWhite</styleUrl>',
       '<Point><coordinates>116.45,39.9,0</coordinates></Point></Placemark>',
@@ -92,7 +93,7 @@
       '<TimeSpan><begin>2026-01-01T00:00:00Z</begin><end>2026-01-01T00:02:00Z</end></TimeSpan>',
       '<Polygon><outerBoundaryIs><LinearRing><coordinates>116.44,39.91,0 116.48,39.91,0 116.48,39.93,0 116.44,39.93,0 116.44,39.91,0</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark>',
       '<Placemark id="kml-multi"><name>KML Multi</name>',
-      '<MultiGeometry><Point><coordinates>116.46,39.94,0</coordinates></Point><Point><coordinates>116.47,39.94,0</coordinates></Point></MultiGeometry>',
+      '<MultiGeometry><Point><coordinates>116.455,39.945,0</coordinates></Point><Point><coordinates>116.485,39.935,0</coordinates></Point></MultiGeometry>',
       '</Placemark>',
       '</Document>',
       '</kml>',
@@ -106,11 +107,31 @@
       const czml = await CzmlDataSource.load(CZML_PACKETS);
       const kml = await KmlDataSource.loadString(KML_TEXT);
 
-      // 2) 实体入场景（EntityVisualizer 监听 scene.entities）
+      // 2) 坐标归一：引擎 Entity.position 用真实椭球归一化 ECEF（fromDegreesNormalized，
+      //    中纬度椭球面 |v|≈0.9988）；CzmlDataSource 的 cartographicDegrees 按单位球面
+      //    r = 1 + h/R 投影，未贴地实体会悬空约 8 km 飘出画面。这里把 CZML 实体落回椭球面：
+      //    线用文档化 clampToGround（见上方数据包）；面补 heightReference；点与采样动画点
+      //    按原经纬高用 fromDegreesNormalized 重建位置（保留 300–600 m 航高）。
+      const findEntity = (ds, id) => ds.entities.values.find((e) => e.id === id);
+      const polyEnt = findEntity(czml, 'demo-poly');
+      if (polyEnt?.polygon) polyEnt.polygon = { ...polyEnt.polygon, heightReference: 'clampToGround' };
+      const ptEnt = findEntity(czml, 'demo-point');
+      if (ptEnt) ptEnt.position = engine.Cartesian3.fromDegreesNormalized(116.39, 39.9, 500);
+      const moverEnt = findEntity(czml, 'demo-mover');
+      if (moverEnt) {
+        const pos = new engine.SampledProperty(engine.PropertyPackers.cartesian3);
+        const epoch = engine.JulianDate.fromIso8601('2026-01-01T00:00:00Z');
+        pos.addSample(epoch, engine.Cartesian3.fromDegreesNormalized(116.385, 39.86, 300));
+        pos.addSample(epoch.addSeconds(60), engine.Cartesian3.fromDegreesNormalized(116.405, 39.865, 600));
+        pos.addSample(epoch.addSeconds(120), engine.Cartesian3.fromDegreesNormalized(116.425, 39.86, 300));
+        moverEnt.position = pos;
+      }
+
+      // 3) 实体入场景（EntityVisualizer 监听 scene.entities）
       for (const e of czml.entities.values) scene.entities.add(e);
       for (const e of kml.entities.values) scene.entities.add(e);
 
-      // 3) 文档时钟：显式绑定 scene.clock 后 SampledProperty / availability 才按时间求值
+      // 4) 文档时钟：显式绑定 scene.clock 后 SampledProperty / availability 才按时间求值
       scene.clock = viewer.clock;
       if (czml.clock?.current) viewer.clock.currentTime = czml.clock.current.clone();
       if (typeof czml.clock?.multiplier === 'number') viewer.clock.multiplier = czml.clock.multiplier;
@@ -136,13 +157,16 @@
         controlsEl.appendChild(b);
         return b;
       };
+      // 斜视近景：相机在 ROI 正南 16 km 高、俯角 -45.8°，可见地面纬带 ≈ 39.85–39.96°N，
+      // CZML/KML 全部实体（点/线/面/动画点/MultiGeometry）落入视野中央
+      const HERO_VIEW = {
+        destination: { lon: 116.42, lat: 39.755, height: 16_000 },
+        orientation: { heading: 0, pitch: -0.80 },
+      };
+      viewer.camera.setView(HERO_VIEW);
       // 飞到示例区域（北京上空）
       makeBtn('飞到示例区域', () => {
-        viewer.camera.flyTo({
-          destination: { lon: 116.42, lat: 39.9, height: 7200 },
-          orientation: { heading: 0, pitch: -0.7 },
-          duration: 1.5,
-        });
+        viewer.camera.flyTo({ ...HERO_VIEW, duration: 1.5 });
       });
       // 播放 / 暂停文档时钟
       const playBtn = makeBtn('暂停', () => {
@@ -172,7 +196,7 @@
         ({ viewer } = await DemoUtils.startup({
           engine,
           view: [116.42, 39.9, 7200],
-          imagery: 'tianditu',
+          imagery: 'gaode-sat',
           title: '141 · CZML / KML 数据源',
         }));
       } catch (err) {

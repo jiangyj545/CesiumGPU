@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <title>47 动态水面 DynamicWater · CesiumGPU 示例</title>
+  <link rel="icon" href="data:," /><!-- 抑制 favicon.ico 404（保持 console 零错误） -->
   <style>
     .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:250px;max-width:340px;
       padding:12px 14px;background:rgba(10,18,30,.82);border:1px solid rgba(120,180,255,.25);
@@ -53,31 +54,76 @@
       }
       return pts;
     }
+    // 观测点当地 ENU（方位角自北顺时针、高度角自地平线）→ 归一化 ECEF 方向
+    function enuDir(lonDeg, latDeg, azDeg, altDeg) {
+      const lon = lonDeg * D2R, lat = latDeg * D2R, az = azDeg * D2R, alt = altDeg * D2R;
+      const e = Math.sin(az) * Math.cos(alt), n = Math.cos(az) * Math.cos(alt), u = Math.sin(alt);
+      const E = [-Math.sin(lon), Math.cos(lon), 0];
+      const N = [-Math.sin(lat) * Math.cos(lon), -Math.sin(lat) * Math.sin(lon), Math.cos(lat)];
+      const U = [Math.cos(lat) * Math.cos(lon), Math.cos(lat) * Math.sin(lon), Math.sin(lat)];
+      return [e * E[0] + n * N[0] + u * U[0], e * E[1] + n * N[1] + u * U[1], e * E[2] + n * N[2] + u * U[2]];
+    }
+    // 太阳：太湖上空西南方（方位 290°、高度 22°）——与机位朝向一致，镜面波光朝向相机
+    const SUN = enuDir(120.18, 31.20, 290, 22);
 
     async function demo(viewer, engine) {
       const info = document.getElementById('info');
       const S = engine.Camera.EARTH_SCALE;
 
-      // ── 两个动态水面 pass（同引擎类，不同参数）────────────────────────
-      const taihu = new engine.DynamicWater(viewer.context, {
-        positions: ellipseRing(120.15, 31.45, 55, 32),           // 太湖近似椭圆
-        color: [0.05, 0.20, 0.34, 0.82],
-        speed: 1.0, waveScale: 0.35, glint: 1.0,
-        camera: viewer.camera,
+      // ── 英雄机位：苏州东岸上方 1 km、朝西俯角 -6°——近岸 ~8 km 起是水面，
+      //    波光/白沫/细碎波痕在着色器有效距离内（原 900 km 机位下一切波形
+      //    细节都超出淡出距离，只剩两个死平色块）。椭圆贴合真实太湖岸线。
+      const HERO = { lon: 120.60, lat: 31.245, height: 1_000, heading: 282, pitch: -10 };
+      viewer.camera.setView({
+        destination: { lon: HERO.lon, lat: HERO.lat, height: HERO.height },
+        orientation: { heading: HERO.heading * D2R, pitch: HERO.pitch * D2R },
       });
+
+      // ── 物理大气天空（地平线渐变 + 太阳光晕；先于水面入队，水面 alpha 混合叠其上）
+      const sky = new engine.AtmosphereSky(viewer.context, {
+        sunDirection: SUN,
+        starIntensity: 0,
+        sunIntensity: 9.6,
+        sunDiskIntensity: 0.55,
+        mieG: 0.80,
+        mieScale: 0.22,
+        rayleighScale: 1.08,
+      });
+      sky.setDepthView(() => viewer.scene.gbufferPass
+        ? viewer.scene.gbufferPass.getDepthView()
+        : null);
+      viewer.scene.effects.add(sky);
+
+      // ── 两个动态水面 pass（同引擎类，不同参数）────────────────────────
+      // 太湖画两遍（环顶点整体轮转 1 位）：DynamicWater 的扇形三角化按「最长边」
+      // 决定细分步数，相邻扇叶步数不同会在共享径向边留 T 型缝，近看是穿过湖面的
+      // 点状亮线；两个扇心错位的实例互相补缝（同色同波相位，叠加后只更饱和）。
+      const taihuRing = ellipseRing(120.18, 31.20, 36, 28);           // 太湖近似椭圆（贴合真实岸线）
+      const taihuRing2 = taihuRing.slice(1).concat(taihuRing.slice(0, 1));
+      const taihuOpts = {
+        color: [0.10, 0.40, 0.46, 0.95],                        // 热带湖青绿（近景）
+        speed: 1.3, waveScale: 0.85, glint: 4.0,
+        sunDirection: SUN,
+        camera: viewer.camera,
+      };
+      const taihu = new engine.DynamicWater(viewer.context, { positions: taihuRing, ...taihuOpts });
+      const taihu2 = new engine.DynamicWater(viewer.context, { positions: taihuRing2, ...taihuOpts });
       const qiandao = new engine.DynamicWater(viewer.context, {
         positions: ellipseRing(118.95, 29.55, 40, 25),           // 千岛湖
-        color: [0.02, 0.24, 0.20, 0.85],                          // 偏绿的深湖水
-        speed: 0.6, waveScale: 0.25, glint: 0.8,
+        color: [0.06, 0.34, 0.30, 0.94],                         // 偏绿的深湖水
+        speed: 0.8, waveScale: 0.55, glint: 2.6,
+        sunDirection: SUN,
         camera: viewer.camera,
       });
       viewer.scene.effects.add(taihu);
+      viewer.scene.effects.add(taihu2);
       viewer.scene.effects.add(qiandao);
 
-      // 沿岸警戒墙（复用 DynamicWall，展示水面 + 墙组合）
+      // 沿岸警戒墙（复用 DynamicWall，展示水面 + 墙组合）：高 ≈ 190 m 的半透明光幕
+      //（原 0.0008≈5 km 高，在近岸机位前是一整幅盖住天空与城市的青色幕布）
       const wall = new engine.DynamicWall(viewer.context, {
-        positions: ellipseRing(120.15, 31.45, 57, 34, 64),
-        height: 0.0008, color: [0.25, 0.75, 1.0, 0.55], speed: 0.6, repeat: 6,
+        positions: ellipseRing(120.18, 31.20, 38, 30, 64),
+        height: 0.00002, color: [0.25, 0.75, 1.0, 0.18], speed: 0.6, repeat: 6,
         camera: viewer.camera,
       });
       viewer.scene.effects.add(wall);
@@ -86,7 +132,7 @@
       const btnTaihu = document.getElementById('btnTaihu');
       const btnQiandao = document.getElementById('btnQiandao');
       btnTaihu.addEventListener('click', () => {
-        taihu.show = !taihu.show; wall.show = taihu.show;
+        taihu.show = !taihu.show; taihu2.show = taihu.show; wall.show = taihu.show;
         btnTaihu.classList.toggle('active', taihu.show); refresh();
       });
       btnQiandao.addEventListener('click', () => {
@@ -95,17 +141,21 @@
       });
       document.getElementById('btnFly').addEventListener('click', () => {
         viewer.camera.flyTo({
-          destination: { lon: 120.15, lat: 31.45, height: 260_000 },
+          destination: { lon: HERO.lon, lat: HERO.lat, height: HERO.height },
+          orientation: { heading: HERO.heading * D2R, pitch: HERO.pitch * D2R },
           duration: 2.2,
         });
       });
       const speedEl = document.getElementById('speed'), waveEl = document.getElementById('wave');
+      speedEl.value = String(taihu.speed); waveEl.value = String(taihu.waveScale);
+      document.getElementById('speedVal').textContent = taihu.speed.toFixed(1) + 'x';
+      document.getElementById('waveVal').textContent = taihu.waveScale.toFixed(2);
       speedEl.addEventListener('input', () => {
-        taihu.speed = Number(speedEl.value); qiandao.speed = taihu.speed * 0.6;
+        taihu.speed = Number(speedEl.value); taihu2.speed = taihu.speed; qiandao.speed = taihu.speed * 0.6;
         document.getElementById('speedVal').textContent = taihu.speed.toFixed(1) + 'x';
       });
       waveEl.addEventListener('input', () => {
-        taihu.waveScale = Number(waveEl.value); qiandao.waveScale = taihu.waveScale * 0.7;
+        taihu.waveScale = Number(waveEl.value); taihu2.waveScale = taihu.waveScale; qiandao.waveScale = taihu.waveScale * 0.7;
         document.getElementById('waveVal').textContent = taihu.waveScale.toFixed(2);
       });
 
@@ -113,12 +163,12 @@
         info.textContent =
           `太湖: ${taihu.show ? '显示' : '隐藏'}   千岛湖: ${qiandao.show ? '显示' : '隐藏'}\n` +
           `波速: ${taihu.speed.toFixed(1)}x   波高: ${taihu.waveScale.toFixed(2)}\n` +
-          `特效: DynamicWater IPass ×2 + DynamicWall ×1`;
+          `特效: DynamicWater IPass ×3（太湖双实例补缝 + 千岛湖）+ DynamicWall ×1`;
       }
       refresh();
     }
 
-    DemoUtils.startup({ engine, title: '47 · 动态水面 DynamicWater', view: [120.3, 30.6, 900_000], imagery: 'tianditu' })
+    DemoUtils.startup({ engine, title: '47 · 动态水面 DynamicWater', view: [120.60, 31.245, 1_000], imagery: 'gaode-sat' })
       .then(({ viewer }) => demo(viewer, engine))
       .then(() => { window.__DEMO_OK = true; return DemoUtils.showCode(demo); })
       .catch(e => DemoUtils.showError?.(e?.message || String(e)) ?? console.error(e));

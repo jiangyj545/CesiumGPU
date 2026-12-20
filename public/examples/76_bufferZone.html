@@ -143,24 +143,41 @@
           right.push({ lon: ptsLL[i].lon + dy * dLon, lat: ptsLL[i].lat - dx * dLat });
         }
         const ring = [];
-        const arc = (center, startDirDeg, r) => {
+        // 半圆帽必须从「链一侧 → 外侧尖端 → 链另一侧」连续扫过（cw=true 按
+        // 递减角扫，恰好跨过外侧尖端）。之前递增扫会在两端各打一个 8 字结：
+        // 环自交 → 填充缺片、Girard 面积爆成球面剩余（实测 5.16 亿 km²）
+        const arc = (center, startDirDeg, r, cw) => {
           for (let k = 0; k <= 10; k++) {
-            const a = ((startDirDeg + (k / 10) * 180) * Math.PI) / 180;
+            const a = ((startDirDeg + ((cw ? -k : k) / 10) * 180) * Math.PI) / 180;
             const dLat = r * Math.sin(a) / 111_320;
             const dLon = r * Math.cos(a) / (111_320 * Math.max(0.2, Math.cos(center.lat * Math.PI / 180)));
             ring.push(toUnit(center.lon + dLon, center.lat + dLat));
           }
         };
-        // 左链 → 末端半圆帽 → 右链反向 → 起端半圆帽
+        // 左链 → 末端半圆帽（左→尖端→右）→ 右链反向 → 起端半圆帽（右→尖端→左）
         left.forEach((p) => ring.push(toUnit(p.lon, p.lat)));
         const dirEnd = Math.atan2(
           ptsLL[n - 1].lat - ptsLL[n - 2].lat, ptsLL[n - 1].lon - ptsLL[n - 2].lon) * 180 / Math.PI;
-        arc(ptsLL[n - 1], dirEnd - 90, r);
+        arc(ptsLL[n - 1], dirEnd + 90, r, true);
         for (let i = right.length - 1; i >= 0; i--) ring.push(toUnit(right[i].lon, right[i].lat));
         const dirStart = Math.atan2(
           ptsLL[0].lat - ptsLL[1].lat, ptsLL[0].lon - ptsLL[1].lon) * 180 / Math.PI;
-        arc(ptsLL[0], dirStart - 90, r);
-        return ring;
+        arc(ptsLL[0], dirStart + 90, r, true);
+        // 去重：半圆帽首尾与左右链端点几乎重合（cos(±90°) 非严格 0），相邻重复点
+        // 会让三角化缺片、面积失真（实测 S 爆到 1e13 级）——按角距 < 0.1 m 剔除
+        const out = [];
+        for (const p of ring) {
+          const q = out[out.length - 1];
+          if (!q || Math.hypot(p.x - q.x, p.y - q.y, p.z - q.z) > 1e-8) out.push(p);
+        }
+        while (out.length > 1) {
+          const f = out[0], l = out[out.length - 1];
+          if (Math.hypot(l.x - f.x, l.y - f.y, l.z - f.z) > 1e-8) break;
+          out.pop();
+        }
+        // 左链(东行)→右链(西行) 在原顺序下为顺时针；三角化/面积按逆时针外环处理，
+        // 顺时针会被当成“球面其余部分”（实测 S≈5.16 亿 km² ≈ 地球总面积），故反转
+        return out.reverse();
       }
 
       // ── 1. DrawHandler：取点 / 取线 ──────────────────────────────────
@@ -172,23 +189,59 @@
         [btnPoint, btnLine].forEach((b) => b.classList.toggle('active', b === btn));
       }
 
-      /** serverMode: 'server' 后台(绿) | 'local' 前端近似(蓝) */
-      function addBufferPolygon(ring, serverMode, originLabel, anchor, rM) {
+      /** 球面多边形面积的页面本地近似：经纬度等距圆柱投影 + 鞋带公式（米²）。
+       *  engine.Measure.area 的 Girard 实现用无符号拐角（π−acos），环上左/右拐
+       *  混合时（胶囊半圆帽 + 折线偏移链）拐角符号被抹掉，S 会虚高数万倍（实测
+       *  胶囊 6.3e6 km²，真值 ~1.3e3 km²），故标签与面板面积在本页本地计算 */
+      function ringAreaM2(ring) {
+        if (!Array.isArray(ring) || ring.length < 3) return 0;
+        const ll = ring.map(toLonLat);
+        let latSum = 0;
+        for (const p of ll) latSum += p.lat;
+        const kx = 111_320 * Math.cos((latSum / ll.length) * Math.PI / 180);
+        const ky = 111_320;
+        let a = 0;
+        for (let i = 0; i < ll.length; i++) {
+          const p = ll[i], q = ll[(i + 1) % ll.length];
+          a += (p.lon * kx) * (q.lat * ky) - (q.lon * kx) * (p.lat * ky);
+        }
+        return Math.abs(a / 2);
+      }
+
+      /** serverMode: 'server' 后台(绿) | 'local' 前端近似(蓝)；面片抬升防被地形吞没 */
+      function addBufferPolygon(ring, serverMode, originLabel, anchor, rM, labelDy = 0) {
         buffers++;
         const isServer = serverMode === 'server';
-        const area = engine.Measure.area(ring);
+        const area = ringAreaM2(ring);
+        const LIFT = 320 / 6378137;   // 归一化海拔（≈320 m）：缓冲面壳高于江汉平原地形
         viewer.scene.entities.add({
           name: `缓冲区#${buffers}${isServer ? '(后台 PostGIS)' : '(前端近似)'}`,
           polygon: {
             hierarchy: { positions: ring },
+            height: LIFT,
             color: isServer
-              ? new engine.Color(0.35, 0.9, 0.45, 0.3)   // 后台：绿，与输入几何区分
-              : new engine.Color(0.25, 0.55, 1.0, 0.28), // 前端近似：蓝
+              ? new engine.Color(0.35, 0.9, 0.45, 0.42)   // 后台：绿，与输入几何区分
+              : new engine.Color(0.25, 0.55, 1.0, 0.46),  // 前端近似：蓝
           },
           position: anchor,
           label: {
-            text: `${originLabel}${isServer ? '·后台' : '·近似'}  r=${(rM / 1000).toFixed(1)}km  S=${engine.MeasureCollection.formatArea(area)}`,
-            fillColor: new engine.Color(0.65, 0.85, 1.0, 1.0),
+            text: `${originLabel}${isServer ? '·后台' : '·近似'}  r=${(rM / 1000).toFixed(1)}km  S=${(area / 1e6).toFixed(1)} km²`,
+            font: 'bold 15px sans-serif',
+            fillColor: new engine.Color(0.78, 0.92, 1.0, 1.0),
+            outlineColor: new engine.Color(0.02, 0.05, 0.12, 1.0),
+            outlineWidth: 4,
+            pixelOffset: new engine.Cartesian2(0, labelDy),
+            disableDepthTestDistance: 1e7,
+          },
+        });
+        // 亮色描边环：俯视/斜视下缓冲区边界都清晰
+        viewer.scene.entities.add({
+          name: `缓冲区#${buffers}-描边`,
+          polyline: {
+            positions: [...ring, ring[0]],
+            width: 4,
+            color: isServer ? new engine.Color(0.5, 1.0, 0.6, 0.95) : new engine.Color(0.45, 0.75, 1.0, 0.95),
+            disableDepthTestDistance: 1e7,
           },
         });
         return area;
@@ -278,14 +331,42 @@
         result.textContent = '已清空所有缓冲区。';
       });
 
-      // ── 2. 初始：长江荆江段示意航线 ─────────────────────────────────
-      const demoLine = [[112.15, 30.68], [112.55, 30.55], [112.95, 30.42], [113.3, 30.35]]
-        .map(([lon, lat]) => toUnit(lon, lat));
+      // ── 2. 初始：长江荆江段示意航线 + 两组预置缓冲（前端近似，加载即可见）──
+      const sampleH = (lon, lat) => {
+        try {
+          const h = viewer.globe.terrainLayer?.sampleHeight?.(lon, lat);
+          return typeof h === 'number' ? h : 0;
+        } catch (err) {
+          console.warn('[76] terrain sampleHeight 不可用，按 0 高处理:', err.message);
+          return 0;
+        }
+      };
+      // 注意：capsuleRing 入参约定 {lon,lat} 对象（用户绘制路径经 toLonLat 后即此形状）；
+      // 初版误传 [lon,lat] 数组导致 NaN（面积 NaN、胶囊不渲染），首拍实测已修正
+      const DEMO_LINE_LL = [{ lon: 112.6, lat: 30.6 }, { lon: 112.95, lat: 30.5 },
+        { lon: 113.3, lat: 30.4 }, { lon: 113.62, lat: 30.33 }];
+      const DEMO_R = 6000;
+      const demoLine = DEMO_LINE_LL.map((p) =>
+        engine.Cartesian3.fromDegreesNormalized(p.lon, p.lat, sampleH(p.lon, p.lat) + 120));
       viewer.scene.entities.add({
         name: '示例航线',
-        polyline: { positions: demoLine, width: 3, color: new engine.Color(1.0, 0.85, 0.3, 1.0) },
+        polyline: { positions: demoLine, width: 6, color: new engine.Color(1.0, 0.85, 0.3, 1.0), disableDepthTestDistance: 1e7 },
       });
-      result.textContent += '\n（画面已预置一条橙色示意航线，可对其做线缓冲对照）';
+      // 预置缓冲：全线胶囊（线缓冲）+ 东段点缓冲圆，加载即成画面主体。
+      // 两者描边锚点相距 ~33 km（帧内 ~250 px），各自加 pixelOffset 避免标签重叠：
+      // 线缓冲标签抬到胶囊上沿之外 58 px（避免描边线压字），
+      // 点缓冲标签放到胶囊下沿之外 141 px（第一拍 96 仍压在航线与下沿描边上）
+      addBufferPolygon(capsuleRing(DEMO_LINE_LL, DEMO_R), 'local', '线缓冲', demoLine[1], DEMO_R, -58);
+      addBufferPolygon(circleRing(113.3, 30.4, 9000), 'local', '点缓冲',
+        engine.Cartesian3.fromDegreesNormalized(113.3, 30.4, sampleH(113.3, 30.4) + 120), 9000, 141);
+      // 默认机位：从南侧斜视缓冲演示区（130 km 高、俯角 66°）；斜视落点比星下点偏北约
+      // h/tan(|pitch|) ≈ 58 km ≈ 0.52°，故星下点取 29.98°N；经度取 113.05°E 对齐
+      // 航线中点（112.6–113.62°E → 胶囊横占约 68% 画宽，y≈246..552）
+      viewer.camera.setView({
+        destination: { lon: 113.05, lat: 29.98, height: 130_000 },
+        orientation: { heading: 0, pitch: -1.15 },
+      });
+      result.textContent += '\n（已预置荆江航线 + 线/点缓冲演示；点按钮后可在球面自绘）';
     }
 
     // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return）────────
@@ -295,7 +376,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [112.6, 30.5, 500_000],
+          view: [113.05, 29.98, 130_000],
           imagery: 'tianditu',
           title: '76 · 缓冲区分析 BufferZone',
         }));

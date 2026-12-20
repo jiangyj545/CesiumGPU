@@ -102,6 +102,7 @@
   <script src="./js/demo-utils.js"></script>
   <script type="module">
     import * as engine from '/src/index.ts';
+    import { buildGroundTextureMesh } from '/src/analysis/RasterGroundMesh.ts';
 
     // ═══════════════════════════════════════════════════════════════════
     // 102_hexapod — 两栖六足机器人可视化（设计文档 §6 契约 v1）
@@ -602,6 +603,10 @@
       for (let i = 0; i < COLS; i++) {
         for (let j = 0; j < ROWS; j++) {
           const e = i * GAP + CITY_OFF[0], n = j * GAP + CITY_OFF[1];
+          // 任务走廊净空带（构图）：mock 路线沿 n=0 走（e∈[−24,31.5]），走廊两侧留出
+          // ~36 m 净空（|n|<18 且 e∈[−60,70] 不放楼）——机体、障碍盒、感知环在开阔地
+          // 一目了然，楼群退到两侧/远处作背景层次，不再满屏贴脸楼墙。
+          if (Math.abs(n) < 18 && e > -60 && e < 70) continue;
           // 低层窄体城市（8–32m 楼高 / 1.6–2.9m 半足宽 → 5–8m 街宽）：
           // hexapod 走地面，首版 90 页高楼宽体白模实测 QA 截图楼墙糊满画面、
           // 街谷全遮挡机体与感知环——装饰性城市特意取低层窄体，楼高/足宽
@@ -621,6 +626,62 @@
       const cityPrims = builder.build(viewer.context);
       for (const p of cityPrims) viewer.scene.addPrimitive(p);
       cityPrimCount = cityPrims.length;
+
+      // ── 1b) 净空带地面铺装（贴地网格 + 程序纹理）──
+      // 白模楼群之下是放大模糊的 tianditu 底图；净空带内铺一块不透明铺装（中央沥青通道 +
+      // 广场砖），主体（机体 / 障碍盒 / 感知环）落在清晰干净的地面上，与白模楼群协调。
+      {
+        const P = { e0: -85, e1: 95, n0: -35, n1: 35 };
+        const bounds = {
+          west: enuToLonLat(P.e0, 0).lon, east: enuToLonLat(P.e1, 0).lon,
+          south: enuToLonLat(0, P.n0).lat, north: enuToLonLat(0, P.n1).lat,
+        };
+        const mesh = buildGroundTextureMesh(
+          { nx: 36, ny: 14, cellSizeM: 5, bounds }, () => 0, { liftM: 0.6 });
+        const TW = 512, TH = 256, data = new Uint8Array(TW * TH * 4);
+        const dE = (P.e1 - P.e0) / TW, dN = (P.n1 - P.n0) / TH;
+        const hash = (x, y) => {
+          let h = (Math.imul(x, 374761393) + Math.imul(y, 668265263)) | 0;
+          h = Math.imul(h ^ (h >>> 13), 1274126177);
+          return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+        };
+        for (let j = 0; j < TH; j++) {
+          const n = P.n0 + (j + 0.5) * dN;
+          for (let i = 0; i < TW; i++) {
+            const e = P.e0 + (i + 0.5) * dE;
+            const an = Math.abs(n);
+            const tile = hash(Math.floor(e / 4), Math.floor(n / 4));
+            const grain = (hash(i, j) - 0.5) * 0.03;
+            let c;
+            if (an < 2.6 && e > -40 && e < 45) c = [0.30, 0.31, 0.34];        // 机体行进通道（沥青）
+            else if (an < 2.95 && e > -40 && e < 45) c = [0.80, 0.80, 0.78];  // 通道边线
+            else {
+              const g = (an < 22 ? 0.60 : 0.50) + (tile - 0.5) * 0.07;        // 广场砖 / 外围压暗
+              c = [g + 0.02, g + 0.01, g - 0.02];
+            }
+            const o = (j * TW + i) * 4;
+            data[o] = Math.max(0, Math.min(255, Math.round((c[0] + grain) * 255)));
+            data[o + 1] = Math.max(0, Math.min(255, Math.round((c[1] + grain) * 255)));
+            data[o + 2] = Math.max(0, Math.min(255, Math.round((c[2] + grain) * 255)));
+            data[o + 3] = 255;
+          }
+        }
+        const device = viewer.context.device;
+        const tex = device.createTexture({
+          label: 'hexaplaza.albedo', size: { width: TW, height: TH }, format: 'rgba8unorm',
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+        });
+        device.queue.writeTexture({ texture: tex }, data, { bytesPerRow: TW * 4, rowsPerImage: TH }, { width: TW, height: TH });
+        const lin = device.createSampler({
+          label: 'hexaplaza.linear', magFilter: 'linear', minFilter: 'linear',
+          addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge',
+        });
+        const slab = new engineApi.Primitive(viewer.context, {
+          vertices: mesh.vertices, indices: mesh.indices, origin: mesh.origin, unlit: true, groundDepthBias: true,
+        });
+        slab.setTexture(tex, lin);
+        viewer.scene.addPrimitive(slab);
+      }
 
       // ── 2) 障碍真值 AABB（scenario.obstacles 或 mock 盒）：半透明盒
       //       （addTransparentPrimitive，Scene.addPrimitive 会跳过半透明）
@@ -933,7 +994,11 @@
           ? f.quat : [0, 0, 0, 1], [1, 0, 0]);
         const mag = Math.hypot(fwd[0], fwd[1]) || 1;
         const hdE = fwd[0] / mag, hdN = fwd[1] / mag;     // 机头水平单位向量（ENU）
-        const BACK = 30, UP = 26;                         // 视距/视高（米）
+        // 视距/视高（米）：原 30/26 卡在街谷缝隙里；20/68、26/88、70/110 仍被密楼占满
+        // 画面（楼间街宽仅 5–8 m，广角下满屏都是楼墙）。改「长焦构图」：BACK 200 / UP 170
+        //（俯视角 −40.4°、距机体 ~262 m）+ 主相机视场收窄到宽边 30°（竖向 ~17°，≈2.7× 长焦）
+        // → 机体与感知环居中醒目、十余栋低层楼作近景、远处街区与底图作背景，边缘无贴脸楼墙。
+        const BACK = 200, UP = 170;
         const cam = enuToLonLatAlt(
           f.pos_enu[0] - hdE * BACK, f.pos_enu[1] - hdN * BACK, f.pos_enu[2] + UP);
         viewer.camera.setView({
@@ -944,6 +1009,12 @@
             roll: 0,
           },
         });
+        // 窄视场幂等设置：改 fov 不自动标脏投影矩阵 → setAspectRatio 显式标脏（132 页同款）
+        const narrowFov = 30 * Math.PI / 180;
+        if (Math.abs(viewer.camera.frustum.fov - narrowFov) > 1e-9) {
+          viewer.camera.frustum.fov = narrowFov;
+          viewer.camera.setAspectRatio(viewer.camera.frustum.aspectRatio);
+        }
       }, 200);
 
       // ── 7) HUD 定时节拍 ──

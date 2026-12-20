@@ -206,7 +206,41 @@
       const HALF = 300;
       const groundCorners = [[-HALF, -HALF, 0], [HALF, -HALF, 0], [HALF, HALF, 0], [-HALF, HALF, 0]];
       const ground = add(buildMesh(groundCorners.map((c) => rel(c[0], c[1], c[2])), QUAD_FACE, worldNormal),
-        'origin', new engine.Color(0.82, 0.82, 0.80, 1));
+        'origin', new engine.Color(0.30, 0.32, 0.36, 1));
+
+      // 地面网格（40 m 间距贴地细线，增强尺度感与构图层次；不影响阴影计算）
+      for (let g = -240; g <= 240; g += 40) {
+        for (const axis of [0, 1]) {
+          const a = axis === 0 ? [g, -240] : [-240, g];
+          const b = axis === 0 ? [g, 240] : [240, g];
+          const pa = world(a[0], a[1], GROUND_LIFT_M + 0.05);
+          const pb = world(b[0], b[1], GROUND_LIFT_M + 0.05);
+          scene.entities.add({
+            polyline: {
+              positions: [new engine.Cartesian3(pa[0], pa[1], pa[2]), new engine.Cartesian3(pb[0], pb[1], pb[2])],
+              width: 1.5,
+              color: new engine.Color(0.62, 0.74, 0.88, 0.5),
+              heightReference: 'clampToGround',
+              sampleHeight: () => GROUND_LIFT_M + 0.05,
+              blendOnTop: true,
+            },
+          });
+        }
+      }
+
+      // 白天大气天空（给地平线以上一个渐变天空，避免纯黑/死灰背景）
+      let sky = null;
+      try {
+        const skySun = [E[0] * -0.5 + N[0] * -0.5 + U[0] * 0.707,
+          E[1] * -0.5 + N[1] * -0.5 + U[1] * 0.707,
+          E[2] * -0.5 + N[2] * -0.5 + U[2] * 0.707];
+        sky = new engine.AtmosphereSky(viewer.context, {
+          sunDirection: skySun, starIntensity: 0, sunIntensity: 8.0,
+          sunDiskIntensity: 0.5, mieG: 0.8, mieScale: 0.05, rayleighScale: 1.15,
+        });
+        sky.setDepthView(() => (scene.gbufferPass ? scene.gbufferPass.getDepthView() : null));
+        scene.effects.add(sky);
+      } catch (e) { console.warn('AtmosphereSky 不可用', e); }
 
       // ── 三个 4×4×4 m 盒（中心距 16 m = 净距 12 m），同一组几何、三种坐标形态 ──────────────
       // 绝对坐标顶点上传成 f32 时落在约 0.38 m 的格点上（|坐标| ≈ 0.45–0.73 的 ULP），盒子的角点
@@ -244,24 +278,26 @@
       // ── 太阳 = 场景首盏方向光。DirectionalLight.direction 是「光的传播方向」（太阳 → 场景）：
       //   光照着色器取 L = normalize(-direction)，ShadowMap.computeLightBasis 也按传播方向建光源基。
       const sun = scene.lights[0];
-      sun.intensity = 1.2;
-      sun.ambientIntensity = 0.35;
+      sun.intensity = 1.35;
+      sun.ambientIntensity = 0.22;
       let sunElevation = 45; // 高度角（度）：0 = 地平线，90 = 天顶
       let sunAzimuth = 225; // 方位角（度）：自北顺时针；225 = 西南 → 影子朝东北（oblique 机位朝北，影子不被盒子自己挡住）
       function applySun() {
         const el = sunElevation * DEG, az = sunAzimuth * DEG;
         const toSun = [Math.cos(el) * Math.sin(az), Math.cos(el) * Math.cos(az), Math.sin(el)]; // 局地「指向太阳」
-        sun.direction = [
-          -(E[0] * toSun[0] + N[0] * toSun[1] + U[0] * toSun[2]),
-          -(E[1] * toSun[0] + N[1] * toSun[1] + U[1] * toSun[2]),
-          -(E[2] * toSun[0] + N[2] * toSun[1] + U[2] * toSun[2]),
-        ]; // 取负 = 传播方向
+        const toSunW = [
+          E[0] * toSun[0] + N[0] * toSun[1] + U[0] * toSun[2],
+          E[1] * toSun[0] + N[1] * toSun[1] + U[1] * toSun[2],
+          E[2] * toSun[0] + N[2] * toSun[1] + U[2] * toSun[2],
+        ];
+        sun.direction = [-toSunW[0], -toSunW[1], -toSunW[2]]; // 取负 = 传播方向
+        if (sky) sky.setSunDirection(toSunW);
       }
       // ── 机位（局部东北天，米）。hpr = [heading, pitch, roll]（度，语义同 camera.setView）；
       //   look = 注视点（局部米）。级联按「相机到像素的直线距离」选，缺省 250 / 1500 / 10000 m。
       const CAMERAS = {
         top: { pos: [0, 2, 60], hpr: [0, -90, 0], what: '正上方俯视三盒（级联 0）' },
-        oblique: { pos: [0, -55, 20], hpr: [0, -30, 0], what: '斜视 30°，约 60 m（级联 0）' },
+        oblique: { pos: [0, -44, 15], look: [0, 0, 4.0], what: '斜视聚焦三盒，约 44 m（级联 0）' },
         grazing: { pos: [0, -60, 5.2], hpr: [0, -5, 0], what: '掠射 5°（级联 0）' },
         pillar: { pos: [0, -36, 30], look: [0, 16, 10], what: '细高柱，60 m 斜视（级联 0）' },
         seam: { pos: [0, 457.63, 100], look: [0, 228.5, 0], what: '长墙影子跨 250 m 边界' },

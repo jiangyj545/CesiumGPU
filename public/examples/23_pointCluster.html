@@ -100,35 +100,73 @@
 
       let cellDeg = 2;
       let clustered = true;
+      let shown = []; // [{ e, pos, text, count }] 当前聚合结果（供标签避让）
       function render() {
         if (!clustered) {
+          shown = [];
           points.forEach((p, i) => {
             const e = poolGet(i);
             e.position = engine.Cartesian3.fromDegreesNormalized(p.lon, p.lat, 0);
             e.point = { pixelSize: 6, color: COLOR_GREEN };
-            e.label = { text: '', font: '12px sans-serif', fillColor: engine.Color.WHITE, show: false };
+            // 原始点模式：超过 600 个点不再逐点写字（24px 固定字高必叠）
+            const txt = points.length <= 600 ? String(i + 1) : '';
+            e.label = { text: txt, font: '12px sans-serif', fillColor: engine.Color.WHITE, show: !!txt };
           });
           poolTrim(points.length);
           return points.length;
         }
         const clusters = cluster(cellDeg);
+        shown = [];
         clusters.forEach((c, i) => {
           const e = poolGet(i);
-          const size = Math.min(12 + Math.log2(c.count + 1) * 4, 42);
-          e.position = engine.Cartesian3.fromDegreesNormalized(c.lon, c.lat, 0);
+          const size = Math.min(9 + Math.log2(c.count + 1) * 2.4, 26);
+          const pos = engine.Cartesian3.fromDegreesNormalized(c.lon, c.lat, 0);
+          e.position = pos;
           e.point = { pixelSize: size, color: c.count < 10 ? COLOR_GREEN : (c.count < 50 ? COLOR_YELLOW : COLOR_RED) };
           e.label = { text: String(c.count), font: 'bold 14px sans-serif', fillColor: engine.Color.WHITE, show: true };
+          shown.push({ e, pos, text: String(c.count), count: c.count });
         });
         poolTrim(clusters.length);
         return clusters.length;
       }
 
-      // 相机高度 → 自适应粒度（缩放分级展开）
+      // 屏幕空间标签避让：按点数降序贪心放置；与已放标签相撞则留点不写字
+      // （引擎 label 字高固定 24px，密集区标签必叠，页面侧做冲突剔除）
+      function layoutLabels() {
+        if (!clustered || shown.length === 0) return;
+        const vp = viewer.scene.camera.viewProjectionMatrix.values;
+        const cw = viewer.canvas.clientWidth || 1;
+        const ch = viewer.canvas.clientHeight || 1;
+        const rects = [];
+        const order = shown.slice().sort((a, b) => b.count - a.count);
+        for (const s of order) {
+          const p = s.pos;
+          const w = vp[3] * p.x + vp[7] * p.y + vp[11] * p.z + vp[15];
+          let ok = w > 0, cx = 0, cy = 0;
+          if (ok) {
+            const px = ((vp[0] * p.x + vp[4] * p.y + vp[8] * p.z + vp[12]) / w) * 0.5 + 0.5;
+            const py = 0.5 - ((vp[1] * p.x + vp[5] * p.y + vp[9] * p.z + vp[13]) / w) * 0.5;
+            cx = px * cw; cy = py * ch;
+            ok = cx > 0 && cx < cw && cy > 0 && cy < ch;
+          }
+          if (ok) {
+            const rw = s.text.length * 14 + 18, rh = 34;
+            const r = { x0: cx - rw / 2, x1: cx + rw / 2, y0: cy - 12 - rh, y1: cy - 12 };
+            for (const o of rects) {
+              if (r.x0 < o.x1 + 4 && r.x1 > o.x0 - 4 && r.y0 < o.y1 + 4 && r.y1 > o.y0 - 4) { ok = false; break; }
+            }
+            if (ok) rects.push(r);
+          }
+          s.e.label = { text: ok ? s.text : '', font: 'bold 14px sans-serif', fillColor: engine.Color.WHITE, show: ok };
+        }
+      }
+
+      // 相机高度 → 自适应粒度（缩放分级展开；默认 6,000 km → 4°，标签有喘息空间）
       function cellByHeight(h) {
         if (h < 2_000_000) return 0.5;
-        if (h < 5_000_000) return 1;
-        if (h < 9_000_000) return 2;
-        if (h < 14_000_000) return 5;
+        if (h < 5_000_000) return 2;
+        if (h < 9_000_000) return 4;
+        if (h < 14_000_000) return 6;
         return 10;
       }
 
@@ -145,6 +183,8 @@
         if (want !== cellDeg || nShown === 0) {
           cellDeg = want;
           nShown = render();
+        } else {
+          layoutLabels(); // 相机旋转/平移后重排标签避让
         }
       };
 

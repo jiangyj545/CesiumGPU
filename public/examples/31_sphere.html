@@ -46,7 +46,17 @@
         return btn;
       }
 
-      // ── EllipsoidGeometry 分离数组 → Primitive 交错顶点 ───────────
+      // ── 大气天空 + 同源太阳方向（黑底换蓝天 + 侧光塑形，消玩具感）──
+      const SUN = [-0.286, 0.673, 0.682];
+      try {
+        viewer.scene.lights[0].direction = [-SUN[0], -SUN[1], -SUN[2]];
+        const sky = new engine.AtmosphereSky(viewer.context, {
+          sunDirection: SUN, starIntensity: 0, sunIntensity: 8.5, sunDiskIntensity: 0.5,
+          mieG: 0.8, mieScale: 0.05, rayleighScale: 1.15,
+        });
+        sky.setDepthView(() => viewer.scene.gbufferPass ? viewer.scene.gbufferPass.getDepthView() : null);
+        viewer.scene.effects.add(sky);
+      } catch (err) { console.warn('AtmosphereSky fail', err); }
       function interleave(geom) {
         const n = geom.vertexCount;
         const out = new Float32Array(n * 8); // [pos3, normal3, uv2]
@@ -85,10 +95,11 @@
 
       // ── 三球（不同半径/细分）+ 半透明椭球罩 ───────────────────────
       const spheres = [];
-      spheres.push(makeSphere(112.5, 43.2, 80_000, new engine.Color(0.85, 0.3, 0.25, 1), { stacks: 24, slices: 36 }));
-      spheres.push(makeSphere(113.6, 43.5, 120_000, new engine.Color(0.3, 0.75, 0.95, 1), { stacks: 32, slices: 48 }));
-      spheres.push(makeSphere(114.8, 43.8, 160_000, new engine.Color(0.4, 0.9, 0.5, 1), { stacks: 40, slices: 60 }));
-      const shell = makeSphere(113.6, 43.5, 260_000, new engine.Color(1, 0.9, 0.3, 0.18), { translucent: true, alpha: 0.18, stacks: 32, slices: 48 });
+      spheres.push(makeSphere(112.5, 43.2, 80_000, new engine.Color(0.88, 0.30, 0.20, 1), { stacks: 32, slices: 48 }));
+      spheres.push(makeSphere(113.6, 43.5, 120_000, new engine.Color(0.20, 0.58, 0.92, 1), { stacks: 48, slices: 72 }));
+      spheres.push(makeSphere(114.8, 43.8, 160_000, new engine.Color(0.24, 0.74, 0.38, 1), { stacks: 56, slices: 84 }));
+      // 玻璃罩贴近蓝球（r 150km）且改清透冰蓝：旧 260km 土黄罩罩住三球叠成脏灰圈
+      const shell = makeSphere(113.6, 43.5, 150_000, new engine.Color(0.45, 0.85, 1.0, 0.14), { translucent: true, alpha: 0.14, stacks: 48, slices: 72 });
       for (const sp of spheres) scene.addPrimitive(sp);
       scene.addTransparentPrimitive(shell);
 
@@ -100,12 +111,14 @@
           pts.push(engine.Cartesian3.fromDegreesNormalized(
             from[0] + (to[0] - from[0]) * k,
             from[1] + (to[1] - from[1]) * k,
-            Math.sin(k * Math.PI) * peakM + 100_000));
+            Math.sin(k * Math.PI) * peakM + 30_000));
         }
         return pts;
       }
-      const tubePath = arcPoints([110.8, 42.6], [116.6, 44.4], 420_000, 14);
-      const tubeBeadRadius = 42_000;
+      // 管体弧线放在球群北侧（45.8~47.4°N）且压低到离地 30~90km：
+      // 珠串与中心线全部落在地表投影区（高空弧会进入地平线以上的天空区被覆盖）
+      const tubePath = arcPoints([110.5, 45.8], [117.0, 47.4], 60_000, 14);
+      const tubeBeadRadius = 25_000;
       for (const p of tubePath) {
         const bead = new engine.EllipsoidGeometry({
           radii: new engine.Cartesian3(tubeBeadRadius, tubeBeadRadius, tubeBeadRadius),
@@ -115,7 +128,7 @@
         scene.addTransparentPrimitive(new engine.Primitive(context, {
           vertices,
           indices: new Uint32Array(indices),
-          position: new engine.Cartesian3(p.x / S, p.y / S, p.z / S),
+          position: new engine.Cartesian3(p.x, p.y, p.z), // arcPoints 已是归一化 ECEF，勿再除 S
           scale: tubeBeadRadius / S,
           color: new engine.Color(0.75, 0.45, 0.95, 0.45),
           translucent: true,
@@ -131,20 +144,27 @@
         },
       }));
 
+      // 默认机位：南侧 720km 高空 -53° 斜俯——三球与玻璃罩居中、珠串管弧线横跨上方，
+      // 全画面为地表投影区（无天空遮挡截断），所有图元完整入画
+      viewer.camera.setView({
+        destination: { lon: 113.5, lat: 39.15, height: 720_000 },
+        orientation: { heading: 0, pitch: engine.CesiumMath.toRadians(-53) },
+      });
+
       addBtn('侧视全景', () => viewer.camera.flyTo({
-        destination: { lon: 112.0, lat: 41.6, height: 1_500_000 },
-        orientation: { heading: 0, pitch: engine.CesiumMath.toRadians(-28) },
+        destination: { lon: 113.5, lat: 39.15, height: 720_000 },
+        orientation: { heading: 0, pitch: engine.CesiumMath.toRadians(-53) },
         duration: 2.5,
       }));
       addBtn('球体近景', () => viewer.camera.flyTo({
-        destination: { lon: 112.0, lat: 42.8, height: 700_000 },
-        orientation: { heading: engine.CesiumMath.toRadians(20), pitch: engine.CesiumMath.toRadians(-18) },
+        destination: { lon: 113.6, lat: 40.0, height: 560_000 },
+        orientation: { heading: engine.CesiumMath.toRadians(5), pitch: engine.CesiumMath.toRadians(-50) },
         duration: 2.5,
       }));
 
       result.textContent =
-        `实心球 ×3（半径 80/120/160 km，细分 24-40×36-60）+ 半透明罩 ×1\n` +
-        `管体 = 沿弧线 15 颗珠串椭球（r 42 km，半透明）+ 中心线\n` +
+        `实心球 ×3（半径 80/120/160 km，细分 32-56×48-84）+ 半透明罩 ×1\n` +
+        `管体 = 沿弧线 15 颗珠串椭球（r 25 km，半透明）+ 中心线\n` +
         `诚实注明：引擎无 Sphere/TubeGraphics，管体为珠串近似`;
     }
 
@@ -154,7 +174,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [112.0, 41.6, 1_500_000],
+          view: [113.5, 39.15, 720_000],
           imagery: 'tianditu',
           title: '31 · 球体与管体',
         }));

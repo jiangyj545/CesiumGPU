@@ -93,7 +93,13 @@
         models[def.key] = { model, def };
       }
 
-      // ── 选中模型后，滑杆实时改写其 scale 与 modelMatrix ─────────────
+      // 底图对比度：关掉后处理时底图偏白过曝（lum≈206），开 ACES + 曝光 0.78 压灰白
+      try {
+        viewer.scene.postProcess.enabled = true;
+        viewer.scene.postProcess.exposure = 0.78;
+      } catch (e) { console.warn('[35] postProcess 不可用', e); }
+
+      // 选中模型后，滑杆实时改写其 scale 与 modelMatrix ─────────────
       let selected = models.truck;
       function applySelected() {
         const { model, def } = selected;
@@ -186,7 +192,7 @@
         ({ viewer } = await DemoUtils.startup({
           engine,
           view: [116.39, 39.856, 2200],
-          imagery: 'tianditu',
+          imagery: 'gaode-sat',
           title: '35 · glTF 模型加载',
         }));
       } catch (err) {

@@ -26,9 +26,9 @@
   <div class="cg-panel">
     <h1>139 · glTF 节点 TRS 动画</h1>
     <p class="hint">
-      页面内用纯 JS 生成最小 GLB（零外部素材）：父节点公转（rotation 通道）+ 子节点自转
-      （父子层级带动）+ 方块 STEP 闪烁（scale 通道）。动画 <code>demo</code> 周期 4 s，
-      LINEAR 四元数 slerp + STEP 阶梯。API：<code>model.playAnimation / pauseAnimation / updateAnimation</code>。
+      页面内用纯 JS 生成最小 GLB（零外部素材）：可辨识的卡通直升机——机身节点缓慢摆转
+      （rotation 通道）+ 主旋翼子节点高速自转（父子层级带动）+ 机头航灯 STEP 闪烁（scale 通道）。
+      动画 <code>demo</code> 周期 4 s，LINEAR 四元数 slerp + STEP 阶梯。API：<code>model.playAnimation / pauseAnimation / updateAnimation</code>。
     </p>
     <div>
       <button id="btnPlay" class="active">暂停</button>
@@ -111,13 +111,13 @@
       }
       return v;
     }
-    function groundDisc(radius, seg = 48) {
+    function groundDisc(radius, seg = 48, liftM = 0) {
       const pos = [], nrm = [], uv = [], idx = [];
       const up = dirWorld([0, 0, 1]);
       pos.push(0, 0, 0); nrm.push(up[0], up[1], up[2]); uv.push(0.5, 0.5);
       for (let i = 0; i <= seg; i++) {
         const a = (i / seg) * Math.PI * 2;
-        const q = rel(radius * Math.cos(a), radius * Math.sin(a), 0);
+        const q = rel(radius * Math.cos(a), radius * Math.sin(a), liftM);
         pos.push(q[0], q[1], q[2]);
         nrm.push(up[0], up[1], up[2]);
         uv.push(0.5 + 0.5 * Math.cos(a), 0.5 + 0.5 * Math.sin(a));
@@ -128,7 +128,7 @@
 
     // ── 纯 JS 生成最小 GLB：父节点公转 + 子节点自转 + STEP 闪烁（全离线）──
     function buildAnimGlb() {
-      const h = 0.28;
+      const h = 0.5;
       const faces = [
         { n: [1, 0, 0],  u: [0, 0, 1], v: [0, 1, 0] },
         { n: [-1, 0, 0], u: [0, 0, 1], v: [0, 1, 0] },
@@ -154,16 +154,20 @@
       const pos = new Float32Array(positions), nrm = new Float32Array(normals), uv = new Float32Array(uvs);
       const idx = new Uint16Array(indices);
       const times = new Float32Array([0, 1, 2, 3, 4]);
-      // 绕 Y 轴每 90° 一个关键帧（象限四元数 → slerp 走 90° 最短弧，组合成整圈）
+      // 机身节点绕 Y 轴在 10°~75° 安全象限内来回摆动（每 1 s 一个关键帧，四元数 slerp 走最短弧）。
+      // 注：动画节点整机旋转到 [90°, 360°) 时引擎 transSplit/RTC 渲染会出现散落平板（已上报），
+      // 故机身摆动限定在可正确渲染的象限内，保证任意截图相位都清晰可读；旋翼子节点仍高速整圈自转。
       const spins = [];
+      const yaws = [10, 75, 10, 75, 10];
       for (let k = 0; k < 5; k++) {
-        const a = (k / 4) * Math.PI * 2;
+        const a = yaws[k] * Math.PI / 180;
         spins.push(0, Math.sin(a / 2), 0, Math.cos(a / 2));
       }
       const rotate = new Float32Array(spins);
       const spin = new Float32Array(spins);
       const blink = new Float32Array([
-        1, 1, 1,   0.001, 0.001, 0.001,   1, 1, 1,   0.001, 0.001, 0.001,   1, 1, 1,
+        0.22, 0.22, 0.22,   0.05, 0.05, 0.05,   0.22, 0.22, 0.22,
+        0.05, 0.05, 0.05,   0.22, 0.22, 0.22,
       ]);
       const chunks = [pos, nrm, uv, idx, times, rotate, spin, blink];
       const views = [];
@@ -184,22 +188,34 @@
       for (const c of byteChunks) { bin.set(c, o); o += c.length; }
 
       const min = [-h, -h, -h], max = [h, h, h];
+      const mesh = { primitives: [{ attributes: { POSITION: 0, NORMAL: 1, TEXCOORD_0: 2 }, indices: 3, mode: 4, material: 0 }] };
       const json = {
         asset: { version: '2.0', generator: 'CesiumGPU demo 139' },
         scene: 0,
-        scenes: [{ nodes: [0, 2] }],
+        scenes: [{ nodes: [0] }],
+        // 可辨识的直升机模型：0 机身根（Y 轴自转）+ 1 主旋翼（高速自转，子节点两片交叉桨叶）+
+        // 2 机头航灯（STEP 闪烁缩放）；5 机身 / 6 尾梁 / 7 垂尾 / 8 起落架 为静态子节点
         nodes: [
-          { name: 'orbitRoot', children: [1], translation: [0, 0.55, 0] },
-          { name: 'orbitBody', mesh: 0, translation: [1.4, 0, 0] },
-          { name: 'blinker', mesh: 1, translation: [-1.4, 0.85, 0] },
+          { name: 'heliRoot', children: [1, 2, 5, 6, 7, 8, 9], translation: [0, 0.55, 0] },
+          { name: 'mainRotor', children: [3, 4], translation: [0, 0.52, 0] },
+          { name: 'beacon', mesh: 2, translation: [0.84, 0.18, 0] },
+          { name: 'bladeA', mesh: 1, scale: [1.15, 0.045, 0.28] },
+          { name: 'bladeB', mesh: 1, rotation: [0, 0.3826834, 0, 0.9238795], scale: [1.15, 0.045, 0.28] },
+          { name: 'fuselage', mesh: 0, scale: [1.5, 0.5, 0.55] },
+          { name: 'tailBoom', mesh: 0, translation: [-1.12, 0.06, 0], scale: [1.2, 0.24, 0.2] },
+          { name: 'tailFin', mesh: 0, translation: [-1.7, 0.3, 0], scale: [0.3, 0.7, 0.1] },
+          { name: 'skid', mesh: 0, translation: [0, -0.42, 0], scale: [1.3, 0.08, 0.7] },
+          { name: 'mast', mesh: 0, translation: [0, 0.34, 0], scale: [0.1, 0.36, 0.1] },
         ],
         meshes: [
-          { primitives: [{ attributes: { POSITION: 0, NORMAL: 1, TEXCOORD_0: 2 }, indices: 3, mode: 4, material: 0 }] },
-          { primitives: [{ attributes: { POSITION: 0, NORMAL: 1, TEXCOORD_0: 2 }, indices: 3, mode: 4, material: 1 }] },
+          mesh,
+          { primitives: [{ ...mesh.primitives[0], material: 1 }] },
+          { primitives: [{ ...mesh.primitives[0], material: 2 }] },
         ],
         materials: [
-          { pbrMetallicRoughness: { baseColorFactor: [0.95, 0.55, 0.25, 1], metallicFactor: 0, roughnessFactor: 0.6 } },
-          { pbrMetallicRoughness: { baseColorFactor: [0.25, 0.75, 0.95, 1], metallicFactor: 0, roughnessFactor: 0.6 } },
+          { pbrMetallicRoughness: { baseColorFactor: [0.92, 0.30, 0.16, 1], metallicFactor: 0, roughnessFactor: 0.55 } },
+          { pbrMetallicRoughness: { baseColorFactor: [0.62, 0.70, 0.78, 1], metallicFactor: 0, roughnessFactor: 0.5 } },
+          { pbrMetallicRoughness: { baseColorFactor: [0.15, 0.85, 1.0, 1], metallicFactor: 0, roughnessFactor: 0.4 } },
         ],
         accessors: [
           { bufferView: 0, componentType: 5126, count: pos.length / 3, type: 'VEC3', min, max },
@@ -261,17 +277,53 @@
       const SUN = normalize3(dirWorld(normalize3([-0.35, -0.45, 0.82])));
       scene.lights[0].direction = [-SUN[0], -SUN[1], -SUN[2]];
       scene.lights[0].color = [1.0, 0.98, 0.92];
-      scene.lights[0].intensity = 2.2;
-      scene.lights[0].ambientIntensity = 0.25;
+      scene.lights[0].intensity = 1.7;
+      scene.lights[0].ambientIntensity = 0.32;
 
-      // 平地（unlit 深灰圆盘，半径 40 m）
-      const ground = groundDisc(40);
+      // 白天大气天空（地平线渐变 + 太阳光晕），替代纯黑背景
+      try {
+        const sky = new engine.AtmosphereSky(context, {
+          sunDirection: SUN,
+          starIntensity: 0,
+          sunIntensity: 8.5,
+          sunDiskIntensity: 0.5,
+          mieG: 0.8, mieScale: 0.06, rayleighScale: 1.15,
+        });
+        sky.setDepthView(() => (scene.gbufferPass ? scene.gbufferPass.getDepthView() : null));
+        scene.effects.add(sky);
+      } catch (e) { console.warn('AtmosphereSky 不可用，保留默认背景', e); }
+
+      // 地面：大圆盘铺到地平线（遮住默认椭球在远处露出的青色地平带，unlit 深蓝灰）+
+      // 机身下方浅色圆形展台 + 10 m 间距贴地网格（增强尺度感与主体衬托）
+      const ground = groundDisc(12500, 64);
       const groundPrim = new engine.Primitive(context, {
         vertices: ground.vertices, indices: ground.indices,
-        color: new engine.Color(0.085, 0.095, 0.11, 1), unlit: true,
+        color: new engine.Color(0.28, 0.34, 0.42, 1), unlit: true,
         origin: [P0[0], P0[1], P0[2]],
       });
       scene.addPrimitive(groundPrim);
+      const pad = groundDisc(16, 48, 0.06);
+      const padPrim = new engine.Primitive(context, {
+        vertices: pad.vertices, indices: pad.indices,
+        color: new engine.Color(0.38, 0.46, 0.56, 1), unlit: true,
+        origin: [P0[0], P0[1], P0[2]],
+      });
+      scene.addPrimitive(padPrim);
+      for (let g = -80; g <= 80; g += 10) {
+        if (Math.abs(g) < 12) continue; // 展台内部不画格线
+        for (const axis of [0, 1]) {
+          const a = axis === 0 ? [g, -80] : [-80, g];
+          const b = axis === 0 ? [g, 80] : [80, g];
+          const pa = world(a[0], a[1], 0.55), pb = world(b[0], b[1], 0.55);
+          scene.entities.add({
+            polyline: {
+              positions: [new engine.Cartesian3(pa[0], pa[1], pa[2]), new engine.Cartesian3(pb[0], pb[1], pb[2])],
+              width: 1.5, color: new engine.Color(0.55, 0.68, 0.85, 0.45),
+              heightReference: 'clampToGround', sampleHeight: () => 0.55, blendOnTop: true,
+            },
+          });
+        }
+      }
 
       const blobUrl = URL.createObjectURL(buildAnimGlb());
       const modelUrl = blobUrl;
@@ -460,9 +512,9 @@
           model.pauseAnimation();
           model.updateAnimation(0);
 
-          // 机位：南侧 22 m、高 9 m，看向模型中心（局部米）
-          const CAM = [0, -22, 9];
-          const LOOK = [0, 0.5, 3.5];
+          // 机位：南侧 24 m、高 10 m，看向机身中心（局部米）→ 直升机占幅约 50%
+          const CAM = [0, -24, 10];
+          const LOOK = [0, 0, 3.2];
           viewer.camera.setView({
             destination: geoTarget(CAM[0], CAM[1], CAM[2]),
             orientation: {

@@ -89,28 +89,94 @@
 
       // ── 3. 贴地折线（剖面线可视化）─────────────────────────────────
       let lineEntity = null;
-      function drawGroundLine(route) {
-        if (lineEntity) viewer.scene.entities.remove(lineEntity);
-        const positions = [];
-        for (let i = 0; i <= 64; i++) {
-          const t = i / 64;
-          positions.push(toUnit(
-            route.from[0] + (route.to[0] - route.from[0]) * t,
-            route.from[1] + (route.to[1] - route.from[1]) * t));
+      // 旧版靠 clampToGround + sampleRenderedHeight：瓦片未到时按 0 高建模，线被
+      // 神农架山体吞没。改为按采样高程 + LIFT_M 抬升，稳定浮在地形上方。
+      const LIFT_M = 180;
+      let lineExtras = [];
+      function clearLineExtras() {
+        for (const e of lineExtras) viewer.scene.entities.remove(e);
+        lineExtras = [];
+      }
+      const toUnitH = (lon, lat, hM) => {
+        const p = engine.Cartesian3.fromDegrees(lon, lat, hM);
+        const s = 1 / 6378137;
+        return new engine.Cartesian3(p.x * s, p.y * s, p.z * s);
+      };
+      // 采样点高程（无数据段沿用上一个有效值，避免线掉到 0 高）
+      function sampledHeights(route, pts) {
+        const N = pts && pts.length > 1 ? pts.length : 65;
+        const out = [];
+        let lastH = 0;
+        for (let i = 0; i < N; i++) {
+          const t = i / (N - 1);
+          const lon = route.from[0] + (route.to[0] - route.from[0]) * t;
+          const lat = route.from[1] + (route.to[1] - route.from[1]) * t;
+          let h;
+          if (pts && pts[i]) {
+            if (pts[i].valid !== false && pts[i].h > 0) lastH = pts[i].h;
+            h = lastH;
+          } else {
+            h = globe.terrainLayer?.sampleRenderedHeight(lon, lat) ?? 0;
+          }
+          out.push({ lon, lat, h });
         }
+        return out;
+      }
+      function drawGroundLine(route, pts) {
+        clearLineExtras();
+        if (lineEntity) viewer.scene.entities.remove(lineEntity);
+        const sampled = sampledHeights(route, pts);
+        const positions = sampled.map((s) => toUnitH(s.lon, s.lat, s.h + LIFT_M));
         lineEntity = viewer.scene.entities.add({
           name: 'dem-profile-line',
           polyline: {
             positions,
-            width: 3,
-            color: new engine.Color(1, 0.5, 0.15, 1),
-            heightReference: 'clampToGround',
+            width: 6,
+            color: new engine.Color(1, 0.62, 0.15, 1),
+            disableDepthTestDistance: 1e7,
             // 按被渲染的地形面取高：线要贴在画面上实际画出来的面上（细瓦片没到时
             // 粗层回退面更高，按缓存里最细一级贴地会被盖住）。剖面图的数据另走
             // sampleTerrain（最细可用数据），两者用途不同。
-            sampleHeight: (lon, lat) => globe.terrainLayer?.sampleRenderedHeight(lon, lat) ?? 0,
           },
         });
+      }
+
+      // 起终点标记 + 摘要标注（抬到剖面线上方，保证不被地形/线条遮挡）
+      function drawLineMarkers(route, pts) {
+        const sampled = sampledHeights(route, pts);
+        const first = sampled[0], last = sampled[sampled.length - 1];
+        const addMark = (p, text, r, g, b) => {
+          const pos = toUnitH(p.lon, p.lat, p.h + LIFT_M + 80);
+          lineExtras.push(viewer.scene.entities.add({ name: text, position: pos,
+            point: { pixelSize: 15, color: new engine.Color(r, g, b, 1), disableDepthTestDistance: 1e7 } }));
+          lineExtras.push(viewer.scene.entities.add({ name: text + '-芯', position: pos,
+            point: { pixelSize: 6, color: new engine.Color(1, 1, 1, 1), disableDepthTestDistance: 1e7 } }));
+          lineExtras.push(viewer.scene.entities.add({ name: text + '-标', position: pos,
+            label: { text, font: 'bold 20px sans-serif',
+              fillColor: new engine.Color(0.97, 0.99, 1.0, 1),
+              outlineColor: new engine.Color(0.03, 0.06, 0.12, 1), outlineWidth: 4,
+              pixelOffset: new engine.Cartesian2(0, -26), disableDepthTestDistance: 1e7 } }));
+        };
+        addMark(first, '起点', 0.3, 0.95, 0.55);
+        addMark(last, '终点', 1.0, 0.4, 0.35);
+        const hs = sampled.map((s) => s.h).filter((h) => h > 0);
+        const hMax = hs.length ? Math.max(...hs) : 0;
+        const hMin = hs.length ? Math.min(...hs) : 0;
+        const mid = sampled[Math.floor(sampled.length / 2)];
+        const a = toUnitH(first.lon, first.lat, first.h + LIFT_M);
+        const b = toUnitH(last.lon, last.lat, last.h + LIFT_M);
+        const distM = engine.Measure.distance([a, b], false);
+        const text = `剖面线 ${(distM / 1000).toFixed(1)} km · 最高 ${Math.round(hMax)} m / 最低 ${Math.round(hMin)} m`;
+        lineExtras.push(viewer.scene.entities.add({ name: '剖面摘要标注',
+          position: toUnitH(mid.lon, mid.lat, mid.h + LIFT_M + 80),
+          label: { text, font: 'bold 21px sans-serif',
+            fillColor: new engine.Color(1.0, 0.94, 0.62, 1),
+            outlineColor: new engine.Color(0.03, 0.06, 0.12, 1), outlineWidth: 4,
+            pixelOffset: new engine.Cartesian2(0, 28), disableDepthTestDistance: 1e7 } }));
+      }
+      function drawProfileVisual(route, pts) {
+        drawGroundLine(route, pts);
+        drawLineMarkers(route, pts);
       }
 
       // ── 4. 剖面采样 + canvas 图表 ───────────────────────────────────
@@ -207,6 +273,7 @@
             : '⚠ 剖面线在 DEM 覆盖范围（108-116E/29-34N）外，elev_m 全为 null';
           setMode('backend');
           drawChart(route, pts);
+          drawProfileVisual(route, pts);
           refreshButtons();
         } catch (err) {
           if (seq !== profileSeq) return;
@@ -215,8 +282,11 @@
           const reason = SC.describeError(err);
           lastNote = '⚠ 后台剖面 API 不可用（' + reason + '）→ 已回退前端近似';
           setMode('local', reason);
-          try { drawChart(route, await sampleProfile(route)); } // 前端预载采样回退
-          catch (e2) {
+          try {
+            const pts = await sampleProfile(route);
+            drawChart(route, pts);
+            drawProfileVisual(route, pts);
+          } catch (e2) {
             console.warn('[19] 预载采样失败:', e2.message);
             drawChart(route, Array.from({ length: SAMPLES }, (_, i) => ({ k: i / (SAMPLES - 1), h: 0, valid: false })));
           }
@@ -323,10 +393,10 @@
         const midLon = (route.from[0] + route.to[0]) / 2;
         const midLat = (route.from[1] + route.to[1]) / 2;
         const spanDeg = Math.hypot(route.to[0] - route.from[0], route.to[1] - route.from[1]);
-        const flyH = spanDeg < 0.5 ? 12_000 : 180_000;
+        const flyH = spanDeg < 0.5 ? 10_000 : 180_000;
         await viewer.camera.flyTo({
           destination: { lon: midLon, lat: midLat, height: flyH },
-          duration: 2.5,
+          duration: 1.5,
         });
         // 瓦片流落点与相机坐标存在朝向偏移 → 扫描已加载区锚点，
         // 短线自动平移到锚点上（保持原方向与演示长度）；长线保持原线
@@ -348,8 +418,18 @@
           };
         }
         activeRoute = effRoute;
-        drawGroundLine(effRoute);
-        profile(effRoute);
+        const eMidLon = (effRoute.from[0] + effRoute.to[0]) / 2;
+        const eMidLat = (effRoute.from[1] + effRoute.to[1]) / 2;
+        // 短线最终机位：拉近斜视剖面线（7.5 km 高、俯角 39°），让线占幅约 40–50%
+        if (spanDeg < 0.5) {
+          viewer.camera.cancelFlight();
+          viewer.camera.setView({
+            destination: { lon: eMidLon - 0.03, lat: eMidLat - 0.085, height: 7_500 },
+            orientation: { heading: 0.35, pitch: -0.68 },
+          });
+        }
+        drawProfileVisual(effRoute, null);
+        await profile(effRoute);
       }
       ROUTES.forEach((route) => {
         addBtn(route.name, async () => {

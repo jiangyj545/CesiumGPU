@@ -39,7 +39,7 @@
     <label>步 / 帧<input type="range" id="spfRange" min="1" max="8" step="1" value="3" /><span class="val" id="spfVal">3</span></label>
     <label>着色满量程流深 (m)<input type="range" id="depthRange" min="0.5" max="6" step="0.5" value="3" /><span class="val" id="depthVal">3.0</span></label>
     <div class="btns">
-      <button id="playBtn">开始</button><button id="resetBtn">重置</button>
+      <button id="playBtn">暂停</button><button id="resetBtn">重置</button>
       <button id="viewBtn">切换正俯视</button><button id="parityBtn">GPU/CPU 一致性（30 步）</button>
     </div>
     <div class="legend"><span><i style="background:#0d47f2"></i>浅水</span><span><i style="background:#ffffff"></i>深水</span><span><i style="background:#ff381f"></i>侵蚀</span><span><i style="background:#40f259"></i>淤积</span><span><i style="background:#8a765f"></i>干床面（山体阴影）</span></div>
@@ -57,9 +57,10 @@
     const TERRAIN_LEVEL = 16;
     const LIFT_M = 1.5;
     const VIEWS = {
-      // 斜视：正南 2.4 km 外、2.6 km 高，朝北沿沟谷俯瞰（竖向视场 36°：扇缘 → 沟头全部入镜；
-      // 相机椭球高 2.6 km → 近裁剪 ~260 m，最近地面斜距 ~1.1 km）
-      oblique: { destination: { lon: 114.305, lat: 30.5175, height: 2600 }, orientation: { heading: 0, pitch: -0.85, roll: 0 } },
+      // 斜视：退到域南缘外 3.6 km、高 4.3 km，朝北俯视（pitch −49.3°）——
+      // 原来 2.6 km 高斜视时低分辨率棕色贴图糊满整屏、看不到谷地全景与周边底图；
+      // 现在模拟域占画面中部 ~40%（可辨形状/流向），上部与两侧是清晰天地图影像 + 地形起伏
+      oblique: { destination: { lon: 114.302, lat: 30.507, height: 4300 }, orientation: { heading: -0.12, pitch: -0.86, roll: 0 } },
       // 正俯视 5.4 km：竖向覆盖 3.6 km > 域 2.88 km；中心东移让域避开左上面板
       top: { destination: { lon: 114.3125, lat: 30.5395, height: 5400 }, orientation: { heading: 0, pitch: -1.5707963, roll: 0 } },
     };
@@ -81,7 +82,7 @@
       const device = viewer.context.device;
       const gpu = new DebrisFlowGpu(viewer.context);
       const sampler = device.createSampler({ label: 'debris123.nearest', magFilter: 'nearest', minFilter: 'nearest', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
-      const state = { playing: false, mode: 'breach', n: 128, stepsPerFrame: 3, durationS: 600, frame: 0, view: 'oblique' };
+      const state = { playing: true, mode: 'breach', n: 128, stepsPerFrame: 3, durationS: 600, frame: 0, view: 'oblique' };
       let scenario = null;            // 当前 CPU 初态（重置源）
       let prim = null;
       let primN = 0;
@@ -217,6 +218,21 @@
       syncControls();
       resetAll();
       updateMetrics();
+      // 物源区（溃口源头湖，local Y≈1361 m 沟床）与下游堆积扇标注：默认帧只有一小块白色深水像像素噪点
+      for (const [my, color, text, off] of [
+        [1361, [1.0, 0.45, 0.3, 1], '物源区 · 溃口源头湖', [0, -20]],
+        [-560, [0.55, 0.95, 0.7, 1], '流向：沟口堆积扇', [0, -18]],
+      ]) {
+        const mx = 90 * Math.sin(my / 520) + 40 * Math.sin(my / 210 + 0.7);
+        const mLon = dem.centerLon + mx / dem.mPerDegLon, mLat = dem.centerLat + my / dem.mPerDegLat;
+        const o = [0, 0, 0];
+        engine.ecefFromLonLatHeight(mLon, mLat, dem.heightAt(mLon, mLat) + 22, o);
+        viewer.scene.entities.add({
+          position: new engine.Cartesian3(o[0], o[1], o[2]),
+          point: { color: new engine.Color(color[0], color[1], color[2], 1), pixelSize: 12 },
+          label: { text, font: '14px system-ui', fillColor: new engine.Color(color[0], color[1], color[2], 1), disableDepthTestDistance: Number.POSITIVE_INFINITY, pixelOffset: off },
+        });
+      }
 
       // ── 探针 ──
       window.__debris = {

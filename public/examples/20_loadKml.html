@@ -80,6 +80,19 @@
           }
         }
         let nLine = 0, nPoint = 0, nPoly = 0;
+        // 折线：先铺一条更宽的低透明暖色辉光底衬，再画主色线（暗色底图上更醒目）
+        const addLine = (name, positions, styleRef) => {
+          const w = styleRef?.width || 4;
+          const color = styleRef?.color || engine.Color.CYAN;
+          scene.entities.add(new engine.Entity({
+            name: name + '-glow',
+            polyline: { positions, width: w + 8, color: new engine.Color(1.0, 0.45, 0.25, 0.3) },
+          }));
+          scene.entities.add(new engine.Entity({
+            name,
+            polyline: { positions, width: w + 1, color },
+          }));
+        };
         for (const pm of dom.getElementsByTagName('Placemark')) {
           const name = pm.getElementsByTagName('name')[0]?.textContent?.trim() || 'KML 要素';
           const styleUrl = (pm.getElementsByTagName('styleUrl')[0]?.textContent || '').replace(/^#/, '');
@@ -94,27 +107,13 @@
           const pointNode = pm.getElementsByTagName('Point')[0];
 
           if (trackCoords.length >= 2) {
-            scene.entities.add(new engine.Entity({
-              name,
-              polyline: {
-                positions: trackCoords.map((v) => engine.Cartesian3.fromDegreesNormalized(v[0], v[1], v[2] || 0)),
-                width: styleRef?.width || 4,
-                color: styleRef?.color || engine.Color.CYAN,
-              },
-            }));
+            addLine(name, trackCoords.map((v) => engine.Cartesian3.fromDegreesNormalized(v[0], v[1], v[2] || 0)), styleRef);
             nLine++;
           } else if (lineNode) {
             const positions = parseCoordinates(
               lineNode.getElementsByTagName('coordinates')[0]?.textContent || '');
             if (positions.length >= 2) {
-              scene.entities.add(new engine.Entity({
-                name,
-                polyline: {
-                  positions,
-                  width: styleRef?.width || 4,
-                  color: styleRef?.color || engine.Color.CYAN,
-                },
-              }));
+              addLine(name, positions, styleRef);
               nLine++;
             }
           } else if (outerRing) {
@@ -213,6 +212,12 @@
       });
 
       await clearAndLoad('/data/kml/bikeRide.kml', 'Schuylkill River Trail');
+      // 底图偏暗（lum≈22）：开后处理曝光 2.3 提亮卫星底图（ACES 色调映射），
+      // 让橙线/辉光与周边街区层次更清楚（1.9 时整体仍偏暗 lum≈29）
+      try {
+        scene.postProcess.enabled = true;
+        scene.postProcess.exposure = 2.3;
+      } catch (e) { console.warn('[20] postProcess 不可用', e); }
     }
 
     // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return）────────

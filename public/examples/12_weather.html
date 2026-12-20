@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>示例 12：雨雪天气 Weather - CesiumGPU</title>
+  <link rel="icon" href="data:," /><!-- 抑制 favicon.ico 404（保持 console 零错误） -->
   <style>
     .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:280px;max-width:380px;
       padding:12px 14px;background:rgba(10,18,30,.82);border:1px solid rgba(120,180,255,.25);
@@ -28,7 +29,7 @@
     <p class="desc">相机锚定的雨/雪粒子（Weather 特效）。雨雪粒子经 G-Buffer
       depthView 深度测试被地球与建筑遮挡；密度滑条实时调节强度。</p>
     <div id="controls"></div>
-    <div class="row">密度<input id="density" type="range" min="0.05" max="1" step="0.05" value="0.6" /><span id="densityVal">60%</span></div>
+    <div class="row">密度<input id="density" type="range" min="0.05" max="1" step="0.05" value="0.75" /><span id="densityVal">75%</span></div>
     <div id="result">初始化中…</div>
   </div>
   <script src="./js/demo-utils.js"></script>
@@ -47,24 +48,46 @@
         return btn;
       }
 
-      // ── 近地视角：拉近平面（引擎默认 near ≈ 32 km，会裁掉相机周边天气体）──
+      // ── 阴雨氛围：整体压曝光（ACES + exposure 0.6）+ 距离雾 + 阴天天空底色，
+      //    原本过曝发白的城区卫星影像变成可读的阴沉色调，浅色雨丝/雪花才有对比。
+      const pp = viewer.scene.postProcess;
+      if (pp) {
+        pp.enabled = true;
+        pp.toneMapping = 'aces';
+        pp.exposure = 0.6;
+        pp.bloom.enabled = false;
+        pp.lensFlare.enabled = false;
+      }
+      viewer.scene.backgroundColor = new engine.Color(0.52, 0.57, 0.65, 1);
+      const fog = new engine.FogEffect(viewer.context, {
+        density: 0.22, heightFalloff: 0.0002,
+        tintColor: [0.72, 0.77, 0.85, 1.0], skyTint: 0.25,
+      });
+      fog.setScenePosView(() => viewer.scene.gbufferPass
+        ? viewer.scene.gbufferPass.textures.worldPosView : null);
+      viewer.scene.effects.add(fog);
+
+      // ── 近地视角：1.5 km、俯角 -14°、航向 20°（上沿露出阴天天空，城市占下 2/3，
+      //    雨丝在前景 100–800 m 处有明显长度）；near 拉近避免裁掉天气体。──
       viewer.camera.frustum.near = 20 / S;
       viewer.camera.setView({
-        destination: { lon: 116.4, lat: 39.9, height: 3_000 }, // 北京上空 3 km
-        orientation: { pitch: engine.CesiumMath.toRadians(-65) },
+        destination: { lon: 116.4, lat: 39.9, height: 1_500 },
+        orientation: { heading: 20 * Math.PI / 180, pitch: engine.CesiumMath.toRadians(-14) },
       });
 
       // ── Weather 生命周期：雨/雪切换 = 销毁旧实例重建 ─────────────────────
       let weather = null;
       let currentType = null;
-      let intensity = 0.6;
+      let intensity = 0.75;
 
       function spawn(type) {
         if (weather) {
           viewer.scene.effects.remove(weather);
           weather.destroy();
         }
-        weather = new engine.Weather(viewer.context, { type, intensity, sizeScale: 8 });
+        // sizeScale 12：雨丝 6.5 m×0.7 m、雪花 1.2 m——在 200–800 m 处约
+        // 15–40 px 长、2–4 px 宽，截帧一眼可辨（引擎 near 远大于真实雨滴）。
+        weather = new engine.Weather(viewer.context, { type, intensity, sizeScale: 12 });
         weather.setCamera(viewer.camera);   // 粒子体跟随相机
         viewer.scene.effects.add(weather);
         weather.show = true;
@@ -106,6 +129,7 @@
 
       // ── 每帧刷新深度绑定（G-Buffer 在 resize 时重建）────────────────────
       viewer.preRender = () => {
+        fog.updateCamera(viewer.camera);
         weather?.setDepthView(viewer.scene.gbufferPass?.textures.depthView ?? null);
       };
 

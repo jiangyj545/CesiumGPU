@@ -21,7 +21,7 @@
   <div id="cesiumContainer"></div>
   <div class="cg-panel">
     <h1>54 3D 热力柱 Heatmap3D</h1>
-    <p class="desc">EV_Heatmap3D 语义：热力点按权重拉伸为贴地方柱（polygon height 挤出），颜色蓝→红映射热度。数据 /data/gis_point.json 抽稀采样。</p>
+    <p class="desc">EV_Heatmap3D 语义：热力点按权重用 ExtrudedGeometry 拉伸成真三维方柱，颜色蓝→红映射热度。数据 /data/gis_point.json 抽稀采样（聚焦长三角 / 珠三角两个热核）。</p>
     <div id="controls">
       <button id="btnShow" class="active">热力柱 显/隐</button>
       <button data-h="low">低柱</button>
@@ -32,14 +32,6 @@
   <script src="./js/demo-utils.js"></script>
   <script type="module">
     import * as engine from '/src/index.ts';
-
-    const A = 6378137.0, B = 6356752.3142;
-    const E2 = (A * A - B * B) / (A * A), D2R = Math.PI / 180;
-    function lonLat(lat_, lon_, hM = 0) {
-      const lat = lat_ * D2R, lon = lon_ * D2R, s = Math.sin(lat);
-      const n = A / Math.sqrt(1 - E2 * s * s), xy = (n + hM) * Math.cos(lat);
-      return new engine.Cartesian3(xy * Math.cos(lon) / A, xy * Math.sin(lon) / A, (n * (1 - E2) + hM) * s / A);
-    }
 
     async function demo(viewer, engine) {
       const info = document.getElementById('info');
@@ -52,18 +44,22 @@
         .filter(g => g.type === 'Point')
         .map(g => ({ lon: g.coordinates[0], lat: g.coordinates[1] }));
       if (raw.length === 0) throw new Error('gis_point.json 无 Point 几何');
-      const STEP = Math.max(1, Math.ceil(raw.length / 300));   // 抽稀到 ~300 柱
-      const sampled = raw.filter((_, i) => i % STEP === 0);
+      // 只取两个热核（长三角 / 珠三角）附近 ~3.2° 的点并抽稀到 ~140 柱（内陆稀疏散点不参与）
+      const CLUSTERS = [[121.47, 31.23], [120.15, 30.27], [114.06, 22.55], [113.26, 23.13]];
+      const focused = raw.filter((p) =>
+        CLUSTERS.some(([clon, clat]) => Math.hypot(p.lon - clon, (p.lat - clat) * 0.8) < 3.2));
+      const STEP = Math.max(1, Math.ceil(focused.length / 140));
+      const sampled = focused.filter((_, i) => i % STEP === 0);
+      if (sampled.length === 0) throw new Error('热核附近无采样点');
 
       function weight(lon, lat) {
         const h = Math.abs(Math.sin(lon * 12.9898 + lat * 78.233) * 43758.5453) % 1;
-        const cores = [[121.47, 31.23], [120.15, 30.27], [114.06, 22.55], [113.26, 23.13]];
         let boost = 0;
-        for (const [clon, clat] of cores) {
+        for (const [clon, clat] of CLUSTERS) {
           const d = Math.hypot(lon - clon, (lat - clat) * 0.8);
-          boost = Math.max(boost, Math.max(0, 1 - d / 6));
+          boost = Math.max(boost, Math.max(0, 1 - d / 4.5));
         }
-        return Math.min(1, 0.2 + h * 0.4 + boost * 0.6);
+        return Math.min(1, 0.15 + h * 0.35 + boost * 0.55);
       }
 
       // 蓝(低) → 青 → 黄 → 红(高) 权重配色
@@ -81,41 +77,68 @@
           lo[1][0] + (hi[1][0] - lo[1][0]) * f,
           lo[1][1] + (hi[1][1] - lo[1][1]) * f,
           lo[1][2] + (hi[1][2] - lo[1][2]) * f,
-          0.72);
+          1.0);
       }
 
-      // ── 方柱：每点一个 4 角 polygon，height 按权重挤出（归一化单位）─────
-      const HEIGHT_MODES = { low: 0.006, high: 0.015 };   // 0.006 ≈ 38 km, 0.015 ≈ 96 km
+      // ── 真三维热力柱：ExtrudedGeometry 拉伸方柱（侧壁 + 顶盖）+ Primitive ──
+      // PolygonGraphics.height 只是把平面抬到某高度（不拉伸），故改用 ExtrudedGeometry
+      const HEIGHT_MODES = { low: 45_000, high: 130_000 };   // 最高柱高度（米）
       let mode = 'high';
-      let group = [];
+      let group = [];   // 当前场景中的热力柱 Primitive 列表（显/隐与重建共用）
+
+      function clearColumns() {
+        for (const prim of group) {
+          viewer.scene.primitives.remove(prim);
+          prim.destroy();
+        }
+        group = [];
+      }
 
       function build() {
-        viewer.scene.entities.removeAll();
-        group = [];
-        const maxH = HEIGHT_MODES[mode];
+        clearColumns();
+        const capH = HEIGHT_MODES[mode];
         for (const p of sampled) {
           const w = weight(p.lon, p.lat);
-          // 半径单位是「度」：0.15°-0.65°，越热越粗。曾误写成 `(0.15 + 0.5 * w) / 111.32`
-          // （把度当公里做换算），足迹只剩 0.0013°-0.0058°，默认 7500 km 机位下不到
-          // 0.1 像素，所有热力块都产不出片元（整片不可见）。
-          const d = 0.15 + 0.5 * w;
+          // 方形足迹：半宽 0.045°–0.13°（约 10–28 km，俯视下清晰成柱）
+          const d = 0.045 + 0.085 * w;
           const ring = [
-            lonLat(p.lat - d, p.lon - d), lonLat(p.lat - d, p.lon + d),
-            lonLat(p.lat + d, p.lon + d), lonLat(p.lat + d, p.lon - d),
+            { lon: p.lon - d, lat: p.lat - d }, { lon: p.lon + d, lat: p.lat - d },
+            { lon: p.lon + d, lat: p.lat + d }, { lon: p.lon - d, lat: p.lat + d },
           ];
-          group.push(viewer.scene.entities.add({
-            name: `热力柱 w=${w.toFixed(2)}`,
-            polygon: { hierarchy: { positions: ring }, height: maxH * (0.15 + 0.85 * w), color: heatColor(w) },
-          }));
+          const origin = [0, 0, 0];
+          engine.ecefFromLonLatHeight(p.lon, p.lat, 0, origin);
+          const geo = engine.ExtrudedGeometry.create({
+            ring,
+            heightM: Math.max(6_000, capH * (0.18 + 0.82 * w)),
+            baseHeightM: 0,
+            flattened: true,
+            origin,
+          });
+          const prim = new engine.Primitive(viewer.context, {
+            vertices: geo.vertices,
+            indices: geo.indices,
+            color: heatColor(w),
+            origin,
+            unlit: true,
+          });
+          viewer.scene.addPrimitive(prim);
+          group.push(prim);
         }
       }
       build();
+
+      // 默认机位：从南侧斜视长三角高密度热力簇（43 万米高、俯角 54°）：
+      // 斜视下视线落点比相机星下点偏北约 h/tan(|pitch|)/111.3 km ≈ 2.76°，故相机纬度取 28.1°
+      viewer.camera.setView({
+        destination: { lon: 120.85, lat: 28.09, height: 430_000 },
+        orientation: { heading: 0, pitch: -0.95 },
+      });
 
       // ── 控件 ─────────────────────────────────────────────────────────
       const btnShow = document.getElementById('btnShow');
       btnShow.addEventListener('click', () => {
         const visible = group[0]?.show ?? true;
-        for (const e of group) e.show = !visible;
+        for (const prim of group) prim.show = !visible;
         btnShow.classList.toggle('active', !visible);
         refresh(!visible);
       });
@@ -132,13 +155,13 @@
       function refresh(visible = true) {
         info.textContent =
           `热力柱: ${group.length} 根   模式: ${mode === 'low' ? '低柱' : '高柱'}\n` +
-          `显示: ${visible ? '是' : '否'}   高度上限: ≈${Math.round(HEIGHT_MODES[mode] * 6378)} km\n` +
-          `数据: gis_point.json 抽稀 ${STEP} 取 1`;
+          `显示: ${visible ? '是' : '否'}   高度上限: ≈${Math.round(HEIGHT_MODES[mode] / 1000)} km\n` +
+          `数据: gis_point.json 热核内抽稀 ${STEP} 取 1（共 ${raw.length} 点）`;
       }
       refresh(true);
     }
 
-    DemoUtils.startup({ engine, title: '54 · 3D 热力柱 Heatmap3D', view: [113.5, 28, 7_500_000], imagery: 'tianditu' })
+    DemoUtils.startup({ engine, title: '54 · 3D 热力柱 Heatmap3D', view: [120.85, 28.09, 430_000], imagery: 'tianditu' })
       .then(({ viewer }) => demo(viewer, engine))
       .then(() => { window.__DEMO_OK = true; return DemoUtils.showCode(demo); })
       .catch(e => DemoUtils.showError?.(e?.message || String(e)) ?? console.error(e));

@@ -24,7 +24,7 @@
   <div class="cg-panel">
     <h1>83 3D 雷达锥</h1>
     <p class="desc">迁移自 EV-Globe 13_radar / 13_customSectorScan。
-      组合效果：GLB 倒锥模型绕站心旋转（modelMatrix 逐帧更新）+
+      组合效果：程序化半透明倒锥（角向扫描条纹 additive 渐变）+
       24 片扇形余辉依次点亮模拟扫掠拖尾 + CircleScan 地面扫描圈。</p>
     <div id="controls"></div>
     <div id="result">初始化中…</div>
@@ -32,6 +32,176 @@
   <script src="./js/demo-utils.js"></script>
   <script type="module">
     import * as engine from '/src/index.ts';
+
+    /* RadarConePass —— 页内 IPass：程序化半透明倒锥（additive 渐变）。
+     * 顶点：站心地面 → 300 km 高度 × 300 km 半径底环（倒锥面）。
+     * 片元：球面遮挡剔除（同 69 体积圆柱口径）+ 菲涅尔边缘 + 角向扫描条纹 +
+     * 自下而上暖橙→亮金渐变，旋转可见且不遮挡地面扇面。 */
+    const CONE_WGSL = /* wgsl */`
+      struct U {
+        viewProj : mat4x4<f32>,
+        camPos   : vec4<f32>,
+        params   : vec4<f32>,   // x=time, y=angularSpeed, z=alphaScale
+      }
+      @group(0) @binding(0) var<uniform> u : U;
+      struct Out {
+        @builtin(position) pos : vec4<f32>,
+        @location(0) worldPos : vec3<f32>,
+        @location(1) normal : vec3<f32>,
+        @location(2) ang : f32,
+        @location(3) v : f32,
+      }
+      @vertex fn vs_main(@location(0) worldPos : vec3<f32>,
+                         @location(1) normal : vec3<f32>,
+                         @location(2) ang : f32,
+                         @location(3) v : f32) -> Out {
+        var o : Out;
+        o.pos = u.viewProj * vec4<f32>(worldPos, 1.0);
+        o.worldPos = worldPos;
+        o.normal = normal;
+        o.ang = ang;
+        o.v = v;
+        return o;
+      }
+      @fragment fn fs_main(vin : Out) -> @location(0) vec4<f32> {
+        let ro = u.camPos.xyz;
+        let toFrag = vin.worldPos - ro;
+        let dist = length(toFrag);
+        let rd = toFrag / max(dist, 1e-9);
+        let R = 0.998;
+        let b = dot(ro, rd);
+        let c = dot(ro, ro) - R * R;
+        let disc = b * b - c;
+        if (disc > 0.0) {
+          let t0 = -b - sqrt(disc);
+          if (t0 > 0.0 && t0 < dist) { discard; }
+        }
+        let V = -rd;
+        let fres = 1.0 - abs(dot(normalize(vin.normal), V));
+        // 角向扫描条纹（3 瓣随雷达周期旋转）
+        let beam = 0.60 + 0.40 * sin(vin.ang * 3.0 - u.params.x * u.params.y);
+        // 自下而上：锥底（站心）亮金 → 顶部底环暖橙
+        let v = clamp(vin.v, 0.0, 1.0);
+        let col = mix(vec3<f32>(1.0, 0.72, 0.28), vec3<f32>(1.0, 0.30, 0.14), v);
+        let hGrad = mix(1.0, 0.44, v);                    // 靠近站心更亮，向上渐散
+        let edge = 0.35 + 0.95 * pow(max(fres, 0.0), 1.2);
+        let a = u.params.z * hGrad * edge * beam * (0.35 + 0.65 * v);
+        return vec4<f32>(col * a, a);
+      }
+    `;
+
+    class RadarConePass {
+      label = 'RadarCone';
+      show = true;
+      constructor(context, camera, { center, radiusKm = 300, heightKm = 300, alphaScale = 0.85 }) {
+        this._ctx = context;
+        this._camera = camera;
+        this._alphaScale = alphaScale;
+        const EARTH = 6378137;
+        const rN = (radiusKm * 1000) / EARTH;
+        const hN = (heightKm * 1000) / EARTH;
+        const c = engine.Cartesian3.fromDegrees(center.lon, center.lat, 0);
+        const nl = Math.hypot(c.x, c.y, c.z);
+        const n = [c.x / nl, c.y / nl, c.z / nl];
+        const lonR = center.lon * Math.PI / 180, latR = center.lat * Math.PI / 180;
+        const east = [-Math.sin(lonR), Math.cos(lonR), 0];
+        const north = [-Math.sin(latR) * Math.cos(lonR), -Math.sin(latR) * Math.sin(lonR), Math.cos(latR)];
+        const RADIAL = 48, RINGS = 8;
+        const verts = [], idx = [];
+        for (let i = 0; i <= RINGS; i++) {
+          const v = i / RINGS;
+          for (let j = 0; j <= RADIAL; j++) {
+            const ang = (j / RADIAL) * Math.PI * 2;
+            const ca = Math.cos(ang), sa = Math.sin(ang);
+            const rx = east[0] * ca + north[0] * sa;
+            const ry = east[1] * ca + north[1] * sa;
+            const rz = east[2] * ca + north[2] * sa;
+            const px = n[0] + (rx * rN * v) + n[0] * (hN * v);
+            const py = n[1] + (ry * rN * v) + n[1] * (hN * v);
+            const pz = n[2] + (rz * rN * v) + n[2] * (hN * v);
+            // 锥面法线：径向向外 − 向上分量（倒锥斜边，apex→rim 斜率 r/h）
+            const slope = rN / hN;
+            let nx = rx - n[0] * slope, ny = ry - n[1] * slope, nz = rz - n[2] * slope;
+            const nm = Math.hypot(nx, ny, nz) || 1;
+            nx /= nm; ny /= nm; nz /= nm;
+            verts.push(px, py, pz, nx, ny, nz, ang, v);
+          }
+        }
+        const rowLen = RADIAL + 1;
+        for (let i = 0; i < RINGS; i++) {
+          for (let j = 0; j < RADIAL; j++) {
+            const a = i * rowLen + j, b = (i + 1) * rowLen + j;
+            idx.push(a, b, a + 1, a + 1, b, b + 1);
+          }
+        }
+        this._verts = new Float32Array(verts);
+        this._idx = new Uint32Array(idx);
+        this._indexCount = idx.length;
+        this._uboData = new Float32Array(24);
+        this._t0 = null;
+      }
+
+      prepare() {
+        if (this._pipeline) return;
+        const device = this._ctx.device;
+        this._ubo = device.createBuffer({ label: 'RadarCone.UBO', size: 96, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        const bgl = device.createBindGroupLayout({
+          entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } }],
+        });
+        const module = this._ctx.createShaderModule(CONE_WGSL, 'RadarCone.Shader');
+        this._pipeline = device.createRenderPipeline({
+          layout: device.createPipelineLayout({ bindGroupLayouts: [bgl] }),
+          vertex: {
+            module, entryPoint: 'vs_main',
+            buffers: [{ arrayStride: 32, attributes: [
+              { shaderLocation: 0, offset: 0, format: 'float32x3' },
+              { shaderLocation: 1, offset: 12, format: 'float32x3' },
+              { shaderLocation: 2, offset: 24, format: 'float32' },
+              { shaderLocation: 3, offset: 28, format: 'float32' },
+            ] }],
+          },
+          fragment: {
+            module, entryPoint: 'fs_main',
+            targets: [{ format: this._ctx.preferredFormat, blend: {
+              color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+              alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+            } }],
+          },
+          primitive: { topology: 'triangle-list', cullMode: 'none' },
+        });
+        this._vbo = device.createBuffer({ label: 'RadarCone.VBO', size: this._verts.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+        this._ibo = device.createBuffer({ label: 'RadarCone.IBO', size: this._idx.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
+        this._ctx.writeBuffer(this._vbo, 0, this._verts);
+        this._ctx.writeBuffer(this._ibo, 0, this._idx);
+        this._bind = device.createBindGroup({ layout: bgl, entries: [{ binding: 0, resource: { buffer: this._ubo } }] });
+      }
+
+      execute(encoder, target, time) {
+        if (!this.show) return;
+        this.prepare();
+        // 用引擎时间参数驱动角向条纹（与扇区轮询同步：周期 6 s → 2π/6 rad/s）
+        const d = this._uboData;
+        d.set(this._camera.viewProjectionMatrix.values, 0);
+        d[16] = this._camera.position.x; d[17] = this._camera.position.y; d[18] = this._camera.position.z;
+        d[20] = time; d[21] = Math.PI * 2 / 6; d[22] = this._alphaScale;
+        this._ctx.writeBuffer(this._ubo, 0, d);
+        const pass = encoder.beginRenderPass({
+          label: this.label,
+          colorAttachments: [{ view: target, loadOp: 'load', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
+        });
+        pass.setPipeline(this._pipeline);
+        pass.setBindGroup(0, this._bind);
+        pass.setVertexBuffer(0, this._vbo);
+        pass.setIndexBuffer(this._ibo, 'uint32');
+        pass.drawIndexed(this._indexCount);
+        pass.end();
+      }
+
+      destroy() {
+        this._vbo?.destroy(); this._ibo?.destroy(); this._ubo?.destroy();
+        this._pipeline = null;
+      }
+    }
 
     async function demo(viewer, engine) {
       const C3 = engine.Cartesian3;
@@ -68,28 +238,12 @@
         },
       }));
 
-      // ── GLB 倒锥（cone4-red）绕站心旋转 ────────────────────────────────
-      /** 绕 Z 轴旋转矩阵（column-major，模型空间 Z 为竖轴） */
-      function rotZ(angle) {
-        const m = engine.Matrix4.identity();
-        const v = m.values;
-        const c = Math.cos(angle), s = Math.sin(angle);
-        v[0] = c; v[1] = s;
-        v[4] = -s; v[5] = c;
-        return m;
-      }
-
-      const enu = engine.Transforms.eastNorthUpToFixedFrame(
-        C3.fromDegrees(LON, LAT, 0));
-      const yUpToZUp = engine.Matrix4.fromRotationX(Math.PI / 2);
-      const baseMat = engine.Matrix4.multiply(enu, yUpToZUp, new engine.Matrix4());
-
-      const cone = await engine.Model.fromGltfAsync({
-        url: '/models/cone4-red.glb',
-        scene: viewer.scene,
-        modelMatrix: baseMat,
-        scale: RADIUS / RE,
+      // ── 程序化半透明倒锥（RadarConePass，additive 渐变）────────────────
+      const cone = new RadarConePass(viewer.context, viewer.camera, {
+        center: { lon: LON, lat: LAT },
+        radiusKm: 300, heightKm: 300, alphaScale: 0.85,
       });
+      viewer.scene.effects.add(cone);
 
       // ── 扇形余辉：24 片预建，按主瓣落后片数着色，轮流点亮 ──────────────
       /** 地面扇形片顶点（中心 + 弧带 4 点） */
@@ -122,10 +276,12 @@
 
       // 每片按"落后主瓣的片数"重新着色（polygon 整体重赋值，触发渲染层更新）
       function setSector(ent, rank) {
-        const alpha = Math.max(0.5 - ALPHA_STEP * rank, 0.06);
+        const alpha = Math.max(0.62 - 0.10 * rank, 0.07);
+        // 青绿渐亮：主瓣偏青亮，余辉过渡到翠绿
+        const t = Math.min(rank / 5, 1);
         ent.polygon = {
           hierarchy: ent.polygon.hierarchy,
-          color: new engine.Color(0.15, 1.0, 0.55, alpha),
+          color: new engine.Color(0.22 + 0.1 * t, 1.0, 0.86 - 0.26 * t, alpha),
         };
       }
 
@@ -133,7 +289,7 @@
       const scan = new engine.CircleScan(viewer.context, {
         center: { lon: LON, lat: LAT },
         radius: RADIUS,
-        color: [0.2, 0.95, 0.6, 0.8],
+        color: [0.35, 0.92, 1.0, 0.40],
         speed: 2.2,
         rings: 2,
       });
@@ -155,11 +311,6 @@
         if (dt <= 0) return;
         elapsed += dt;
         const angle = (elapsed / ROT_PERIOD) * Math.PI * 2;
-
-        if (coneOn) {
-          cone.modelMatrix = engine.Matrix4.multiply(
-            baseMat, rotZ(angle), new engine.Matrix4());
-        }
 
         if (sweepOn) {
           const lead = Math.floor((angle / (Math.PI * 2)) * SECTORS) % SECTORS;
@@ -185,7 +336,7 @@
         btn.classList.add('active');
         return btn;
       };
-      mkToggle('倒锥旋转', () => coneOn, (v) => { coneOn = v; });
+      mkToggle('倒锥旋转', () => coneOn, (v) => { coneOn = v; cone.show = v; });
       mkToggle('扇形扫掠', () => sweepOn, (v) => {
         sweepOn = v;
         if (!v) for (const s of sectors) s.show = false;
@@ -197,13 +348,18 @@
           `方位角: ${(((elapsed / ROT_PERIOD) % 1) * 360).toFixed(1).padStart(6)}°   ` +
           `周期: ${ROT_PERIOD}s   片数: ${SECTORS}（15°/片）\n` +
           `探测半径: 300 km   拖尾: 6 片渐隐\n` +
-          '实现: GLB modelMatrix 旋转 + Entity.show 轮询 + CircleScan';
+          '实现: 程序化倒锥 IPass + Entity.show 轮询 + CircleScan';
       }
       setInterval(refresh, 200);
 
-      // 斜俯视角观察锥体与地面扇面
+      // 侧视构图：从南侧斜视站心，倒锥与 300 km 地面扇面完整入画且居中
+      if (viewer.scene.lights[0]) {
+        viewer.scene.lights[0].intensity = 1.0;
+        viewer.scene.lights[0].ambientIntensity = 0.32;
+      }
       viewer.camera.setView({
-        destination: C3.fromDegrees(LON - 4.2, LAT - 3.2, 1_100_000),
+        destination: C3.fromDegrees(LON, LAT - 8.5, 600_000),
+        orientation: { heading: 0, pitch: -0.55 },
       });
       refresh();
     }
@@ -214,8 +370,8 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [112.2, 35.4, 1_100_000],
-          imagery: 'tianditu',
+          view: [116.4, 30.1, 600_000],
+          imagery: 'gaode-sat',
           title: '83 · 3D 雷达锥',
         }));
       } catch (err) {

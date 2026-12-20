@@ -57,6 +57,28 @@
         console.warn('[40] Ktx2Decoder 初始化失败（无 KTX2 纹理可继续）', err);
       }
 
+      // ── 1.5 白天大气天空 + 斜照日光（给低空街区视角蓝色天空与明暗层次；
+      //     法向与 137/139 同款：sunLocal = 东南高空太阳，灯光方向 = -SUN）──
+      try {
+        const lonR0 = 114.4057 * Math.PI / 180, latR0 = 30.507 * Math.PI / 180;
+        const sl = Math.sin(lonR0), cl = Math.cos(lonR0), sp = Math.sin(latR0), cp = Math.cos(latR0);
+        const sunLocal = [-0.42, -0.30, 0.86];
+        const sunW = [
+          (-sl) * sunLocal[0] + (-sp * cl) * sunLocal[1] + (cp * cl) * sunLocal[2],
+          (cl) * sunLocal[0] + (-sp * sl) * sunLocal[1] + (cp * sl) * sunLocal[2],
+          0 * sunLocal[0] + (cp) * sunLocal[1] + (sp) * sunLocal[2],
+        ];
+        const sky = new engine.AtmosphereSky(viewer.context, {
+          sunDirection: sunW, starIntensity: 0, sunIntensity: 8.5,
+          sunDiskIntensity: 0.5, mieG: 0.8, mieScale: 0.06, rayleighScale: 1.15,
+        });
+        sky.setDepthView(() => (viewer.scene.gbufferPass ? viewer.scene.gbufferPass.getDepthView() : null));
+        viewer.scene.effects.add(sky);
+        viewer.scene.lights[0].direction = [-sunW[0], -sunW[1], -sunW[2]];
+        viewer.scene.lights[0].intensity = 1.25;
+        viewer.scene.lights[0].ambientIntensity = 0.3;
+      } catch (e) { console.warn('[40] AtmosphereSky 不可用', e); }
+
       // ── 2. Tileset3D：样板城市离线数据 ──────────────────────────────
       const tileset = new engine.Tileset3D({
         url: '/data/tilesets/sample-city/tileset.json',
@@ -82,25 +104,36 @@
       };
 
       // ── 4. 视角（Cartesian3 米分支 = 真 WGS84 ECEF，同 94 页警示）────
-      // 远档 6km：L0 sse≈93 细分、L1 sse≈15.5 不细分 → 远低
-      // 近档 1.8km：L1 sse≈52 细分 → 近高（REPLACE 换掉 L0）
+      // 俯仰改为 -40° 斜视：默认 = 低空街区斜视（见城市天际线+屋顶设备+天空），
+      // 避免原先 -72° 俯视整幅白灰方块马赛克。
       const overview = () => viewer.camera.flyTo({
-        destination: engine.Cartesian3.fromDegrees(114.4057, 30.5030, 6000),
-        orientation: { heading: 0, pitch: -1.2568 },
+        destination: engine.Cartesian3.fromDegrees(114.4057, 30.4425, 6000),
+        orientation: { heading: 0, pitch: engine.CesiumMath.toRadians(-40) },
         duration: 2,
       });
       const street = () => {
-        // 俯视城市南侧街区（相机锚定缩放保持目标居中）
+        // 低空斜视街区：高 800m、俯仰 -14°（纵向半 FOV 18° → 顶缘 +4°，
+        // 96px 天空带 + 地平线 + 白模天际线）；朝向 -10° 把东侧代理盒群右移出半幅
         viewer.camera.flyTo({
-          destination: engine.Cartesian3.fromDegrees(114.4057, 30.5018, 1800),
-          orientation: { heading: 0, pitch: -1.2568 },
+          destination: engine.Cartesian3.fromDegrees(114.4057, 30.4795, 800),
+          orientation: {
+            heading: engine.CesiumMath.toRadians(-10),
+            pitch: engine.CesiumMath.toRadians(-14),
+          },
           duration: 2,
         });
       };
       addBtn('视角: 俯瞰全城(远档 L0)', () => overview());
       addBtn('视角: 街区(近档 L1)', () => street());
 
-      overview();
+      // 默认直接进入低空街区斜视（L1 坡屋顶/屋顶设备；含天空+地平线构图）
+      viewer.camera.setView({
+        destination: engine.Cartesian3.fromDegrees(114.4057, 30.4795, 800),
+        orientation: {
+          heading: engine.CesiumMath.toRadians(-10),
+          pitch: engine.CesiumMath.toRadians(-14),
+        },
+      });
 
       // __DEMO_OK 前置：等待内容实际上屏（drawn>0），20s 超时判失败
       const t0 = Date.now();
@@ -125,7 +158,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [114.4057, 30.5030, 6000],
+          view: [114.4057, 30.4795, 800],
           imagery: 'tianditu',
           title: '40 · 倾斜摄影样板城市（3DTiles）',
         }));

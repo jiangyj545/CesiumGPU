@@ -53,25 +53,28 @@
       };
 
       const LON = 116.4, LAT = 38.8;              // 华北平原（固定平地地面 h=0）
-      const BALL_R = 20_000;                      // 球半径 20 km（演示尺度）
-      const DROP_H = 400_000;                     // 初始离地 400 km
+      const BALL_R = 6_000;                       // 球半径 6 km（演示尺度，缩到合理比例）
+      const DROP_H = 60_000;                      // 初始离地 60 km
       const G_MOON = 1.62;
 
       // ── 球体 Primitive：单位 UV 球 → modelMatrix 缩放+平移放置 ──────────
       function makeBall(radiusM, color) {
         const geo = new engine.EllipsoidGeometry({
           radii: new C3(1, 1, 1),
-          stackPartitions: 24,
-          slicePartitions: 16,
+          stackPartitions: 64,
+          slicePartitions: 48,
         }).createGeometry();
         const n = geo.vertexCount;
-        const verts = new Float32Array(n * 9);    // px py pz nx ny nz u v（交错）
+        // 引擎 Primitive 顶点布局 = 8 float/顶点（pos3 + normal3 + uv2，见 Primitive.ts
+        // stride=8）。此前误按 9 float 交错写入 → 顶点整体错位，渲染成「金色锯齿碎片 /
+        // 球不可见」——此处修正 stride 为 8。
+        const verts = new Float32Array(n * 8);
         for (let i = 0; i < n; i++) {
           verts.set([
             geo.positions[i * 3], geo.positions[i * 3 + 1], geo.positions[i * 3 + 2],
             geo.normals[i * 3], geo.normals[i * 3 + 1], geo.normals[i * 3 + 2],
             geo.uvs[i * 2], geo.uvs[i * 2 + 1],
-          ], i * 9);
+          ], i * 8);
         }
         return new engine.Primitive(viewer.context, {
           vertices: verts,
@@ -94,7 +97,7 @@
         prim.modelMatrix = m;
       }
 
-      const ball = makeBall(BALL_R, new engine.Color(1.0, 0.55, 0.15, 1.0));
+      const ball = makeBall(BALL_R, new engine.Color(1.0, 0.45, 0.10, 1.0));
       viewer.scene.addPrimitive(ball);
 
       // ── 场景标记：落点 + 高度标尺（静态实体）──────────────────────────
@@ -109,18 +112,28 @@
         },
       }));
       const rulerPts = [];
-      for (let h = 0; h <= DROP_H; h += 100_000) rulerPts.push(lonLatH(LON, LAT, h));
+      for (let h = 0; h <= DROP_H; h += 20_000) rulerPts.push(lonLatH(LON, LAT, h));
       entities.add(new engine.Entity({
-        polyline: { positions: rulerPts, width: 1, color: new engine.Color(0.5, 0.8, 1.0, 0.45) },
+        polyline: { positions: rulerPts, width: 2, color: new engine.Color(0.5, 0.8, 1.0, 0.6) },
       }));
       entities.add(new engine.Entity({
-        position: lonLatH(LON, LAT, DROP_H),
+        // 标签锚点西偏 0.12°（≈10 km）避免与球体（顶部直径 12 km）重叠
+        position: lonLatH(LON - 0.12, LAT, DROP_H),
         label: {
-          text: '400 km',
+          text: '60 km',
           font: '13px sans-serif',
           fillColor: new engine.Color(0.5, 0.8, 1.0, 1),
         },
       }));
+      // 提亮主方向光 + 环境光：默认 intensity 1.2 / ambient 0.08 下球体背光面全黑、
+      // 橙色球看起来像土褐色（按 Scene.lights[0] 字段直接改，保留原光向）
+      try {
+        const light = viewer.scene.lights[0];
+        if (light) {
+          light.intensity = 0.9;
+          light.ambientIntensity = 0.32;
+        }
+      } catch (e) { console.warn('[81] lights 不可用', e); }
 
       // ── 物理状态与时间源（引擎 Clock）─────────────────────────────────
       const clock = new engine.Clock({ shouldAnimate: true });
@@ -164,7 +177,8 @@
         drop();
       });
       addBtn('飞至视角', () => viewer.camera.flyTo({
-        destination: { lon: LON - 0.3, lat: LAT - 0.25, height: 480_000 },
+        destination: C3.fromDegrees(LON - 0.15, LAT - 1.5, 90_000),
+        orientation: { heading: 0, pitch: engine.CesiumMath.toRadians(-19.5) },
         duration: 1.6,
       }));
 
@@ -178,9 +192,13 @@
       }
       setInterval(refresh, 120);
 
-      // 斜俯视角看清"下落—反弹"剖面
+      // 斜俯视角看清"下落—反弹"剖面。纵向半 FOV 18°（fov 60° 是横向角）：
+      // 相机南侧 166 km、高 90 km、俯仰 -19.5° → 画面上缘仰角 -1.5°，
+      // 60 km 标尺顶 ~ -10°（y≈183）落点 ~ -28.5°（y≈537）整条入画，
+      // 球体（半径 6 km）直径 ~4° ≈ 80 px 位于标尺顶部
       viewer.camera.setView({
-        destination: C3.fromDegrees(LON - 0.3, LAT - 0.25, 480_000),
+        destination: C3.fromDegrees(LON - 0.15, LAT - 1.5, 90_000),
+        orientation: { heading: 0, pitch: engine.CesiumMath.toRadians(-19.5) },
       });
       refresh();
     }
@@ -191,7 +209,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [116.1, 38.55, 480_000],
+          view: [116.25, 37.3, 90_000],
           imagery: 'tianditu',
           title: '81 · 自由落体物理',
         }));

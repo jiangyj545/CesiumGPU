@@ -2,11 +2,25 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
+  <link rel="icon" href="data:," />
 <title>示例 103:程序化贴图 MRT 烘焙(ProceduralBaker)- CesiumGPU</title>
-<link rel="stylesheet" href="./css/examples.css" />
+<style>
+  #cesiumContainer{background:#0a1020;}
+  .bake-cap{position:absolute;top:calc(29% - 38px);width:36%;text-align:center;color:#cfe6ff;
+    font:600 15px/1.4 system-ui,-apple-system,sans-serif;letter-spacing:.5px;z-index:20;pointer-events:none;
+    text-shadow:0 1px 6px rgba(0,0,0,.8);}
+  #capA{left:17%;} #capB{left:47%;}
+  .bake-info{position:absolute;left:0;right:0;bottom:7%;text-align:center;color:#9fd0ff;
+    font:13px/1.6 Consolas,Menlo,monospace;z-index:20;pointer-events:none;
+    text-shadow:0 1px 6px rgba(0,0,0,.8);}
+</style>
 </head>
 <body>
-<div id="cesiumContainer"></div>
+<div id="cesiumContainer">
+  <div class="bake-cap" id="capA">Target 0 · Albedo (RGB) + Height (A)</div>
+  <div class="bake-cap" id="capB">Target 1 · Normal (XY → RG)</div>
+  <div class="bake-info" id="capInfo">MRT 烘焙中…</div>
+</div>
 <script src="./js/demo-utils.js"></script>
 <script type="module">
 import * as engine from '/src/index.ts';
@@ -14,13 +28,6 @@ import { ProceduralBaker, BAKE_FSOUT_SNIPPET } from '/src/effect/ProceduralBaker
 
 const q = new URLSearchParams(location.search);
 const SIZE = Number(q.get('size') || 256);
-
-const { viewer } = await DemoUtils.startup({
-  engine,
-  imagery: 'none', // 烘焙演示不需要底图(默认 tianditu 会被网络加载卡住)
-  view: { lon: 105, lat: 36, height: 12000000 },
-  title: '103 - MRT bake',
-});
 
 const frag = BAKE_FSOUT_SNIPPET + /* wgsl */ `
 fn hash21(p: vec2<f32>) -> f32 {
@@ -63,6 +70,99 @@ fn fs_main(in: VSOut) -> FSOut {
 }
 `;
 
+/** 把烘焙出的两张 RT 视图画进交换链：全屏清底 + 左右两块贴图面板（frameHook，每帧编码）。 */
+function installBakeViewer(viewer, out) {
+  const device = viewer.context.device;
+  const format = viewer.context.preferredFormat;
+  const code = /* wgsl */ `
+struct VSOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+}
+@group(0) @binding(0) var samp: sampler;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+@group(0) @binding(2) var<uniform> rect: vec4<f32>;
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> VSOut {
+  var corners = array<vec2<f32>, 6>(
+    vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
+    vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
+  );
+  let c = corners[i];
+  var o: VSOut;
+  o.pos = vec4<f32>(mix(rect.x, rect.z, c.x), mix(rect.y, rect.w, c.y), 0.0, 1.0);
+  o.uv = vec2<f32>(c.x, 1.0 - c.y);
+  return o;
+}
+@fragment
+fn fs(in: VSOut) -> @location(0) vec4<f32> {
+  let c = textureSample(tex, samp, in.uv);
+  return vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+`;
+  const module = device.createShaderModule({ label: 'Bake.Viewer.Module', code });
+  const pipeline = device.createRenderPipeline({
+    label: 'Bake.Viewer.Pipeline',
+    layout: 'auto',
+    vertex: { module, entryPoint: 'vs' },
+    fragment: { module, entryPoint: 'fs', targets: [{ format }] },
+    primitive: { topology: 'triangle-list' },
+  });
+  const sampler = device.createSampler({ minFilter: 'linear', magFilter: 'linear' });
+  const mkQuad = (view, rect) => {
+    const ubuf = device.createBuffer({
+      label: 'Bake.Viewer.Rect', size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(ubuf, 0, new Float32Array(rect));
+    return device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: sampler },
+        { binding: 1, resource: view },
+        { binding: 2, resource: { buffer: ubuf } },
+      ],
+    });
+  };
+  // 正方形面板（330 px @1280×720）：NDC 半宽 0.258、半高 0.458，左右各一
+  const bgA = mkQuad(out.albedoView, [-0.558, -0.498, -0.042, 0.418]);
+  const bgN = mkQuad(out.normalView, [0.042, -0.498, 0.558, 0.418]);
+  viewer.scene.frameHooks.push((encoder, target) => {
+    const pass = encoder.beginRenderPass({
+      label: 'Bake.Viewer.Pass',
+      colorAttachments: [{
+        view: target,
+        clearValue: { r: 0.035, g: 0.055, b: 0.095, a: 1 },
+        loadOp: 'clear', storeOp: 'store',
+      }],
+    });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bgA);
+    pass.draw(6);
+    pass.setBindGroup(0, bgN);
+    pass.draw(6);
+    pass.end();
+  });
+}
+
+let viewer;
+try {
+  ({ viewer } = await DemoUtils.startup({
+    engine,
+    imagery: 'none', // 烘焙演示不需要底图
+    view: [105, 36, 12000000], // DemoUtils 要 [lon, lat, height] 数组（对象会被取成 undefined → 相机 NaN）
+    title: '103 - MRT bake',
+  }));
+} catch (err) {
+  window.__DEMO_OK = false;
+  DemoUtils.showError('示例初始化失败', err);
+  throw err;
+}
+
+// 纯数据可视化：隐藏无贴图蓝色球体（背景由面板 pass 自己清底）
+viewer.globe.show = false;
+viewer.scene.backgroundColor = new engine.Color(0.035, 0.055, 0.095, 1);
+
 window.__B = { done: false, errors: [] };
 try {
   const baker = new ProceduralBaker(viewer.context, {
@@ -80,8 +180,14 @@ try {
     albedo: out.albedoView !== null,
     normal: out.normalView !== null,
   };
+  installBakeViewer(viewer, out);
+  document.getElementById('capInfo').textContent =
+    `MRT 双 target 烘焙完成 · ${SIZE}×${SIZE} · rgba16float × 2 · resolve ${ms.toFixed(2)} ms`;
+  window.__DEMO_OK = true;
 } catch (err) {
   window.__B.errors = [String(err).slice(0, 300)];
+  window.__DEMO_OK = false;
+  DemoUtils.showError('MRT 烘焙失败', err);
 }
 window.__READY_ALT = true;
 </script>

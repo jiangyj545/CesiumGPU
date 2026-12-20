@@ -52,7 +52,7 @@
       };
 
       const LAT = 38.8;
-      const BALL_R = 14_000;
+      const BALL_R = 20_000;                      // 球半径放大到 20 km（主体更醒目）
       const ANCHOR_H = 60_000;                    // 弹簧锚点离地 60 km
 
       // ── 5 个弹簧参数：k 刚度(1/s²)、c 阻尼(1/s) 逐球递增 ────────────────
@@ -71,16 +71,18 @@
       // ── 球体 Primitive 工厂（同 81：单位 UV 球 + modelMatrix 放置）──────
       function makeBall(color) {
         const geo = new engine.EllipsoidGeometry({
-          radii: new C3(1, 1, 1), stackPartitions: 20, slicePartitions: 14,
+          radii: new C3(1, 1, 1), stackPartitions: 48, slicePartitions: 32,
         }).createGeometry();
         const n = geo.vertexCount;
-        const verts = new Float32Array(n * 9);
+        // 引擎 Primitive 顶点布局 = 8 float/顶点（pos3 + normal3 + uv2，见 Primitive.ts
+        // stride=8）。此前误按 9 float 交错写入 → 顶点错位成碎块（同 81）。
+        const verts = new Float32Array(n * 8);
         for (let i = 0; i < n; i++) {
           verts.set([
             geo.positions[i * 3], geo.positions[i * 3 + 1], geo.positions[i * 3 + 2],
             geo.normals[i * 3], geo.normals[i * 3 + 1], geo.normals[i * 3 + 2],
             geo.uvs[i * 2], geo.uvs[i * 2 + 1],
-          ], i * 9);
+          ], i * 8);
         }
         return new engine.Primitive(viewer.context, {
           vertices: verts, indices: geo.indices, color, translucent: false,
@@ -91,19 +93,19 @@
       const balls = [];
       for (let i = 0; i < 5; i++) {
         const lon = 114.6 + i * 0.9;
-        const hue = [[1.0, 0.35, 0.25], [1.0, 0.62, 0.15], [0.95, 0.85, 0.2],
-          [0.35, 0.85, 0.45], [0.3, 0.7, 1.0]][i];
+        const hue = [[1.0, 0.20, 0.15], [1.0, 0.45, 0.05], [0.92, 0.72, 0.0],
+          [0.15, 0.70, 0.30], [0.15, 0.50, 1.0]][i];
 
-        // 静态锚点 + 吊线
+        // 静态锚点 + 吊线（吊线加粗提亮）
         entities.add(new engine.Entity({
           position: lonLatH(lon, LAT, ANCHOR_H),
-          point: { color: engine.Color.CYAN, pixelSize: 7 },
+          point: { color: engine.Color.CYAN, pixelSize: 10 },
         }));
         entities.add(new engine.Entity({
           polyline: {
             positions: [lonLatH(lon, LAT, ANCHOR_H), lonLatH(lon, LAT, BALL_R)],
-            width: 1.5,
-            color: new engine.Color(0.4, 0.8, 1.0, 0.5),
+            width: 2.5,
+            color: new engine.Color(0.45, 0.85, 1.0, 0.75),
           },
         }));
 
@@ -143,6 +145,16 @@
 
       applyGroup();
       balls.forEach(placeAt);
+
+      // 提亮主方向光 + 环境光：默认 intensity 1.2 / ambient 0.08 下球体背光面全黑、
+      // 颜色发暗（同 81）；直接改 Scene.lights[0] 的强度字段
+      try {
+        const light = viewer.scene.lights[0];
+        if (light) {
+          light.intensity = 0.9;
+          light.ambientIntensity = 0.32;
+        }
+      } catch (e) { console.warn('[82] lights 不可用', e); }
 
       // ── 时间步与积分 ──────────────────────────────────────────────────
       const clock = new engine.Clock({ shouldAnimate: true });
@@ -192,8 +204,11 @@
       }
       setInterval(refresh, 150);
 
+      // 南侧 396 km、高 260 km、俯仰 -32°（纵向半 FOV 18°，横向半 FOV 30°）：
+      // 5 个球（直径 40 km，间距 78 km）横向角 ±21.5° → 占画面宽 ~70%（x 153..1127）居中
       viewer.camera.setView({
-        destination: C3.fromDegrees(116.4, 38.7, 260_000),
+        destination: C3.fromDegrees(116.4, 35.22, 260_000),
+        orientation: { heading: 0, pitch: engine.CesiumMath.toRadians(-32) },
       });
       refresh();
     }
@@ -204,7 +219,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [116.8, 35.2, 1_200_000],
+          view: [116.4, 35.22, 260_000],
           imagery: 'tianditu',
           title: '82 · 弹簧弹跳物理',
         }));

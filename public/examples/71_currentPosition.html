@@ -164,6 +164,52 @@
         viewer.camera.flyTo({ destination: { lon: 114.3, lat: 30.6, height: 120_000 } });
       });
 
+      // ── 默认演示：在武汉三镇预置 3 个坐标钉（光晕 + 定位环 + 坐标标注）──
+      function addPin(lon, lat, name, offY) {
+        const terrain = sampleHeight(lon, lat);
+        history.unshift({ lon, lat, h: terrain, terrain });
+        if (history.length > 8) history.pop();
+        const pos = engine.Cartesian3.fromDegreesNormalized(lon, lat, terrain + 250);
+        const E = viewer.scene.entities;
+        E.add({ name: `${name}-光晕`, position: pos,
+          point: { pixelSize: 38, color: new engine.Color(0.2, 0.75, 1.0, 0.25), disableDepthTestDistance: 1e7 } });
+        E.add({ name: `${name}-钉`, position: pos,
+          point: { pixelSize: 16, color: new engine.Color(0.25, 0.85, 1.0, 1.0), disableDepthTestDistance: 1e7 } });
+        E.add({ name: `${name}-芯`, position: pos,
+          point: { pixelSize: 7, color: new engine.Color(1, 1, 1, 1), disableDepthTestDistance: 1e7 } });
+        const ring = [];
+        const r = 0.022;
+        for (let k = 0; k <= 32; k++) {
+          const a = (k / 32) * Math.PI * 2;
+          ring.push(engine.Cartesian3.fromDegreesNormalized(
+            lon + Math.cos(a) * r, lat + Math.sin(a) * r * 1.15, terrain + 150));
+        }
+        E.add({ name: `${name}-定位环`,
+          polyline: { positions: ring, width: 3, color: new engine.Color(0.3, 0.95, 1.0, 0.9), disableDepthTestDistance: 1e7 } });
+        E.add({
+          name: `${name}-标注`,
+          position: pos,
+          label: {
+            text: `${name} · ${fmt(lat, 3)}°N ${fmt(lon, 3)}°E`,
+            font: 'bold 17px sans-serif',
+            fillColor: new engine.Color(0.88, 0.97, 1.0, 1.0),
+            outlineColor: new engine.Color(0.02, 0.05, 0.1, 1.0),
+            outlineWidth: 4,
+            pixelOffset: new engine.Cartesian2(0, offY),
+            disableDepthTestDistance: 1e7,
+          },
+        });
+      }
+      addPin(114.29, 30.60, '汉口江滩', -28);
+      addPin(114.42, 30.55, '武昌东湖', 10);
+      addPin(114.15, 30.42, '汉阳沌口', 10);
+
+      // 默认机位：拉近俯视武汉三镇（46 km 高、俯角 70°），让定位标记成为画面主体
+      viewer.camera.setView({
+        destination: { lon: 114.30, lat: 30.36, height: 46_000 },
+        orientation: { heading: 0, pitch: -1.22 },
+      });
+
       renderPanel();
     }
 
@@ -174,7 +220,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [112.0, 30.9, 900_000],
+          view: [114.30, 30.36, 46_000],
           imagery: 'tianditu',
           title: '71 · 鼠标坐标拾取 CurrentPosition',
         }));

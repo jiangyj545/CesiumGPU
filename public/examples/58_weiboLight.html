@@ -36,7 +36,9 @@
 
     // 与引擎 DynamicWall 顶点同系：fromDegreesNormalized（WGS84/A，
     // 08 页验证路径）。原 22km 柱高 × 6km 半宽在 10500km 相机距离下
-    // 不足 1px，故 0/12 可见；本页改为 76km 柱高 + 11km 半宽 + 拉近相机。
+    // 不足 1px；顶视机位下竖直光柱又退化成地面方块（首拍实测）。现采用
+    // 斜视机位（4200km 高、俯角 60°，覆盖 lat 22.5–45.8 / lon 91–126.5），
+    // 柱高 580km × 半宽 0.55°：12 座光柱投影约 45–87px 高 × 25–32px 宽。
     function lonLat(lat_, lon_, hM = 0) {
       return engine.Cartesian3.fromDegreesNormalized(lon_, lat_, hM);
     }
@@ -60,17 +62,23 @@
         { name: '拉萨', lat: 29.65, lon: 91.14, c: [1.0, 0.85, 0.5] },
       ];
 
+      // 光柱尺寸：半宽 0.55°（≈60 km），归一化高 0.0909（≈580 km）。
+      // 4200 km 斜视机位（俯角 60°）下 12 座光柱投影约 45–87 px 高、25–32 px 宽，
+      // 且带透视纵深（近大远小），成为画面主体。
+      const WALL_H = 580_000 / 6_378_137;
+      const TOP_H_M = 580_000;
       const pillars = [];
       for (const city of CITIES) {
-        const d = 0.10;    // 光柱半宽（度），≈11 km（白昼底图下保证侧壁像素宽）
+        const dLat = 0.55;    // 光柱半宽（纬度方向，度）
+        const dLon = 0.55 / Math.max(0.5, Math.cos(city.lat * Math.PI / 180));
         const ring = [
-          lonLat(city.lat - d, city.lon - d), lonLat(city.lat - d, city.lon + d),
-          lonLat(city.lat + d, city.lon + d), lonLat(city.lat + d, city.lon - d),
-          lonLat(city.lat - d, city.lon - d),   // 闭环
+          lonLat(city.lat - dLat, city.lon - dLon), lonLat(city.lat - dLat, city.lon + dLon),
+          lonLat(city.lat + dLat, city.lon + dLon), lonLat(city.lat + dLat, city.lon - dLon),
+          lonLat(city.lat - dLat, city.lon - dLon),   // 闭环
         ];
         const wall = new engine.DynamicWall(viewer.context, {
           positions: ring,
-          height: 0.012,                      // ≈76 km 光柱高（与 08 页验证档一致）
+          height: WALL_H,
           color: [city.c[0], city.c[1], city.c[2], 0.95],
           speed: 0.5, repeat: 2,
           camera: viewer.scene.camera,
@@ -78,12 +86,21 @@
         viewer.scene.effects.add(wall);
         wall.show = false;
 
-        // 顶部呼吸光点（即时渲染）
+        // 顶部呼吸光点 + 粗体描边城市名（密集城市错开偏移避免文字重叠）
+        const offX = city.name === '上海' ? 24 : city.name === '杭州' ? -24
+          : city.name === '广州' ? -24 : city.name === '深圳' ? 24 : 0;
         const top = viewer.scene.entities.add({
           name: city.name + '光点',
-          position: lonLat(city.lat, city.lon, 77_000),
-          point: { color: new engine.Color(city.c[0], city.c[1], city.c[2], 0.95), pixelSize: 8 },
-          label: { text: city.name, font: '12px sans-serif', fillColor: new engine.Color(0.9, 0.95, 1.0, 0.85) },
+          position: lonLat(city.lat, city.lon, TOP_H_M),
+          point: { color: new engine.Color(city.c[0], city.c[1], city.c[2], 0.95), pixelSize: 12,
+            disableDepthTestDistance: 1e7 },
+          label: {
+            text: city.name, font: 'bold 15px sans-serif',
+            fillColor: new engine.Color(0.96, 0.98, 1.0, 1.0),
+            outlineColor: new engine.Color(0.02, 0.05, 0.1, 1.0), outlineWidth: 4,
+            pixelOffset: new engine.Cartesian2(offX, -16),
+            disableDepthTestDistance: 1e7,
+          },
         });
         pillars.push({ city, wall, top, ph: pillars.length * 0.6 });
       }
@@ -96,7 +113,7 @@
         last = now;
         for (const p of pillars) {
           const breath = 0.7 + 0.3 * Math.sin(t * 2.2 + p.ph);
-          p.top.point.pixelSize = 5 + 5 * breath;
+          p.top.point.pixelSize = 9 + 6 * breath;
           p.top.point.color = new engine.Color(p.city.c[0], p.city.c[1], p.city.c[2], 0.5 + 0.45 * breath);
         }
       };
@@ -135,13 +152,21 @@
       }
       refresh();
 
+      // 默认机位：华南上空 4200 km 斜视北方（俯角 60°，pitch -1.05 rad）。
+      // 视线落点约 34.4°N，纵向覆盖 12 座城市（深圳 y≈664 → 哈尔滨顶 y≈51），
+      // 横向覆盖 拉萨（x≈64）到哈尔滨（x≈874）；斜视让 580 km 竖直光柱可见。
+      viewer.camera.setView({
+        destination: { lon: 113.0, lat: 12.8, height: 4_200_000 },
+        orientation: { heading: 0, pitch: -1.05 },
+      });
+
       // 入场：逐城点亮一次
       pillars.forEach((p, i) => {
         seqTimers.push(setTimeout(() => { p.wall.show = true; refresh(); }, 400 + i * 200));
       });
     }
 
-    DemoUtils.startup({ engine, title: '58 · 城市光柱 WeiboLight', view: [112, 33, 4_200_000], imagery: 'tianditu' })
+    DemoUtils.startup({ engine, title: '58 · 城市光柱 WeiboLight', view: [113.0, 12.8, 4_200_000], imagery: 'tianditu' })
       .then(({ viewer }) => demo(viewer, engine))
       .then(() => { window.__DEMO_OK = true; return DemoUtils.showCode(demo); })
       .catch(e => DemoUtils.showError?.(e?.message || String(e)) ?? console.error(e));

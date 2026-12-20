@@ -20,15 +20,17 @@
       white-space:pre-wrap;margin-top:8px;}
     .cg-panel #result.under{color:#7fb4ff;}
     .cg-panel .warn{font-size:11px;color:#e8c37f;margin-top:6px;}
-    /* 地下背景覆盖层（EV 原版「地下背景颜色」的近似实现） */
+    /* 地下背景覆盖层（近似 EV 的地下背景色）：中心留出半透明「观察窗」，
+       让地下纵深环/井筒等场景要素透过覆盖层可见，四周压暗成深蓝渐变 */
     #underOverlay{position:absolute;inset:0;z-index:8000;pointer-events:none;
-      background:linear-gradient(180deg, rgba(6,10,40,.92), rgba(2,4,18,.97));
+      background:radial-gradient(ellipse at 50% 55%, rgba(10,24,70,.16) 0%, rgba(5,12,44,.5) 60%, rgba(2,4,18,.9) 100%);
       opacity:0;transition:opacity .8s ease;}
   </style>
 </head>
 <body>
-  <div id="cesiumContainer"></div>
-  <div id="underOverlay"></div>
+  <div id="cesiumContainer">
+    <div id="underOverlay"></div>
+  </div>
   <div class="cg-panel">
     <h1>45 地下视角</h1>
     <p class="desc">相机降到地表以下（对齐 EV 07_undergroundCamera 的地下模式）：
@@ -119,6 +121,100 @@
         if (!state.underMode) goTo(500);   // 关闭时先把相机拉回地表以上
       });
 
+      // ── 默认地下场景：深度环（-100/-250/-400 m）+ 竖向井筒 + 地表标记 ──
+      //    相机默认位于地下 -20 m 斜俯视，加载即见「地下剖面」效果 ────────
+      (function buildUndergroundDemo() {
+        const E = viewer.scene.entities;
+        const ringR = 200; // m
+        const dLat = ringR / 111_320;
+        const dLon = ringR / (111_320 * Math.cos(SITE.lat * Math.PI / 180));
+        // 发光底板与分层地质盘：地下时地形背面剔除、画布清屏近黑，entity polygon 在
+        // 负高度不渲染（首拍实测），改用 ExtrudedGeometry 薄板 + unlit Primitive 铺色
+        const origin = [0, 0, 0];
+        engine.ecefFromLonLatHeight(SITE.lon, SITE.lat, 0, origin);
+        const slab = (rM, base, hM, col) => {
+          const sLat = rM / 111_320;
+          const sLon = rM / (111_320 * Math.cos(SITE.lat * Math.PI / 180));
+          const ring = [];
+          for (let k = 0; k < 48; k++) {
+            const a = (k / 48) * Math.PI * 2;
+            ring.push({ lon: SITE.lon + Math.cos(a) * sLon, lat: SITE.lat + Math.sin(a) * sLat });
+          }
+          const geo = engine.ExtrudedGeometry.create({
+            ring, heightM: hM, baseHeightM: base, flattened: true, origin,
+          });
+          const prim = new engine.Primitive(viewer.context, {
+            vertices: geo.vertices, indices: geo.indices, color: col, origin, unlit: true,
+          });
+          viewer.scene.addPrimitive(prim);
+        };
+        slab(4500, -470, 20, new engine.Color(0.07, 0.22, 0.55, 1.0));   // 蓝色底板（-470~-450 m）
+        const depths = [
+          { d: -100, col: [1.0, 0.82, 0.28], name: '-100 m', edge: 'n' },
+          { d: -250, col: [0.35, 0.88, 1.0], name: '-250 m', edge: 'n' },
+          { d: -400, col: [0.82, 0.55, 1.0], name: '-400 m', edge: 's' },
+        ];
+        for (const { d, col, name, edge } of depths) {
+          const ring = [];
+          for (let k = 0; k <= 64; k++) {
+            const a = (k / 64) * Math.PI * 2;
+            ring.push(engine.Cartesian3.fromDegreesNormalized(
+              SITE.lon + Math.cos(a) * dLon, SITE.lat + Math.sin(a) * dLat, d));
+          }
+          // 分层地质盘（金/青/紫实体薄板，顶面与环线同深 d）
+          slab(ringR, d - 8, 8, new engine.Color(col[0], col[1], col[2], 1.0));
+          E.add({ name: `深度环${name}-光晕`, polyline: { positions: ring, width: 14,
+            color: new engine.Color(col[0], col[1], col[2], 0.25), disableDepthTestDistance: 1e7 } });
+          E.add({ name: `深度环${name}`, polyline: { positions: ring, width: 5,
+            color: new engine.Color(col[0], col[1], col[2], 1.0), disableDepthTestDistance: 1e7 } });
+          // 标签：-100/-250 放东侧环沿外侧（x≈885 起），避免竖井（x=640）压字；
+          // -400 放近端（南）下方，避免压到 -250 环
+          const lp = edge === 'n'
+            ? engine.Cartesian3.fromDegreesNormalized(SITE.lon + dLon, SITE.lat, d)
+            : engine.Cartesian3.fromDegreesNormalized(SITE.lon, SITE.lat - dLat, d);
+          E.add({ name: `深度标签${name}`, position: lp, label: {
+            text: `地下 ${name}`, font: 'bold 18px sans-serif',
+            fillColor: new engine.Color(col[0], col[1], col[2], 1.0),
+            outlineColor: new engine.Color(0.01, 0.02, 0.08, 1.0), outlineWidth: 4,
+            pixelOffset: new engine.Cartesian2(edge === 'n' ? 34 : 0, edge === 'n' ? -14 : 16),
+            disableDepthTestDistance: 1e7 } });
+        }
+        // 竖向井筒（地表 0 m → -400 m，三色分段）
+        const shaft = [
+          { top: 0, bot: -100, col: [0.45, 0.95, 0.55] },
+          { top: -100, bot: -250, col: [1.0, 0.78, 0.25] },
+          { top: -250, bot: -400, col: [0.35, 0.88, 1.0] },
+        ];
+        for (const s of shaft) {
+          const pts = [
+            engine.Cartesian3.fromDegreesNormalized(SITE.lon, SITE.lat, s.top),
+            engine.Cartesian3.fromDegreesNormalized(SITE.lon, SITE.lat, s.bot),
+          ];
+          E.add({ name: '井筒-光晕', polyline: { positions: pts, width: 16,
+            color: new engine.Color(s.col[0], s.col[1], s.col[2], 0.25), disableDepthTestDistance: 1e7 } });
+          E.add({ name: '井筒', polyline: { positions: pts, width: 6,
+            color: new engine.Color(s.col[0], s.col[1], s.col[2], 1.0), disableDepthTestDistance: 1e7 } });
+        }
+        // 地表标记（0 m 处绿色光点 + 标注）
+        const topPos = engine.Cartesian3.fromDegreesNormalized(SITE.lon, SITE.lat, 0);
+        E.add({ name: '地表标记-光晕', position: topPos, point: { pixelSize: 34,
+          color: new engine.Color(0.45, 0.95, 0.55, 0.3), disableDepthTestDistance: 1e7 } });
+        E.add({ name: '地表标记', position: topPos, point: { pixelSize: 14,
+          color: new engine.Color(0.45, 0.95, 0.55, 1.0), disableDepthTestDistance: 1e7 } });
+        E.add({ name: '地表标记-标注', position: topPos, label: {
+          text: '地表 0 m', font: 'bold 18px sans-serif',
+          fillColor: new engine.Color(0.75, 1.0, 0.82, 1.0),
+          outlineColor: new engine.Color(0.01, 0.02, 0.08, 1.0), outlineWidth: 4,
+          pixelOffset: new engine.Cartesian2(64, 10), disableDepthTestDistance: 1e7 } });
+      })();
+      // 默认机位：地下 -20 m、星下点南偏 900 m、俯角 15°（pitch -0.262）：
+      // 三层深度环椭圆（宽约 460–480px）从上到下依次铺满画面中部，
+      // 井筒从地表光点（y≈90）竖贯至 -400 m，全部要素入画不裁边
+      viewer.camera.setView({
+        destination: { lon: SITE.lon, lat: SITE.lat - 900 / 111_320, height: -20 },
+        orientation: { heading: 0, pitch: -0.262 },
+      });
+
       // ── 读数循环：相机高度 < 0 时点亮地下背景 ──────────────────────
       function tick() {
         try {
@@ -146,7 +242,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [110.675, 31.744, 6_000],
+          view: [110.675, 31.736, -20],
           imagery: 'tianditu',
           title: '45 · 地下视角',
         }));

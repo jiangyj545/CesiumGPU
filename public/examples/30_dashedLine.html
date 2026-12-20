@@ -86,29 +86,38 @@
         return segs.length;
       }
 
+      // 全部离地 100~260 km：h=0 的贴地线条会与地表深度 z-fight（只剩碎段），
+      // 抬升后虚线整段完整；三条线分占上/中/下三带，主体航线横贯画面中部
       const routes = [
         {
           name: '航线虚线（dash 40km / gap 25km）',
           path: [deg(112.0, 39.0, 200_000), deg(116.0, 40.2, 260_000), deg(120.5, 39.5, 200_000)],
-          dash: 40_000, gap: 25_000, width: 6, color: new engine.Color(0.3, 0.85, 1.0, 0.95),
+          dash: 40_000, gap: 25_000, width: 12, color: new engine.Color(0.3, 0.85, 1.0, 0.98),
+          glow: true, // 主体航线加粗 + 柔光底
         },
         {
-          name: '边界点划线（dash 40km / gap 25km）',
-          path: [deg(104.5, 33.5), deg(108.0, 34.2), deg(111.5, 34.8), deg(115.0, 35.2)],
-          dash: 40_000, gap: 25_000, width: 5,
-          // Q4：亮黄在沙漠上对比不足 → 深琥珀 + 提高不透明度
-          color: new engine.Color(0.8, 0.45, 0.0, 0.95),
+          name: '边界点划线（dash 30km / gap 20km）',
+          path: [deg(110.2, 36.6, 100_000), deg(115.5, 36.9, 120_000), deg(120.6, 36.4, 100_000)],
+          dash: 30_000, gap: 20_000, width: 6,
+          color: new engine.Color(1.0, 0.55, 0.1, 0.88),
         },
         {
-          name: '规划细虚线（dash 30km / gap 25km）',
-          path: [deg(110.0, 26.0), deg(114.0, 26.5), deg(118.0, 27.5)],
-          dash: 30_000, gap: 25_000, width: 4, color: new engine.Color(0.2, 0.85, 0.4, 0.95),
+          name: '规划细虚线（dash 24km / gap 18km）',
+          path: [deg(113.5, 42.9, 100_000), deg(117.0, 43.1, 120_000), deg(120.8, 42.5, 100_000)],
+          dash: 24_000, gap: 18_000, width: 4.5, color: new engine.Color(0.88, 0.42, 1.0, 0.88),
         },
       ];
 
       let totalSegs = 0;
       for (const r of routes) {
         totalSegs += addDashedLine(r.name, r.path, r.dash, r.gap, r.width, r.color);
+        // 主体航线：加一条宽柔光底（非虚线），远看也有明确焦点
+        if (r.glow) {
+          scene.entities.add(new engine.Entity({
+            name: r.name + ' 光晕',
+            polyline: { positions: r.path, width: 28, color: new engine.Color(0.25, 0.75, 1.0, 0.20) },
+          }));
+        }
         // 白色细参考线（对照虚线走向）
         scene.entities.add(new engine.Entity({
           name: r.name + ' 参考实线',
@@ -120,11 +129,12 @@
         }));
       }
 
-      // ── 样式对照：粗/细/半透明实线 ────────────────────────────────
+      // ── 样式对照：粗/细/半透明实线（画面左上角三行，离地 180km 避免压地表）──
+      // 白/黄/红三色对比：粗线 w10 / 半透明 w4 / 细线 w2
       const styleRefs = [
-        { width: 10, path: [deg(100.0, 42.0), deg(107.0, 42.8)], color: new engine.Color(0.95, 0.4, 0.3, 0.95), label: '粗线 w10' },
-        { width: 4, path: [deg(100.0, 40.5), deg(107.0, 41.3)], color: new engine.Color(0.5, 0.6, 1.0, 0.5), label: '半透明 w4' },
-        { width: 2, path: [deg(100.0, 39.0), deg(107.0, 39.8)], color: new engine.Color(0.9, 0.9, 0.4, 0.95), label: '细线 w2' },
+        { width: 10, path: [deg(109.0, 42.9, 180_000), deg(112.5, 42.9, 180_000)], color: new engine.Color(0.95, 0.42, 0.30, 0.85), label: '粗线 w10' },
+        { width: 4, path: [deg(109.0, 42.1, 180_000), deg(112.5, 42.1, 180_000)], color: new engine.Color(0.55, 0.72, 1.0, 0.45), label: '半透明 w4' },
+        { width: 2, path: [deg(109.0, 41.3, 180_000), deg(112.5, 41.3, 180_000)], color: new engine.Color(1.0, 0.88, 0.35, 0.85), label: '细线 w2' },
       ];
       for (const s of styleRefs) {
         scene.entities.add(new engine.Entity({
@@ -132,6 +142,22 @@
           polyline: { positions: s.path, width: s.width, color: s.color },
         }));
       }
+      // 主体航线两端点亮色端点，给画面明确起止锚点
+      for (const p of [routes[0].path[0], routes[0].path[routes[0].path.length - 1]]) {
+        scene.entities.add(new engine.Entity({
+          name: '航线端点',
+          position: p,
+          point: { pixelSize: 11, color: engine.Color.YELLOW },
+        }));
+      }
+
+      // 默认机位：南侧高空 -55° 斜俯，一次框住三条虚线（36.4~43.1°N）
+      // 与左上样式对照实线（109~112.5°E）；地平线在画面上缘，主体全部落在
+      // 地表投影区（贴地/高空线进入天空区会被大气天空覆盖）
+      viewer.camera.setView({
+        destination: { lon: 116.3, lat: 32.0, height: 1_300_000 },
+        orientation: { heading: 0, pitch: engine.CesiumMath.toRadians(-55) },
+      });
 
       let dashedOn = true;
       addBtn('虚线显示开 / 关', () => {
@@ -141,12 +167,20 @@
           e.show = dashedOn;
         }
       });
-      addBtn('北方视角', () => viewer.camera.flyTo({ destination: { lon: 108, lat: 36, height: 3_600_000 }, duration: 2 }));
-      addBtn('西北样式区', () => viewer.camera.flyTo({ destination: { lon: 103.5, lat: 41, height: 2_200_000 }, duration: 2 }));
+      addBtn('北方视角', () => viewer.camera.flyTo({
+        destination: { lon: 116.3, lat: 32.0, height: 1_300_000 },
+        orientation: { heading: 0, pitch: engine.CesiumMath.toRadians(-55) },
+        duration: 2,
+      }));
+      addBtn('西北样式区', () => viewer.camera.flyTo({
+        destination: { lon: 112.5, lat: 38.5, height: 700_000 },
+        orientation: { heading: 0, pitch: engine.CesiumMath.toRadians(-45) },
+        duration: 2,
+      }));
 
       result.textContent =
         `实体化虚线 3 条 → 共 ${totalSegs} 段（上限 160 段/条防失控）\n` +
-        `样式对照实线 3 条（粗 10 / 半透明 0.5 / 细 2）· 白色细参考线 3 条\n` +
+        `样式对照实线 3 条（粗 10 / 半透明 0.35 / 细 2）· 白色细参考线 3 条\n` +
         `诚实注明：无 PolylineDashMaterial，虚线 = 沿线切段实体化`;
     }
 
@@ -156,7 +190,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [108, 36, 3_600_000],
+          view: [116.3, 32.0, 1_300_000],
           imagery: 'tianditu',
           title: '30 · 虚线与样式线',
         }));

@@ -31,8 +31,8 @@
     <div id="controls"></div>
     <label>波速 <input id="speed" type="range" min="0.3" max="3" step="0.1" value="1.2" /><span id="speedVal">1.2</span></label>
     <div id="result">加载 buildings.geojson（10.5MB）…</div>
-    <p class="warn">⚠ 注：引擎 Entity polygon 暂无 extrudedHeight 拉伸，特效以
-      「呼吸波纹着色 + 轮廓描边」近似 EV 的建筑拉伸泛光。</p>
+    <p class="warn">注：楼体用 ExtrudedGeometry 按 geojson 的 height 属性拉伸成立体白模，
+      呼吸波纹同时驱动楼体颜色（钢蓝 → 亮青）与地面轮廓描边。</p>
   </div>
   <script src="./js/demo-utils.js"></script>
   <script type="module">
@@ -40,7 +40,7 @@
 
     const EARTH = 6378137;
     const CENTER = { lon: 106.437, lat: 29.562 }; // buildings.geojson 数据中心（重庆）
-    const MAX_BUILDINGS = 300;
+    const MAX_BUILDINGS = 160;
     const RADIUS_DEG = 0.02; // 中心 ~2 km 范围
 
     async function demo(viewer, engine) {
@@ -89,20 +89,47 @@
       // 最大距离归一 → dPhase∈[0,1] 铺满 2 个空间周期。
       const maxD = Math.max(...picked.map((p) => Math.sqrt(dist2(p.c)))) || RADIUS_DEG;
 
-      // ── 2. 建实体：半透明面 + 轮廓描边，按距中心距离记录相位 ─────────
+      // ── 2. 建实体：拉伸白模（真实楼高）+ 地面半透明面 + 轮廓描边 ──────
+      // 楼高取 geojson properties.height（3–198 m），用 ExtrudedGeometry + Primitive
+      // 拉伸成立体，呼吸波纹同时驱动楼体颜色（暗钢蓝 → 亮青），从高处俯视可见 3D 楼群。
       const entities = viewer.scene.entities;
       const buildings = [];
+      const BASE_COL = [0.50, 0.56, 0.66];   // 静态基色（钢蓝灰）
+      const PEAK_COL = [0.50, 0.94, 1.00];   // 波峰亮青
+      let prismCount = 0;
       for (const { f, c } of picked) {
         const ring = f.geometry.coordinates[0];
         const positions = ring.map(([lon, lat]) => toUnit(lon, lat));
         const dPhase = Math.sqrt(dist2(c)) / maxD; // 0~1 相位系数（按选取集归一）
+        // 立体拉伸楼栋（逐栋 RTC origin 保证 f32 精度）
+        let prim = null;
+        const bH = Math.max(8, Math.min(220, Number(f.properties?.height) || 12));
+        try {
+          const origin = [0, 0, 0];
+          engine.ecefFromLonLatHeight(c[0], c[1], 0, origin);
+          const geo = engine.ExtrudedGeometry.create({
+            ring: ring.map(([lon, lat]) => ({ lon, lat })),
+            heightM: bH,
+            baseHeightM: 0,
+            flattened: true,
+            origin,
+          });
+          prim = new engine.Primitive(viewer.context, {
+            vertices: geo.vertices,
+            indices: geo.indices,
+            color: new engine.Color(BASE_COL[0], BASE_COL[1], BASE_COL[2], 1),
+            origin,
+          });
+          viewer.scene.addPrimitive(prim);
+          prismCount += 1;
+        } catch (e) { console.warn('楼栋拉伸失败，退化为地面着色', c, e); }
         const fill = entities.add(new engine.Entity({
           name: 'building-fill',
           polygon: {
             hierarchy: { positions },
             // 顶点壳层 1+height：压回到压扁世界地表（见 SHELL_H 注释）
             height: SHELL_H,
-            color: new engine.Color(0.25, 0.55, 1.0, 0.45),
+            color: new engine.Color(0.25, 0.55, 1.0, 0.22),
           },
         }));
         const outline = entities.add(new engine.Entity({
@@ -113,12 +140,13 @@
             color: new engine.Color(0.30, 0.75, 0.95, 0.60),
           },
         }));
-        buildings.push({ fill, outline, dPhase });
+        buildings.push({ fill, outline, prim, dPhase });
       }
 
+      // 默认机位：拉近到楼群上方 ~720 m、俯角 41°，楼体立面与顶部同时入画
       viewer.camera.flyTo({
-        destination: { lon: CENTER.lon, lat: CENTER.lat - 0.007, height: 1500 },
-        orientation: { heading: 0, pitch: -Math.PI / 3.4 },
+        destination: { lon: CENTER.lon, lat: CENTER.lat - 0.0065, height: 720 },
+        orientation: { heading: 0, pitch: -0.72 },
       });
 
       // ── 3. 呼吸波纹：中心扩散的亮度波 ──────────────────────────────
@@ -144,12 +172,20 @@
             hierarchy: b.fill.polygon.hierarchy,
             height: SHELL_H,             // 壳层必须随色一起重申（否则弹回 1.0 壳）
             color: new engine.Color(
-              0.10 + 0.80 * wave,       // 暗端近无 → 亮端不透明白青实心环，
-              0.20 + 0.80 * wave,       // 实心峰比半透明峰可见像素 ×3（实测）
-              0.50 + 0.50 * wave,
-              0.06 + 0.94 * wave,
+              0.25 + 0.35 * wave,
+              0.55 + 0.40 * wave,
+              0.90 + 0.10 * wave,
+              0.14 + 0.45 * wave,
             ),
           };
+          if (b.prim) {
+            b.prim.color = new engine.Color(
+              BASE_COL[0] + (PEAK_COL[0] - BASE_COL[0]) * wave,
+              BASE_COL[1] + (PEAK_COL[1] - BASE_COL[1]) * wave,
+              BASE_COL[2] + (PEAK_COL[2] - BASE_COL[2]) * wave,
+              1,
+            );
+          }
         }
         if (tick % 20 === 0) refresh();
       }, 150);
@@ -163,21 +199,24 @@
             b.fill.polygon = {
               hierarchy: b.fill.polygon.hierarchy,
               height: SHELL_H,
-              color: new engine.Color(0.25, 0.55, 1.0, 0.45),
+              color: new engine.Color(0.25, 0.55, 1.0, 0.22),
             };
+            if (b.prim) {
+              b.prim.color = new engine.Color(BASE_COL[0], BASE_COL[1], BASE_COL[2], 1);
+            }
           }
         }
         refresh();
       });
       fxBtn.classList.add('active');
       addBtn('正视建筑群', () => viewer.camera.flyTo({
-        destination: { lon: CENTER.lon, lat: CENTER.lat - 0.012, height: 1200 },
-        orientation: { heading: 0, pitch: -Math.PI / 4 },
+        destination: { lon: CENTER.lon, lat: CENTER.lat - 0.0075, height: 900 },
+        orientation: { heading: 0, pitch: -Math.PI / 4.4 },
       }));
 
       function refresh() {
         result.textContent =
-          `建筑: ${buildings.length} 个面（距中心最近 ${MAX_BUILDINGS} 栋，压扁世界贴地）\n` +
+          `建筑: ${buildings.length} 栋（距中心最近，拉伸白模 ${prismCount} 栋 + 贴地面）\n` +
           `特效: 呼吸波纹（中心扩散，速度 ×${speed.toFixed(1)}）+ 青色描边\n` +
           `数据: /data/buildings.geojson（重庆一带，10.5MB 单次加载）\n` +
           `状态: ${on ? '运行中' : '已暂停（静态基色）'}`;

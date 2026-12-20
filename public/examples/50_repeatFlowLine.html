@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <title>50 重复流线 RepeatFlowLine · CesiumGPU 示例</title>
+  <link rel="icon" href="data:," />
   <style>
     .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:250px;max-width:340px;
       padding:12px 14px;background:rgba(10,18,30,.82);border:1px solid rgba(120,180,255,.25);
@@ -22,7 +23,7 @@
   <div id="cesiumContainer"></div>
   <div class="cg-panel">
     <h1>50 重复流线 RepeatFlowLine</h1>
-    <p class="desc">以杭州为中心的 5 圈同心环路 + 4 条放射线，每条路径 6 个流动光点循环推进、相位交错——形成持续循环的车流/物流网效果。EV_RepeatFlowLine 的多路径循环语义。</p>
+    <p class="desc">以武汉为中心的 5 圈同心环路 + 4 条放射线，每条路径 6 个流动光点循环推进、相位交错——形成持续循环的车流/物流网效果。EV_RepeatFlowLine 的多路径循环语义。</p>
     <div id="controls">
       <button id="btnPlay" class="active">暂停</button>
       <label>流速 <input id="speed" type="range" min="0.1" max="3" step="0.1" value="1" style="width:130px"> <span id="speedVal">1.0x</span></label>
@@ -76,7 +77,7 @@
 
       viewer.scene.entities.add({
         name: style.name,
-        polyline: { positions: path, width: 2.5, color: new engine.Color(...style.baseColor) },
+        polyline: { positions: path, width: 3, color: new engine.Color(...style.baseColor) },
       });
 
       const flows = [];
@@ -84,7 +85,7 @@
         flows.push(viewer.scene.entities.add({
           name: style.name + '-flow' + i,
           position: path[0],
-          point: { color: new engine.Color(...style.flowColor), pixelSize: 10 },
+          point: { color: new engine.Color(...style.flowColor), pixelSize: 12 },
         }));
       }
       let dir = 1;
@@ -102,7 +103,7 @@
 
     async function demo(viewer, engine) {
       const info = document.getElementById('info');
-      const C = { lat: 30.27, lon: 120.15 };   // 杭州
+      const C = { lat: 30.6, lon: 114.3 };   // 武汉（内陆：避开高德卫星影像在杭州湾海域的瓦片拼接缝）
 
       // ── 5 圈同心环（颜色由青到紫渐变）+ 4 条放射线 ────────────────────
       const paths = [];
@@ -110,7 +111,7 @@
         [0.2, 0.9, 1.0], [0.3, 0.7, 1.0], [0.55, 0.55, 1.0], [0.75, 0.45, 1.0], [0.95, 0.4, 0.85],
       ];
       for (let k = 0; k < 5; k++) {
-        paths.push(makeCyclicPath(viewer, engine, ringPath(C.lat, C.lon, 25 + k * 28), {
+        paths.push(makeCyclicPath(viewer, engine, ringPath(C.lat, C.lon, 25 + k * 24), {
           name: '环' + (k + 1),
           baseColor: [...ringColors[k], 0.4],
           flowColor: [...ringColors[k], 1.0],
@@ -119,7 +120,7 @@
         }));
       }
       for (let k = 0; k < 4; k++) {
-        paths.push(makeCyclicPath(viewer, engine, radialPath(C.lat, C.lon, 25 + 4 * 28, 45 + k * 90), {
+        paths.push(makeCyclicPath(viewer, engine, radialPath(C.lat, C.lon, 25 + 4 * 24, 45 + k * 90), {
           name: '放射' + (k + 1),
           baseColor: [1.0, 0.75, 0.25, 0.45],
           flowColor: [1.0, 0.85, 0.35, 1.0],
@@ -129,9 +130,9 @@
 
       // 中心标注
       viewer.scene.entities.add({
-        name: '杭州枢纽', position: lonLat(C.lat, C.lon, 40_000),
+        name: '武汉枢纽', position: lonLat(C.lat, C.lon, 40_000),
         point: { color: new engine.Color(1.0, 0.95, 0.6, 1.0), pixelSize: 8 },
-        label: { text: '杭州枢纽', font: '13px sans-serif', fillColor: new engine.Color(0.9, 0.95, 1.0, 1.0) },
+        label: { text: '武汉枢纽', font: '13px sans-serif', fillColor: new engine.Color(0.9, 0.95, 1.0, 1.0) },
       });
 
       // ── 动画 ─────────────────────────────────────────────────────────
@@ -169,7 +170,7 @@
       refresh();
     }
 
-    DemoUtils.startup({ engine, title: '50 · 重复流线 RepeatFlowLine', view: [120.15, 29.9, 1_100_000], imagery: 'tianditu' })
+    DemoUtils.startup({ engine, title: '50 · 重复流线 RepeatFlowLine', view: [114.3, 30.6, 520_000], imagery: 'gaode-sat' })
       .then(({ viewer }) => demo(viewer, engine))
       .then(() => { window.__DEMO_OK = true; return DemoUtils.showCode(demo); })
       .catch(e => DemoUtils.showError?.(e?.message || String(e)) ?? console.error(e));

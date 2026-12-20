@@ -2,6 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
+  <link rel="icon" href="data:," />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>示例 16：影像图层组管理 - CesiumGPU</title>
   <style>
@@ -25,17 +26,17 @@
   <div id="cesiumContainer"></div>
   <div class="cg-panel">
     <h1>16 影像图层组管理</h1>
-    <p class="desc">把影像图层按业务分组：底图组（高德卫星 + 天地图注记）
-      与专题组（离线 Mapnik + 天地图影像半透明）。组级显隐/置顶/透明度
+    <p class="desc">把影像图层按业务分组：底图组（天地图影像，缺 token 时高德卫星）与
+      专题组（高德矢量路网/注记，默认 55% 半透明叠加）。组级显隐/置顶/透明度
       是对组内图层的批量操作；下方 stats 面板实时输出每层瓦片调度计数
       （选中/在飞请求/待上传/失败），对应 EV-Globe 01_imageLayerGroup
       主题，并吸收 01_imageOptimization / 01_imageRequestMerge 的调优观测。</p>
-    <h2>底图组（高德卫星 + 注记）</h2>
+    <h2>底图组（天地图影像 / 高德卫星）</h2>
     <div class="grp" id="baseGrp"></div>
     <div class="row">组透明度<input id="baseAlpha" type="range" min="0" max="1" step="0.05" value="1" /><span id="baseAlphaVal">100%</span></div>
-    <h2>专题组（Mapnik + 天地图影像）</h2>
+    <h2>专题组（高德矢量路网/注记）</h2>
     <div class="grp" id="themeGrp"></div>
-    <div class="row">组透明度<input id="themeAlpha" type="range" min="0" max="1" step="0.05" value="0.6" /><span id="themeAlphaVal">60%</span></div>
+    <div class="row">组透明度<input id="themeAlpha" type="range" min="0" max="1" step="0.05" value="0.55" /><span id="themeAlphaVal">55%</span></div>
     <div id="result">初始化中…</div>
   </div>
   <script src="./js/demo-utils.js"></script>
@@ -46,39 +47,27 @@
       const layers = viewer.globe.layers;
       const result = document.getElementById('result');
 
-      // ── 服务可用性探测（离线影像服务未启动时给出明确提示）──────────
-      DemoUtils.probeUrl('http://localhost:8890/tiles/Mapnik/3/6/3.png').then((ok) => {
-        if (!ok) {
-          result.insertAdjacentHTML('beforeend',
-            '\n⚠ 离线影像服务(8890)未启动：运行 python .omc/tmp/maptiles_server.py 后刷新');
-        }
-      });
-
       // ── 两组图层：组 = ImageryLayer 数组，组操作即批量操作 ──────────
       // 天地图 token 运行时注入（见 docs/guides/quick-start.md「底图 token 配置」）。
-      // 未配置时不传空串、不挂天地图图层，给提示 + console.warn。
+      // 全部取可达在线预设（天地图 / 高德），不依赖本地瓦片服务。
       const tdtToken = DemoUtils.resolveTiandituToken();
       if (!tdtToken) {
-        const msg = '未配置天地图 token，已跳过天地图图层；配置方法见 docs/guides/quick-start.md';
+        const msg = '未配置天地图 token，底图组改用高德卫星；配置方法见 docs/guides/quick-start.md';
         console.warn('[16_layerGroup] ' + msg);
         DemoUtils.showNotice(msg);
       }
+      // 底图组：天地图影像（无 token → 高德卫星）
       const baseGroup = [
-        layers.addImageryProvider(
-          new engine.XyzImageryProvider(DemoUtils.IMAGERY_PRESETS['gaode-sat'])),
+        layers.addImageryProvider(tdtToken
+          ? engine.XyzImageryProvider.tianditu(tdtToken.token, 'img')
+          : new engine.XyzImageryProvider(DemoUtils.IMAGERY_PRESETS['gaode-sat'])),
       ];
-      if (tdtToken) {
-        baseGroup.push(layers.addImageryProvider(engine.XyzImageryProvider.tianditu(tdtToken.token, 'cva')));
-      }
+      // 专题组：高德矢量路网 + 注记，默认 55% 半透明叠在底图上（一眼可辨的图层差异；
+      // 不再叠天地图 cva——两套注记会重复压字）
       const themeGroup = [
-        layers.addImageryProvider(new engine.XyzImageryProvider({
-          url: 'http://localhost:8890/tiles/Mapnik/{z}/{x}/{y}.png',
-          maximumLevel: 16, tileSize: 256 })),
+        layers.addImageryProvider(new engine.XyzImageryProvider(DemoUtils.IMAGERY_PRESETS['gaode-vec'])),
       ];
-      if (tdtToken) {
-        themeGroup.push(layers.addImageryProvider(engine.XyzImageryProvider.tianditu(tdtToken.token, 'img')));
-      }
-      themeGroup.forEach((l) => { l.alpha = 0.6; });
+      themeGroup.forEach((l) => { l.alpha = 0.55; });
 
       function bindGroup(grpElId, group, alphaId, alphaValId) {
         const grpEl = document.getElementById(grpElId);
@@ -142,7 +131,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [110, 32, 6_500_000],
+          view: [110, 32, 8_000_000],
           imagery: 'none', // 两组图层由示例自管
           title: '16 · 影像图层组管理',
         }));

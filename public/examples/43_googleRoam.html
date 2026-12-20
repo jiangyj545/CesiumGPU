@@ -44,10 +44,10 @@
     </div>
     <label>行走速度 <span id="vSpd">60</span> m/s</label>
     <input type="range" id="speed" min="10" max="300" step="10" value="60" />
-    <label>离地高度 <span id="vAgl">60</span> m</label>
-    <input type="range" id="agl" min="20" max="2000" step="10" value="60" />
-    <label>俯仰角 <span id="vPitch">-18</span> °</label>
-    <input type="range" id="pitch" min="-70" max="5" step="1" value="-18" />
+    <label>离地高度 <span id="vAgl">40000(巡航)</span> m</label>
+    <input type="range" id="agl" min="20" max="2000" step="10" value="2000" />
+    <label>俯仰角 <span id="vPitch">-38</span> °</label>
+    <input type="range" id="pitch" min="-70" max="5" step="1" value="-38" />
 
     <h2>键位</h2>
     <div style="font-size:12px;color:#b8d0ee;line-height:2;">
@@ -90,13 +90,15 @@
       }
 
       // ── 行走状态（经纬度 + 航向 + 离地高）───────────────────────────
+      // 默认 40 km 巡航档（贴地 60 m 时近处地表被近平面裁剪 → 整幅模糊）+
+      // 俯仰 -38°（原 -18° 上缘仰到地平线上方露出黑带）
       const state = {
         lon: 111.286,           // 从宜昌出发（地形起伏明显）
         lat: 30.692,
         headingDeg: 65,         // 初始朝向东北
-        agl: 60,                // 离地高度（米），EV 原版语义 ≈50 m
+        agl: 40000,             // 离地高度（米）：默认巡航档；滑杆可降到贴地 20–2000 m
         speed: 60,              // 行走速度 m/s
-        pitchDeg: -18,
+        pitchDeg: -38,
         autoTour: true,
         tourT: 0,
         keys: new Set(),
@@ -163,7 +165,7 @@
           state.lat += (dNorth * dist) / 110540;
         }
         if (lift !== 0) {
-          state.agl = Math.max(15, Math.min(4000, state.agl + lift * dist));
+          state.agl = Math.max(15, Math.min(40000, state.agl + lift * dist));
         }
       }
 
@@ -239,7 +241,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [111.3, 30.7, 5000],
+          view: [111.286, 30.692, 40000],
           imagery: 'tianditu',
           title: '43 · 街景式地面漫游',
         }));

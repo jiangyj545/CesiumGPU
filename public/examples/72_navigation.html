@@ -31,7 +31,16 @@
   </style>
 </head>
 <body>
-  <div id="cesiumContainer"></div>
+  <div id="cesiumContainer">
+    <div id="compassWrap">
+      <canvas id="compass" width="96" height="96"></canvas>
+      <div id="headingText">0°</div>
+    </div>
+    <div id="scaleBar">
+      <span id="scaleText">—</span>
+      <div id="scaleLine" style="width:100px"></div>
+    </div>
+  </div>
   <div class="cg-panel">
     <h1>72 导航罗盘 / 比例尺</h1>
     <p class="desc">纯 DOM/canvas overlay 实现的导航 HUD：罗盘针随相机 heading 旋转
@@ -39,14 +48,6 @@
       左下角比例尺按视高与 FOV 换算。拖动罗盘可旋转视角，双击复位指北。</p>
     <div id="controls"></div>
     <div id="result">初始化中…</div>
-  </div>
-  <div id="compassWrap">
-    <canvas id="compass" width="96" height="96"></canvas>
-    <div id="headingText">0°</div>
-  </div>
-  <div id="scaleBar">
-    <span id="scaleText">—</span>
-    <div id="scaleLine" style="width:100px"></div>
   </div>
   <script src="./js/demo-utils.js"></script>
   <script type="module">
@@ -156,14 +157,95 @@
         scaleText.textContent = nice >= 1000 ? `${(nice / 1000).toLocaleString()} km` : `${nice.toLocaleString()} m`;
       }
 
+      // ── 3.5 默认导航演示：发光路线 + 流动箭头 + 起终点标 + 行驶车辆 ────
+      // 武汉三镇→阳逻的示意路线（约 45 km），贴椭球面抬高 300 m 防止被底图吞没
+      const ROUTE_H = 300;
+      const routePos = [
+        [114.08, 30.42], [114.20, 30.55], [114.30, 30.62], [114.42, 30.58], [114.52, 30.46],
+      ].map(([lon, lat]) => engine.Cartesian3.fromDegreesNormalized(lon, lat, ROUTE_H));
+      viewer.scene.entities.add({
+        name: '导航路线-发光底衬',
+        polyline: { positions: routePos, width: 20, color: new engine.Color(1.0, 0.68, 0.12, 0.22), disableDepthTestDistance: 1e7 },
+      });
+      viewer.scene.entities.add(
+        new engine.Entity({
+          polyline: {
+            positions: routePos,
+            width: 8,
+            material: { type: 'flow', color: [1, 0.68, 0.12, 0.28], arrowColor: [1.0, 0.84, 0.22, 0.98], repeatCount: 24, speed: 0.6 },
+          },
+        }),
+      );
+      function routePin(lon, lat, text, r, g, b) {
+        const pos = engine.Cartesian3.fromDegreesNormalized(lon, lat, ROUTE_H + 120);
+        const col = new engine.Color(r, g, b, 1);
+        viewer.scene.entities.add({ name: text + '-光晕', position: pos,
+          point: { pixelSize: 34, color: new engine.Color(r, g, b, 0.28), disableDepthTestDistance: 1e7 } });
+        viewer.scene.entities.add({ name: text + '-点', position: pos,
+          point: { pixelSize: 16, color: col, disableDepthTestDistance: 1e7 } });
+        viewer.scene.entities.add({ name: text + '-芯', position: pos,
+          point: { pixelSize: 6, color: new engine.Color(1, 1, 1, 1), disableDepthTestDistance: 1e7 } });
+        viewer.scene.entities.add({ name: text + '-标注', position: pos,
+          label: {
+            text,
+            font: 'bold 19px sans-serif',
+            fillColor: new engine.Color(0.96, 0.98, 1.0, 1.0),
+            outlineColor: new engine.Color(0.03, 0.06, 0.12, 1.0),
+            outlineWidth: 4,
+            pixelOffset: new engine.Cartesian2(0, -24),
+            disableDepthTestDistance: 1e7,
+          } });
+      }
+      routePin(114.08, 30.42, '起点', 0.3, 0.95, 0.55);
+      routePin(114.30, 30.62, '途经 · 汉口', 1.0, 0.82, 0.25);
+      routePin(114.52, 30.46, '终点', 1.0, 0.35, 0.35);
+      // 行驶车辆（沿路线循环）
+      const vehHalo = viewer.scene.entities.add({ name: '导航车-光晕', position: routePos[0],
+        point: { pixelSize: 30, color: new engine.Color(0.3, 0.9, 1.0, 0.3), disableDepthTestDistance: 1e7 } });
+      const vehDot = viewer.scene.entities.add({ name: '导航车', position: routePos[0],
+        point: { pixelSize: 14, color: new engine.Color(0.35, 0.9, 1.0, 1.0), disableDepthTestDistance: 1e7 } });
+      const segLens = [];
+      let routeLen = 0;
+      for (let i = 1; i < routePos.length; i++) {
+        const L = engine.Cartesian3.distance(routePos[i - 1], routePos[i]);
+        segLens.push(L); routeLen += L;
+      }
+      let vehT = 0.12;
+      function updateVehicle(dt) {
+        vehT = (vehT + dt * 0.055) % 1;
+        let d = vehT * routeLen;
+        let p = routePos[routePos.length - 1];
+        for (let i = 0; i < segLens.length; i++) {
+          if (d <= segLens[i]) {
+            p = engine.Cartesian3.lerp(routePos[i], routePos[i + 1], d / segLens[i], new engine.Cartesian3());
+            break;
+          }
+          d -= segLens[i];
+        }
+        vehHalo.position = p;
+        vehDot.position = p;
+      }
+
       // ── 4. 每帧同步 HUD（preRender 在渲染前触发，读姿态零延迟）──────
+      let lastT = 0;
       viewer.preRender = () => {
         const hdg = cameraHeadingDeg(viewer.camera);
         drawCompass(hdg);
         headingText.textContent = `${hdg.toFixed(1)}°`;
         updateScale(viewer.camera);
+        const now = performance.now();
+        const dt = lastT ? Math.min(0.1, (now - lastT) / 1000) : 0.016;
+        lastT = now;
+        updateVehicle(dt);
       };
       drawCompass(0);
+
+      // 默认机位：拉近斜视导航路线（48 km 高、俯角 66°）；斜视落点比星下点偏北
+      // h/tan(|pitch|) ≈ 21.5 km，故星下点取 30.33°N 让整条路线纵向居中
+      viewer.camera.setView({
+        destination: { lon: 114.30, lat: 30.33, height: 48_000 },
+        orientation: { heading: 0, pitch: -1.15 },
+      });
 
       // ── 5. 交互：拖罗盘旋转、双击指北、按钮组 ────────────────────────
       function currentLonLatHeight() {
@@ -217,7 +299,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [112.4, 30.9, 2_000_000],
+          view: [114.30, 30.33, 48_000],
           imagery: 'tianditu',
           title: '72 · 导航罗盘/比例尺 Navigation',
         }));

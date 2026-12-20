@@ -43,6 +43,18 @@
         return btn;
       }
 
+      // ── 大气天空 + 同源太阳方向（消除上缘黑带）──────────────────────
+      const SUN = [-0.267, 0.782, 0.563]; // 关中上空白天太阳方向（归一化 ECEF）
+      try {
+        viewer.scene.lights[0].direction = [-SUN[0], -SUN[1], -SUN[2]];
+        const sky = new engine.AtmosphereSky(viewer.context, {
+          sunDirection: SUN, starIntensity: 0, sunIntensity: 8.5, sunDiskIntensity: 0.5,
+          mieG: 0.8, mieScale: 0.05, rayleighScale: 1.15,
+        });
+        sky.setDepthView(() => viewer.scene.gbufferPass ? viewer.scene.gbufferPass.getDepthView() : null);
+        viewer.scene.effects.add(sky);
+      } catch (err) { console.warn('AtmosphereSky 初始化失败', err); }
+
       // ── 环形墙路径（西安放大城墙 6km × 4.5km，闭合）──────────────
       const wallLon = 108.94, wallLat = 34.27;
       const halfW = 0.027, halfH = 0.02; // 度
@@ -57,8 +69,8 @@
       // 原生 DynamicWall 特效（挂 scene.effects，光带上涌）
       scene.effects.add(new engine.DynamicWall(viewer.context, {
         positions: wallPath,
-        height: 4000 / engine.Camera.EARTH_SCALE, // 4 km（归一化）
-        color: [0.25, 0.8, 1.0, 0.85],
+        height: 6000 / engine.Camera.EARTH_SCALE, // 6 km（归一化：加高让光带立面立得住）
+        color: [0.10, 0.68, 1.0, 0.96],
         speed: 1.2,
         repeat: 4,
         camera: viewer.scene.camera,
@@ -72,8 +84,8 @@
           engine.Cartesian3.fromDegreesNormalized(wallLon - halfW / 2, wallLat + halfH / 2, 0),
           engine.Cartesian3.fromDegreesNormalized(wallLon - halfW / 2, wallLat - halfH / 2, 0),
         ],
-        height: 2500 / engine.Camera.EARTH_SCALE,
-        color: [1.0, 0.45, 0.2, 0.8],
+        height: 3800 / engine.Camera.EARTH_SCALE,
+        color: [1.0, 0.42, 0.12, 0.95],
         speed: 0.7,
         repeat: 3,
         camera: viewer.scene.camera,
@@ -120,15 +132,16 @@
         duration: 2.5,
       }));
 
-      // 默认视角：南侧 8km、离地 ~23km 斜视外墙南立面——墙面光带
-      // 底部亮→顶部渐隐可辨（米制机位在压扁世界恒高 ~13km，已实测校准）
+      // 默认视角：城墙南侧 15km、高 13km 斜俯 -28°——旧机位仅 10km 高、
+      // 俯角 -20° 时墙面在视野下方出画，只剩走廊线。现在外墙/内墙立面
+      // 与走廊同时入画，顶缘地平线以上是大气天空而非黑带
       viewer.camera.setView({
-        destination: engine.Cartesian3.fromDegrees(108.94, 34.20, 10_000),
-        orientation: { heading: 0, pitch: engine.CesiumMath.toRadians(-20) },
+        destination: engine.Cartesian3.fromDegrees(108.94, 34.13, 13_000),
+        orientation: { heading: 0, pitch: engine.CesiumMath.toRadians(-28) },
       });
 
-      const baseText =
-        `DynamicWall 环形墙 ×2（外 4km 高青色 / 内 2.5km 高橙色，光带上涌）\n` +
+            const baseText =
+        `DynamicWall 环形墙 ×2（外 6km 高青色 / 内 3.8km 高橙色，光带上涌）\n` +
         `corridor 近似：宽幅半透明 polyline 26px + 中心亮线\n` +
         `诚实注明：引擎无 CorridorGraphics，走廊为贴地宽线近似`;
       // 面板相机高度读数：正视低空机位防钻地验证（>0 即在地表之上）
@@ -151,8 +164,8 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [108.98, 34.20, 42_000],
-          imagery: 'tianditu',
+                   view: [108.94, 34.13, 13_000],
+          imagery: 'gaode-sat',
           title: '28 · 墙与走廊',
         }));
       } catch (err) {

@@ -107,7 +107,9 @@
         const NX = 32, NY = 16;
         const verts = [];
         const indices = [];
-        const heightAt = (u, v) => Math.sin(u * Math.PI * 2 * waves) * ampM * (0.4 + 0.6 * v);
+        // 整张绸带抬到地表之上（谷底 6km、峰顶至 6+amp*(0.4+0.6v) km）：
+        // 旧写法正弦负半周沉到地下，只剩三个半埋波峰像蓝色圆管
+        const heightAt = (u, v) => (Math.sin(u * Math.PI * 2 * waves) * 0.5 + 0.5) * ampM * (0.4 + 0.6 * v) + 6_000;
         for (let iy = 0; iy <= NY; iy++) {
           for (let ix = 0; ix <= NX; ix++) {
             const u = ix / NX, v = iy / NY;
@@ -125,36 +127,36 @@
         for (let iy = 0; iy < NY; iy++) {
           for (let ix = 0; ix < NX; ix++) {
             const a = iy * (NX + 1) + ix;
-            indices.push(a, a + NX + 1, a + 1, a + 1, a + NX + 1, a + NX + 2);
+            indices.push(a, a + 1, a + NX + 1, a + 1, a + NX + 2, a + NX + 1);
           }
         }
         return { vertices: new Float32Array(verts), indices: new Uint32Array(indices) };
       }
 
-      const pyramid = buildPyramid(97.0, 40.2, 60_000, 90_000);
+      const pyramid = buildPyramid(96.85, 40.25, 60_000, 90_000);
       scene.addPrimitive(new engine.Primitive(context, {
         vertices: pyramid.vertices,
         indices: pyramid.indices,
-        color: new engine.Color(0.95, 0.75, 0.2, 1),
+        color: new engine.Color(1.0, 0.62, 0.12, 1),
       }));
 
-      const wave = buildWave(99.0, 39.6, 180_000, 90_000, 30_000, 3);
+      const wave = buildWave(99.15, 39.55, 180_000, 90_000, 30_000, 3);
       scene.addPrimitive(new engine.Primitive(context, {
         vertices: wave.vertices,
         indices: wave.indices,
-        color: new engine.Color(0.2, 0.7, 0.9, 1),
+        color: new engine.Color(0.15, 0.72, 0.98, 1),
       }));
 
       // 标注
       scene.entities.add(new engine.Entity({
         name: '金字塔',
-        position: engine.Cartesian3.fromDegreesNormalized(97.0, 40.2, 180_000),
+        position: engine.Cartesian3.fromDegreesNormalized(96.85, 40.25, 100_000),
         point: { pixelSize: 10, color: engine.Color.WHITE },
         label: { text: '金字塔 6 面手工法线', font: '14px sans-serif', fillColor: engine.Color.WHITE, show: true },
       }));
       scene.entities.add(new engine.Entity({
         name: '波浪面',
-        position: engine.Cartesian3.fromDegreesNormalized(99.0, 39.6, 140_000),
+        position: engine.Cartesian3.fromDegreesNormalized(99.15, 39.55, 140_000),
         point: { pixelSize: 10, color: engine.Color.WHITE },
         label: { text: '波浪绸带 32×16', font: '14px sans-serif', fillColor: engine.Color.WHITE, show: true },
       }));
@@ -164,10 +166,11 @@
         orientation: { heading: engine.CesiumMath.toRadians(35), pitch: engine.CesiumMath.toRadians(-22) },
         duration: 2.5,
       }));
-      // 初始即斜视贴近，主体（金字塔+绸带）占画面主体
+      // 初始机位自南向北斜俯（480km / -52°）：金字塔（96.85,40.25）居左、
+      // 波浪绸带（99.15,39.55，东西 360km）铺右，两者连同标注完整居中不裁切
       viewer.camera.setView({
-        destination: { lon: 96.9, lat: 39.35, height: 190_000 },
-        orientation: { heading: engine.CesiumMath.toRadians(32), pitch: engine.CesiumMath.toRadians(-45) },
+        destination: { lon: 98.45, lat: 36.4, height: 480_000 },
+        orientation: { heading: 0, pitch: engine.CesiumMath.toRadians(-52) },
       });
       addBtn('俯视', () => viewer.camera.flyTo({
         destination: { lon: 98.0, lat: 40.5, height: 1_400_000 },
@@ -187,7 +190,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [98.4, 39.8, 800_000],
+          view: [98.45, 36.4, 480_000],
           imagery: 'tianditu',
           title: '32 · 自定义几何顶点',
         }));

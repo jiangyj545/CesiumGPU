@@ -65,6 +65,35 @@
         return b;
       }
 
+      // ── 白天大气天空 + 日光（原场景纯黑背景无环境光 → 补蓝色天空与明暗层次）──
+      // 注：此处不能引用下方才声明的 CENTER（TDZ 报错会被 catch 吞掉），直接用字面量
+      try {
+        const lonR0 = 119.30 * Math.PI / 180, latR0 = 38.60 * Math.PI / 180;
+        const sl = Math.sin(lonR0), cl = Math.cos(lonR0), sp = Math.sin(latR0), cp = Math.cos(latR0);
+        const sunLocal = [-0.42, -0.30, 0.86];
+        const sunW = [
+          (-sl) * sunLocal[0] + (-sp * cl) * sunLocal[1] + (cp * cl) * sunLocal[2],
+          (cl) * sunLocal[0] + (-sp * sl) * sunLocal[1] + (cp * sl) * sunLocal[2],
+          0 * sunLocal[0] + (cp) * sunLocal[1] + (sp) * sunLocal[2],
+        ];
+        const sky = new engine.AtmosphereSky(viewer.context, {
+          sunDirection: sunW, starIntensity: 0, sunIntensity: 8.5,
+          sunDiskIntensity: 0.5, mieG: 0.8, mieScale: 0.06, rayleighScale: 1.15,
+        });
+        sky.setDepthView(() => (viewer.scene.gbufferPass ? viewer.scene.gbufferPass.getDepthView() : null));
+        sky.toneMapped = false;   // postProcess HDR 链：链尾统一 tone map，避免双重 tone map 压暗天空
+        viewer.scene.effects.add(sky);
+        viewer.scene.lights[0].direction = [-sunW[0], -sunW[1], -sunW[2]];
+        viewer.scene.lights[0].intensity = 1.45;
+        viewer.scene.lights[0].ambientIntensity = 0.32;
+      } catch (e) { console.warn('[37] AtmosphereSky 不可用', e); }
+      // 海面偏暗（tianditu 渤海湾近黑）：开 ACES 曝光 1.5 整体提亮；
+      // 天空走 postProcess HDR 链 → 必须关 sky 自身 tone map（96 页同款）
+      try {
+        viewer.scene.postProcess.enabled = true;
+        viewer.scene.postProcess.exposure = 1.5;
+      } catch (e) { console.warn('[37] postProcess 不可用', e); }
+
       // ── 编队锚地：渤海湾海面 ────────────────────────────────────────
       // 偏移单位为米，小范围内用经纬度线性近似
       const CENTER = { lon: 119.30, lat: 38.60 };
@@ -127,11 +156,20 @@
         btn.classList.add('active');
       }
 
-      const panView = () => viewer.camera.flyTo({
-        destination: { lon: CENTER.lon + 0.0001, lat: CENTER.lat - 0.00025, height: 180 },
-        orientation: { heading: 0, pitch: engine.CesiumMath.toRadians(-68) },
-        duration: 2,
-      });
+      // 全景机位：西南侧 494m、高 200m、朝向 58°、俯仰 -14°。
+      // 纵向半 FOV 18°（fov 60° 为横向角）→ 顶缘仰角 +4°：海平线 + 天空带占上缘 ~12%；
+      // 航母视长 ~230m @522m ≈ 25°（画面宽 ~41%），编队横向 435..1145px 收全
+      const panView = () => {
+        const p = rel(-420, -260);
+        viewer.camera.flyTo({
+          destination: { lon: p.lon, lat: p.lat, height: 200 },
+          orientation: {
+            heading: engine.CesiumMath.toRadians(58.2),
+            pitch: engine.CesiumMath.toRadians(-14),
+          },
+          duration: 2,
+        });
+      };
       const deckView = () => {
         const p = rel(-40, 0);
         viewer.camera.flyTo({
@@ -178,7 +216,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [119.30, 38.58, 5200],
+          view: [119.295, 38.598, 200],
           imagery: 'tianditu',
           title: '37 · 模型小场景',
         }));

@@ -353,30 +353,63 @@
         const pathLen = engine.Measure.distance(positions, false,
           { clampToTerrain: (p) => engine.Measure.clampToTerrain(p, sampleHeight) });
 
-        // 球面：贴地路径线（重采样后的等距点，保证沿线起伏）
+        // 球面：抬升剖面路径线（采样高程 + 500 m 抬升，防被山体吞没 / 贴地 z-fight）
+        const LIFT = 500;
         viewer.scene.entities.removeAll();
-        const clamped = prof.pts.map((p) =>
-          engine.Measure.clampToTerrain(
-            engine.Cartesian3.fromDegrees(p.lon, p.lat, 0), sampleHeight));
+        const pathPos = prof.pts.map((p) =>
+          engine.Cartesian3.fromDegreesNormalized(p.lon, p.lat, p.h + LIFT));
+        viewer.scene.entities.add({
+          name: '剖面路径-发光底衬',
+          polyline: { positions: pathPos, width: 18, color: new engine.Color(0.3, 0.95, 0.6, 0.25), disableDepthTestDistance: 1e7 },
+        });
         viewer.scene.entities.add({
           name: '剖面路径',
-          polyline: {
-            positions: clamped, width: 4,
-            color: new engine.Color(0.5, 0.95, 0.7, 1.0),
-          },
+          polyline: { positions: pathPos, width: 7, color: new engine.Color(0.5, 1.0, 0.72, 1.0), disableDepthTestDistance: 1e7 },
         });
-        // 顶点标记
+        // 顶点标记：光晕 + 主点 + 白芯 + 粗体标注（起点绿 / 终点红 / 中间金）
         llDeg.forEach((v, i) => {
-          viewer.scene.entities.add({
-            name: `顶点${i + 1}`,
-            position: engine.Cartesian3.fromDegreesNormalized(v.lon, v.lat,
-              sampleHeight(v.lon, v.lat) + 30),
-            point: { pixelSize: 9, color: new engine.Color(1.0, 0.83, 0.47, 1.0) },
-            label: { text: `P${i + 1}`, fillColor: new engine.Color(1.0, 0.9, 0.6, 1.0) },
-          });
+          const pos = engine.Cartesian3.fromDegreesNormalized(v.lon, v.lat, sampleHeight(v.lon, v.lat) + LIFT);
+          const isStart = i === 0, isEnd = i === llDeg.length - 1;
+          const col = isStart
+            ? new engine.Color(0.3, 0.95, 0.5, 1.0)
+            : isEnd ? new engine.Color(1.0, 0.35, 0.35, 1.0)
+              : new engine.Color(1.0, 0.83, 0.47, 1.0);
+          viewer.scene.entities.add({ name: `顶点${i + 1}-光晕`, position: pos,
+            point: { pixelSize: 32, color: new engine.Color(col.red, col.green, col.blue, 0.28), disableDepthTestDistance: 1e7 } });
+          viewer.scene.entities.add({ name: `顶点${i + 1}`, position: pos,
+            point: { pixelSize: isStart || isEnd ? 15 : 12, color: col, disableDepthTestDistance: 1e7 } });
+          viewer.scene.entities.add({ name: `顶点${i + 1}-芯`, position: pos,
+            point: { pixelSize: 5, color: new engine.Color(1, 1, 1, 1), disableDepthTestDistance: 1e7 } });
+          viewer.scene.entities.add({ name: `顶点${i + 1}-标注`, position: pos,
+            label: {
+              text: isStart ? 'P1 起点' : isEnd ? `P${i + 1} 终点` : `P${i + 1}`,
+              font: 'bold 18px sans-serif',
+              fillColor: isStart ? new engine.Color(0.75, 1.0, 0.82, 1.0)
+                : isEnd ? new engine.Color(1.0, 0.72, 0.72, 1.0)
+                  : new engine.Color(1.0, 0.9, 0.62, 1.0),
+              outlineColor: new engine.Color(0.02, 0.05, 0.1, 1.0),
+              outlineWidth: 4,
+              pixelOffset: new engine.Cartesian2(0, -24),
+              disableDepthTestDistance: 1e7,
+            } });
         });
 
         const avgH = hs.reduce((a, b) => a + b, 0) / Math.max(1, hs.length);
+        // 路径中点摘要标注（画面内一眼读到里程 / 海拔区间）
+        const midP = prof.pts[Math.floor(prof.pts.length / 2)];
+        viewer.scene.entities.add({
+          name: '剖面摘要',
+          position: engine.Cartesian3.fromDegreesNormalized(midP.lon, midP.lat, midP.h + LIFT),
+          label: {
+            text: `剖面 ${(prof.total / 1000).toFixed(1)} km · 海拔 ${Math.min(...hs).toFixed(0)}~${Math.max(...hs).toFixed(0)} m`,
+            font: 'bold 19px sans-serif',
+            fillColor: new engine.Color(1.0, 0.88, 0.4, 1.0),
+            outlineColor: new engine.Color(0.02, 0.05, 0.1, 1.0),
+            outlineWidth: 4,
+            pixelOffset: new engine.Cartesian2(0, -26),
+            disableDepthTestDistance: 1e7,
+          },
+        });
         result.textContent =
           (viaBackend
             ? '数据源: 后台 PostGIS/DEM:湖北 ASTER GDEM 30m\n'
@@ -417,8 +450,11 @@
           llDeg: degPts.map(([lon, lat]) => ({ lon, lat })),
           positions: degPts.map(([lon, lat]) => engine.Cartesian3.fromDegrees(lon, lat, 0)),
         };
-        viewer.camera.flyTo({
-          destination: { lon: 111.4, lat: 30.7, height: 320_000 },
+        // 默认机位：从南侧斜视剖面路径（170 km 高、俯角 52°）；斜视落点比星下点偏北约
+        // h/tan(|pitch|) ≈ 135 km ≈ 1.21°，星下点取 29.79°N 让整条剖面线（110.5-112.6E）
+        // 居中且 P1 起点标注不贴边
+        viewer.camera.setView({
+          destination: { lon: 111.55, lat: 29.79, height: 170_000 },
           orientation: { heading: 0, pitch: -0.9 },
         });
         showProfile(lastPath.llDeg, lastPath.positions);
@@ -447,7 +483,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [111.4, 30.8, 400_000],
+          view: [111.55, 29.79, 170_000],
           imagery: 'tianditu',
           title: '80 · 地形剖面 TerrainProfile',
         }));

@@ -65,42 +65,44 @@
       const CENTER = { lon: 116.4, lat: 39.9 };
       const entities = [];
 
+      // 每层 = 半透明面 + 同色亮描边（blendOnTop 压在半透明填充之上），
+      // 降低大面积填充不透明度、用描边界定层次，避免四层叠成脏紫灰
+      function addLayer(name, positions, heightM, fill, line) {
+        const ring = [...positions, engine.Cartesian3.clone(positions[0])];
+        entities.push(scene.entities.add(new engine.Entity({
+          name,
+          polygon: {
+            hierarchy: { positions },
+            height: heightM / engine.Camera.EARTH_SCALE,
+            color: fill,
+          },
+        })));
+        entities.push(scene.entities.add(new engine.Entity({
+          name: name + ' 描边',
+          polyline: {
+            positions: ring.map((p) => {
+              const lift = 1 + (heightM + 250) / engine.Camera.EARTH_SCALE;
+              return new engine.Cartesian3(p.x * lift, p.y * lift, p.z * lift);
+            }),
+            width: 2.5,
+            color: line,
+            blendOnTop: true,
+          },
+        })));
+      }
+
       // 大圆：京津冀辐射圈（半径 180 km）
-      entities.push(scene.entities.add(new engine.Entity({
-        name: '辐射圈 180km',
-        polygon: {
-          hierarchy: { positions: ellipsePositions(CENTER.lon, CENTER.lat, 180_000, 180_000) },
-          height: 2000 / engine.Camera.EARTH_SCALE,
-          color: new engine.Color(0.2, 0.6, 1.0, 0.32),
-        },
-      })));
+      addLayer('辐射圈 180km', ellipsePositions(CENTER.lon, CENTER.lat, 180_000, 180_000),
+        2000, new engine.Color(0.16, 0.52, 0.98, 0.20), new engine.Color(0.45, 0.80, 1.0, 0.95));
       // 中圆：通勤圈（半径 80 km）
-      entities.push(scene.entities.add(new engine.Entity({
-        name: '通勤圈 80km',
-        polygon: {
-          hierarchy: { positions: ellipsePositions(CENTER.lon, CENTER.lat, 80_000, 80_000) },
-          height: 3000 / engine.Camera.EARTH_SCALE,
-          color: new engine.Color(0.2, 0.9, 0.5, 0.42),
-        },
-      })));
+      addLayer('通勤圈 80km', ellipsePositions(CENTER.lon, CENTER.lat, 80_000, 80_000),
+        3000, new engine.Color(0.16, 0.82, 0.44, 0.32), new engine.Color(0.45, 1.0, 0.62, 0.95));
       // 内圆：核心区（半径 25 km）
-      entities.push(scene.entities.add(new engine.Entity({
-        name: '核心区 25km',
-        polygon: {
-          hierarchy: { positions: ellipsePositions(CENTER.lon, CENTER.lat, 25_000, 25_000) },
-          height: 4000 / engine.Camera.EARTH_SCALE,
-          color: new engine.Color(1, 0.75, 0.1, 0.55),
-        },
-      })));
+      addLayer('核心区 25km', ellipsePositions(CENTER.lon, CENTER.lat, 25_000, 25_000),
+        4000, new engine.Color(1.0, 0.78, 0.15, 0.72), new engine.Color(1.0, 0.9, 0.35, 1.0));
       // 旋转椭圆：机场噪声带（300km × 90km，旋转 -35°）
-      entities.push(scene.entities.add(new engine.Entity({
-        name: '噪声带 300×90km',
-        polygon: {
-          hierarchy: { positions: ellipsePositions(117.6, 39.4, 300_000, 90_000, -35) },
-          height: 1500 / engine.Camera.EARTH_SCALE,
-          color: new engine.Color(0.95, 0.25, 0.3, 0.40),
-        },
-      })));
+      addLayer('噪声带 300×90km', ellipsePositions(117.6, 39.4, 300_000, 90_000, -35),
+        1500, new engine.Color(0.98, 0.26, 0.34, 0.22), new engine.Color(1.0, 0.48, 0.52, 0.92));
       // 中心点
       entities.push(scene.entities.add(new engine.Entity({
         name: '中心',
@@ -134,7 +136,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [117.0, 39.4, 700_000],
+          view: [117.3, 38.6, 650_000],
           imagery: 'tianditu',
           title: '26 · 椭圆与圆面',
         }));

@@ -83,6 +83,59 @@
       }
       viewer.preRender = updateEagle;
 
+      // ── 3D 目标定位标记：琥珀色定位框 + 十字准星 + 中心点 + 标签 ────────
+      // 截图隐藏 DOM 鹰眼窗后，主画面里仍有可辨识的「定位目标」主体。
+      const TARGET = { lon: 114.30, lat: 30.60 };
+      const HW = 0.42, HH = 0.30;                     // 定位框半宽（经/纬度）
+      const toUnit = (lon, lat) => {
+        const o = [0, 0, 0];
+        engine.ecefFromLonLatHeight(lon, lat, 0, o);
+        return new engine.Cartesian3(o[0], o[1], o[2]);
+      };
+      const AMBER = new engine.Color(1.0, 0.72, 0.18, 0.95);
+      const addGroundLine = (pts, width, color) => {
+        viewer.scene.entities.add({
+          polyline: {
+            positions: pts.map(([lon, lat]) => toUnit(lon, lat)),
+            width, color, heightReference: 'clampToGround',
+            sampleHeight: () => 3.0, blendOnTop: true,
+          },
+        });
+      };
+      // 外框
+      addGroundLine([
+        [TARGET.lon - HW, TARGET.lat - HH], [TARGET.lon + HW, TARGET.lat - HH],
+        [TARGET.lon + HW, TARGET.lat + HH], [TARGET.lon - HW, TARGET.lat + HH],
+        [TARGET.lon - HW, TARGET.lat - HH],
+      ], 3, AMBER);
+      // 内框（更亮更细，形成双线框视觉层次）
+      addGroundLine([
+        [TARGET.lon - HW * 0.55, TARGET.lat - HH * 0.55], [TARGET.lon + HW * 0.55, TARGET.lat - HH * 0.55],
+        [TARGET.lon + HW * 0.55, TARGET.lat + HH * 0.55], [TARGET.lon - HW * 0.55, TARGET.lat + HH * 0.55],
+        [TARGET.lon - HW * 0.55, TARGET.lat - HH * 0.55],
+      ], 2, new engine.Color(1.0, 0.90, 0.55, 0.9));
+      // 十字准星
+      addGroundLine([[TARGET.lon - HW * 0.30, TARGET.lat], [TARGET.lon + HW * 0.30, TARGET.lat]],
+        2, new engine.Color(1.0, 0.86, 0.45, 0.9));
+      addGroundLine([[TARGET.lon, TARGET.lat - HH * 0.30], [TARGET.lon, TARGET.lat + HH * 0.30]],
+        2, new engine.Color(1.0, 0.86, 0.45, 0.9));
+      // 中心点 + 标签
+      const tp = [0, 0, 0];
+      engine.ecefFromLonLatHeight(TARGET.lon, TARGET.lat, 3000, tp);
+      viewer.scene.entities.add({
+        position: new engine.Cartesian3(tp[0], tp[1], tp[2]),
+        point: { pixelSize: 16, color: new engine.Color(1.0, 0.72, 0.18, 1.0) },
+        label: {
+          text: '目标区域 · 武汉', font: '16px sans-serif',
+          fillColor: new engine.Color(1.0, 0.86, 0.45, 1.0),
+        },
+      });
+      // 主相机初始机位：武汉目标区南侧斜俯视（目标框占画面中心 ~40%）
+      viewer.camera.setView({
+        destination: { lon: TARGET.lon, lat: TARGET.lat - 1.15, height: 180_000 },
+        orientation: { heading: 0, pitch: -Math.PI / 3.2, roll: 0 },
+      });
+
       // ── UI ─────────────────────────────────────────────────────────
       const lockBtn = addBtn('联动: 开', () => {
         locked = !locked;
@@ -96,8 +149,8 @@
         ov.style.height = ov.style.width === '420px' ? '315px' : '210px';
       });
       addBtn('飞往武汉', () => viewer.camera.flyTo({
-        destination: { lon: 114.3, lat: 30.6, height: 800_000 },
-        orientation: { heading: 0, pitch: -Math.PI / 3 },
+        destination: { lon: 114.3, lat: 29.95, height: 180_000 },
+        orientation: { heading: 0, pitch: -Math.PI / 3.2 },
       }));
 
       function refresh() {
@@ -117,7 +170,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [112.0, 30.9, 1_600_000],
+          view: [114.3, 29.45, 180_000],
           imagery: 'tianditu',
           title: '62 · 鹰眼图 EagleEyeMap',
         }));

@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>示例 13：云台视频叠加 VideoOverlay - CesiumGPU</title>
+  <link rel="icon" href="data:," /><!-- 抑制 favicon.ico 404（保持 console 零错误） -->
   <style>
     .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:260px;max-width:360px;
       padding:12px 14px;background:rgba(10,18,30,.82);border:1px solid rgba(120,180,255,.25);
@@ -79,7 +80,7 @@
       // ── VideoOverlay：贴地投影 + 视锥线框（scene.effects 挂载，composite 后绘制）
       const overlay = viewer.scene.effects.add(new VideoOverlay(viewer.context, {
         source: videoSource,
-        fovYDeg: 45,          // OSD 解析基准视场角
+        fovYDeg: 30,          // OSD 解析基准视场角（默认 30°：投影足迹 ~850 m，画面占比适中）
         showFrustum: true,
       }));
       overlay.setCamera(viewer.camera);
@@ -98,7 +99,7 @@
       // 触发 update()（置几何脏，自动重建足迹）。因此无需重建遥测源、
       // 也无需 fovBias 补偿 —— 最小路径就是直接改解析基准。
       const FOV_STEPS = [30, 45, 60, 75];
-      let fovIdx = FOV_STEPS.indexOf(45);
+      let fovIdx = FOV_STEPS.indexOf(30);
 
       // ── 状态与 result 刷新（500ms 轮询 + 按钮即时刷新共用）─────────
       let overlayOn = true;
@@ -174,7 +175,7 @@
         refresh();
       });
 
-      const fovBtn = addBtn('FOV 45°', () => {
+      const fovBtn = addBtn('FOV 30°', () => {
         fovIdx = (fovIdx + 1) % FOV_STEPS.length;
         overlay.setFovYDeg(FOV_STEPS[fovIdx]); // 见上方路径说明，≤100ms 生效
         fovBtn.textContent = `FOV ${FOV_STEPS[fovIdx]}°`;
@@ -206,20 +207,37 @@
       });
       pauseBtn.classList.add('active');
 
-      // ── 相机：俯瞰北京（6km），3s 后 flyTo 足迹中心近看贴地投影 ─────
+      // ── 相机：默认「追踪足迹」——每帧把相机放到足迹中心正南 ~940m、高 1.5 km、
+      //    俯角 -58°，足迹始终居中占幅 ~50%；用户按下鼠标/滚轮后即交还自由视角。
+      //    （mock 云台 yaw 与解析约定差 90°，足迹绕圆心约 1.7 km 偏移，固定机位
+      //     会把足迹甩出画外——原 3s 后 flyTo 首个足迹中心的根因。）──────
       viewer.camera.setView({
-        destination: engine.Cartesian3.fromDegrees(CENTER.lon, CENTER.lat, 6_000),
+        destination: engine.Cartesian3.fromDegrees(CENTER.lon, CENTER.lat - 1900 / 110540, 3_200),
+        orientation: { heading: 0, pitch: engine.CesiumMath.toRadians(-58) },
       });
-      const flyTimer = setTimeout(() => {
-        const fp = overlay.footprint;
-        if (fp === null || !fp.valid) return; // 遥测尚未就绪则跳过
-        const c = footprintCenterDeg(fp);
-        viewer.camera.flyTo({
-          destination: engine.Cartesian3.fromDegrees(c.lonDeg, c.latDeg, 1_500),
-          duration: 3,
-          orientation: { heading: 0, pitch: engine.CesiumMath.toRadians(-45) },
+      const flyTimer = null;
+      let autoTrack = true;
+      let trackLon = CENTER.lon, trackLat = CENTER.lat;
+      const stopTrack = () => { autoTrack = false; };
+      viewer.canvas?.addEventListener('pointerdown', stopTrack);
+      viewer.canvas?.addEventListener('wheel', stopTrack, { passive: true });
+      viewer.preRender = () => {
+        if (!autoTrack) return;
+        const fpNow = overlay.footprint;
+        if (fpNow !== null && fpNow.valid) {
+          const c = footprintCenterDeg(fpNow);
+          trackLon += (c.lonDeg - trackLon) * 0.4;
+          trackLat += (c.latDeg - trackLat) * 0.4;
+        }
+        viewer.camera.setView({
+          // 透视投影下四角足迹的视觉重心偏向近端：注视点取足迹中心向东 160 m、
+          // 向南 200 m（相机再南移 1900 m 定俯角），让整块视频面片居中。
+          destination: engine.Cartesian3.fromDegrees(
+            trackLon + 160 / (111320 * Math.cos(39.91 * Math.PI / 180)),
+            trackLat - (1900 + 200) / 110540, 3_200),
+          orientation: { heading: 0, pitch: engine.CesiumMath.toRadians(-58) },
         });
-      }, 3_000);
+      };
 
       refresh();
 
@@ -239,7 +257,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [116.39, 39.91, 6_000],
+          view: [116.39, 39.89282, 3_200],
           imagery: 'tianditu', // 'none' 亦可离线运行；卫星底图便于目视核对足迹贴地
           title: '12 · 云台视频叠加 VideoOverlay',
         }));

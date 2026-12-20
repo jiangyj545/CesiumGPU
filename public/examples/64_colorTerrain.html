@@ -18,8 +18,8 @@
     .cg-panel #result{font:12px/1.7 Consolas,Monaco,monospace;color:#b5e3a8;white-space:pre-wrap;max-height:130px;overflow:auto;}
     .cg-panel .warn{font-size:11px;line-height:1.6;color:#ffd479;margin-top:6px;}
     #legend{display:flex;flex-direction:column;gap:2px;margin-top:8px;font-size:11px;color:#cbd5e1;}
-    #legend .bar{height:12px;border-radius:3px;
-      background:linear-gradient(90deg,#1d4ed8,#0891b2,#059669,#eab308,#ea580c,#dc2626);}
+       #legend .bar{height:12px;border-radius:3px;
+      background:linear-gradient(90deg,#245C9E,#1C8A94,#38995C,#8FAB4D,#D1A64D,#CC6B4D);}
   </style>
 </head>
 <body>
@@ -40,11 +40,11 @@
 
     const EARTH = 6378137;
 
-    /** 高程 t∈[0,1] → 连续渐变 RGB（蓝→青→绿→黄→橙→红）。 */
+    /** 高程 t∈[0,1] → 柔和自然色带（深谷蓝青→林绿→黄绿→赭黄→暖红）。 */
     function rampColor(t) {
       const stops = [
-        [0.11, 0.31, 0.85], [0.03, 0.57, 0.70], [0.02, 0.59, 0.41],
-        [0.92, 0.70, 0.03], [0.92, 0.35, 0.05], [0.86, 0.15, 0.15],
+        [0.14, 0.36, 0.62], [0.11, 0.54, 0.58], [0.22, 0.60, 0.36],
+        [0.56, 0.67, 0.30], [0.82, 0.65, 0.30], [0.80, 0.42, 0.30],
       ];
       const x = Math.min(0.9999, Math.max(0, t)) * (stops.length - 1);
       const i = Math.floor(x), f = x - i;
@@ -89,9 +89,16 @@
       }
 
       // ── 密集网格预采样（行优先，扫描动画按行取用）───────────────────
-      const BBOX = { lonMin: 109.75, lonMax: 110.45, latMin: 31.15, latMax: 32.05 }; // 神农架—大巴山（DEM 数据稠密区）
-      const COLS = 48, ROWS = 36;
-      const entities = viewer.scene.entities;
+      const BBOX = { lonMin: 109.75, lonMax: 110.55, latMin: 31.08, latMax: 32.12 }; // 神农架—大巴山（DEM 数据稠密区）
+      const COLS = 41, ROWS = 30;         // 采样网格（sampleTerrain 调用量）
+      const SUB = 3;                      // 双线性细分倍率 → 渲染网格
+      const RCOLS = (COLS - 1) * SUB + 1, RROWS = (ROWS - 1) * SUB + 1;
+      const N_POINTS = RCOLS * RROWS;
+      const OVERLAP = 5.3;                // 相邻点精灵估算重叠数（用于反解单点 alpha，避免叠成不透明块）
+      const smoothstep = (e0, e1, x) => {
+        const t = Math.min(1, Math.max(0, (x - e0) / (e1 - e0)));
+        return t * t * (3 - 2 * t);
+      };
       const grid = [];   // grid[r] = [{lon,lat,h}, ...]
       let hMin = Infinity, hMax = -Infinity;
 
@@ -139,43 +146,82 @@
           grid.push(row);
         }
         legendText.textContent =
-          `${Math.round(hMin)} m ─────── ${Math.round(hMax)} m（连续渐变）`;
+          `${Math.round(hMin)} m ─────── ${Math.round(hMax)} m（柔和色带 · 边缘羽化）`;
       }
 
-      // ── 扫描着色：自南向北逐行铺设彩色点 ───────────────────────────
+      // ── 渲染缓冲：粗采样网格 → 双线性细分 + 边缘羽化 → 单 draw call 点精灵 ──
       let exaggeration = 1;
       let scanRow = 0;
       let scanTimer = null;
+      let batch = null;
+      const positions = new Float64Array(N_POINTS * 3);
 
-      function addRow(r) {
-        const range = Math.max(hMax - hMin, 1);
-        for (const { lon, lat, h } of grid[r]) {
-          const t = (h - hMin) / range;
-          const [cr, cg, cb] = rampColor(t);
-          const m = engine.Cartesian3.fromDegrees(lon, lat, h * exaggeration + 1200);
-          entities.add(new engine.Entity({
-            name: 'color-terrain-point',
-            position: new engine.Cartesian3(m.x / EARTH, m.y / EARTH, m.z / EARTH),
-            point: {
-              color: new engine.Color(cr, cg, cb, 0.9),
-              pixelSize: 6,
-              showPointOnTop: true,
-            },
-          }));
+      function bilinearH(cc, rr) {
+        const gx = Math.min(COLS - 1.0001, cc / SUB), gy = Math.min(ROWS - 1.0001, rr / SUB);
+        const c0 = Math.floor(gx), r0 = Math.floor(gy), fx = gx - c0, fy = gy - r0;
+        const top = grid[r0][c0].h + (grid[r0][c0 + 1].h - grid[r0][c0].h) * fx;
+        const bot = grid[r0 + 1][c0].h + (grid[r0 + 1][c0 + 1].h - grid[r0 + 1][c0].h) * fx;
+        return top + (bot - top) * fy;
+      }
+
+      function fillPositions() {
+        const o = [0, 0, 0];
+        let k = 0;
+        for (let rr = 0; rr < RROWS; rr++) {
+          const lat = BBOX.latMin + (BBOX.latMax - BBOX.latMin) * (rr / (RROWS - 1));
+          for (let cc = 0; cc < RCOLS; cc++) {
+            const lon = BBOX.lonMin + (BBOX.lonMax - BBOX.lonMin) * (cc / (RCOLS - 1));
+            const elev = bilinearH(cc, rr) * exaggeration + 1200;
+            engine.ecefFromLonLatHeight(lon, lat, elev, o);
+            positions[k++] = o[0]; positions[k++] = o[1]; positions[k++] = o[2];
+          }
         }
+        return positions;
+      }
+
+      function buildColors() {
+        const colors = new Float32Array(N_POINTS * 4);
+        const range = Math.max(hMax - hMin, 1);
+        let k = 0;
+        for (let rr = 0; rr < RROWS; rr++) {
+          const v = rr / (RROWS - 1);
+          for (let cc = 0; cc < RCOLS; cc++) {
+            const u = cc / (RCOLS - 1);
+            const [cr, cg, cb] = rampColor((bilinearH(cc, rr) - hMin) / range);
+            // 边缘羽化：距矩形边界 14% 内透明度平滑降到 0
+            const edge = Math.min(u, 1 - u, v, 1 - v);
+            const target = 0.82 * smoothstep(0, 0.14, edge);
+            colors[k++] = cr; colors[k++] = cg; colors[k++] = cb;
+            colors[k++] = target <= 0 ? 0 : 1 - Math.pow(1 - target, 1 / OVERLAP);
+          }
+        }
+        return colors;
       }
 
       function startScan() {
-        entities.removeAll();
         scanRow = 0;
+        if (!batch) {
+          batch = new engine.PointBatchGeometry(viewer.context, {
+            capacity: N_POINTS, refDistM: 115_000, minPx: 2, maxPx: 10, opacity: 1.0,
+          });
+          batch.addPoints(fillPositions(), buildColors(), 9);
+          viewer.scene.effects.add(batch);
+        }
+        batch.setCount(0);
         if (scanTimer) clearInterval(scanTimer);
         scanTimer = setInterval(() => {
-          if (scanRow >= ROWS) { clearInterval(scanTimer); scanTimer = null; refresh(); return; }
-          addRow(scanRow);
-          scanRow += 1;
+          if (scanRow >= RROWS) { clearInterval(scanTimer); scanTimer = null; refresh(); return; }
+          scanRow = Math.min(RROWS, scanRow + 6);
+          batch.setCount(scanRow * RCOLS);
           refresh();
-        }, 90);
+        }, 70);
       }
+
+      // 默认俯瞰机位：110 km 高度近垂直俯视，羽化色带占画面中部
+      viewer.camera.setView({
+        destination: { lon: 110.15, lat: 31.6, height: 110_000 },
+        orientation: { heading: 0, pitch: -Math.PI / 2.08, roll: 0 },
+      });
 
       // 地形预载就绪后再扫描（await sampleTerrain 保证非 0 覆盖）
       resample().then(() => startScan());
@@ -185,7 +231,11 @@
         const btn = addBtn(`夸张×${k}`, () => {
           exaggeration = k;
           exagBtns.forEach((b, i) => b.classList.toggle('active', i + 1 === k));
-          startScan(); // 重建全部行（新抬升高度）
+          if (batch) {
+            if (batch.count < N_POINTS) batch.setCount(N_POINTS);
+            batch.updatePositions(fillPositions(), 0);
+          }
+          startScan(); // 重新扫描展示新抬升高度
           refresh();
         });
         if (k === 1) btn.classList.add('active');
@@ -194,12 +244,12 @@
       addBtn('重采样+扫描', () => resample().then(() => startScan()));
 
       function refresh() {
-        const done = scanRow * COLS;
+        const done = scanRow * RCOLS;
         result.textContent =
-          `网格: ${COLS}×${ROWS} = ${COLS * ROWS} 点（连续渐变着色）\n` +
+          `网格: 采样 ${COLS}×${ROWS} → 渲染 ${RCOLS}×${RROWS} = ${N_POINTS} 点（单 draw call）\n` +
           `高程: ${Math.round(hMin)} ~ ${Math.round(hMax)} m · 夸张×${exaggeration}\n` +
-          `扫描: ${done}/${COLS * ROWS} 点已着色（南→北，90ms/行）\n` +
-          `说明: 63 页为离散 8 级分带，本页为连续渐变整片着色`;
+          `扫描: ${done}/${N_POINTS} 点已着色（南→北，70ms/批）\n` +
+          `说明: 柔和自然色带 + 透明度羽化边缘，叠在卫星底图上`;
       }
       refresh();
     }
@@ -211,7 +261,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [110.1, 31.6, 320_000],
+          view: [110.15, 31.6, 110_000],
           imagery: 'tianditu',
           title: '64 · 彩色地形 ColorTerrain',
         }));

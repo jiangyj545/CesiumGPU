@@ -41,8 +41,7 @@
         <select id="vegCount">
           <option value="1000">1,000</option>
           <option value="10000">10,000</option>
-          <option value="50000" selected>50,000</option>
-          <option value="100000">100,000</option>
+          <option value="100000" selected>100,000</option>
         </select>
       </label>
       <label>风强<input type="range" id="vegWind" min="0" max="3" step="0.05" value="1" /><span class="val" id="vegWindVal">1.00</span></label>
@@ -84,9 +83,16 @@
     const M_PER_DEG_LAT = 111132.95;
     /** 三模式共用一片合成山地（西峰 114.302/30.558 南坡）：预载范围覆盖植被区 / 旗杆 / 广场。 */
     const ALL_BOUNDS = { west: 114.282, east: 114.318, south: 30.512, north: 30.560 };
-    // ── 植被：西峰南坡 2.7 × 2.2 km，一条斜穿的道路作排除区 ──
+    // ── 植被：西峰南坡 2.7 × 2.2 km，一条窄路（~17 m）作排除区 ──
     const VEG_BOUNDS = { west: 114.286, east: 114.314, south: 30.538, north: 30.558 };
-    const VEG_ROAD = [[114.286, 30.5465], [114.314, 30.5485], [114.314, 30.5495], [114.286, 30.5475]];
+    const VEG_ROAD = [[114.286, 30.5474], [114.314, 30.5484], [114.314, 30.54855], [114.286, 30.54755]];
+    const ROAD_MID_LAT = (lon) => 30.5474 + (lon - 114.286) * (0.001 / 0.028);
+    // 提亮的三物种色板（乔木 / 灌木 / 草）：根部更深、尖端更亮，远看不被底图吞
+    const BRIGHT_VEG = [
+      { base: [0.10, 0.42, 0.14], tip: [0.34, 0.78, 0.24], heightScale: 1.0, widthScale: 0.8 },
+      { base: [0.26, 0.52, 0.16], tip: [0.60, 0.84, 0.32], heightScale: 0.55, widthScale: 1.0 },
+      { base: [0.40, 0.52, 0.14], tip: [0.88, 0.88, 0.38], heightScale: 0.25, widthScale: 0.9 },
+    ];
     const VEG_MAX = 100000;
     const VEG_CENTER = { lon: 114.300, lat: 30.548 };
     // ── 布料：12 m 旗杆 + 6 m 横臂，6×4 m 旗帜 24×16 质点 ──
@@ -202,14 +208,22 @@
       const tVeg0 = performance.now();
       const plants = placeVegetation({ bounds: VEG_BOUNDS, count: VEG_MAX, seed: 7, clusterRadiusM: 60, exclusionPolys: [VEG_ROAD] });
       const tVeg1 = performance.now();
-      const vegMesh = buildCrossQuads(plants, heightAt, { heightM: 6, widthM: 5, seed: 11 });
+      const vegMesh = buildCrossQuads(plants, heightAt, { heightM: 9, widthM: 7, palette: BRIGHT_VEG, seed: 11 });
       const tVeg2 = performance.now();
       const vegPlaceMs = tVeg1 - tVeg0, vegBuildMs = tVeg2 - tVeg1;
-      const sway = new WindSwayPass(viewer.context, vegMesh, { rootAlpha: 0.95, tipAlpha: 0.3, sideSoftness: 0.35 });
+      const sway = new WindSwayPass(viewer.context, vegMesh, { rootAlpha: 1.0, tipAlpha: 0.85, sideSoftness: 0.25 });
       sway.setDepthSource(viewer.scene.gbufferPass);            // Effect 协议无深度附件：读 GBuffer 深度做手工遮挡
       viewer.scene.effects.add(sway);
-      // 道路（排除区）贴地灰面
-      addGroundPolygon(layers.vegetation, VEG_ROAD, new engine.Color(0.35, 0.35, 0.35, 0.6));
+      // 道路（排除区）贴地窄沥青面 + 白色边线 + 中央虚线（不再是灰色大斜带）
+      addGroundPolygon(layers.vegetation, VEG_ROAD, new engine.Color(0.40, 0.42, 0.45, 0.88));
+      const roadEdge = new engine.Color(0.90, 0.90, 0.82, 0.85);
+      addGroundPolyline(layers.vegetation, [VEG_ROAD[0], VEG_ROAD[1]], roadEdge, 1.5);
+      addGroundPolyline(layers.vegetation, [VEG_ROAD[3], VEG_ROAD[0]], roadEdge, 1.5);
+      for (let x = 114.2875; x < 114.3125; x += 0.0022) {
+        addGroundPolyline(layers.vegetation,
+          [[x, ROAD_MID_LAT(x)], [x + 0.0011, ROAD_MID_LAT(x + 0.0011)]],
+          new engine.Color(0.95, 0.92, 0.72, 0.9), 1.5);
+      }
       let shownPlants = Number($('vegCount').value);
       sway.setPlantCount(shownPlants);
       function applyVegUi() {
@@ -395,11 +409,10 @@
       // ── 5. 模式切换（相机 / 显隐 / 模拟时钟）──
       const clothAz = 150 * DEG;                                // 旗杆机位：自杆南偏东 30°
       const VIEWS = {
-        // 近景斜视（离地 ~260 m、距中心 ~350 m）：树高 0.9–7.7 m 在此距离可辨且风摆动可见
-        //（2.4 km 远机位下植株仅 0.3–2.7 px、摆幅 0.25 px，肉眼不可辨——2026-12-05 独立检查实证）
+        // 近景斜视（离地 ~200 m、距中心 ~260 m）：树高放大到 2–9 m，风摆与密度都清晰可见
         vegetation: {
-          destination: { lon: VEG_CENTER.lon, lat: VEG_CENTER.lat - 320 / M_PER_DEG_LAT, height: heightAt(VEG_CENTER.lon, VEG_CENTER.lat) + 260 },
-          orientation: { heading: 0, pitch: -0.62, roll: 0 },
+          destination: { lon: VEG_CENTER.lon, lat: VEG_CENTER.lat - 260 / M_PER_DEG_LAT, height: heightAt(VEG_CENTER.lon, VEG_CENTER.lat) + 200 },
+          orientation: { heading: 0, pitch: -0.56, roll: 0 },
         },
         cloth: {
           destination: {

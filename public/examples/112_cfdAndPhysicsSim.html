@@ -41,11 +41,11 @@
     import * as engine from '/src/index.ts';
 
     const ORIGIN = { lon: 114.31, lat: 30.55 };
-    // CFD 贴地切片的经纬度矩形：相机在南侧 180 m 高、朝北俯视 33°，矩形从相机
-    // 正前方铺到约 600 m 外、东西各约 400 m（30.55°N 处 1° 经度 ≈ 95.9 km、1° 纬度 ≈ 110.9 km）。
+    // CFD 贴地切片的经纬度矩形（聚焦分析区，约 427 m × 240 m；64×36 格 ≈ 6.7 m 方格）。
+    // 画面内是一块完整贴地切片面板，四周保留底图城市肌理；两栋楼落在面板中部偏左。
     const CFD_BOUNDS = {
-      west: ORIGIN.lon - 0.0042, south: ORIGIN.lat - 0.0020,
-      east: ORIGIN.lon + 0.0042, north: ORIGIN.lat + 0.0034,
+      west: ORIGIN.lon - 0.0022, south: ORIGIN.lat - 0.0011,
+      east: ORIGIN.lon + 0.0022, north: ORIGIN.lat + 0.0011,
     };
     // 两栋楼：批量接口 setObstacles 一次设完（格子闭区间，x 向东 / y 向北）。
     // A 在左中（约 300–470 m 外）、B 在右下（约 190–330 m 外），都在 180 m 高、
@@ -62,22 +62,204 @@
       return new engine.Cartesian3(o[0], o[1], o[2]);
     }
 
+    /* CfdSliceRamp —— 页内 IPass：复用引擎 CfdGeoSlice 的宏观场纹理（geoSlice.texture），
+     * 自绘科研软色带（蓝紫→青→薄荷→浅黄）+ 速度渐入 alpha（低速近透明，底图可见）。
+     * 固壁格（m.w>0.5）画低饱和蓝灰薄罩。jet 荧光色带在 src 里写死，页面侧无法换 → 克隆绘制路径。 */
+    const RAMP_WGSL = /* wgsl */`
+      struct U {
+        viewProj : mat4x4<f32>,
+        color    : vec4<f32>,
+        params   : vec4<f32>,
+      }
+      @group(0) @binding(0) var<uniform> u : U;
+      @group(0) @binding(1) var macroTex : texture_2d<f32>;
+      @group(0) @binding(2) var macroSampler : sampler;
+      struct VSOut {
+        @builtin(position) clipPos : vec4<f32>,
+        @location(0)       uv      : vec2<f32>,
+      }
+      @vertex
+      fn vs_main(@location(0) position : vec3<f32>, @location(1) uvIn : vec2<f32>) -> VSOut {
+        var out : VSOut;
+        out.clipPos = u.viewProj * vec4<f32>(position, 1.0);
+        out.uv = uvIn;
+        return out;
+      }
+      fn rampColor(t: f32) -> vec3<f32> {
+        // 科研连续色带（低→高）：深靛蓝 → 宝蓝 → 青 → 翠绿 → 暖金
+        let c = clamp(t, 0.0, 1.0);
+        let s1 = smoothstep(0.0, 0.30, c);
+        let s2 = smoothstep(0.30, 0.60, c);
+        let s3 = smoothstep(0.60, 0.85, c);
+        let s4 = smoothstep(0.85, 1.0, c);
+        let c0 = vec3<f32>(0.05, 0.07, 0.30);
+        let c1 = vec3<f32>(0.08, 0.32, 0.76);
+        let c2 = vec3<f32>(0.10, 0.66, 0.74);
+        let c3 = vec3<f32>(0.24, 0.82, 0.54);
+        let c4 = vec3<f32>(0.99, 0.83, 0.38);
+        return mix(mix(mix(mix(c0, c1, s1), c2, s2), c3, s3), c4, s4);
+      }
+      @fragment
+      fn fs_main(vin : VSOut) -> @location(0) vec4<f32> {
+        let m = textureSampleLevel(macroTex, macroSampler, vin.uv, 0.0);
+        let opacity = u.params.y;
+        // 切片边缘渐隐，让分析面板融入底图、不出现硬直矩形边
+        let ef = smoothstep(0.0, 0.07, vin.uv.x) * (1.0 - smoothstep(0.93, 1.0, vin.uv.x))
+               * smoothstep(0.0, 0.07, vin.uv.y) * (1.0 - smoothstep(0.93, 1.0, vin.uv.y));
+        if (m.w > 0.5) {
+          // 固壁格：深蓝灰实体块，衬出绕流结构
+          return vec4<f32>(u.color.rgb, opacity * 0.95 * ef);
+        }
+        let spd = length(m.yz) * u.params.x;
+        let t = spd / max(u.params.z * 1.6, 1e-4);   // 以来流 1.6 倍为色带满量程
+        let col = rampColor(t);
+        let a = opacity * (0.72 + 0.28 * smoothstep(0.2, 0.8, t)) * ef;
+        return vec4<f32>(col, a);
+      }
+    `;
+
+    class CfdSliceRamp {
+      label = 'CfdSliceRamp';
+      show = true;
+      speedScale = 4.0;
+      opacity = 0.55;
+      freestream = 0.36;
+      constructor(context, { data, color = [0.14, 0.18, 0.24] }) {
+        this._ctx = context;
+        this._data = data;
+        this._color = color;
+        this._geoKey = '';
+        this._uboData = new Float32Array(24);
+      }
+      prepare() {}
+      updateCamera(camera) { this._camera = camera; }
+      setTargetFormat(format) {
+        if (format !== this._fmt) { this._fmt = format; this._pipeline = null; }
+      }
+      _ensure() {
+        const device = this._ctx.device;
+        const data = this._data;
+        const key = [data.nx, data.ny, data.bounds.west, data.bounds.south, data.bounds.east, data.bounds.north, data.heightM].join('_');
+        if (this._pipeline && this._geoKey === key) return;
+        if (!this._pipeline) {
+          const filterable = device.features?.has('float32-filterable') ?? false;
+          this._ubo = device.createBuffer({ label: 'Ramp.UBO', size: 96, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+          const bgl = device.createBindGroupLayout({
+            entries: [
+              { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+              { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: filterable ? 'float' : 'unfilterable-float' } },
+              { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: filterable ? 'filtering' : 'non-filtering' } },
+            ],
+          });
+          const module = this._ctx.createShaderModule(RAMP_WGSL, 'Ramp.Shader');
+          this._pipeline = device.createRenderPipeline({
+            layout: device.createPipelineLayout({ bindGroupLayouts: [bgl] }),
+            vertex: {
+              module, entryPoint: 'vs_main',
+              buffers: [{ arrayStride: 20, attributes: [
+                { shaderLocation: 0, offset: 0, format: 'float32x3' },
+                { shaderLocation: 1, offset: 12, format: 'float32x2' },
+              ] }],
+            },
+            fragment: {
+              module, entryPoint: 'fs_main',
+              targets: [{ format: this._ctx.preferredFormat, blend: {
+                color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+                alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+              } }],
+            },
+            primitive: { topology: 'triangle-list', cullMode: 'none' },
+          });
+          const filter = filterable ? 'linear' : 'nearest';
+          this._bindGroup = device.createBindGroup({
+            layout: bgl,
+            entries: [
+              { binding: 0, resource: { buffer: this._ubo } },
+              { binding: 1, resource: data.texture.createView() },
+              { binding: 2, resource: device.createSampler({ magFilter: filter, minFilter: filter, addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' }) },
+            ],
+          });
+        }
+        this._vbo?.destroy();
+        this._ibo?.destroy();
+        const nx = data.nx, ny = data.ny;
+        const { west, south, east, north } = data.bounds;
+        const verts = [];
+        const idx = [];
+        const p = [0, 0, 0];
+        for (let iy = 0; iy < ny; iy++) {
+          const v = (iy + 0.5) / ny;
+          const lat = south + (north - south) * (iy / (ny - 1));
+          for (let ix = 0; ix < nx; ix++) {
+            const u = (ix + 0.5) / nx;
+            const lon = west + (east - west) * (ix / (nx - 1));
+            engine.ecefFromLonLatHeight(lon, lat, data.heightM, p);
+            verts.push(p[0], p[1], p[2], u, v);
+          }
+        }
+        for (let iy = 0; iy < ny - 1; iy++) {
+          for (let ix = 0; ix < nx - 1; ix++) {
+            const a = iy * nx + ix;
+            idx.push(a, a + nx, a + 1, a + nx + 1, a + nx, a + 1);
+          }
+        }
+        this._vbo = device.createBuffer({ label: 'Ramp.VBO', size: verts.length * 4, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+        this._ctx.writeBuffer(this._vbo, 0, new Float32Array(verts));
+        this._ibo = device.createBuffer({ label: 'Ramp.IBO', size: idx.length * 4, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
+        this._ctx.writeBuffer(this._ibo, 0, new Uint32Array(idx));
+        this._indexCount = idx.length;
+        this._geoKey = key;
+      }
+      execute(encoder, target, _time) {
+        if (!this.show) return;
+        this._ensure();
+        const data = this._data;
+        if (!this._pipeline || !this._camera || !data.texture || !data.source) return;
+        const d = this._uboData;
+        d.set(this._camera.viewProjectionMatrix.values, 0);
+        d[16] = this._color[0]; d[17] = this._color[1]; d[18] = this._color[2]; d[19] = 1;
+        d[20] = this.speedScale; d[21] = this.opacity; d[22] = this.freestream;
+        this._ctx.writeBuffer(this._ubo, 0, d);
+        data.source.copyMacroToTexture(encoder, data.texture);
+        const pass = encoder.beginRenderPass({
+          label: this.label,
+          colorAttachments: [{ view: target, loadOp: 'load', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
+        });
+        pass.setPipeline(this._pipeline);
+        pass.setBindGroup(0, this._bindGroup);
+        pass.setVertexBuffer(0, this._vbo);
+        pass.setIndexBuffer(this._ibo, 'uint32');
+        pass.drawIndexed(this._indexCount);
+        pass.end();
+      }
+      destroy() {
+        this._vbo?.destroy(); this._ibo?.destroy(); this._ubo?.destroy();
+        this._pipeline = null;
+      }
+    }
+
     async function demo(viewer) {
       viewer.camera.setView({
-        destination: { lon: ORIGIN.lon, lat: ORIGIN.lat - 0.0022, height: 180 },
-        orientation: { heading: 0, pitch: -0.58, roll: 0 },
+        destination: { lon: ORIGIN.lon, lat: ORIGIN.lat - 0.0045, height: 400 },
+        orientation: { heading: 0, pitch: -0.70, roll: 0 },
       });
 
       const $ = (id) => document.getElementById(id);
       let mode = 'cfd';
       let cfd = null;
       let geoSlice = null;
+      let rampPass = null;
       let world = null;
       let bridge = null;
       // QA 探针：CFD 模式下 geoSlice 非 null（贴地）或 null（全屏旧路径）；其它模式全 null
       window.__cfd = { wind: null, geoSlice: null, fullscreen: false };
 
       function disposeCfd() {
+        if (rampPass) {
+          viewer.scene.effects.remove(rampPass);
+          rampPass.destroy();
+          rampPass = null;
+        }
         if (geoSlice) {
           viewer.scene.effects.remove(geoSlice);
           geoSlice.destroy();
@@ -96,6 +278,11 @@
         if (!cfd) return;
         const fullscreen = $('chkFullscreen').checked;
         if (fullscreen) {
+          if (rampPass) {
+            viewer.scene.effects.remove(rampPass);
+            rampPass.destroy();
+            rampPass = null;
+          }
           if (geoSlice) {
             viewer.scene.effects.remove(geoSlice);
             geoSlice.destroy();
@@ -106,7 +293,10 @@
           cfd.fullscreenSlice = false; // 只跑 compute，宏观场由贴地切片显示
           if (!geoSlice) {
             geoSlice = cfd.createGeoSlice(CFD_BOUNDS, Number($('sliceHeight').value));
-            viewer.scene.effects.add(geoSlice); // 必须排在 wind 之后（同 encoder 内拷贝在 compute 之后）
+            geoSlice.prepare(); // 手动初始化宏观场纹理（不进 effects，由页内 ramp 采样绘制）
+            rampPass = new CfdSliceRamp(viewer.context, { data: geoSlice });
+            rampPass.freestream = Number($('paramSlider').value) * rampPass.speedScale;
+            viewer.scene.effects.add(rampPass); // 必须排在 wind 之后（同 encoder 内拷贝在 compute 之后）
           }
         }
         window.__cfd = { wind: cfd, geoSlice, fullscreen };
@@ -216,7 +406,7 @@
         ({ viewer } = await DemoUtils.startup({
           engine,
           view: null, // 各示例自行 setView
-          imagery: 'tianditu',
+          imagery: 'gaode-sat',
           title: "112 · WebGPU CFD 绕流与工程物理仿真",
         }));
       } catch (err) {

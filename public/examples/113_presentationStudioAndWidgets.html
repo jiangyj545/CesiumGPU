@@ -61,39 +61,85 @@
         id: 'step-1',
         title: '长江大桥高空总览',
         durationSec: 5,
-        camera: { lon: 114.285, lat: 30.540, height: 2200, headingDeg: 25, pitchDeg: -42, rollDeg: 0 },
+        camera: { lon: 114.292, lat: 30.535, height: 1500, headingDeg: 50, pitchDeg: -40, rollDeg: 0 },
         caption: '步骤 1：长江大桥高空总览',
       });
       studio.addStep({
         id: 'step-2',
         title: '黄鹤楼低空巡航',
         durationSec: 5,
-        camera: { lon: 114.302, lat: 30.545, height: 680, headingDeg: 75, pitchDeg: -28, rollDeg: 0 },
+        camera: { lon: 114.300, lat: 30.541, height: 420, headingDeg: 52, pitchDeg: -26, rollDeg: 0 },
         caption: '步骤 2：黄鹤楼低空巡航',
       });
       studio.addStep({
         id: 'step-3',
         title: '东湖方向等轴测收尾',
         durationSec: 5,
-        camera: engine.computeIsometricPose({ lon: 114.345, lat: 30.555, height: 40 }, 1600, 45),
+        camera: engine.computeIsometricPose({ lon: 114.306, lat: 30.545, height: 60 }, 1150, 45),
         caption: '步骤 3：东湖方向标准等轴测视图',
       });
 
-      // 添加地标参照实体（位于演示路线核心视野中，气泡实时跟随投影）
+      // ── 常驻 3D 演示主体：黄鹤楼式多层塔 + 周边玻璃塔群（位于演示视线中心）──
+      // 面板全隐藏时 3D 画面仍有一个色彩鲜明、可辨识的建筑群主体。
+      const HERO = { lon: 114.306, lat: 30.545 };
+      const M_LON = 111320 * Math.cos(HERO.lat * Math.PI / 180);
+      const M_LAT = 110574;
+      function addTier(lon, lat, radiusM, sides, heightM, baseM, color) {
+        const ring = [];
+        for (let i = 0; i < sides; i++) {
+          const a = (i / sides) * Math.PI * 2;
+          ring.push({
+            lon: lon + (Math.cos(a) * radiusM) / M_LON,
+            lat: lat + (Math.sin(a) * radiusM) / M_LAT,
+          });
+        }
+        const origin = [0, 0, 0];
+        engine.ecefFromLonLatHeight(lon, lat, 0, origin);
+        const geo = engine.ExtrudedGeometry.create({
+          ring, heightM, baseHeightM: baseM, flattened: true, origin,
+        });
+        viewer.scene.addPrimitive(new engine.Primitive(viewer.context, {
+          vertices: geo.vertices, indices: geo.indices,
+          color: new engine.Color(color[0], color[1], color[2], 1), origin, unlit: true,
+        }));
+      }
+      // 台基 + 四层塔身（朱红）+ 挑檐（青瓦）+ 金顶
+      addTier(HERO.lon, HERO.lat, 96, 8, 5, 0, [0.74, 0.70, 0.62]);
+      const BODY = [0.82, 0.32, 0.22], EAVE = [0.15, 0.38, 0.44], GOLD = [0.96, 0.77, 0.30];
+      let tierBase = 5;
+      const tiers = [[48, 28], [40, 23], [32, 19], [24, 15]];
+      for (const [rad, h] of tiers) {
+        addTier(HERO.lon, HERO.lat, rad, 8, h, tierBase, BODY);
+        addTier(HERO.lon, HERO.lat, rad + 7, 8, 2.6, tierBase + h - 1.5, EAVE);
+        tierBase += h;
+      }
+      addTier(HERO.lon, HERO.lat, 5.5, 6, 30, tierBase - 1.5, GOLD); // 塔刹
+      // 周边 4 座玻璃塔（蓝/青/紫/绿，错落天际线）
+      const TOWERS = [
+        [-135, -70, 30, 132, [0.28, 0.54, 0.82]],
+        [130, -60, 26, 104, [0.22, 0.66, 0.72]],
+        [-110, 130, 24, 88, [0.48, 0.42, 0.80]],
+        [140, 125, 28, 116, [0.30, 0.70, 0.52]],
+      ];
+      for (const [de, dn, rad, h, col] of TOWERS) {
+        addTier(HERO.lon + de / M_LON, HERO.lat + dn / M_LAT, rad, 6, h, 0, col);
+      }
+
+      // 添加地标参照实体（塔刹顶，位于演示路线核心视野中，气泡实时跟随投影）
       const lmOut = [0, 0, 0];
-      engine.ecefFromLonLatHeight(114.298, 30.556, 120, lmOut);
+      engine.ecefFromLonLatHeight(HERO.lon, HERO.lat, tierBase + 30, lmOut);
       const landmarkPos = new engine.Cartesian3(lmOut[0], lmOut[1], lmOut[2]);
       const landmark = viewer.scene.entities.add({
         position: landmarkPos,
-        point: { pixelSize: 12, color: new engine.Color(0.3, 0.92, 1.0, 1.0) },
+        point: { pixelSize: 12, color: new engine.Color(0.95, 0.82, 0.35, 1.0) },
       });
 
       // 2) 挂载 6 套可复用 GIS 控件
       const viewCube = new engine.ViewCubeWidget();
       viewCube.onViewSelect = (preset) => {
         const pose = preset.id === 'iso'
-          ? engine.computeIsometricPose({ lon: 114.302, lat: 30.545, height: 40 }, 1400, 45)
-          : { lon: 114.302, lat: 30.545, height: 1400, headingDeg: preset.headingDeg, pitchDeg: preset.pitchDeg, rollDeg: 0 };
+          ? engine.computeIsometricPose({ lon: 114.306, lat: 30.545, height: 40 }, 1150, 45)
+          : { lon: 114.304, lat: 30.543, height: 1100, headingDeg: preset.headingDeg, pitchDeg: preset.pitchDeg, rollDeg: 0 };
         viewer.camera.setView({
           destination: { lon: pose.lon, lat: pose.lat, height: pose.height },
           orientation: { heading: pose.headingDeg * Math.PI / 180, pitch: pose.pitchDeg * Math.PI / 180, roll: 0 },
@@ -124,7 +170,7 @@
 
       const popup = new engine.GeoPopupWidget();
       popup.mount(container);
-      popup.setContent('黄鹤楼地标', '114.302°E, 30.545°N');
+      popup.setContent('黄鹤楼地标', '114.306°E, 30.545°N');
 
       const ctxMenu = new engine.ContextMenuWidget([
         { id: 'iso', label: '切换到标准等轴测视角', onSelect: () => viewCube.onViewSelect(engine.VIEW_CUBE_PRESETS[5]) },
@@ -158,7 +204,7 @@
       document.getElementById('camMode').onchange = (e) => {
         if (e.target.value === 'iso') {
           studio.pause();
-          applyPose(engine.computeIsometricPose({ lon: 114.302, lat: 30.545, height: 40 }, 1500, 45));
+          applyPose(engine.computeIsometricPose({ lon: 114.306, lat: 30.545, height: 40 }, 1150, 45));
         } else if (e.target.value === 'presentation') {
           studio.play();
         } else {

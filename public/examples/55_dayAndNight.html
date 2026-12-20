@@ -54,21 +54,68 @@
 
       const sunLight = viewer.scene.lights[0];                    // 引擎默认太阳光
       if (!sunLight) throw new Error('scene.lights[0] 不存在（默认太阳光缺失）');
+      // 深空背景（纯深蓝，避免默认纯黑死底）
+      viewer.scene.backgroundColor = new engine.Color(0.02, 0.034, 0.072, 1);
+      sunLight.intensity = 1.28;
+      sunLight.ambientIntensity = 0.06;
+
+      // ── 默认构图：取景 (25°N, 92°E)，太阳直射点置于取景中心以西 62°（画进可见圈内），
+      //    晨昏线穿过画面右侧 1/3：左 2/3 为白昼的南亚/印度洋，右侧为黄昏→夜（东亚灯火）──
+      const VIEW_LON = 92, VIEW_LAT = 25, VIEW_H = 16_000_000;
+      viewer.camera.setView({ destination: engine.Cartesian3.fromDegrees(VIEW_LON, VIEW_LAT, VIEW_H) });
+      const wrapH = (h) => { h = ((h % 24) + 24) % 24; return h > 12 ? h - 24 : h; };
+      // 由 cos(角距) = sinφc·sinφs + cosφc·cosφs·cos(Δλ) 反解直射点经度（角距 68°，任意季节成立）
+      const SUBSOLAR_DIST = 72;
+      const cosDLon = Math.max(-1, Math.min(1,
+        (Math.cos(SUBSOLAR_DIST * D2R) - Math.sin(VIEW_LAT * D2R) * Math.sin(baseLat * D2R))
+        / (Math.cos(VIEW_LAT * D2R) * Math.cos(baseLat * D2R) + 1e-9)));
+      const startSubLon = VIEW_LON - Math.acos(cosDLon) / D2R;
+      const startOffsetH = wrapH((((startSubLon - baseLon + 540) % 360) - 180) / 15);
 
       // ── 直射点 / 半夜点标记（point 即时渲染）─────────────────────────
       const sunMark = viewer.scene.entities.add({
         name: '太阳直射点', position: ecefDir(baseLat, baseLon),
-        point: { color: new engine.Color(1.0, 0.9, 0.3, 1.0), pixelSize: 12 },
-        label: { text: '直射点', font: '12px sans-serif', fillColor: new engine.Color(1.0, 0.95, 0.6, 1.0) },
+        point: { color: new engine.Color(1.0, 0.9, 0.3, 1.0), pixelSize: 12, disableDepthTestDistance: Number.POSITIVE_INFINITY },
+        label: { text: '直射点', font: '12px sans-serif', fillColor: new engine.Color(1.0, 0.95, 0.6, 1.0), disableDepthTestDistance: Number.POSITIVE_INFINITY },
       });
       const nightMark = viewer.scene.entities.add({
         name: '半夜点', position: ecefDir(-baseLat, baseLon + 180),
-        point: { color: new engine.Color(0.4, 0.5, 0.9, 0.9), pixelSize: 9 },
-        label: { text: '半夜点', font: '12px sans-serif', fillColor: new engine.Color(0.7, 0.8, 1.0, 0.9) },
+        point: { color: new engine.Color(0.4, 0.5, 0.9, 0.9), pixelSize: 9, disableDepthTestDistance: Number.POSITIVE_INFINITY },
+        label: { text: '半夜点', font: '12px sans-serif', fillColor: new engine.Color(0.7, 0.8, 1.0, 0.9), disableDepthTestDistance: Number.POSITIVE_INFINITY },
+      });
+
+      // ── 夜面城市灯（引擎暂无夜间灯光影像：用暖色小光点表现夜半球城市群）──
+      const CITY_LIGHTS = [
+        // 中国（东部沿海更密，夜面城市群更清晰）
+        [39.9, 116.4, 5], [31.2, 121.5, 6], [23.1, 113.3, 6], [30.7, 104.1, 4], [22.5, 114.1, 5],
+        [34.3, 108.9, 4], [41.8, 123.4, 4], [30.6, 114.3, 4], [28.2, 113.0, 4], [36.1, 120.4, 4],
+        [30.3, 120.2, 5], [32.1, 118.8, 5], [39.1, 117.2, 5], [36.7, 117.0, 4], [34.7, 113.6, 4],
+        [26.1, 119.3, 4], [22.55, 114.1, 5], [22.3, 114.2, 4], [25.0, 121.5, 5], [31.8, 117.3, 4],
+        [25.0, 102.7, 4], [45.8, 126.6, 4], [43.9, 125.3, 4], [38.9, 121.6, 4], [37.9, 112.5, 3],
+        [38.0, 114.5, 4], [43.8, 87.6, 3], [36.1, 103.8, 3], [40.8, 111.7, 3], [26.6, 106.7, 3],
+        // 日韩朝 / 东南亚
+        [35.7, 139.7, 7], [37.6, 127.0, 5], [34.7, 135.5, 6], [35.2, 136.9, 5], [33.6, 130.4, 4],
+        [43.1, 141.3, 4], [35.2, 129.1, 4], [39.0, 125.8, 4], [14.6, 121.0, 5], [13.8, 100.5, 5],
+        [21.0, 105.8, 4], [16.9, 96.2, 4], [1.35, 103.8, 4], [-6.2, 106.8, 5],
+        // 南亚 / 中东 / 欧洲 / 美洲 / 非洲
+        [28.6, 77.2, 6], [19.1, 72.9, 6], [22.6, 88.4, 5], [23.8, 90.4, 4], [13.1, 80.3, 4],
+        [17.4, 78.5, 4], [24.9, 67.0, 4], [25.2, 55.3, 5], [33.3, 44.4, 4], [35.7, 51.4, 4],
+        [24.7, 46.7, 4], [41.0, 28.9, 5], [51.5, -0.1, 6], [48.9, 2.35, 6], [52.5, 13.4, 5],
+        [55.8, 37.6, 6], [40.7, -74.0, 8], [34.1, -118.2, 6], [41.9, -87.6, 5], [-23.5, -46.6, 6],
+        [19.4, -99.1, 5], [30.0, 31.2, 5], [-1.3, 36.8, 4], [-26.2, 28.0, 4], [37.8, -122.4, 5],
+      ];
+      const cityLights = CITY_LIGHTS.map(([lat, lon, size]) => {
+        const dir = ecefDir(lat, lon);
+        const ent = viewer.scene.entities.add({
+          name: '夜面灯火',
+          position: new engine.Cartesian3(dir.x * 1.002, dir.y * 1.002, dir.z * 1.002),
+          point: { color: new engine.Color(1.0, 0.86, 0.5, 0.95), pixelSize: Math.round(size * 1.5) },
+        });
+        return { ent, dir };
       });
 
       // ── 状态与驱动 ───────────────────────────────────────────────────
-      let offsetH = 0, playing = true, lightOn = true, last = performance.now();
+      let offsetH = startOffsetH, playing = true, lightOn = true, last = performance.now();
       const hourEl = document.getElementById('hour');
       const hourVal = document.getElementById('hourVal');
       function apply() {
@@ -78,8 +125,21 @@
         // DirectionalLight.direction 语义为"从太阳指向地球"
         const toSun = ecefDir(baseLat, lon);
         sunLight.direction = [-toSun.x, -toSun.y, -toSun.z];
-        sunMark.position = toSun;
-        nightMark.position = ecefDir(-baseLat, lon + 180);
+        sunMark.position = new engine.Cartesian3(toSun.x * 1.004, toSun.y * 1.004, toSun.z * 1.004);
+        const anti = ecefDir(-baseLat, lon + 180);
+        nightMark.position = new engine.Cartesian3(anti.x * 1.004, anti.y * 1.004, anti.z * 1.004);
+        // 夜面灯火：只显示「背光且朝向相机」的城市（避免透出球体背面）
+        const cp = viewer.camera.position;
+        const cl = Math.hypot(cp.x, cp.y, cp.z) || 1;
+        const cx = cp.x / cl, cy = cp.y / cl, cz = cp.z / cl;
+        for (const c of cityLights) {
+          // 太阳高度角 < ~11°（含晨昏线附近的黄昏城市）且朝向相机 → 点亮
+          const night = c.dir.x * toSun.x + c.dir.y * toSun.y + c.dir.z * toSun.z < 0.2;
+          const front = c.dir.x * cx + c.dir.y * cy + c.dir.z * cz > 0.35;
+          c.ent.show = night && front && lightOn;
+        }
+        hourEl.value = offsetH.toFixed(1);
+        hourVal.textContent = offsetH.toFixed(1) + 'h';
         info.textContent =
           `基准直射点: ${baseLon.toFixed(1)}°E, ${baseLat.toFixed(1)}°N（实时计算）\n` +
           `当前时角: ${offsetH >= 0 ? '+' : ''}${offsetH.toFixed(1)}h → 直射经度 ${lon.toFixed(1)}°\n` +
@@ -90,7 +150,7 @@
       viewer.preRender = () => {
         const now2 = performance.now();
         if (playing) {
-          offsetH += (now2 - last) / 1000 * 0.4;                 // 模拟地球自转
+          offsetH += (now2 - last) / 1000 * 0.03;                // 模拟地球自转（缓慢，便于观察晨昏线）
           if (offsetH > 12) offsetH -= 24;
           if (offsetH < -12) offsetH += 24;
           hourEl.value = offsetH.toFixed(1);
@@ -110,7 +170,7 @@
       const btnLight = document.getElementById('btnLight');
       btnLight.addEventListener('click', () => {
         lightOn = !lightOn;
-        sunLight.intensity = lightOn ? 1 : 0;   // 关灯 = 全球夜面
+        sunLight.intensity = lightOn ? 1.28 : 0;   // 关灯 = 全球夜面
         btnLight.textContent = '光照: ' + (lightOn ? '开' : '关');
         btnLight.classList.toggle('active', lightOn);
         apply();
@@ -125,7 +185,7 @@
       });
     }
 
-    DemoUtils.startup({ engine, title: '55 · 昼夜交替 DayAndNight', view: [105, 25, 22_000_000], imagery: 'tianditu' })
+    DemoUtils.startup({ engine, title: '55 · 昼夜交替 DayAndNight', view: [92, 25, 16_000_000], imagery: 'tianditu' })
       .then(({ viewer }) => demo(viewer, engine))
       .then(() => { window.__DEMO_OK = true; return DemoUtils.showCode(demo); })
       .catch(e => DemoUtils.showError?.(e?.message || String(e)) ?? console.error(e));

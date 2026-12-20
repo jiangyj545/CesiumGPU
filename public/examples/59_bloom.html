@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>示例 59：泛光后处理 Bloom - CesiumGPU</title>
+  <link rel="icon" href="data:," /><!-- 抑制 favicon.ico 404（保持 console 零错误） -->
   <style>
     .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:320px;max-width:400px;
       padding:12px 14px;background:rgba(10,18,30,.82);border:1px solid rgba(120,180,255,.25);
@@ -31,9 +32,9 @@
       PostProcessStage 泛光语义（引擎无 PostProcessStage，以自绘发光体 + 自管
       offscreen 管线实现同构效果）。</p>
     <div id="controls"></div>
-    <label>阈值 <input id="threshold" type="range" min="0.05" max="0.9" step="0.01" value="0.35" /><span id="thresholdVal">0.35</span></label>
-    <label>模糊步长 <input id="stepSize" type="range" min="1" max="8" step="0.5" value="3" /><span id="stepSizeVal">3.0</span></label>
-    <label>强度 <input id="strength" type="range" min="0" max="3" step="0.05" value="1.2" /><span id="strengthVal">1.20</span></label>
+    <label>阈值 <input id="threshold" type="range" min="0.05" max="0.9" step="0.01" value="0.22" /><span id="thresholdVal">0.22</span></label>
+    <label>模糊步长 <input id="stepSize" type="range" min="1" max="8" step="0.5" value="4" /><span id="stepSizeVal">4.0</span></label>
+    <label>强度 <input id="strength" type="range" min="0" max="3" step="0.05" value="2.6" /><span id="strengthVal">2.60</span></label>
     <div id="result">初始化中…</div>
   </div>
   <script src="./js/demo-utils.js"></script>
@@ -63,7 +64,10 @@
                       @location(1) corner : vec2<f32>,
                       @location(2) rand : vec2<f32>) -> Out {
         var vp = u.view * vec4<f32>(worldPos, 1.0);
-        vp.xy += corner * (0.006 + rand.x * 0.007);
+        // 视空间 billboard 半宽：原 0.006–0.013（≈38–83 km）在 1200 km 机位下
+        // 是 3–7° 的巨斑、250 颗叠加后过曝成白团；改为 0.22–0.62 km
+        //（rand.x 另给地标灯 1.8–2.6 的放大系数）→ 普通灯 2–6 px。
+        vp.xy += corner * (0.00030 + rand.x * 0.00055);
         var o : Out;
         o.pos = u.proj * vp;
         o.corner = corner;
@@ -83,10 +87,12 @@
                         @location(1) rand : vec2<f32>) -> @location(0) vec4<f32> {
         let d = length(corner);
         if (d > 1.0) { discard; }
+        // 锐核 + 软晕：核心保住「灯」的细节，外围只留 30% 做泛光输入
+        let core = smoothstep(0.42, 0.0, d);
         let glow = smoothstep(1.0, 0.0, d);
-        let twinkle = 0.55 + 0.45 * sin(u.params.x * (1.2 + rand.x * 2.4) + rand.y * 6.2832);
-        let warm = mix(vec3<f32>(1.0, 0.82, 0.5), vec3<f32>(0.65, 0.85, 1.0), rand.x);
-        let a = glow * glow * twinkle * (0.35 + rand.y * 0.65);
+        let twinkle = 0.80 + 0.20 * sin(u.params.x * (1.2 + rand.x * 2.4) + rand.y * 6.2832);
+        let warm = mix(vec3<f32>(1.0, 0.78, 0.42), vec3<f32>(0.72, 0.86, 1.0), min(rand.x, 1.0) * 0.75);
+        let a = (core * 1.0 + glow * glow * 0.35) * twinkle * (0.80 + rand.y * 0.20);
         return vec4<f32>(warm * a, a);
       }
     `;
@@ -158,9 +164,13 @@
        *  viewPos 在 CPU 侧预乘 view 矩阵（灯点静止，view 每帧变化——
        *  因此不能预乘；改为传 worldPos，VS 内乘 view）。 */
       _buildLights() {
+        // 城市簇：中心 [lon, lat, 扩散角°, 灯数]；重庆（视场中心）最多最亮，
+        // 其余城市簇铺满中国西南—华中—华北，整体读作「夜色中的中国」。
         const clusters = [
-          [106.55, 29.56, 0.45], [104.07, 30.66, 0.55], [114.30, 30.59, 0.40],
-          [112.94, 28.23, 0.30], [108.94, 34.34, 0.40], [113.62, 34.75, 0.35],
+          [106.55, 29.56, 0.45, 420], [104.07, 30.66, 0.40, 320], [114.30, 30.59, 0.38, 300],
+          [112.94, 28.23, 0.30, 240], [108.94, 34.34, 0.36, 280], [113.62, 34.75, 0.34, 260],
+          [107.02, 31.20, 0.22, 120], [109.56, 30.10, 0.22, 120], [110.40, 29.70, 0.20, 110],
+          [105.80, 30.60, 0.20, 110], [103.90, 28.70, 0.20, 100], [111.70, 27.60, 0.20, 100],
         ];
         const verts = [];
         const EARTH = 6378137;
@@ -169,18 +179,34 @@
           return t - Math.floor(t);
         };
         let seed = 1;
-        for (const [lon, lat, spread] of clusters) {
-          for (let i = 0; i < 250; i++) {
+        const pushLight = (lon, lat, alt, r1, r2) => {
+          const m = engine.Cartesian3.fromDegrees(lon, lat, alt);
+          const wx = m.x / EARTH, wy = m.y / EARTH, wz = m.z / EARTH;
+          for (const [cx, cy] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) {
+            verts.push(wx, wy, wz, cx, cy, r1, r2);
+          }
+        };
+        for (const [lon, lat, spread, count] of clusters) {
+          for (let i = 0; i < count; i++) {
             seed += 1;
             const dLon = (rand(seed) + rand(seed + 977) - 1) * spread * 1.6;
             const dLat = (rand(seed + 331) + rand(seed + 557) - 1) * spread;
-            const m = engine.Cartesian3.fromDegrees(lon + dLon, lat + dLat, 400 + rand(seed + 13) * 1200);
-            const wx = m.x / EARTH, wy = m.y / EARTH, wz = m.z / EARTH;
-            const r1 = rand(seed + 71), r2 = rand(seed + 137);
-            for (const [cx, cy] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) {
-              verts.push(wx, wy, wz, cx, cy, r1, r2);
-            }
+            pushLight(lon + dLon, lat + dLat, 300 + rand(seed + 13) * 1200, rand(seed + 71), rand(seed + 137));
           }
+        }
+        // 重庆地标灯：40 颗更大的柔光点（rand.x 1.8–2.6 → 视空间 0.9–1.3 km）
+        for (let i = 0; i < 40; i++) {
+          seed += 1;
+          const dLon = (rand(seed) + rand(seed + 977) - 1) * 0.22;
+          const dLat = (rand(seed + 331) + rand(seed + 557) - 1) * 0.18;
+          pushLight(106.55 + dLon, 29.56 + dLat, 500 + rand(seed + 13) * 900, 1.8 + rand(seed + 71) * 0.8, 0.2 + rand(seed + 137) * 0.3);
+        }
+        // 乡镇碎灯：2600 颗暗小灯散布在 lon 100–120 / lat 20–38 的陆地上，
+        // 让球面读作「夜晚的大地」而不是一块纯色圆盘。
+        for (let i = 0; i < 2600; i++) {
+          seed += 1;
+          const lon = 100 + rand(seed) * 20, lat = 20 + rand(seed + 977) * 18;
+          pushLight(lon, lat, 200 + rand(seed + 331) * 600, rand(seed + 71) * 0.6, rand(seed + 137) * 0.5 + 0.1);
         }
         return new Float32Array(verts);
       }
@@ -440,15 +466,40 @@
         return btn;
       }
 
-      // 夜景氛围：隐藏影像、球体基色改深夜蓝
+      // 夜景氛围：影像层从集合里移出（保留实例供「白天」复位）。只要集合里
+      // 还有任何影像层（哪怕 show=false），Globe 的地表就由瓦片四叉树接管、
+      // 底座椭球整个被跳过——原页只是把层 show=false，结果球面什么都不画，
+      // 背景纯黑（原截图「纯黑死底」根因）。移出后底座椭球用 baseColor 重画。
       const layers = viewer.globe.layers;
-      for (const l of layers) l.show = false;
-      viewer.globe.baseColor = new engine.Color(0.012, 0.02, 0.045, 1);
+      const savedLayer = layers.length > 0 ? layers.get(0) : null;
+      if (savedLayer) layers.remove(savedLayer, false); // destroy=false：白天按钮复位用
+      const NIGHT = new engine.Color(0.022, 0.034, 0.075, 1);
+      const DAY = new engine.Color(0.18, 0.22, 0.28, 1);
+      viewer.globe.baseColor = NIGHT;
+      // 注意：Globe.initialize 把 baseColor 拷进 Primitive 构造参数，之后只改
+      // globe.baseColor 不会同步到已建好的底座图元（实测仍是缺省亮蓝 0.1/0.35/0.6）。
+      // 必须同时写 primitive.color。
+      if (viewer.globe.primitive) viewer.globe.primitive.color = NIGHT;
+      // 底座椭球是 lit 图元：wall-clock 夜晚（太阳在地平线下）时环境光只有 0.06，
+      // 夜色基色被乘到近黑。这里把主光设成从相机天顶照射并抬一点环境光，让夜色
+      // 地表读作深蓝而不是纯黑（强度克制，保持夜晚亮度）。
+      const cam0 = viewer.camera.position;
+      const cl = Math.hypot(cam0.x, cam0.y, cam0.z) || 1;
+      const light0 = viewer.scene.lights[0];
+      if (light0) {
+        light0.direction = [-cam0.x / cl, -cam0.y / cl, -cam0.z / cl]; // 太阳→地球：从相机天顶射向地心
+        light0.intensity = 0.9;
+        light0.ambientIntensity = 0.35;
+      }
+      const setBaseColor = (c) => {
+        viewer.globe.baseColor = c;
+        if (viewer.globe.primitive) viewer.globe.primitive.color = c;
+      };
 
       // ── 泛光特效：城市灯光 + bloom 管线 ─────────────────────────────
       const bloom = new BloomPass(viewer.context, {
         camera: viewer.camera,
-        threshold: 0.35, stepSize: 3, strength: 1.2,
+        threshold: 0.22, stepSize: 4, strength: 2.6,
       });
       viewer.scene.effects.add(bloom);
 
@@ -464,10 +515,11 @@
       bloomBtn.classList.add('active');
       const nightBtn = addBtn('切换白天/夜景', () => {
         night = !night;
-        for (const l of layers) l.show = !night;
-        viewer.globe.baseColor = night
-          ? new engine.Color(0.012, 0.02, 0.045, 1)
-          : new engine.Color(0.18, 0.22, 0.28, 1);
+        if (savedLayer) {
+          if (night) { layers.remove(savedLayer, false); }
+          else if (layers.indexOf(savedLayer) < 0) { layers.addImageryProvider(savedLayer); }
+        }
+        setBaseColor(night ? NIGHT : DAY);
         refresh();
       });
 
@@ -488,7 +540,7 @@
         result.textContent =
           `管线: lights → bright(>${bloom._threshold.toFixed(2)}) → 高斯H/V(${bloom._stepSize}px)\n` +
           `     → scene + blur*${bloom._strength.toFixed(2)} → swap-chain (additive)\n` +
-          `灯光点: 6 城市簇 × 250 billboard 闪烁\n` +
+          `灯光点: 12 城市簇 + 40 地标 + 2600 乡镇（闪烁）\n` +
           `状态: ${on ? '运行中' : '已关闭'} · ${night ? '夜景' : '白天'}模式`;
       }
       setInterval(refresh, 1000);

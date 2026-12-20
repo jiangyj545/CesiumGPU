@@ -299,16 +299,16 @@
         source = `内嵌演示数据（${BACKEND_DOWN_LABEL} 未启动：${SC.describeError(err)}）`;
       }
 
-      // 俯瞰姿态：startup 的 view 只设位置（默认朝向斜视），显式压到
-      // -75° 近垂直俯瞰，保证建筑群铺满画面中心（保留少量侧面看光照）；
-      // 后台成功时以数据 bbox 中心为目标（bbox 缺失沿用页面锚点）。
+      // 斜视姿态：startup 的 view 只设位置（默认朝向斜视），这里显式压到
+      // -58° 斜视 1.2 km——立面+屋顶同时入画、有明暗与透视层次（纯 -75° 俯瞰
+      // 会让白模几乎退化成平面肌理）；后台成功时以数据 bbox 中心为目标。
       viewer.camera.setView({
         destination: {
           lon: bboxCenter ? bboxCenter.lon : LON,
-          lat: bboxCenter ? bboxCenter.lat : LAT,
-          height: 5000,
+          lat: bboxCenter ? bboxCenter.lat : LAT - 0.0055,
+          height: 1200,
         },
-        orientation: { heading: 0, pitch: CesiumMath.toRadians(-75) },
+        orientation: { heading: 0, pitch: CesiumMath.toRadians(-58) },
       });
 
       // 2) 合批构建：N 栋 → 分块大 buffer（semanticId 用楼栋序号，F3 分割预留）
@@ -357,7 +357,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [LON, LAT, 5000],        // 5km 千米级俯瞰光谷
+          view: [LON, LAT - 0.0055, 1200],
           imagery: 'tianditu',
           title: '89 · 城市建筑白模',
         }));

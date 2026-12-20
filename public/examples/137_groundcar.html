@@ -790,6 +790,25 @@
       const { CityBlockBuilder } = engineApi;
       const M4 = engineApi.Matrix4, C3 = engineApi.Cartesian3;
 
+      // ── 0) 白天大气天空：给街道上空一个渐变天空（北东侧上空太阳），替代纯黑背景 ──
+      try {
+        const o0 = enuToLonLat(0, 0);
+        const lonR0 = o0.lon * Math.PI / 180, latR0 = o0.lat * Math.PI / 180;
+        const sl = Math.sin(lonR0), cl = Math.cos(lonR0), sp = Math.sin(latR0), cp = Math.cos(latR0);
+        const sunLocal = [-0.42, -0.30, 0.86];
+        const sunW = [
+          (-sl) * sunLocal[0] + (-sp * cl) * sunLocal[1] + (cp * cl) * sunLocal[2],
+          (cl) * sunLocal[0] + (-sp * sl) * sunLocal[1] + (cp * sl) * sunLocal[2],
+          0 * sunLocal[0] + (cp) * sunLocal[1] + (sp) * sunLocal[2],
+        ];
+        const sky = new engineApi.AtmosphereSky(viewer.context, {
+          sunDirection: sunW, starIntensity: 0, sunIntensity: 8.5,
+          sunDiskIntensity: 0.5, mieG: 0.8, mieScale: 0.06, rayleighScale: 1.15,
+        });
+        sky.setDepthView(() => (viewer.scene.gbufferPass ? viewer.scene.gbufferPass.getDepthView() : null));
+        viewer.scene.effects.add(sky);
+      } catch (e) { console.warn('AtmosphereSky 不可用', e); }
+
       // ── 1) 程序化小城市（50×40 白模）+ 赛道走廊清楼 ──
       // 与 102 同款 LCG 种子城市；走廊 = spec.waypoints ∪ ground_obstacles 的
       // ENU 包络（mock 缺省 e∈[-5,35]×n∈[-5,5]），外扩 ≥4m 内的建筑不建
@@ -869,18 +888,20 @@
       const roadLen = (corr.eMax - corr.eMin) + 30;
       const roadE0 = ccE - roadLen / 2, roadE1 = ccE + roadLen / 2;
       // 1) 灰褐地面垫层 300×300m（u=-3mm，位于路面之下）
-      flatQuadPrim(ccE - 150, ccE + 150, ccN - 150, ccN + 150, -0.003, [0.30, 0.29, 0.27]);
-      // 2) 沥青路面：宽 5m、沿 +E、长度 = 走廊长度 + 30m（u=-1.5mm，微障碍 0..36mm 全数立于路面之上）
-      flatQuadPrim(roadE0, roadE1, ccN - 2.5, ccN + 2.5, -0.0015, [0.15, 0.16, 0.17]);
-      // 3) 两侧路肩各 0.4m（内缘 ±2.5 → 外缘 ±2.9）
-      flatQuadPrim(roadE0, roadE1, ccN + 2.5, ccN + 2.9, -0.001, [0.42, 0.43, 0.44]);
-      flatQuadPrim(roadE0, roadE1, ccN - 2.9, ccN - 2.5, -0.001, [0.42, 0.43, 0.44]);
-      // 4) 白色边线各 0.10m（中心 ±2.40）
-      flatQuadPrim(roadE0, roadE1, ccN + 2.35, ccN + 2.45, -0.0005, [0.86, 0.87, 0.88]);
-      flatQuadPrim(roadE0, roadE1, ccN - 2.45, ccN - 2.35, -0.0005, [0.86, 0.87, 0.88]);
-      // 5) 中心虚线：宽 0.12m × 长 2m、间隔 2m（4m 周期），沿全程
-      for (let s = roadE0; s < roadE1 - 1e-6; s += 4) {
-        flatQuadPrim(s, Math.min(s + 2, roadE1), ccN - 0.06, ccN + 0.06, -0.0005, [0.85, 0.78, 0.25]);
+      flatQuadPrim(ccE - 150, ccE + 150, ccN - 150, ccN + 150, -0.003, [0.40, 0.39, 0.36]);
+      // 2) 沥青路面：宽 6m = 中央试验车道（±0.75m）+ 两侧车道（±1.5..3.0m），比例贴合 0.2m 级小车
+      flatQuadPrim(roadE0, roadE1, ccN - 3.0, ccN + 3.0, -0.0015, [0.15, 0.16, 0.17]);
+      // 3) 两侧路肩各 0.4m（内缘 ±3.0 → 外缘 ±3.4）
+      flatQuadPrim(roadE0, roadE1, ccN + 3.0, ccN + 3.4, -0.001, [0.42, 0.43, 0.44]);
+      flatQuadPrim(roadE0, roadE1, ccN - 3.4, ccN - 3.0, -0.001, [0.42, 0.43, 0.44]);
+      // 4) 白色边线各 0.08m（内缘 ±2.90）
+      flatQuadPrim(roadE0, roadE1, ccN + 2.88, ccN + 2.96, -0.0005, [0.86, 0.87, 0.88]);
+      flatQuadPrim(roadE0, roadE1, ccN - 2.96, ccN - 2.88, -0.0005, [0.86, 0.87, 0.88]);
+      // 5) 黄色车道虚线：位于试验车道两侧边界（±0.75m），宽 0.045m × 长 0.7m、间隔 0.8m（1.5m 周期）
+      for (let s = roadE0; s < roadE1 - 1e-6; s += 1.5) {
+        for (const side of [-0.75, 0.75]) {
+          flatQuadPrim(s, Math.min(s + 0.7, roadE1), ccN + side - 0.0225, ccN + side + 0.0225, -0.0005, [0.85, 0.78, 0.25]);
+        }
       }
 
       // ── 2) 不可穿行障碍 AABB（spec.obstacles 或 mock 无）：半透明墙 + 底边描边 ──
@@ -1499,7 +1520,7 @@
       // 采集侧已透传 forceNearM（引擎 opt-in 补丁落地后生效）；显示用车载机位
       // 仍走引擎动态 near，所以画面近处 1.9m 起才算内容——这是引擎已知行为，
       // 不是本页的缺陷（V1 探针实测 depth min ≈2.9~5.4m 即此）。
-      const CHASE_BACK = 2.4, CHASE_UP = 1.2, CHASE_AHEAD = 2.0;
+      const CHASE_BACK = 1.7, CHASE_UP = 1.05, CHASE_AHEAD = 2.2;
       function poseToView(pose) {
         const orientation = {
           heading: pose.headingRad,

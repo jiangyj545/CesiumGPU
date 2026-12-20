@@ -43,25 +43,44 @@
       }
 
       // ── 内嵌 GeoJSON：中国简化边界（合成示意数据）────────────────────
+      // 边界平滑：Chaikin 切角细分 ×3（29 点 → 232 点），消除稀疏顶点长直边，
+      // 解决分诊「轮廓锯齿直边明显（顶点稀疏）」。
+      function chaikin(ring, iterations) {
+        let cur = ring;
+        for (let k = 0; k < iterations; k++) {
+          const next = [];
+          for (let i = 0; i < cur.length - 1; i++) {
+            const a = cur[i], b = cur[i + 1];
+            next.push([a[0] * 0.75 + b[0] * 0.25, a[1] * 0.75 + b[1] * 0.25]);
+            next.push([a[0] * 0.25 + b[0] * 0.75, a[1] * 0.25 + b[1] * 0.75]);
+          }
+          next.push(next[0].slice());
+          cur = next;
+        }
+        return cur;
+      }
+      const CHINA_RING = chaikin([
+        [73.5, 39.0], [74.8, 42.8], [80.3, 45.0], [85.5, 47.0],
+        [87.3, 49.1], [96.3, 42.8], [105.0, 41.8], [112.0, 45.1],
+        [119.5, 47.5], [126.0, 52.5], [131.0, 45.1], [134.3, 48.4],
+        [130.5, 42.5], [126.9, 41.7], [121.5, 39.5], [121.5, 32.0],
+        [121.9, 29.5], [118.0, 24.5], [114.0, 22.4], [109.5, 20.2],
+        [108.5, 21.5], [105.5, 23.0], [101.0, 21.2], [97.8, 23.9],
+        [91.0, 27.8], [85.5, 28.3], [81.0, 30.2], [76.0, 35.5],
+        [73.5, 39.0]
+      ], 3);
       const chinaGeoJson = {
         type: 'FeatureCollection',
         features: [
           {
             type: 'Feature',
-            properties: { name: '中国（简化）', style: { color: '#ff9f1c' } },
-            geometry: {
-              type: 'Polygon',
-              coordinates: [[
-                [73.5, 39.0], [74.8, 42.8], [80.3, 45.0], [85.5, 47.0],
-                [87.3, 49.1], [96.3, 42.8], [105.0, 41.8], [112.0, 45.1],
-                [119.5, 47.5], [126.0, 52.5], [131.0, 45.1], [134.3, 48.4],
-                [130.5, 42.5], [126.9, 41.7], [121.5, 39.5], [121.5, 32.0],
-                [121.9, 29.5], [118.0, 24.5], [114.0, 22.4], [109.5, 20.2],
-                [108.5, 21.5], [105.5, 23.0], [101.0, 21.2], [97.8, 23.9],
-                [91.0, 27.8], [85.5, 28.3], [81.0, 30.2], [76.0, 35.5],
-                [73.5, 39.0]
-              ]]
-            }
+            properties: { name: '中国（简化）', style: { color: '#f26419' } },
+            geometry: { type: 'Polygon', coordinates: [CHINA_RING] }
+          },
+          {
+            type: 'Feature',
+            properties: { name: '国界描边', style: { color: '#ffe08a', width: 3 } },
+            geometry: { type: 'LineString', coordinates: CHINA_RING }
           },
           {
             type: 'Feature',
@@ -101,8 +120,16 @@
         scene.entities.add(entity);
         if (entity.point) {
           nPoint++;
-          // 城市标注点：GeoJSON 点位附带 name 标签
-          if (!entity.label) {
+          // 城市标注点：GeoJsonDataSource.createPointEntity 已自带 label（内部路径，
+          // 页面此前 `if (!entity.label)` 分支从未命中）。OverlayPass 逐片元用 G-Buffer
+          // 深度裁弃标签：上海/广州位于海岸线/面内，标签 quad 的一半像素被地形/面深度
+          // 判为被遮挡 → 只剩「海」或整块消失。直接给自带 label 设 Infinity =
+          // anchorDepth 0 → 永不 discard（北京/上海/广州三处完整压顶显示）。
+          if (entity.label) {
+            entity.label.disableDepthTestDistance = Number.POSITIVE_INFINITY;
+            nLabel++;
+          } else {
+            // 兜底：若数据源某版本不再附 label，则页面自建同样关闭深度裁弃
             scene.entities.add(new engine.Entity({
               name: entity.name,
               position: entity.position,
@@ -110,6 +137,7 @@
                 text: entity.name || '城市',
                 font: '16px sans-serif',
                 fillColor: engine.Color.WHITE,
+                disableDepthTestDistance: Number.POSITIVE_INFINITY,
               },
             }));
             nLabel++;
@@ -123,12 +151,12 @@
 
       // ── 飞到范围 + 信息面板 ────────────────────────────────────────
       viewer.camera.setView({
-        destination: { lon: 105, lat: 36, height: 8_500_000 },
+        destination: { lon: 104.5, lat: 36.2, height: 7_600_000 },
       });
 
       addBtn('飞回中国全境', () => {
         viewer.camera.flyTo({
-          destination: { lon: 105, lat: 36, height: 8_500_000 },
+          destination: { lon: 104.5, lat: 36.2, height: 7_600_000 },
           duration: 2,
         });
       });
@@ -145,7 +173,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [105, 36, 8_500_000],
+          view: [104.5, 36.2, 7_600_000],
           imagery: 'tianditu',
           title: '03 · GeoJSON 数据加载',
         }));

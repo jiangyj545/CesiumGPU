@@ -127,9 +127,16 @@
         sun.ambientIntensity = 0.32;
       }
 
-      // 暗色贴地矩形：给 1 px 细线提供高对比底衬，同时作为「贴地矩形」物体
-      addExtruded(viewer, CENTER.lon - 0.001, CENTER.lat - 0.0015,
-        0.0075, 0.0040, 2, 0, new engine.Color(0.03, 0.035, 0.05, 1));
+      // 内嵌测试平台：抬升的蓝灰金属板（取代纯黑贴地矩形，避免画面中央出现黑洞）
+      const PAD_LON = CENTER.lon - 0.0004, PAD_LAT = CENTER.lat - 0.0015;
+      const PAD_HL = 0.0075, PAD_HT = 0.0040;
+      addExtruded(viewer, PAD_LON, PAD_LAT, PAD_HL, PAD_HT, 2, 0, new engine.Color(0.20, 0.27, 0.38, 1));
+      // 平台四周的琥珀色细边框（给测试平台一个可辨识轮廓）
+      const BORDER = new engine.Color(0.95, 0.72, 0.28, 1);
+      addExtruded(viewer, PAD_LON, PAD_LAT - PAD_HT, PAD_HL, 0.00013, 5, 0, BORDER);
+      addExtruded(viewer, PAD_LON, PAD_LAT + PAD_HT, PAD_HL, 0.00013, 5, 0, BORDER);
+      addExtruded(viewer, PAD_LON - PAD_HL, PAD_LAT, 0.00013, PAD_HT, 5, 0, BORDER);
+      addExtruded(viewer, PAD_LON + PAD_HL, PAD_LAT, 0.00013, PAD_HT, 5, 0, BORDER);
       // 高对比边缘物体：白色立方体 + 近黑立方体（边缘 / 轮廓是 TAA 的主要观察对象）
       addExtruded(viewer, CENTER.lon, CENTER.lat + 0.0005,
         0.0008, 0.0008, 220, 0, new engine.Color(0.96, 0.97, 1, 1));
@@ -275,7 +282,7 @@
         ({ viewer } = await DemoUtils.startup({
           engine,
           view: null, // demo 内自行 setView
-          imagery: 'tianditu',
+          imagery: 'gaode-sat',
           title: '134 · TAA 时域抗锯齿',
         }));
       } catch (err) {

@@ -44,6 +44,18 @@
         return btn;
       }
 
+      // ── 大气天空 + 同源太阳方向（修复上缘纯黑无地平线光晕）────────────
+      const SUN = [-0.371, 0.762, 0.530]; // 东亚上空白天太阳方向（归一化 ECEF）
+      try {
+        viewer.scene.lights[0].direction = [-SUN[0], -SUN[1], -SUN[2]];
+        const sky = new engine.AtmosphereSky(viewer.context, {
+          sunDirection: SUN, starIntensity: 0, sunIntensity: 8.5, sunDiskIntensity: 0.5,
+          mieG: 0.8, mieScale: 0.05, rayleighScale: 1.15,
+        });
+        sky.setDepthView(() => viewer.scene.gbufferPass ? viewer.scene.gbufferPass.getDepthView() : null);
+        viewer.scene.effects.add(sky);
+      } catch (err) { console.warn('AtmosphereSky 初始化失败', err); }
+
       /** 米制经纬高 → 归一化 ECEF（Earth radius = 1） */
       function lonLat(lon, lat, heightMetres = 0) {
         const p = engine.Cartesian3.fromDegrees(lon, lat, heightMetres);
@@ -68,9 +80,14 @@
       // ── 航线可视化：200 个采样点连成折线实体 ───────────────────────────
       const pathPts = [];
       for (let i = 0; i <= 200; i++) pathPts.push(spline.evaluate((i / 200) * TOTAL));
+      // 外层柔光底 + 内层亮芯，航线在底图上更醒目
+      viewer.scene.entities.add({
+        name: '航线光晕',
+        polyline: { positions: pathPts, width: 11, color: new engine.Color(0.2, 0.62, 1.0, 0.22) },
+      });
       viewer.scene.entities.add({
         name: '航线',
-        polyline: { positions: pathPts, width: 3, color: new engine.Color(0.2, 0.7, 1.0, 0.95) },
+        polyline: { positions: pathPts, width: 4, color: new engine.Color(0.35, 0.82, 1.0, 0.98) },
       });
 
       // ── 城市标记：地表点 + 文字标签 ────────────────────────────────────
@@ -78,7 +95,7 @@
         viewer.scene.entities.add({
           name: c.name,
           position: lonLat(c.lon, c.lat, 0),
-          point: { color: new engine.Color(1.0, 0.8, 0.2, 1.0), pixelSize: 8 },
+          point: { color: new engine.Color(1.0, 0.85, 0.3, 1.0), pixelSize: 10, outlineColor: new engine.Color(0.15, 0.2, 0.35, 0.9), outlineWidth: 2 },
           label: { text: c.name, fillColor: new engine.Color(1, 1, 1, 1) },
         });
       }
@@ -108,9 +125,21 @@
 
       function applyCamera() {
         const p = spline.evaluate(t);
+        const q = spline.evaluate(Math.min(t + 0.5, TOTAL));
+        const mag = Math.hypot(p.x, p.y, p.z) || 1;
+        const ux = p.x / mag, uy = p.y / mag, uz = p.z / mag;
+        // 3D 切线（指向航线前方）：相机退到当前点后方 0.06R、上方 0.14R 追拍，
+        // 既能看到前方整段航线（含城市点/标签），又保证航线投影落在地表上
+        // （离地 700-1500km 的航线若进入地平线以上的天空区会被大气天空覆盖）
+        const dx = q.x - p.x, dy = q.y - p.y, dz = q.z - p.z;
+        const dm = Math.hypot(dx, dy, dz) || 1;
+        const tx = dx / dm, ty = dy / dm, tz = dz / dm;
+        const cx = p.x - tx * 0.06 + ux * 0.14;
+        const cy = p.y - ty * 0.06 + uy * 0.14;
+        const cz = p.z - tz * 0.06 + uz * 0.14;
         viewer.camera.setView({
-          destination: new engine.Cartesian3(p.x * S, p.y * S, p.z * S), // 米制 ECEF
-          orientation: { heading: headingAt(t), pitch: engine.CesiumMath.toRadians(-35) },
+          destination: new engine.Cartesian3(cx * S, cy * S, cz * S), // 米制 ECEF
+          orientation: { heading: headingAt(t), pitch: engine.CesiumMath.toRadians(-50) },
         });
         const seg = Math.max(0, Math.min(Math.floor(t / SEG_SEC), CITIES.length - 2));
         const altM = (engine.Cartesian3.magnitude(p) - 1) * S;

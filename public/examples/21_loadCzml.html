@@ -95,6 +95,18 @@
         return null;
       }
 
+      // ── 大气天空（右半近黑的暗底 -> 昼半球 + 大气光晕）────────────
+      const SUN = [-0.310, 0.852, 0.423];
+      try {
+        viewer.scene.lights[0].direction = [-SUN[0], -SUN[1], -SUN[2]];
+        const sky = new engine.AtmosphereSky(viewer.context, {
+          sunDirection: SUN, starIntensity: 0, sunIntensity: 8.5, sunDiskIntensity: 0.5,
+          mieG: 0.8, mieScale: 0.05, rayleighScale: 1.15,
+        });
+        sky.setDepthView(() => viewer.scene.gbufferPass ? viewer.scene.gbufferPass.getDepthView() : null);
+        viewer.scene.effects.add(sky);
+      } catch (err) { console.warn('AtmosphereSky fail', err); }
+
       // ── 解析 CZML 文档 ────────────────────────────────────────────
       const resp = await fetch('/data/simple.czml');
       if (!resp.ok) throw new Error(`CZML 加载失败：HTTP ${resp.status}`);
@@ -169,19 +181,26 @@
         }
       }
 
-      // ── 卫星轨迹线（CZML path 的静态近似：位置采样全序列连线）────────
-      const tracks = [];
+      // ── 动态尾迹：只画当前时刻附近的短弧（±20 分钟 + 前瞻 40 分钟），
+      //    替代全天采样连线——低机位下 3 颗星的全天轨迹会叠成十几条
+      //    平行线横穿画面（分诊的「品红虚线束」）
+      const TRAIL_HALF = 1200, TRAIL_AHEAD = 2400, TRAIL_STEP = 60;
+      const TRAIL_COLORS = [
+        new engine.Color(1.0, 0.82, 0.35, 0.95),  // 金
+        new engine.Color(0.35, 0.85, 1.0, 0.9),   // 青
+        new engine.Color(0.75, 0.55, 1.0, 0.85),  // 淡紫
+      ];
+      const trails = [];
       for (const m of movers) {
         if (m.samples.length < 2) continue;
-        tracks.push(scene.entities.add(new engine.Entity({
-          name: `${m.entity.name} 轨迹`,
-          polyline: {
-            positions: m.samples.map((s) =>
-              new engine.Cartesian3(s.v[0] / S, s.v[1] / S, s.v[2] / S)),
-            width: 2,
-            color: new engine.Color(1, 0.3, 0.9, 0.7),
-          },
-        })));
+        const k = trails.length % TRAIL_COLORS.length;
+        trails.push({
+          samples: m.samples,
+          entity: scene.entities.add(new engine.Entity({
+            name: `${m.entity.name} 尾迹`,
+            polyline: { positions: [], width: 2.5, color: TRAIL_COLORS[k] },
+          })),
+        });
       }
 
       // ── 兜底演示：样例全为 reference 引用时，用合成轨道动画保证画面非空 ──
@@ -208,6 +227,7 @@
       let playing = true;
       let speed = clockDef.multiplier || 60;
       let lastReal = performance.now();
+      let trailAcc = 0;
       addBtn('播放 / 暂停', () => { playing = !playing; });
       addBtn('×60', () => { speed = 60; });
       addBtn('×600', () => { speed = 600; });
@@ -238,10 +258,23 @@
           }
         }
         if (fallbackMover) fallbackMover.entity.position = fallbackMover.orb(simTime);
+        // 尾迹降频刷新（500ms）：sampleAt 沿窗口重采样出平滑短弧
+        trailAcc += 200;
+        if (trailAcc > 500) {
+          trailAcc = 0;
+          for (const tr of trails) {
+            const pos = [];
+            for (let tt = simTime - TRAIL_HALF; tt <= simTime + TRAIL_AHEAD; tt += TRAIL_STEP) {
+              const v = sampleAt(tr.samples, tt);
+              if (v) pos.push(new engine.Cartesian3(v[0] / S, v[1] / S, v[2] / S));
+            }
+            if (pos.length >= 2) tr.entity.polyline = { positions: pos, width: 2.5, color: tr.entity.polyline.color };
+          }
+        }
       };
 
-      addBtn('飞到数据范围', () => viewer.camera.flyTo({
-        destination: { lon: 55, lat: -5, height: 5_500_000 },
+      addBtn('飞到东亚昼侧', () => viewer.camera.flyTo({
+        destination: { lon: 118, lat: 26, height: 9_000_000 },
         duration: 2,
       }));
 
@@ -252,7 +285,7 @@
       setInterval(() => {
         result.textContent =
           `CZML 包 ${packets.length} 个 · clock ${interval[0]} → ${interval[1]}\n` +
-          `动画点 ${movers.length} · 动画线 ${lines.length} · 轨迹线 ${tracks.length} · 静态包 ${nStatic}\n` +
+          `动画点 ${movers.length} · 动画线 ${lines.length} · 尾迹 ${trails.length} · 静态包 ${nStatic}\n` +
           `reference 引用跳过 ${nRef} 包${fallbackMover ? '（已降级为合成轨道演示）' : ''}\n` +
           `时间轴 ${fmtT(simTime)} / ${fmtT(duration)} ×${speed} ${playing ? '播放中' : '已暂停'}`;
       }, 300);
@@ -264,7 +297,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [55, -5, 5_500_000],
+          view: [118, 26, 9_000_000],
           imagery: 'tianditu',
           title: '21 · CZML 时间轴加载',
         }));

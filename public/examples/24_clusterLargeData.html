@@ -112,13 +112,53 @@
       let queue = [];        // 待上屏的簇（分帧消费）
       let cellDeg = 8;
       let tCluster = 0;
+      const meta = [];       // 与 pool 平行：[{ pos, text, count }] 供标签避让
       function recluster(deg) {
         cellDeg = deg;
         const t0 = performance.now();
         queue = cluster(cellDeg);
         tCluster = performance.now() - t0;
+        poolTrim(0);         // 旧粒度实体整体回收，避免新旧两套栅格叠印
+        meta.length = 0;
       }
 
+      // 大数改「万」字缩写，标签宽度减半（旧 5-6 位数字横排必粘连）
+      const fmtCount = (n) => (n >= 10_000 ? (n / 10_000).toFixed(1) + '万' : String(n));
+
+      // 屏幕空间标签避让：按点数降序贪心放置；相撞则留点不写字
+      function layoutLabels() {
+        if (meta.length === 0) return;
+        const vp = viewer.scene.camera.viewProjectionMatrix.values;
+        const cw = viewer.canvas.clientWidth || 1;
+        const ch = viewer.canvas.clientHeight || 1;
+        const rects = [];
+        const order = meta.map((m, i) => i).sort((a, b) => meta[b].count - meta[a].count);
+        for (const i of order) {
+          const s = meta[i], p = s.pos;
+          const w = vp[3] * p.x + vp[7] * p.y + vp[11] * p.z + vp[15];
+          let ok = w > 0, cx = 0, cy = 0;
+          if (ok) {
+            const px = ((vp[0] * p.x + vp[4] * p.y + vp[8] * p.z + vp[12]) / w) * 0.5 + 0.5;
+            const py = 0.5 - ((vp[1] * p.x + vp[5] * p.y + vp[9] * p.z + vp[13]) / w) * 0.5;
+            cx = px * cw; cy = py * ch;
+            ok = cx > 0 && cx < cw && cy > 0 && cy < ch;
+          }
+          if (ok) {
+            // 估算字宽：数字约 14px、汉字约 24px（24px 固定字高）
+            let rw = 18;
+            for (const ch2 of s.text) rw += ch2.charCodeAt(0) > 255 ? 24 : 14;
+            const rh = 34;
+            const r = { x0: cx - rw / 2, x1: cx + rw / 2, y0: cy - 12 - rh, y1: cy - 12 };
+            for (const o of rects) {
+              if (r.x0 < o.x1 + 4 && r.x1 > o.x0 - 4 && r.y0 < o.y1 + 4 && r.y1 > o.y0 - 4) { ok = false; break; }
+            }
+            if (ok) rects.push(r);
+          }
+          if (pool[i]) pool[i].label = { text: ok ? s.text : '', font: 'bold 13px sans-serif', fillColor: engine.Color.WHITE, show: ok };
+        }
+      }
+
+      let lastLayout = 0;
       viewer.preRender = () => {
         // 分帧补齐聚合点（每帧最多 200 个 entity 更新）
         let budget = 200;
@@ -126,16 +166,25 @@
           const idx = pool.length;
           const c = queue.shift();
           const e = poolGet(idx);
-          const size = Math.min(10 + Math.log2(c.count + 1) * 4, 40);
-          e.position = engine.Cartesian3.fromDegreesNormalized(c.lon, c.lat, 0);
+          const size = Math.min(9 + Math.log2(c.count + 1) * 3, 30);
+          const text = fmtCount(c.count);
+          // 抬高 3km：贴椭球表面的点在球缘被地平线切半（分诊「半圆图标」）
+          const pos = engine.Cartesian3.fromDegreesNormalized(c.lon, c.lat, 3_000);
+          e.position = pos;
           e.point = { pixelSize: size, color: c.count < 10 ? COLOR_GREEN : (c.count < 50 ? COLOR_YELLOW : COLOR_RED) };
-          e.label = { text: String(c.count), font: 'bold 13px sans-serif', fillColor: engine.Color.WHITE, show: true };
+          e.label = { text, font: 'bold 13px sans-serif', fillColor: engine.Color.WHITE, show: true };
+          meta.push({ pos, text, count: c.count });
         }
         // 缩放分级：相机高度跨档时重聚合
         if (queue.length === 0) {
-          const h = Math.max((engine.Cartesian3.magnitude(viewer.camera.position) - 1) * engine.Camera.EARTH_SCALE, 0);
-          const want = cellByHeight(h);
-          if (want !== cellDeg) recluster(want);
+          const now = performance.now();
+          if (now - lastLayout > 400) {
+            lastLayout = now;
+            layoutLabels();
+            const h = Math.max((engine.Cartesian3.magnitude(viewer.camera.position) - 1) * engine.Camera.EARTH_SCALE, 0);
+            const want = cellByHeight(h);
+            if (want !== cellDeg) recluster(want);
+          }
         }
       };
 

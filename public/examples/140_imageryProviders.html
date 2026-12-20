@@ -2,6 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
+  <link rel="icon" href="data:," />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>示例 140：OGC / 商业影像 Provider - CesiumGPU</title>
   <style>
@@ -16,6 +17,7 @@
     .cg-panel button{padding:4px 10px;font-size:12px;cursor:pointer;color:#d8e8ff;
       background:rgba(40,80,140,.55);border:1px solid rgba(120,180,255,.35);border-radius:5px}
     .cg-panel button:hover{background:rgba(60,110,180,.75)}
+    .cg-panel button.active{background:rgba(30,140,90,.85);border-color:#4ade80}
     .cg-panel #out{font:12px/1.55 Consolas,Menlo,monospace;color:#b5e3a8;white-space:pre-wrap;
       background:rgba(0,0,0,.25);border-radius:6px;padding:6px 8px;margin-top:8px;word-break:break-all}
     .cg-panel #online{font:12px/1.5 Consolas,Menlo,monospace;color:#ffd28a;white-space:pre-wrap}
@@ -28,8 +30,10 @@
     <p class="hint">
       离线解析内联 XML/JSON 夹具，演示 <b>WMTS 自动协商</b>（KVP 与 REST 模板）、
       <b>TMS y 翻转</b>、<b>ArcGIS 瓦片 / 动态 export</b> 与 <b>Bing quadkey</b>；
-      Bing 无 key 时同步抛错、不发请求。页面启动不联网。
+      Bing 无 key 时同步抛错、不发请求。离线解析本身不联网；
+      默认底图走可达在线预设（天地图影像 / 缺 token 回退高德卫星），可切换：
     </p>
+    <div class="row" id="presetRow"></div>
     <div id="out">初始化中…</div>
     <div class="row">
       <input id="wmtsUrl" type="text" placeholder="可选：在线 WMTS 端点（需联网），如 https://host/wmts" />
@@ -244,9 +248,53 @@
     }
 
     function demo(viewer) {
+      // 深空蓝背景（避免纯黑死底）
+      viewer.scene.backgroundColor = new engine.Color(0.030, 0.045, 0.100, 1);
       const out = document.getElementById('out');
       out.textContent = buildReport();
       window.__IMAGERY_REPORT = out.textContent;
+
+      // 底图切换：全部取自 DemoUtils.IMAGERY_PRESETS（可达源；tianditu 走 token 解析）
+      const layers = viewer.globe.layers;
+      let baseLayer = layers.get(0);
+      const makeProvider = (name) => {
+        const choice = DemoUtils.resolveImageryPreset(name);
+        let preset = choice.preset;
+        if (preset.detectPlaceholderTile && typeof engine.XyzImageryProvider.isUniformLightGreyTile === 'function') {
+          preset = Object.assign({}, preset, {
+            isPlaceholderTile: engine.XyzImageryProvider.isUniformLightGreyTile,
+          });
+        }
+        return { provider: new engine.XyzImageryProvider(preset), notice: choice.notice };
+      };
+      const PRESETS = [
+        ['tianditu', '天地图影像'],
+        ['gaode-sat', '高德卫星'],
+        ['gaode-vec', '高德矢量'],
+      ];
+      const row = document.getElementById('presetRow');
+      const btns = [];
+      const applyPreset = (name) => {
+        if (baseLayer) {
+          layers.remove(baseLayer);
+          baseLayer = null;
+        }
+        const { provider, notice } = makeProvider(name);
+        baseLayer = layers.addImageryProvider(provider);
+        if (notice) DemoUtils.showNotice(notice);
+        btns.forEach(([b, n]) => b.classList.toggle('active', n === name));
+      };
+      for (const [name, label] of PRESETS) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = label;
+        b.addEventListener('click', () => applyPreset(name));
+        row.appendChild(b);
+        btns.push([b, name]);
+      }
+      // 高亮当前预设（startup 实际用的 NAME：tianditu 缺 token 会回退 gaode-sat）
+      const active = DemoUtils.resolveImageryPreset('tianditu').presetName;
+      btns.forEach(([b, n]) => b.classList.toggle('active', n === active));
 
       // 可选：在线协商真实 WMTS（仅用户点击后联网；失败只显示错误，不影响离线结果）
       const onlineEl = document.getElementById('online');
@@ -278,8 +326,8 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [105, 36, 9_000_000],
-          imagery: 'none', // 离线演示：不加载底图
+          view: [105, 36, 13_000_000],
+          imagery: 'tianditu', // 可达在线预设底图（缺 token 自动回退高德卫星），离线解析报告照旧
           title: '140 · OGC / 商业影像 Provider',
         }));
       } catch (err) {

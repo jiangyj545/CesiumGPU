@@ -2,6 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
+  <link rel="icon" href="data:," />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>示例 44：定点旋转 - CesiumGPU</title>
   <style>
@@ -40,9 +41,9 @@
 
     <h2>观察视角</h2>
     <div>
-      <button class="viewBtn" data-v="city">武汉低空 20km 俯视</button>
+      <button class="viewBtn" data-v="city">武汉市区 12km 斜视</button>
       <button class="viewBtn" data-v="mountain">神农架山地视角</button>
-      <button class="viewBtn" data-v="high">中国上空</button>
+      <button class="viewBtn" data-v="high">中国上空（整球自转）</button>
     </div>
 
     <div id="result">初始化中…</div>
@@ -53,32 +54,64 @@
 
     async function demo(viewer, engine) {
 
-      // ── 垫底 Mapnik（陆域细节兜底），高德卫星仍置顶 ───────────────
-      const layers = viewer.globe.layers;
-      const gaode = layers.get(0);   // startup 加载的高德卫星层
-      layers.addImageryProvider(new engine.XyzImageryProvider({
-        url: 'http://127.0.0.1:8890/tiles/Mapnik/{z}/{x}/{y}.png',
-        maximumLevel: 16, tileSize: 256,
-      }));
-      layers.raiseToTop(gaode);
+      // ── 默认机位：中国上空 17,000 km 正俯视（pitch −90°）──────────────────
+      // camera.rotate 是绕地心公转：0.5°/s 在 12 km 低空即 55 km/s，瓦片永远追不上；
+      // 高空看整球自转既能看到「定点旋转」效果，低层级全球瓦片也能稳定出图。
       const MATH = engine.CesiumMath;
+      const HIGH_VIEW = { lon: 105, lat: 36, height: 11_000_000, pitch: -90 };
+      viewer.camera.setView({
+        destination: { lon: HIGH_VIEW.lon, lat: HIGH_VIEW.lat, height: HIGH_VIEW.height },
+        orientation: { heading: 0, pitch: MATH.toRadians(HIGH_VIEW.pitch) },
+      });
+      // 深空蓝背景（避免纯黑死底）
+      viewer.scene.backgroundColor = new engine.Color(0.030, 0.045, 0.100, 1);
       const result = document.getElementById('result');
       const $ = (id) => document.getElementById(id);
 
+      // ── 星空点缀：星点是方向量，世界位置 = 相机 + 0.85·far × 方向（随相机走、无视差；
+      //    超出远裁剪面的星点会被 OverlayPass 丢弃，故取 far 的 85%，56_starry 同配方）────
+      let seed = 20261220;
+      const rand = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+      const dome = { x: 0, y: 0, z: 0, d: 0 };
+      function updateDome() {
+        const cam = viewer.camera;
+        void cam.viewProjectionMatrix; // 相机移动后先刷新 near/far
+        const p = cam.position, far = cam.frustum.far;
+        if (!Number.isFinite(p.x + p.y + p.z) || !(far > 0)) { dome.x = dome.y = dome.z = dome.d = 0; return; }
+        dome.x = p.x; dome.y = p.y; dome.z = p.z; dome.d = far * 0.85;
+      }
+      updateDome();
+      const ents = viewer.scene.entities;
+      for (let i = 0; i < 420; i++) {
+        const z = rand() * 2 - 1, phi = rand() * Math.PI * 2, r = Math.sqrt(1 - z * z);
+        const dir = new engine.Cartesian3(r * Math.cos(phi), r * Math.sin(phi), z);
+        const warm = rand();
+        ents.add({
+          position: new engine.CallbackProperty(() => new engine.Cartesian3(
+            dome.x + dir.x * dome.d, dome.y + dir.y * dome.d, dome.z + dir.z * dome.d)),
+          point: {
+            pixelSize: rand() < 0.15 ? 3 : 2,
+            color: new engine.Color(0.75 + warm * 0.25, 0.82 + warm * 0.12, 1.0 - warm * 0.2, 0.5 + rand() * 0.5),
+          },
+        });
+      }
+
       const state = {
         playing: true,
-        speedDeg: 3,          // 每秒旋转角
+        speedDeg: 3,          // 每秒旋转角（高空整球自转：3°/s ≈ 2 分钟绕地球一周）
         dirSign: 1,           // 1 向东（经度推进）/ -1 向西
         axis: 'lon',          // 'lon' 东西环绕 | 'lat' 南北环绕
         lastTs: performance.now(),
-        warmupUntil: performance.now() + 2000, // 初始视角瓦片稳定 2s 后再自转
+        warmupUntil: performance.now() + 3000, // 初始视角瓦片稳定 3s 后再自转
       };
 
-      $('btnPlay').addEventListener('click', () => {
-        state.playing = !state.playing;
-        $('btnPlay').textContent = state.playing ? '暂停' : '继续';
-        $('btnPlay').classList.toggle('active', state.playing);
-      });
+      function setPlaying(v) {
+        state.playing = v;
+        $('btnPlay').textContent = v ? '暂停' : '继续';
+        $('btnPlay').classList.toggle('active', v);
+        if (v) state.warmupUntil = performance.now() + 1500;
+      }
+      $('btnPlay').addEventListener('click', () => setPlaying(!state.playing));
       $('btnDir').addEventListener('click', () => {
         state.dirSign = -state.dirSign;
         $('btnDir').textContent = state.dirSign > 0 ? '方向：向东' : '方向：向西';
@@ -92,25 +125,27 @@
         $('vSpeed').textContent = state.speedDeg.toFixed(1);
       });
 
-      // 预设观察视角（先 setView 再自转）
+      // 预设观察视角（低空视角自动暂停自转，避免高速扫过瓦片糊成一片；可点「继续」恢复）
       document.querySelectorAll('.viewBtn').forEach((btn) => {
         btn.addEventListener('click', () => {
           const v = {
-            city:     { lon: 114.305, lat: 30.593, height: 20_000,  pitch: -35 },
-            mountain: { lon: 110.675, lat: 31.744, height: 9_000,   pitch: -25 },
-            high:     { lon: 105,     lat: 36,     height: 8_000_000, pitch: -90 },
+            city:     { lon: 114.305, lat: 30.593, height: 12_000,  pitch: -32 },
+            mountain: { lon: 110.675, lat: 31.744, height: 9_000,   pitch: -28 },
+            high:     { lon: 105,     lat: 36,     height: 11_000_000, pitch: -90 },
           }[btn.dataset.v];
           viewer.camera.cancelFlight();
           viewer.camera.setView({
             destination: { lon: v.lon, lat: v.lat, height: v.height },
             orientation: { heading: 0, pitch: MATH.toRadians(v.pitch) },
           });
+          setPlaying(btn.dataset.v === 'high');
         });
       });
 
       // ── 自转循环：rotate 持续推进（引擎保持姿态相对地表）────────────
       function tick(now) {
         try {
+          updateDome();
           const dt = Math.max(0, Math.min((now - state.lastTs) / 1000, 0.1));
           state.lastTs = now;
           if (state.playing && now >= state.warmupUntil) {
@@ -146,7 +181,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [114.3, 30.6, 20_000],
+          view: [105, 36, 11_000_000],
           imagery: 'tianditu',
           title: '44 · 定点旋转',
         }));

@@ -106,17 +106,36 @@
       // ── 2. 观察点 ───────────────────────────────────────────────────
       let observer = { lon: 110.68, lat: 31.35 };
       let obsEntity = null;
+      let obsExtras = [];   // 光晕 / 白芯 / 标注（随观察点一起重建）
       function drawObserverMarker() {
         if (obsEntity) viewer.scene.entities.remove(obsEntity);
+        for (const e of obsExtras) viewer.scene.entities.remove(e);
+        obsExtras = [];
         const h = sampleHeight(observer.lon, observer.lat);
-        obsEntity = viewer.scene.entities.add({
-          name: '观察点',
-          position: engine.Cartesian3.fromDegreesNormalized(observer.lon, observer.lat, h + Number(eyeSlider.value)),
-          point: { pixelSize: 12, color: new engine.Color(1.0, 0.57, 0.2, 1.0) },
-        });
+        const pos = engine.Cartesian3.fromDegreesNormalized(observer.lon, observer.lat, h + Number(eyeSlider.value));
+        obsExtras.push(viewer.scene.entities.add({ name: '观察点-光晕', position: pos,
+          point: { pixelSize: 36, color: new engine.Color(1.0, 0.57, 0.2, 0.3), disableDepthTestDistance: 1e7 } }));
+        obsEntity = viewer.scene.entities.add({ name: '观察点', position: pos,
+          point: { pixelSize: 16, color: new engine.Color(1.0, 0.57, 0.2, 1.0), disableDepthTestDistance: 1e7 } });
+        obsExtras.push(viewer.scene.entities.add({ name: '观察点-白芯', position: pos,
+          point: { pixelSize: 6, color: new engine.Color(1, 1, 1, 1), disableDepthTestDistance: 1e7 } }));
+        obsExtras.push(viewer.scene.entities.add({ name: '观察点-标注', position: pos,
+          label: {
+            text: `观察点 · 眼高 ${eyeSlider.value} m`,
+            font: 'bold 18px sans-serif',
+            fillColor: new engine.Color(1.0, 0.86, 0.62, 1.0),
+            outlineColor: new engine.Color(0.04, 0.03, 0.02, 1.0),
+            outlineWidth: 4,
+            pixelOffset: new engine.Cartesian2(0, -28),
+            disableDepthTestDistance: 1e7,
+          } }));
       }
       drawObserverMarker();
-      viewer.camera.flyTo({ destination: { lon: observer.lon, lat: observer.lat - 0.1, height: 26_000 } });
+      // 默认机位：40 km 高、俯角 56° 斜视观察点与四周视域网格（落点 ≈ 31.40°N）
+      viewer.camera.setView({
+        destination: { lon: observer.lon, lat: observer.lat - 0.19, height: 40_000 },
+        orientation: { heading: 0, pitch: -0.98 },
+      });
 
       let clickMode = false;
       const clickHandler = new engine.ScreenSpaceEventHandler(viewer.canvas);
@@ -266,7 +285,7 @@
                 name: ok ? '通视点' : '遮挡点',
                 position: engine.Cartesian3.fromDegreesNormalized(lon, lat, tH + 5),
                 point: {
-                  pixelSize: 7 + (r / RING_COUNT) * 5,
+                  pixelSize: 9 + (r / RING_COUNT) * 6,
                   color: ok ? green : red,
                 },
               });
@@ -308,6 +327,11 @@
       }
 
       btnRun.addEventListener('click', runAnalysis);
+      // 默认自动跑一次可视域分析：延迟 4.5 s 等 7777 地形瓦片流送完成再采样，
+      // 避免首次采样全 0 高（平面无遮挡）导致结果失真
+      setTimeout(() => {
+        runAnalysis().catch((err) => console.error('[78] 默认可视域分析失败:', err));
+      }, 4500);
       document.getElementById('btnClear').addEventListener('click', () => {
         viewer.scene.entities.removeAll();
         result.textContent = '已清除分析结果。';
@@ -321,7 +345,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [110.68, 31.2, 55_000],
+          view: [110.68, 31.16, 40_000],
           imagery: 'tianditu',
           title: '78 · 可视域分析 VisibleRange',
         }));

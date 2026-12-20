@@ -29,7 +29,7 @@
       对齐 EV 08_volumeCylinder 的体渲染语义（无体数据，以程序化渐变近似）。</p>
     <div id="controls"></div>
     <label>半径 <input id="radius" type="range" min="10" max="80" step="2" value="30" /><span id="radiusVal">30km</span></label>
-    <label>高度 <input id="height" type="range" min="4" max="30" step="1" value="12" /><span id="heightVal">12km</span></label>
+    <label>高度 <input id="height" type="range" min="4" max="30" step="1" value="18" /><span id="heightVal">18km</span></label>
     <label>扫描速度 <input id="speed" type="range" min="0.2" max="3" step="0.1" value="1" /><span id="speedVal">1.0</span></label>
     <div id="result">初始化中…</div>
   </div>
@@ -93,13 +93,15 @@
         // 菲涅尔边缘增亮
         let V = -rd;
         let fres = 1.0 - abs(dot(normalize(normal), V));
-        // 高度渐隐：顶部淡出，底部稍亮（指数 1.6→1.2、底值 0.15→0.4，柱身中段不再融背景）
-        let heightFade = pow(1.0 - v, 1.2) * 0.6 + 0.4;
-        // 上升扫描光带（下限 0.55→0.75，减暗带）
-        let band = 0.75 + 0.25 * sin((v * 3.0 - u.params.x * u.params.y * 0.8) * 6.2832);
-        // 菲涅尔边缘增亮：基础项 0.35→0.5，fres^0.8 ×1.2 → 边缘/正面 ≈2.5x
-        let fresTerm = 0.5 + pow(fres, 0.8) * 1.2;
-        let a = u.color.a * heightFade * band * fresTerm;
+        // 高度渐隐：顶部渐淡、底部稍亮
+        let heightFade = pow(1.0 - v, 1.2) * 0.55 + 0.45;
+        // 上升扫描光带（下限 0.75，减暗带）
+        let band = 0.78 + 0.22 * sin((v * 3.0 - u.params.x * u.params.y * 0.8) * 6.2832);
+        // 竖向明暗渐变：底部深、上部亮，柱身有体积层次
+        let grad = 0.72 + 0.28 * smoothstep(0.0, 0.82, v);
+        // 菲涅尔边缘增亮（柔化，避免荧光硬边）
+        let fresTerm = 0.42 + pow(fres, 1.0) * 0.95;
+        let a = u.color.a * heightFade * band * grad * fresTerm;
         return vec4<f32>(u.color.rgb * a, a);
       }
     `;
@@ -286,10 +288,15 @@
         return btn;
       };
 
+      // 侧视构图：相机退到南侧 150 km、高 80 km、俯角 -26°，柱体（r30×h18）完整入画且居中
+      viewer.camera.setView({
+        destination: { lon: 114.3, lat: 29.25, height: 80_000 },
+        orientation: { heading: 0, pitch: -0.46 },
+      });
       const cyl = new VolumeCylinderPass(viewer.context, {
         camera: viewer.camera,
-        radiusKm: 30, heightKm: 12, speed: 1,
-        color: [0.2, 0.95, 0.55, 0.7], // 雷达绿（alpha 0.55→0.7）
+        radiusKm: 30, heightKm: 18, speed: 1,
+        color: [0.22, 0.80, 1.0, 0.62], // 扫描青（默认，避免荧光绿刺眼）
       });
       viewer.scene.effects.add(cyl);
 
@@ -348,7 +355,7 @@
         ({ viewer } = await DemoUtils.startup({
           engine,
           view: [114.3, 30.42, 140_000],
-          imagery: 'tianditu',
+          imagery: 'gaode-sat',
           title: '69 · 体积圆柱 VolumeCylinder',
         }));
       } catch (err) {

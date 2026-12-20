@@ -2,6 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
+  <link rel="icon" href="data:," />
   <title>51 航迹线回放 TrackPolyline · CesiumGPU 示例</title>
   <style>
     .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:260px;max-width:350px;
@@ -47,8 +48,8 @@
     // 尺度：航迹总长约 12.8 km，按「8 s（已飞约 1/3）时已飞航迹包围盒约占画面
     // 1/5 宽」取。高/后退 = 12/6.9 比值固定 → 领航点俯角 60°，在 pitch −55° 下
     // 落在画面中心下方约 15%（NDC y ≈ −0.15）；二者等比缩放只改变构图尺度。
-    const CHASE_BACK_M = 6_900;      // 相机在领航点「前进方向反方向」的地面距离
-    const CHASE_ALT_M = 12_000;      // 相机离地高度
+    const CHASE_BACK_M = 5_500;      // 相机在领航点「前进方向反方向」的地面距离
+    const CHASE_ALT_M = 9_500;       // 相机离地高度
     const CHASE_PITCH_DEG = -55;     // 俯仰
     let followHeading = 0;
 
@@ -140,17 +141,9 @@
         return canvas.transferToImageBitmap();
       }
       layers.addImageryProvider(new SolidOceanProvider());   // 底：全球暗蓝海面
-      layers.addImageryProvider(new engine.XyzImageryProvider({  // 中：陆域细节
-        url: 'http://127.0.0.1:8890/tiles/Mapnik/{z}/{x}/{y}.png',
-        maximumLevel: 16, tileSize: 256,
-      }));
       layers.addImageryProvider(new SeaMaskXyzProvider(  // 顶：过滤版高德卫星
         gaode.provider.url, gaode.provider.subdomains));
       layers.remove(gaode);
-      let svcWarn = '';
-      DemoUtils.probeUrl('http://127.0.0.1:8890/tiles/Mapnik/3/6/3.png').then((ok) => {
-        if (!ok) svcWarn = '⚠ 离线影像(8890)未启动，陆地无 Mapnik 细节（海面仍有蓝色底图）\n';
-      });
 
 
       // ── 加载历史航迹（[{trackline:[{time,lon,lat,alt,…}]}]）────────────
@@ -208,19 +201,25 @@
       // 全轨迹淡显（青蓝底线 + 同色箭头）
       const fullLine = flowLine({
         type: 'flow',
-        color: [0.3, 0.7, 1.0, 0.12],
-        arrowColor: [0.4, 0.8, 1.0, 0.25],
+        color: [0.3, 0.7, 1.0, 0.30],
+        arrowColor: [0.4, 0.8, 1.0, 0.55],
         repeatCount: 40,
-      }, 3);
+      }, 4);
       fullLine.setPositions(pts);
 
-      // 已飞高亮线（进度推进 4% 时整体重建一次；橙底线 + 橙箭头）
+      // 已飞高亮线（进度推进 4% 时整体重建一次；橙色发光底衬 + 橙色亮芯）
+      const flownGlow = flowLine({
+        type: 'flow',
+        color: [1.0, 0.6, 0.12, 0.22],
+        arrowColor: [1.0, 0.6, 0.12, 0.22],
+        repeatCount: 40,
+      }, 18);
       const flownLine = flowLine({
         type: 'flow',
-        color: [1.0, 0.55, 0.1, 0.55],
-        arrowColor: [1.0, 0.55, 0.1, 0.95],
+        color: [1.0, 0.62, 0.12, 0.92],
+        arrowColor: [1.0, 0.75, 0.3, 1.0],
         repeatCount: 40,
-      }, 5);
+      }, 9);
       let flownMark = -1;
       function rebuildFlown(progress) {
         const step = Math.floor(progress * 25);
@@ -233,29 +232,41 @@
         const positions = pts.slice(0, lo + 1);
         if (f > 1e-9) positions.push(pointAt(progress));
         flownLine.setPositions(positions);
+        flownGlow.setPositions(positions);
       }
 
       // 领航点 + 6 级渐隐尾迹：每级一段微小径向竖线（长 ~130 m），宽屏
       // 幅 10-16 px 屏幕空间恒定——12 km 斜视追尾视角下是宽约 14 px、高约 3 px
       // 的光点（正上方俯视时投影为零，见 preRender 注释），逐帧位移。
       function radialMarkerPair(p) {
-        return [p, new engine.Cartesian3(p.x * 1.00002, p.y * 1.00002, p.z * 1.00002)];
+        return [p, new engine.Cartesian3(p.x * 1.000034, p.y * 1.000034, p.z * 1.000034)];
       }
       const head = flowLine({
         type: 'flow', color: [1.0, 0.25, 0.15, 1.0],
         arrowColor: [1.0, 0.25, 0.15, 1.0], repeatCount: 1,
-      }, 14);
+      }, 20);
       const TRAIL = 6;
       const trail = [];
       for (let i = 0; i < TRAIL; i++) {
         const fade = 1 - (i + 1) / (TRAIL + 1);
         trail.push(flowLine({
           type: 'flow',
-          color: [1.0, 0.5 - fade * 0.2, 0.15, fade * 0.8],
-          arrowColor: [1.0, 0.5 - fade * 0.2, 0.15, fade * 0.8],
+          color: [1.0, 0.5 - fade * 0.2, 0.15, fade * 0.9],
+          arrowColor: [1.0, 0.5 - fade * 0.2, 0.15, fade * 0.9],
           repeatCount: 1,
-        }, Math.round(8 * fade) + 2));
+        }, Math.round(12 * fade) + 3));
       }
+      // 起终点标记（绿=起点，品红=终点）
+      const startMark = flowLine({
+        type: 'flow', color: [0.25, 1.0, 0.55, 1.0],
+        arrowColor: [0.25, 1.0, 0.55, 1.0], repeatCount: 1,
+      }, 18);
+      startMark.setPositions(radialMarkerPair(pts[0]));
+      const endMark = flowLine({
+        type: 'flow', color: [1.0, 0.35, 0.85, 1.0],
+        arrowColor: [1.0, 0.35, 0.85, 1.0], repeatCount: 1,
+      }, 18);
+      endMark.setPositions(radialMarkerPair(pts[pts.length - 1]));
       head.setPositions(radialMarkerPair(pts[0]));
       for (const t of trail) t.setPositions(radialMarkerPair(pts[0]));
 
@@ -366,7 +377,7 @@
         const t = new Date(raw[lo].time + (raw[hi].time - raw[lo].time) * f);
         const alt = raw[lo].alt + (raw[hi].alt - raw[lo].alt) * f;
         const g = geodeticOf(pointAt(p));
-        info.textContent = svcWarn +
+        info.textContent =
           `点数: ${raw.length}   进度: ${(p * 100).toFixed(1)}%\n` +
           `时间: ${t.toISOString().slice(0, 19).replace('T', ' ')}\n` +
           `位置: ${g.lon.toFixed(3)}°E, ${g.lat.toFixed(3)}°N  高度 ${alt.toFixed(0)}m`;

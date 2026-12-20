@@ -131,22 +131,29 @@
         $('btnFwd').disabled = histIdx >= history.length - 1;
       }
 
-      // ── Q4 精修：历史轨迹线（setView→flyTo 序列连线）────────────────
+      // ── Q4 精修：历史轨迹线（setView→flyTo 序列连线；加发光底衬）──────
       const track = viewer.scene.entities.add({
         name: '历史轨迹',
-        polyline: {
-          positions: [],
-          width: 3,
-          color: new engine.Color(0.35, 0.9, 1.0, 0.85),
-        },
+        polyline: { positions: [], width: 5, color: new engine.Color(0.35, 0.9, 1.0, 0.95), disableDepthTestDistance: 1e7 },
+      });
+      const trackGlow = viewer.scene.entities.add({
+        name: '历史轨迹-发光底衬',
+        polyline: { positions: [], width: 16, color: new engine.Color(0.25, 0.7, 1.0, 0.3), disableDepthTestDistance: 1e7 },
       });
       function drawTrack() {
         if (history.length < 2) return;          // 单点无线段
         const pts = history.map((v) => C3.fromDegreesNormalized(v.lon, v.lat, 0));
         track.polyline = {
           positions: pts,
-          width: 3,
-          color: track.polyline.color,
+          width: 5,
+          color: new engine.Color(0.35, 0.9, 1.0, 0.95),
+          disableDepthTestDistance: 1e7,
+        };
+        trackGlow.polyline = {
+          positions: pts,
+          width: 16,
+          color: new engine.Color(0.25, 0.7, 1.0, 0.3),
+          disableDepthTestDistance: 1e7,
         };
       }
 
@@ -250,8 +257,74 @@
         if (e.key === 'Enter') $('btnSave').click();
       });
 
-      // ── 初始视角入栈 + 读数循环 ────────────────────────────────────
-      pushHistory(capture());
+      // ── 默认演示：预置一段视角历史（武汉→岳阳→常德→张家界→宜昌→荆门→襄阳）
+      //    在轨迹上钉彩色节点 + 标注，并让初始机位俯视整条回放轨迹 ────────
+      const DEMO_VIEWS = [
+        { lon: 114.30, lat: 30.60, height: 210_000, heading: 0.3, pitch: -0.95, name: '武汉' },
+        { lon: 113.13, lat: 29.36, height: 190_000, heading: 0.4, pitch: -0.9, name: '岳阳' },
+        { lon: 111.75, lat: 29.03, height: 160_000, heading: 0.5, pitch: -0.85, name: '常德' },
+        { lon: 110.48, lat: 29.12, height: 150_000, heading: 0.6, pitch: -0.85, name: '张家界' },
+        { lon: 111.29, lat: 30.70, height: 170_000, heading: 0.2, pitch: -0.9, name: '宜昌' },
+        { lon: 112.20, lat: 31.03, height: 175_000, heading: 0.2, pitch: -0.9, name: '荆门' },
+        { lon: 112.14, lat: 32.04, height: 185_000, heading: 0.2, pitch: -0.9, name: '襄阳' },
+      ];
+      function seedDemoHistory() {
+        DEMO_VIEWS.forEach((v, i) => {
+          pushHistory({ lon: v.lon, lat: v.lat, height: v.height, heading: v.heading, pitch: v.pitch });
+          const pos = C3.fromDegreesNormalized(v.lon, v.lat, 0);
+          const f = i / (DEMO_VIEWS.length - 1);
+          viewer.scene.entities.add({
+            name: `轨迹节点${i + 1}`,
+            position: pos,
+            point: { pixelSize: 15, color: new engine.Color(0.25 + 0.75 * f, 0.88 - 0.1 * f, 1.0 - 0.75 * f, 1.0), disableDepthTestDistance: 1e7 },
+          });
+          viewer.scene.entities.add({
+            name: `轨迹节点${i + 1}-高亮芯`,
+            position: pos,
+            point: { pixelSize: 6, color: new engine.Color(1, 1, 1, 1), disableDepthTestDistance: 1e7 },
+          });
+          viewer.scene.entities.add({
+            name: `轨迹节点${i + 1}-标注`,
+            position: pos,
+            label: {
+              text: `${i + 1}. ${v.name}`,
+              font: 'bold 18px sans-serif',
+              fillColor: new engine.Color(0.92, 0.97, 1.0, 1.0),
+              outlineColor: new engine.Color(0.02, 0.05, 0.1, 1.0),
+              outlineWidth: 4,
+              disableDepthTestDistance: 1e7,
+            },
+          });
+        });
+        // 俯视整条轨迹的初始机位（星下点 (112.39,30.46)，视线落点 ≈ 30.58°N，
+        // 让 7 个历史视角节点全部入画），并把当前视角压栈 + 打「当前视角」标
+        viewer.camera.setView({
+          destination: { lon: 112.39, lat: 30.46, height: 640_000 },
+          orientation: { heading: 0.25, pitch: -1.55 },
+        });
+        pushHistory(capture());
+        const cur = capture();
+        const curPos = C3.fromDegreesNormalized(cur.lon, cur.lat, 0);
+        viewer.scene.entities.add({
+          name: '当前视角节点',
+          position: curPos,
+          point: { pixelSize: 15, color: new engine.Color(1.0, 0.82, 0.25, 1.0), disableDepthTestDistance: 1e7 },
+        });
+        viewer.scene.entities.add({
+          name: '当前视角节点-标注',
+          position: curPos,
+          label: {
+            text: '当前视角',
+            font: 'bold 18px sans-serif',
+            fillColor: new engine.Color(1.0, 0.86, 0.4, 1.0),
+            outlineColor: new engine.Color(0.02, 0.05, 0.1, 1.0),
+            outlineWidth: 4,
+            pixelOffset: new engine.Cartesian2(0, 26),
+            disableDepthTestDistance: 1e7,
+          },
+        });
+      }
+      seedDemoHistory();
       renderBookmarks();
 
       function tick(now) {
@@ -279,7 +352,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [114.3, 30.6, 1_500_000],
+          view: [112.39, 30.46, 640_000],
           imagery: 'tianditu',
           title: '46 · 视角历史与书签',
         }));

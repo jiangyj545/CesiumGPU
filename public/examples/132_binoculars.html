@@ -106,19 +106,34 @@
           if (along > -60 && Math.abs(across) < 0.0823 * (1697 - along) + 45) continue;
           const hl = w / 2 / M_PER_DEG_LON, hv = d / 2 / M_PER_DEG_LAT;
           const lon = TARGET.lon + cx / M_PER_DEG_LON, lat = TARGET.lat + cy / M_PER_DEG_LAT;
-          const h = rnd() < 0.08 ? 90 + rnd() * 90 : 15 + rnd() * 60;
+          let h = rnd() < 0.08 ? 90 + rnd() * 90 : 15 + rnd() * 60;
+          // 目标以远（along < −60）是 8× 画面顶部（帧顶 ≈ 目标以远 340 m 地面）：走廊带整段不放楼
+          // （压低到 ≤25 m 在 ~2 km 外仍占画面上沿 ~10% 高度，真机可见一排灰盒戳进圆内）
+          if (along < -60 && Math.abs(across) < 0.14 * (1697 - along) + 60) continue;
           builder.addBuilding([{ lon: lon - hl, lat: lat - hv }, { lon: lon + hl, lat: lat - hv }, { lon: lon + hl, lat: lat + hv }, { lon: lon - hl, lat: lat + hv }], h, r * COLS + c + 1);
         }
       }
       // 入场景必须走 scene.addPrimitive（自动 buildOpaqueBindGroup；primitives.add 会被 drawOpaque 静默跳过）
       for (const p of builder.build(viewer.context)) viewer.scene.addPrimitive(p);
 
-      // ── 目标标记（画面正中）───────────────────────────────────────────
+      // ── 目标标记（画面正中）：红点放大 + 地面识别环 + 标签 ─────────────
       const targetEcef = C3.fromDegreesNormalized(TARGET.lon, TARGET.lat, 2);
       viewer.scene.entities.add({
         name: 'target', position: targetEcef,
-        point: { color: new engine.Color(1.0, 0.3, 0.25, 1), pixelSize: 9 },
-        label: { text: '目标 · 光谷', font: '13px sans-serif', fillColor: new engine.Color(1, 0.85, 0.85, 1), pixelOffset: [0, -18], disableDepthTestDistance: Number.POSITIVE_INFINITY },
+        point: { color: new engine.Color(1.0, 0.3, 0.25, 1), pixelSize: 16 },
+        label: { text: '目标 · 光谷', font: '15px sans-serif', fillColor: new engine.Color(1, 0.88, 0.86, 1), pixelOffset: [0, -26], disableDepthTestDistance: Number.POSITIVE_INFINITY },
+      });
+      // 折线顶点走实体世界系（归一化 ECEF）：目标归一化点 + ENU 偏移 / 地球半径
+      const ringPts = [];
+      const RE_N = 6378137;
+      for (let k = 0; k <= 48; k++) {
+        const a = (k / 48) * Math.PI * 2;
+        const x = Math.cos(a) * 38 / RE_N, y = Math.sin(a) * 38 / RE_N;
+        ringPts.push(new C3(targetEcef.x + E[0] * x + N[0] * y, targetEcef.y + E[1] * x + N[1] * y, targetEcef.z + E[2] * x + N[2] * y));
+      }
+      viewer.scene.entities.add({
+        name: 'target-ring',
+        polyline: { positions: ringPts, width: 4, color: new engine.Color(1.0, 0.42, 0.3, 1.0) },
       });
 
       // ── 机位：目标西南 1200/1200 m、高 800 m，看向目标（heading 45°、pitch −25.2°）──

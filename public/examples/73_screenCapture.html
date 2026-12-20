@@ -134,10 +134,75 @@
       addBtn('📸 截图', takeShot);
       addBtn('清除预览', () => { shots.innerHTML = ''; result.textContent = '预览已清空'; });
 
-      // ── 3. 一个好看的取景：湖北三峡一带斜视角 ────────────────────────
+      // ── 3. 常驻 3D 地标主体：电视塔式彩塔 + 彩色天际线 + 大气天空 ──────
+      // 取景主体：相机低仰角看塔，画面上部约 1/3 为渐变大汽天空。
+      const DEG = Math.PI / 180;
+      const LON = 114.305, LAT = 30.545;
+      const M_LON = 111320 * Math.cos(LAT * DEG), M_LAT = 110574;
+      const addTier = (lon, lat, radM, sides, hM, baseM, col) => {
+        const ring = [];
+        for (let i = 0; i < sides; i++) {
+          const a = (i / sides) * Math.PI * 2;
+          ring.push({ lon: lon + Math.cos(a) * radM / M_LON, lat: lat + Math.sin(a) * radM / M_LAT });
+        }
+        const origin = [0, 0, 0];
+        engine.ecefFromLonLatHeight(lon, lat, 0, origin);
+        const geo = engine.ExtrudedGeometry.create({
+          ring, heightM: hM, baseHeightM: baseM, flattened: true, origin,
+        });
+        viewer.scene.addPrimitive(new engine.Primitive(viewer.context, {
+          vertices: geo.vertices, indices: geo.indices,
+          color: new engine.Color(col[0], col[1], col[2], 1), origin,
+        }));
+      };
+      const RED = [0.86, 0.26, 0.22], WHITE = [0.94, 0.92, 0.88], TEAL = [0.14, 0.62, 0.72], GOLD = [0.97, 0.78, 0.30];
+      // 塔基 + 红白相间塔身 + 观景舱 + 天线；总高约 138 m
+      addTier(LON, LAT, 24, 8, 5, 0, [0.76, 0.72, 0.64]);
+      const SHAFT = [[9.5, 26, RED], [8.6, 24, WHITE], [7.8, 22, RED], [7.0, 20, WHITE]];
+      let tb = 5;
+      for (const [r, h, c] of SHAFT) { addTier(LON, LAT, r, 8, h, tb, c); tb += h; }
+      addTier(LON, LAT, 15, 16, 12, tb - 1, TEAL); tb += 11;
+      addTier(LON, LAT, 1.6, 6, 32, tb - 1, GOLD); tb += 31;
+      // 周边 5 座彩色玻璃楼，错落天际线
+      const TOWERS = [
+        [-170, -60, 26, 84, [0.28, 0.54, 0.84]], [175, -80, 24, 96, [0.22, 0.68, 0.74]],
+        [-240, -150, 22, 66, [0.52, 0.44, 0.82]], [250, -160, 24, 74, [0.32, 0.72, 0.54]],
+        [95, -260, 20, 56, [0.82, 0.56, 0.30]],
+      ];
+      for (const [de, dn, r, h, col] of TOWERS) addTier(LON + de / M_LON, LAT + dn / M_LAT, r, 6, h, 0, col);
+      // 塔顶标记 + 标签
+      const topO = [0, 0, 0];
+      engine.ecefFromLonLatHeight(LON, LAT, tb, topO);
+      viewer.scene.entities.add({
+        position: new engine.Cartesian3(topO[0], topO[1], topO[2]),
+        point: { pixelSize: 12, color: new engine.Color(1.0, 0.78, 0.30, 1) },
+        label: { text: '地标塔 · 取景主体', font: '16px sans-serif', fillColor: new engine.Color(1.0, 0.86, 0.45, 1) },
+      });
+
+      // 大气天空（低仰角取景：地平线以上呈现大气渐变与太阳）
+      try {
+        const la = LAT * DEG, lo = LON * DEG;
+        const sunENU = [0.40, -0.78, 0.48]; // 西南偏上斜阳
+        const E = [-Math.sin(lo), Math.cos(lo), 0];
+        const N = [-Math.sin(la) * Math.cos(lo), -Math.sin(la) * Math.sin(lo), Math.cos(la)];
+        const U = [Math.cos(la) * Math.cos(lo), Math.cos(la) * Math.sin(lo), Math.sin(la)];
+        const sun = [0, 1, 2].map((i) => E[i] * sunENU[0] + N[i] * sunENU[1] + U[i] * sunENU[2]);
+        const sky = new engine.AtmosphereSky(viewer.context, {
+          sunDirection: sun, starIntensity: 0, sunIntensity: 8.5, sunDiskIntensity: 0.5,
+          mieG: 0.8, mieScale: 0.05, rayleighScale: 1.15,
+        });
+        if (typeof sky.setDepthView === 'function') {
+          sky.setDepthView(() => viewer.scene.gbufferPass ? viewer.scene.gbufferPass.getDepthView() : null);
+        }
+        viewer.scene.effects.add(sky);
+      } catch (e) {
+        console.warn('[73] AtmosphereSky 不可用：', e);
+      }
+
+      // ── 4. 取景：低仰角看地标塔，2/3 地面 + 1/3 天空 ────────────────
       viewer.camera.flyTo({
-        destination: { lon: 110.8, lat: 30.8, height: 260_000 },
-        orientation: { heading: 0.6, pitch: -0.55 },
+        destination: { lon: LON, lat: LAT - 0.0040, height: 165 },
+        orientation: { heading: 0, pitch: -0.14 },
         duration: 2.5,
       });
       result.textContent = '点「📸 截图」捕获当前画面。';
@@ -152,7 +217,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [110.8, 30.8, 400_000],
+          view: [114.305, 30.53, 1_500],
           imagery: 'tianditu',
           title: '73 · 场景截图 ScreenCapture',
         }));

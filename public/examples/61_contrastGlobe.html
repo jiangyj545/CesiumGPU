@@ -2,6 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
+  <link rel="icon" href="data:," />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>示例 61：双球对比 ContrastGlobe - CesiumGPU</title>
   <style>
@@ -25,9 +26,11 @@
   </style>
 </head>
 <body>
-  <div id="layout">
-    <div id="paneA"><span class="pane-tag">球 A：高德卫星</span></div>
-    <div id="paneB"><span class="pane-tag">球 B：OpenStreetMap</span></div>
+  <div id="cesiumContainer">
+    <div id="layout">
+      <div id="paneA"><span class="pane-tag" id="tagA">球 A：天地图影像</span></div>
+      <div id="paneB"><span class="pane-tag" id="tagB">球 B：高德矢量</span></div>
+    </div>
   </div>
   <div class="cg-panel">
     <h1>61 双球对比 ContrastGlobe</h1>
@@ -41,10 +44,21 @@
     import * as engine from '/src/index.ts';
 
     const SOURCES = {
-      'osm': 'OpenStreetMap',
+      'tianditu': '天地图影像',
       'gaode-sat': '高德卫星',
       'gaode-vec': '高德矢量',
     };
+    /** 取可达预设（tianditu 需要运行时 token 注入；缺 token 自动回退高德卫星）。 */
+    function presetFor(key) {
+      const choice = DemoUtils.resolveImageryPreset(key);
+      let preset = choice.preset;
+      if (preset.detectPlaceholderTile && typeof engine.XyzImageryProvider.isUniformLightGreyTile === 'function') {
+        preset = Object.assign({}, preset, {
+          isPlaceholderTile: engine.XyzImageryProvider.isUniformLightGreyTile,
+        });
+      }
+      return preset;
+    }
 
     /** 从主相机同步到副相机（lon/lat/height + heading/pitch 反推）。 */
     function syncCamera(src, dst) {
@@ -82,13 +96,22 @@
         return btn;
       };
 
-      // ── 球 B：独立 Viewer（B pane，OpenStreetMap 底图）──────────────
+      // ── 球 A 标签随实际底图（tianditu 缺 token 会回退高德卫星）──────────
+      const tagA = document.getElementById('tagA');
+      if (tagA) {
+        tagA.textContent = '球 A：' + (DemoUtils.resolveImageryPreset('tianditu').presetName === 'tianditu'
+          ? '天地图影像' : '高德卫星');
+      }
+
+      // ── 球 B：独立 Viewer（B pane，默认高德矢量底图，与 A 球影像有区分度）──
       const paneB = document.getElementById('paneB');
       const viewerB = new engine.Viewer(paneB);
       await viewerB.initialize();
       window.viewerB = viewerB; // debug hook
+      let currentKey = 'gaode-vec';
       viewerB.globe.layers.addImageryProvider(
-        new engine.XyzImageryProvider(DemoUtils.IMAGERY_PRESETS['osm']));
+        new engine.XyzImageryProvider(presetFor(currentKey)));
+      viewerB.camera.setAspectRatio(viewerB.canvas.width / viewerB.canvas.height);
       syncCamera(viewerA.camera, viewerB.camera);
 
       // ── 视角同步开关 ───────────────────────────────────────────────
@@ -107,20 +130,21 @@
       };
 
       // ── 球 B 底图切换 ─────────────────────────────────────────────
-      let currentKey = 'osm';
       for (const [key, label] of Object.entries(SOURCES)) {
         addBtn(`B→${label}`, () => {
           const layers = viewerB.globe.layers;
           if (layers.activeLayer) layers.remove(layers.activeLayer);
-          layers.addImageryProvider(new engine.XyzImageryProvider(DemoUtils.IMAGERY_PRESETS[key]));
+          layers.addImageryProvider(new engine.XyzImageryProvider(presetFor(key)));
           currentKey = key;
+          const tagB = document.getElementById('tagB');
+          if (tagB) tagB.textContent = `球 B：${label}`;
           refresh();
         });
       }
 
       function refresh() {
         result.textContent =
-          `球A: 高德卫星（startup 挂载）\n` +
+          `球A: ${(DemoUtils.resolveImageryPreset('tianditu').presetName === 'tianditu' ? '天地图影像' : '高德卫星')}（startup 挂载）\n` +
           `球B: ${SOURCES[currentKey]}（独立 device/G-Buffer 管线）\n` +
           `视角同步: ${synced ? '开（每帧 setView）' : '关（两球独立交互）'}\n` +
           `注: 双 Viewer 各自 requestAnimationFrame，GPU 开销 ≈ 2×`;

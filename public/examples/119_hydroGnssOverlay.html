@@ -164,7 +164,7 @@
           const prim = new engine.Primitive(viewer.context, {
             vertices: m.vertices, indices: m.indices,
             color: new engine.Color(palette[p] / 255, palette[p + 1] / 255, palette[p + 2] / 255, 1),
-            translucent: true, unlit: true, alpha: 0.5, groundDepthBias: true,
+            translucent: true, unlit: true, alpha: 0.28, groundDepthBias: true,
           });
           viewer.scene.addTransparentPrimitive(prim);
           L.prims.push(prim);
@@ -172,7 +172,7 @@
         }
         return prims;
       }
-      const ORANGE_PALETTE = new Uint8Array(new ArrayBuffer(20)); ORANGE_PALETTE.set([255, 179, 71], 4);
+      const ORANGE_PALETTE = new Uint8Array(new ArrayBuffer(20)); ORANGE_PALETTE.set([255, 198, 118], 4);
 
       function buildHydro() {
         const L = layers.hydro;
@@ -189,6 +189,19 @@
           for (let i = 0; i < ws.length; i++) wsCells += ws[i];
           const cls = Uint8Array.from({ length: N * N }, (_, i) => (ws[i] ? 1 : 255));
           addClassGround(L, cls, ORANGE_PALETTE, 1.5);
+          // 集水区边界高亮：用流域边界追踪给半透明橙面勾一圈亮边，避免大色块糊屏
+          try {
+            const chains = traceBasinBoundaries(Uint8Array.from(ws), dem, N, N);
+            for (const ch of chains) {
+              const pts = [];
+              for (let k = 0; k < ch.coords.length; k += 2) {
+                const lon = BOUNDS.west + (ch.coords[k] / N) * (BOUNDS.east - BOUNDS.west);
+                const lat = BOUNDS.south + (ch.coords[k + 1] / N) * (BOUNDS.north - BOUNDS.south);
+                pts.push([lon, lat, heightAt(lon, lat) + 2.5]);
+              }
+              if (pts.length >= 2) addLine(L, pts, [1.0, 0.92, 0.72, 0.92], 2.4);
+            }
+          } catch (err) { console.warn('119 集水区边界追踪失败', err); }
         }
         return { lines: lines.length, wsCells, th, useBank };
       }

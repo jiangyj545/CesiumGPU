@@ -176,6 +176,12 @@
           const geo = camGeodetic();
           // 退化相机（|pos|→0 等）直接跳过，避免 NaN 扩散到采样与面板
           if (!Number.isFinite(geo.lon) || !Number.isFinite(geo.lat) || !Number.isFinite(geo.hM)) return;
+          // 自然天光 + 提亮地表：天际线对比更清晰
+          if (scene.lights[0]) {
+            scene.lights[0].intensity = 1.15;
+            scene.lights[0].ambientIntensity = 0.35;
+          }
+          scene.backgroundColor = new engine.Color(0.05, 0.12, 0.24, 1);
           const latR = geo.lat * D2R;
           const dirV = dirENU(cam.direction);
           const rightV = dirENU(cam.right);
@@ -214,20 +220,22 @@
           let peak = { ang: -90, az: 0, d: 0, h: 0 };
           for (let i = 0; i < COLS; i++) {
             const azDeg = ((azs[i] * R2D) % 360 + 360) % 360;
-            let hit = -1;
+            // 山脊轮廓 = 该列「仰角最大」的地形采样点（argmax (h−hEye)/d）：
+            // 包络才贴住山脊顶，而不是取射线首次相交的近坡（会浮在坡腰）。
+            let bestJ = 0, bestAng = -Infinity;
             for (let j = 0; j < SAMPLES; j++) {
               const d = MAX_DIST * (j + 1) / SAMPLES;
               const hTerr = res[i * SAMPLES + j].height;
-              if (hTerr > geo.hM + d * slopes[i]) { hit = j; break; }
+              const a = Math.atan2(hTerr - geo.hM, d);
+              if (a > bestAng) { bestAng = a; bestJ = j; }
             }
-            // 60 km 内无遮挡 → 天际点取最远采样（地平线兜底）
-            const j = hit >= 0 ? hit : SAMPLES - 1;
+            const j = bestJ;
             const d = MAX_DIST * (j + 1) / SAMPLES;
             const p = positions[i * SAMPLES + j];
             const lon = p.longitude * R2D, lat = p.latitude * R2D;
             const h = res[i * SAMPLES + j].height;
             skylinePts[i] = { lon, lat, h, d, az: azDeg };
-            const ang = Math.atan2(h - geo.hM, d) * R2D;
+            const ang = bestAng * R2D;
             if (ang > peak.ang) peak = { ang, az: azDeg, d, h };
           }
 
@@ -275,6 +283,23 @@
         if (!showSkyline || !skylinePts) return;
 
         const pts = skylinePts.map((p) => toPixel(p.lon, p.lat, p.h));
+        const valid = pts.filter(Boolean);
+        // 天空渐变：天际线以上区域铺自然蓝天（顶深蓝 → 近山脊浅青），替代死暗底色
+        if (valid.length >= 2) {
+          const minY = Math.min(...valid.map((q) => q[1]));
+          const grad = ctx.createLinearGradient(0, 0, 0, Math.max(minY, 1));
+          grad.addColorStop(0, '#123264');
+          grad.addColorStop(0.55, '#3a73b5');
+          grad.addColorStop(1, '#a8d2ee');
+          ctx.beginPath();
+          ctx.moveTo(valid[0][0], valid[0][1]);
+          for (let k = 1; k < valid.length; k++) ctx.lineTo(valid[k][0], valid[k][1]);
+          ctx.lineTo(valid[valid.length - 1][0], -2);
+          ctx.lineTo(valid[0][0], -2);
+          ctx.closePath();
+          ctx.fillStyle = grad;
+          ctx.fill();
+        }
         let run = [];
         const flush = () => {
           if (run.length >= 2) {
@@ -285,17 +310,17 @@
             ctx.lineTo(run[run.length - 1][0], 0);
             ctx.lineTo(run[0][0], 0);
             ctx.closePath();
-            ctx.fillStyle = 'rgba(255,86,86,0.13)';
+            ctx.fillStyle = 'rgba(255,86,86,0.06)';
             ctx.fill();
-            // 天际线包络描边（Q4：2px 芯线 + 宽幅半透发光层，亮地表可辨）
+            // 天际线包络描边：3px 红芯 + 9px 外发光（亮天空/山脊上都清晰）
             ctx.beginPath();
             ctx.moveTo(run[0][0], run[0][1]);
             for (let k = 1; k < run.length; k++) ctx.lineTo(run[k][0], run[k][1]);
-            ctx.strokeStyle = 'rgba(255,107,107,0.30)';
-            ctx.lineWidth = 6;
+            ctx.strokeStyle = 'rgba(255,72,72,0.38)';
+            ctx.lineWidth = 9;
             ctx.stroke();
-            ctx.strokeStyle = '#ff6b6b';
-            ctx.lineWidth = 2;
+            ctx.strokeStyle = '#ff3b3b';
+            ctx.lineWidth = 3;
             ctx.stroke();
           }
           run = [];
@@ -304,6 +329,35 @@
         // 单调，跨缺口直连保持包络连续。
         for (const p of pts) { if (p) run.push(p); }
         flush();
+        // 峰值标注：最高仰角列画圆点 + 文字牌
+        const dbg = window.__skylineDebug;
+        if (dbg && dbg.geo) {
+          let bi = 0, bh = -Infinity;
+          for (let i = 0; i < skylinePts.length; i++) {
+            const q = skylinePts[i];
+            const a = Math.atan2(q.h - dbg.geo.hM, q.d);
+            if (a > bh) { bh = a; bi = i; }
+          }
+          const pp = pts[bi];
+          if (pp) {
+            ctx.beginPath();
+            ctx.arc(pp[0], pp[1], 5, 0, Math.PI * 2);
+            ctx.fillStyle = '#ffe066';
+            ctx.fill();
+            ctx.strokeStyle = '#ff3b3b';
+            ctx.lineWidth = 2;
+            ctx.stroke();
+            const label = `天际线峰值 · 仰角 ${(bh * R2D).toFixed(1)}°`;
+            ctx.font = '600 15px "Microsoft YaHei", sans-serif';
+            const tw = ctx.measureText(label).width;
+            const lx = Math.max(10, Math.min(w - tw - 26, pp[0] - tw / 2));
+            const ly = Math.max(28, pp[1] - 18);
+            ctx.fillStyle = 'rgba(8, 22, 44, 0.74)';
+            ctx.fillRect(lx - 9, ly - 19, tw + 18, 27);
+            ctx.fillStyle = '#fff2bf';
+            ctx.fillText(label, lx, ly);
+          }
+        }
       }
 
       viewer.preRender = () => {
@@ -491,7 +545,7 @@
         ({ viewer } = await DemoUtils.startup({
           engine,
           view: [110.9, 31.6, 2_500],
-          imagery: 'tianditu',
+          imagery: 'gaode-sat',
           title: '77 · 天际线分析 SkyLine',
         }));
       } catch (err) {

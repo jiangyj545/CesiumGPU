@@ -2,6 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
+  <link rel="icon" href="data:," />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>示例 86：路径分析 RouteAnalysis - CesiumGPU</title>
   <style>
@@ -30,7 +31,7 @@
       （http://localhost:8892，路网覆盖武汉 114.20–114.40°E / 30.49–30.69°N）；
       后台不可达/超范围时自动回退 CatmullRomSpline 平滑航线。
       <b>绿色粗线 = 后台路网路径</b>，青色平滑线 = 前端近似(离线)。</p>
-    <span class="mode-tag">后台 PostGIS 路网 Dijkstra</span>
+    <span class="mode-tag" id="modeTag">后台 PostGIS 路网 Dijkstra</span>
     <div id="controls"></div>
     <div id="result">初始化中…</div>
   </div>
@@ -44,8 +45,7 @@
     async function demo(viewer, engine) {
 
       // ── 地形层（湖北 7777 内网 quantized-mesh；断网降级 0 高椭球）──────
-      DemoUtils.probeUrl('http://192.168.0.200:7777/api/v1/terrain-3d/tiles/terrain_hubei/layer.json')
-        .then(ok => { if (!ok) console.warn('[demo] 内网地形服务(192.168.0.200:7777)不可达，运行在 0 高椭球'); });
+      // 该服务对 HEAD 返回 405（GET 正常 200），不走 DemoUtils.probeUrl（会先发 HEAD 刷 405 噪声）。
       try {
         if (typeof engine.TerrainLayer === 'function') {
           viewer.globe.setTerrainProvider(new engine.LocalQuantizedMeshProvider({
@@ -75,12 +75,11 @@
       // ── 后台 PostGIS 路网 Dijkstra（共享客户端 window.SpatialClient）──
       // SC.post('route', body)：探测缓存判定离线时 0 ms 抛 'down'（0 网络开销）。
 
-      // 后台在线探测（页面加载时一次）：结果写进 #result 首行提示。
-      // 分析结果渲染后会整体覆盖 #result，届时后台可用性已由绿/青线路径体现。
-      SC.probe().then((up) => {
-        result.insertAdjacentHTML('afterbegin',
-          up ? '后台 8892 在线。\n' : '后台 8892 离线。\n');
-      });
+      // 后台在线探测（页面加载时一次，await 完成后再发 route 请求）：
+      // 离线时 SC.post('route') 凭缓存 0 网络开销直接抛 'down' → 优雅降级前端样条，
+      // 不再发注定失败的 POST（也不产生 console.error）。
+      const serverUp = await SC.probe();
+      result.insertAdjacentHTML('afterbegin', serverUp ? '后台 8892 在线。\n' : '后台 8892 离线。\n');
 
       // ── 预设途经点：武汉路网内（114.20–114.40°E / 30.49–30.69°N）─────
       const PRESET = [
@@ -117,14 +116,14 @@
       function drawWaypointMarkers(wps, heightM) {
         wps.forEach((p, i) => {
           // 标签错开：偶数航点标签在右上、奇数在左下，拉开垂直堆叠
-          const offX = i % 2 === 0 ? 46 : -46;
-          const offY = i % 2 === 0 ? -30 : 34;
+          const offX = i % 2 === 0 ? 68 : -68;
+          const offY = i % 2 === 0 ? -34 : 40;
           routeEnts.push(entities.add(new engine.Entity({
             position: norm(p.lon, p.lat, heightM),
             point: {
               color: i === 0 || i === wps.length - 1
                 ? engine.Color.RED : engine.Color.YELLOW,
-              pixelSize: 12,
+              pixelSize: i === 0 || i === wps.length - 1 ? 18 : 14,
             },
             label: {
               text: `${i + 1} ${p.name}`,
@@ -138,8 +137,8 @@
             routeEnts.push(entities.add(new engine.Entity({
               polyline: {
                 positions: [norm(p.lon, p.lat, heightM), norm(p.lon, p.lat, 0)],
-                width: 1,
-                color: new engine.Color(0.5, 0.8, 1.0, 0.35),
+                width: 2,
+                color: new engine.Color(0.55, 0.9, 1.0, 0.6),
               },
             })));
           }
@@ -154,11 +153,22 @@
         routeEnts.push(entities.add(new engine.Entity({
           polyline: {
             positions,
-            width: 5,
-            color: new engine.Color(0.35, 1.0, 0.55, 0.95), // 后台：绿色高亮
+            width: 18,
+            color: new engine.Color(0.30, 1.0, 0.55, 0.22), // 外发光
+          },
+        })));
+        routeEnts.push(entities.add(new engine.Entity({
+          polyline: {
+            positions,
+            width: 6,
+            color: new engine.Color(0.45, 1.0, 0.62, 1.0), // 后台：绿色高亮亮芯
           },
         })));
         drawWaypointMarkers(wps, 0);
+        const modeTag = document.getElementById('modeTag');
+        if (modeTag) modeTag.textContent = '后台 PostGIS 路网 Dijkstra';
+        viewer.camera.lookAt(C3.fromDegrees(114.30, 30.59, 0), new engine.HeadingPitchRange(
+          engine.CesiumMath.toRadians(135), engine.CesiumMath.toRadians(-45), 6_000));
 
         const legs = Array.isArray(r.legs) ? r.legs : [];
         const legLines = legs.map((leg, i) => {
@@ -197,11 +207,23 @@
         routeEnts.push(entities.add(new engine.Entity({
           polyline: {
             positions: pts,
-            width: 3,
-            color: new engine.Color(0.25, 0.9, 1.0, 0.9), // 前端近似：青
+            width: 16,
+            color: new engine.Color(0.20, 0.75, 1.0, 0.22), // 外发光
+          },
+        })));
+        routeEnts.push(entities.add(new engine.Entity({
+          polyline: {
+            positions: pts,
+            width: 5,
+            color: new engine.Color(0.55, 0.95, 1.0, 1.0), // 前端近似：青色亮芯
           },
         })));
         drawWaypointMarkers(wps, CRUISE);
+        const modeTag = document.getElementById('modeTag');
+        if (modeTag) modeTag.textContent = '前端近似（离线回退 · 后台 8892 不可达）';
+        // 机位拉近斜视：以航线中段（20 km 巡航高）为目标，从东南侧 135° 俯 42° 看
+        viewer.camera.lookAt(C3.fromDegrees(114.30, 30.59, CRUISE), new engine.HeadingPitchRange(
+          engine.CesiumMath.toRadians(135), engine.CesiumMath.toRadians(-42), 13_000));
 
         result.textContent =
           `途经点: ${wps.length} 个   ${wps.map((p) => p.name).join(' → ')}\n` +
@@ -230,7 +252,8 @@
           renderServerRoute(r, wps);
         } catch (err) {
           if (seq !== reqSeq) return;
-          console.error('[86] 后台 route 失败，回退前端样条', err);
+          // 后台不可达属预期降级（离线演示机）：信息级提示，不产生 console.error
+          console.info('[86] 后台路网不可用，回退前端样条近似：' + SC.describeError(err));
           renderFallbackRoute(wps, err);
         }
       }
@@ -274,9 +297,8 @@
 
       rebuild();
 
-      viewer.camera.setView({
-        destination: C3.fromDegrees(114.30, 30.59, 50_000),
-      });
+      viewer.camera.lookAt(C3.fromDegrees(114.30, 30.59, CRUISE), new engine.HeadingPitchRange(
+        engine.CesiumMath.toRadians(135), engine.CesiumMath.toRadians(-42), 13_000));
     }
 
     // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return）────────

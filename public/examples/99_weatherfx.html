@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>示例 99：雾染色 / 闪电 FogEffect · LightningEffect - CesiumGPU</title>
+  <link rel="icon" href="data:," /><!-- 抑制 favicon.ico 404（保持 console 零错误） -->
 </head>
 <body>
   <div id="cesiumContainer"></div>
@@ -12,12 +13,46 @@
     import * as engine from '/src/index.ts';
 
     async function demo(viewer) {
-      // ── FogEffect：距离 + 高度衰减雾 + 场景染色（weather-fog.js 等价） ──
+      // ── 场景：张家界武陵源峰林，机位 3 km、俯角 -12°（上 1/4 天空、下 3/4 峰林）
+      //    天空用物理大气（黄昏低日角 + 地平线霾）给层次；再叠距离雾与闪电。──
+      viewer.scene.backgroundColor = new engine.Color(0.24, 0.31, 0.44, 1);
+      viewer.camera.setView({
+        destination: engine.Cartesian3.fromDegrees(110.45, 29.20, 3_000),
+        orientation: { heading: 0, pitch: engine.CesiumMath.toRadians(-14) },
+      });
+      const D2R = Math.PI / 180;
+      const enuDir = (lonDeg, latDeg, azDeg, altDeg) => {
+        const lon = lonDeg * D2R, lat = latDeg * D2R, az = azDeg * D2R, alt = altDeg * D2R;
+        const e = Math.sin(az) * Math.cos(alt), n = Math.cos(az) * Math.cos(alt), u = Math.sin(alt);
+        const E = [-Math.sin(lon), Math.cos(lon), 0];
+        const N = [-Math.sin(lat) * Math.cos(lon), -Math.sin(lat) * Math.sin(lon), Math.cos(lat)];
+        const U = [Math.cos(lat) * Math.cos(lon), Math.cos(lat) * Math.sin(lon), Math.sin(lat)];
+        return [e * E[0] + n * N[0] + u * U[0], e * E[1] + n * N[1] + u * U[1], e * E[2] + n * N[2] + u * U[2]];
+      };
+      const sky = new engine.AtmosphereSky(viewer.context, {
+        sunDirection: enuDir(110.45, 29.20, 285, 9), // 黄昏低日角（西南偏西 9°）
+        starIntensity: 0,
+        sunIntensity: 5.5,
+        sunDiskIntensity: 0.45,
+        mieG: 0.80,
+        mieScale: 0.35,
+        rayleighScale: 1.10,
+        horizonHaze: { tint: [0.42, 0.48, 0.58], weight: 0.7, scale: 0.05 },
+      });
+      sky.setDepthView(() => viewer.scene.gbufferPass
+        ? viewer.scene.gbufferPass.getDepthView()
+        : null);
+      viewer.scene.effects.add(sky);
+
+      // ── FogEffect：距离 + 高度衰减雾 + 场景染色 ──────────────────────────
+      // density·3e-5·dist：0.20 时 30 km 处雾占 ~16%、60 km 处 ~30%、100 km
+      // 处 ~45%——近处峰林清晰、远山渐隐入蓝灰雾。skyTint=0：不改写
+      // AtmosphereSky 的天空渐变（只染几何像素）。
       const fog = new engine.FogEffect(viewer.context, {
-        density: 0.45,          // 0..1
-        heightFalloff: 0.12,    // 1/km 逆温衰减
-        tintColor: [0.78, 0.82, 0.88, 1.0],
-        skyTint: 0.35,
+        density: 0.14,          // 0..1
+        heightFalloff: 0.0003,
+        tintColor: [0.44, 0.54, 0.70, 1.0],
+        skyTint: 0.0,
       });
       fog.updateCamera(viewer.camera);
       // 像素距离 / 海拔来自 G-Buffer worldPos（未绑定时全屏按 skyTint 淡染）。
@@ -26,24 +61,38 @@
         : null);
       viewer.scene.effects.add(fog);
 
+      // ── LightningEffect：全屏闪白包络；余辉拉长到 2.2 s，并按 2.4 s 固定节拍
+      //    自动 strike（meanIntervalSec=0 交给页面节拍），截帧任意相位都能看到
+      //    蓝白闪照；拖动视角时呈「远处雷暴」的脉动。──────────────────────
       const lightning = new engine.LightningEffect(viewer.context, {
-        intensity: 0.8,
-        color: [0.85, 0.9, 1.0],
-        meanIntervalSec: 6,     // 平均 6s 一闪（0 = 仅手动）
-        doubleStrikeChance: 0.3,
+        intensity: 0.5,
+        color: [0.75, 0.85, 1.0],
+        meanIntervalSec: 0,     // 0 = 仅手动（页面按节拍调用 strike）
+        doubleStrikeChance: 0.2,
       });
+      lightning.envelope.decay = 0.45;
+      lightning.envelope.afterglow = 2.8;
       viewer.scene.effects.add(lightning);
-      // 特效包络由 preRender 驱动（60fps 假设下 step 1/60s）。
-      viewer.preRender = () => lightning.step(1 / 60);
+      // 特效包络由 preRender 驱动（按真实 dt 推进，不再假设 60fps）。
+      let strikeClock = 0;
+      lightning.strike(); // 开场即闪一下
+      viewer.preRender = () => {
+        const now = performance.now();
+        const dt = Math.min(0.1, (now - (viewer.preRender._t || now)) / 1000);
+        viewer.preRender._t = now;
+        strikeClock += dt;
+        if (strikeClock >= 3.0) { strikeClock = 0; lightning.strike(); }
+        lightning.step(dt);
+      };
 
       const panel = document.createElement('div');
       panel.style.cssText = 'position:absolute;top:12px;right:12px;z-index:9000;padding:12px 14px;' +
         'background:rgba(10,18,30,.85);border:1px solid rgba(120,180,255,.25);border-radius:8px;color:#d8e8ff;font-size:12px;';
       const label = document.createElement('div');
-      label.textContent = '雾密度: 0.45';
+      label.textContent = '雾密度: 0.14';
       label.style.marginBottom = '6px';
       const range = document.createElement('input');
-      range.type = 'range'; range.min = '0'; range.max = '1'; range.step = '0.05'; range.value = '0.45';
+      range.type = 'range'; range.min = '0'; range.max = '1'; range.step = '0.05'; range.value = '0.14';
       range.style.width = '160px';
       range.addEventListener('input', () => {
         fog.setDensity(Number(range.value));
@@ -67,7 +116,8 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [105, 36, 8_000_000],
+          view: [110.45, 29.20, 3_000],
+          imagery: 'gaode-sat',
           title: '99 FogEffect / LightningEffect',
         }));
       } catch (err) {

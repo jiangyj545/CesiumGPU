@@ -93,7 +93,7 @@
       // ── 点阵生成 / 重建（挂在 scene.entities 上才会被可视器渲染）──
       const cloud = viewer.scene.entities;
       let colorMode = 'gradient';   // 'gradient' | 'banded' | 'mono'
-      let pixelSize = 3;
+      let pixelSize = 4;
       let lastBuild = null;
 
       function buildCloudColored(gridN, spanM) {
@@ -183,10 +183,11 @@
           `提示: 拖动旋转可观察山体形态；中央车辆作比例参照`;
       }
 
-      // 相机：东南侧斜视点云山体
+      // 相机：东南侧斜俯视点云山体（原 -32° 太缓导致点云落到画面底缘被裁；
+      // 改为高 1000m、俯仰 -55°，视心落在点云中心，主体占画面中部 ~50%）
       viewer.camera.setView({
-        destination: engine.Cartesian3.fromDegrees(CENTER.lon + 0.005, CENTER.lat - 0.005, 1100),
-        orientation: { heading: engine.CesiumMath.toRadians(-37), pitch: engine.CesiumMath.toRadians(-32) },
+        destination: engine.Cartesian3.fromDegrees(CENTER.lon + 0.004, CENTER.lat - 0.004, 1000),
+        orientation: { heading: engine.CesiumMath.toRadians(-37), pitch: engine.CesiumMath.toRadians(-55) },
       });
 
       lastBuild = buildCloudColored(...DENSITIES[densityIdx]);
@@ -199,7 +200,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [116.105, 39.995, 1100],
+          view: [116.104, 39.996, 1000],
           imagery: 'tianditu',
           title: '38 · 点云渲染（近似）',
         }));

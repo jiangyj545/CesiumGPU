@@ -30,7 +30,7 @@
       对齐 EV 08_globeTranslucence（引擎 G-Buffer 为不透明管线，以画布透明 +
       骨架显隐近似）。</p>
     <div id="controls"></div>
-    <label>球体不透明度 <input id="alpha" type="range" min="0.1" max="1" step="0.01" value="0.55" /><span id="alphaVal">55%</span></label>
+    <label>球体不透明度 <input id="alpha" type="range" min="0.1" max="1" step="0.01" value="0.78" /><span id="alphaVal">78%</span></label>
     <div id="result">初始化中…</div>
     <p class="warn">⚠ 注：引擎 G-Buffer 管线不支持逐片元球体透明，透明度作用于
       画布合成层；"透视模式"以骨架线近似 EV 的地下透视。</p>
@@ -41,32 +41,45 @@
 
     /** 生成经纬骨架线实体（透视模式下替代球面）。 */
     function buildGraticule(viewer, engine) {
-      const EARTH = 6378137;
-      const lift = 1.0008; // 微抬避免贴面闪烁
-      const toUnit = (lon, lat) => {
-        const m = engine.Cartesian3.fromDegrees(lon, lat, 0);
-        return new engine.Cartesian3(m.x / EARTH * lift, m.y / EARTH * lift, m.z / EARTH * lift);
-      };
       const entities = viewer.scene.entities;
       const made = [];
-      // 纬线：-80° ~ 80° 每 20°
-      for (let lat = -80; lat <= 80; lat += 20) {
-        const positions = [];
-        for (let lon = -180; lon <= 180; lon += 4) positions.push(toUnit(lon, lat));
-        made.push(entities.add(new engine.Entity({
-          name: `graticule-lat-${lat}`,
-          polyline: { positions, width: lat === 0 ? 2 : 1, color: new engine.Color(0.3, 0.75, 1, 0.5) },
+      // 用 ecefFromLonLatHeight（压扁系归一化 ECEF，与 Globe 同约定）而非旧的
+      // fromDegrees÷6378137（未压扁测地系），避免骨架与真实球面错层。
+      const addSphereGrid = (radScale, stepDeg, color, widthPrime) => {
+        const toUnit = (lon, lat) => {
+          const o = [0, 0, 0];
+          engine.ecefFromLonLatHeight(lon, lat, 0, o);
+          return new engine.Cartesian3(o[0] * radScale, o[1] * radScale, o[2] * radScale);
+        };
+        const line = (pts, w) => made.push(entities.add(new engine.Entity({
+          name: 'graticule-line',
+          polyline: { positions: pts, width: w, color },
         })));
-      }
-      // 经线：-180° ~ 180° 每 30°
-      for (let lon = -180; lon < 180; lon += 30) {
-        const positions = [];
-        for (let lat = -90; lat <= 90; lat += 4) positions.push(toUnit(lon, lat));
-        made.push(entities.add(new engine.Entity({
-          name: `graticule-lon-${lon}`,
-          polyline: { positions, width: lon === 0 ? 2 : 1, color: new engine.Color(0.3, 0.75, 1, 0.5) },
-        })));
-      }
+        // 纬线
+        for (let lat = -90 + stepDeg; lat <= 90 - stepDeg / 2; lat += stepDeg) {
+          const positions = [];
+          for (let lon = -180; lon <= 180; lon += 3) positions.push(toUnit(lon, lat));
+          line(positions, lat === 0 ? widthPrime : 2);
+        }
+        // 经线
+        for (let lon = -180; lon < 180; lon += stepDeg) {
+          const positions = [];
+          for (let lat = -90; lat <= 90; lat += 3) positions.push(toUnit(lon, lat));
+          line(positions, lon === 0 ? widthPrime : 2);
+        }
+      };
+      // 地质分层：表面地壳（亮青）→ 上地幔（琥珀）→ 外核（玫红）→ 内核（橙点）
+      addSphereGrid(1.0, 15, new engine.Color(0.35, 0.90, 1.0, 1.0), 4);
+      addSphereGrid(0.72, 30, new engine.Color(1.0, 0.66, 0.22, 0.95), 3);
+      addSphereGrid(0.45, 30, new engine.Color(1.0, 0.42, 0.55, 1.0), 3);
+      // 内核：小亮球点
+      const co = [0, 0, 0];
+      engine.ecefFromLonLatHeight(105, 30, 0, co);
+      made.push(entities.add(new engine.Entity({
+        name: 'inner-core',
+        position: new engine.Cartesian3(co[0] * 0.14, co[1] * 0.14, co[2] * 0.14),
+        point: { pixelSize: 18, color: new engine.Color(1.0, 0.55, 0.20, 1) },
+      })));
       return made;
     }
 
@@ -83,8 +96,7 @@
 
       const graticule = buildGraticule(viewer, engine);
 
-      // 默认即主题效果：不透明度 0.55 + 透视模式开（对齐原 Cesium
-      // translucent demo 打开即见半透明透视球的体验）
+      // 默认即主题效果：不透明度 0.78 + 透视模式开（三层地质骨架 + 太空背景）
       let seeThrough = true;
       viewer.globe.show = false;                 // 隐藏球面 → 透看背面
       const seeBtn = addBtn('透视模式: 开', () => {
@@ -118,11 +130,22 @@
       function refresh() {
         result.textContent =
           `不透明度: ${Math.round(Number(slider.value) * 100)}%（画布 alpha 合成）\n` +
-          `透视模式: ${seeThrough ? '开（球面隐藏 + 经纬骨架）' : '关（实体球面）'}\n` +
-          `页面背景: 深空色，低透明度时透出星空底色`;
+          `透视模式: ${seeThrough ? '开（地壳青 / 地幔琥珀 / 外核玫红 / 内核橙点）' : '关（实体球面）'}\n` +
+          `页面背景: 深空星野渐变，低透明度时透出`;
       }
-      document.body.style.background = 'radial-gradient(circle at 50% 40%, #0b1530 0%, #020409 70%)';
-      viewer.canvas.style.opacity = slider.value; // 初始 0.55：打开即半透明
+      // 深空背景（星野 + 蓝紫星云渐变）：画布 opacity<1 时透出作为太空环境
+      document.body.style.background = [
+        'radial-gradient(2.0px 2.0px at 12% 18%, rgba(255,255,255,.95) 50%, transparent 51%)',
+        'radial-gradient(1.8px 1.8px at 28% 72%, rgba(200,225,255,.9) 50%, transparent 51%)',
+        'radial-gradient(2.2px 2.2px at 84% 22%, rgba(255,255,255,.9) 50%, transparent 51%)',
+        'radial-gradient(1.8px 1.8px at 72% 82%, rgba(220,235,255,.85) 50%, transparent 51%)',
+        'radial-gradient(1.6px 1.6px at 46% 12%, rgba(255,255,255,.8) 50%, transparent 51%)',
+        'radial-gradient(1.9px 1.9px at 92% 62%, rgba(255,255,255,.85) 50%, transparent 51%)',
+        'radial-gradient(1.6px 1.6px at 6% 58%, rgba(210,230,255,.8) 50%, transparent 51%)',
+        'radial-gradient(circle at 50% 42%, #5b92f2 0%, #2a56b8 34%, #102660 68%, #050c22 100%)',
+      ].join(',');
+      viewer.canvas.style.opacity = slider.value; // 初始 0.78：打开即半透明
+      viewer.canvas.style.filter = 'brightness(2.2) saturate(1.35)'; // 提亮骨架线与深空底色
       refresh();
     }
 
@@ -133,7 +156,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [105, 30, 16_000_000],
+          view: [105, 30, 15_000_000],
           imagery: 'tianditu',
           title: '65 · 半透明球 GlobeTranslucence',
         }));

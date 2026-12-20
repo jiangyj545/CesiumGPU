@@ -86,12 +86,13 @@
       const rad = (d) => (d * Math.PI) / 180;
       document.getElementById('btnNear').onclick = () => flyTo(LON, LAT, 1000, 0, -Math.PI / 2);
       document.getElementById('btnFar').onclick = () => flyTo(LON, LAT, 20000, 0, -Math.PI / 2);
-      document.getElementById('btnOblique').onclick = () => flyTo(LON - 0.0052, LAT - 0.0055, 900, rad(38), rad(-32));
+      document.getElementById('btnOblique').onclick = () => flyTo(LON - 0.0052, LAT - 0.0055, 780, rad(38), rad(-44));
 
-      // ── 4. 初始机位：城市中心 1.5 km 俯视 ─────────────────────────────────
+      // ── 4. 初始机位：西南 788 m 外、高 780 m 斜视（pitch −44° 俯角正对模型中心）——
+      //    原 900 m / −32° 视线越过模型、模型塌在画面底部被裁；斜视同时让楼体侧面落地、消除悬浮感 ──
       viewer.camera.setView({
-        destination: engine.Cartesian3.fromDegrees(LON, LAT, 1500),
-        orientation: { heading: 0, pitch: -Math.PI / 2, roll: 0 },
+        destination: engine.Cartesian3.fromDegrees(LON - 0.0052, LAT - 0.0055, 780),
+        orientation: { heading: rad(38), pitch: rad(-44), roll: 0 },
       });
 
       // __DEMO_OK 前置：等待内容实际上屏（drawn>0），20s 超时判失败
@@ -118,7 +119,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [LON, LAT, 1500],
+          view: [LON - 0.0052, LAT - 0.0055, 900],
           imagery: 'tianditu',
           title: '114 · OSGB 倾斜摄影直读',
         }));

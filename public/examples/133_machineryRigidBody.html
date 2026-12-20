@@ -52,7 +52,7 @@
     const SITE_LIFT_M = 0.6;
     /** 各场景默认机位：目标点（ENU 米）、距离、航向 / 俯仰（度）。 */
     const PRESETS = {
-      crane: { target: [8, 0, 22], dist: 82, headingDeg: 15, pitchDeg: -12 },          // 从南偏西看：起重臂（东向）侧视
+      crane: { target: [8, 0, 20], dist: 96, headingDeg: 15, pitchDeg: -15 },          // 从南偏西看：起重臂（东向）侧视，留地平线天空带
       excavator: { target: [4.5, 0, 1.6], dist: 46, headingDeg: 32, pitchDeg: -27 },
       tbm: { target: [-2, 0, 1.6], dist: 62, headingDeg: 38, pitchDeg: -24 },
       convoy: { target: [0, 0, 3], dist: 230, headingDeg: 8, pitchDeg: -30 },           // 从正南看：桥跨（东西向）侧视全跨
@@ -86,6 +86,19 @@
         sun.intensity = 1.2;
         sun.ambientIntensity = 0.3;
       }
+      // ── 物理大气天空：给地平线以上一张瑞利渐变天（原来无天空 pass → 画面顶部一条纯黑）──
+      //    只在 GBuffer 深度 = 1（无几何）处绘制；sunDirection 指向太阳（与光向相反）
+      const sky = new engine.AtmosphereSky(viewer.context, {
+        sunDirection: enuDir(0.45, -0.35, 0.82),
+        starIntensity: 0,
+        sunIntensity: 8.5,
+        sunDiskIntensity: 0.5,
+        mieG: 0.80,
+        mieScale: 0.35,
+        rayleighScale: 1.05,
+      });
+      sky.setDepthView(() => (scene.gbufferPass ? scene.gbufferPass.getDepthView() : null));
+      scene.effects.add(sky);
 
       // ── 单位几何（局部米制，矩阵里 × 尺寸 / RE）────────────────────────────
       const interleave = (g) => {
@@ -163,6 +176,7 @@
       let bodyPrims = new Map();        // RigidBody → prim
       let linkPrims = [];
       let slabPrim = null;
+      let apronPrims = [];
       let playing = true;
       let lastMs = performance.now();
       const stepMsRing = new Float64Array(60);
@@ -175,15 +189,23 @@
         for (const p of linkPrims) remove(p);
         partPrims = new Map(); bodyPrims = new Map(); linkPrims = [];
         remove(slabPrim); slabPrim = null;
+        for (const p of apronPrims) remove(p); apronPrims = [];
       }
       function switchMode(next) {
         mode = next;
         clearAll();
         scenario = MACHINERY_SCENARIOS[next]();
         const [x0, y0, x1, y1] = scenario.extent;
-        // 场地坪（填方平台）：顶面 = SITE_LIFT_M，厚 1.2 m；物理地面 z = 0 的物体都落在顶面上
-        slabPrim = makePrim('box', [0.5, 0.5, 0.48]);
-        place(slabPrim, [(x0 + x1) / 2, (y0 + y1) / 2, -0.6], [x1 - x0 + 24, y1 - y0 + 24, 1.2]);
+        // 场地坪（填方平台）：沥青深灰 + 四周黄色警示边条（原浅灰大块发白无层次）
+        const mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
+        const sw = x1 - x0 + 24, sd = y1 - y0 + 24;
+        slabPrim = makePrim('box', [0.27, 0.29, 0.32]);
+        place(slabPrim, [mx, my, -0.6], [sw, sd, 1.2]);
+        for (const [ox, oy, w, d] of [[0, -(sd / 2 - 0.8), sw, 1.6], [0, sd / 2 - 0.8, sw, 1.6], [-(sw / 2 - 0.8), 0, 1.6, sd - 3.2], [sw / 2 - 0.8, 0, 1.6, sd - 3.2]]) {
+          const strip = makePrim('box', [0.88, 0.68, 0.12]);
+          place(strip, [mx + ox, my + oy, 0.03], [w, d, 0.08]);
+          apronPrims.push(strip);
+        }
         for (const p of document.querySelectorAll('#controls button[data-mode]')) p.classList.toggle('active', p.dataset.mode === next);
         syncVisuals(true);
         placeCamera(next);

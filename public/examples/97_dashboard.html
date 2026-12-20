@@ -124,6 +124,15 @@
     // ── URL 参数：与 90 页同款约定（scenario 传文件名，spec 经 vite /@fs 透传）──
     const urlQ = new URLSearchParams(location.search);
     const SIM_URL = urlQ.get('simUrl') || 'http://localhost:8895';
+    // 仅当显式传 ?simUrl= 或 ?live=1 才连 SSE 后端；默认离线演示编队（不刷连接被拒的资源错误）
+    const LIVE_SIM = urlQ.get('live') === '1' || !!urlQ.get('simUrl');
+    // 默认航拍机位：城市南侧 640 m、高 770 m、朝北俯视（pitch −50.3°）——原 300 m/−60° 贴城俯瞰时
+    // 15–85 m 灰盒楼体占满大半画面发灰；拉远抬高后城市占画面 ~60% 高 / ~62% 宽，周边底图与机标轨迹同框
+    const AERIAL_DIST_M = 640, AERIAL_H = 770;
+    const aerialView = () => ({
+      destination: { lon: ORIGIN.lon, lat: ORIGIN.lat - AERIAL_DIST_M / M_PER_DEG_LAT, height: AERIAL_H },
+      orientation: { heading: 0, pitch: -Math.atan2(AERIAL_H, AERIAL_DIST_M), roll: 0 },
+    });
     const INIT_FILE = urlQ.get('scenario') || 'guanggu-swarm-echelon.json';
     const INIT_SEED = urlQ.get('seed') || '42';
     const SPEC_DIR = 'D:\\work\\仿真\\scenario\\examples\\';   // 引导页同款：经 vite /@fs 读平台仓场景 JSON
@@ -402,6 +411,68 @@
     function closeSse() {
       if (es) { es.close(); es = null; }
     }
+    /** 单帧入库（SSE frame handler 与离线演示编队共用）：
+     *  无效帧红线（借鉴 WilhasonOceanMaster R9）——坏 JSON / pos_enu 缺失或非有限 →
+     *  丢弃本帧（保持上一有效帧渲染，绝不渲染 NaN 瞬移）；计数进 __DASH.badFrames。 */
+    function applyFrame(f) {
+      const p = f && f.pos_enu;
+      if (!Array.isArray(p) || p.length < 2 || !p.every(Number.isFinite)) { badFrames += 1; return; }
+      sseMsgCount += 1;
+      if (sseState !== 'done' && sseState !== 'offline') sseState = 'online';
+      const vid = f.vehicle_id ?? 0;
+      vehiclesLatest[vid] = f;
+      sampleTraj(vid, f);
+      handleEvents(vid, f);
+    }
+    /** 离线演示编队：默认不连本地 8895 后端（未启动时 EventSource 反复重连 → 控制台资源错误），
+     *  仅当 URL 显式给 ?simUrl= 或 ?live=1 才走 SSE；否则按 spec 机数合成 5Hz 帧喂同一条
+     *  applyFrame → 机标 / 轨迹 / 遥测卡 / 事件流全部照常工作。 */
+    let offlineTimer = null;
+    function startOfflineSim() {
+      closeSse();
+      if (offlineTimer) { clearInterval(offlineTimer); offlineTimer = null; }
+      const spec = specCache[curFile] || specCache[INIT_FILE];
+      const n = Math.max(1, (spec && spec.swarm && spec.swarm.count) || 2);
+      for (const k of Object.keys(vehiclesLatest)) delete vehiclesLatest[k];
+      for (const k of Object.keys(trajPts)) delete trajPts[k];
+      for (const k of Object.keys(lastSampleEnu)) delete lastSampleEnu[k];
+      seenEvKeys.clear();
+      for (const k of Object.keys(evCounts)) delete evCounts[k];
+      sseState = 'offline';
+      pushAlert({ type: 'sys' }, `未指定仿真后端：离线演示编队（${n} 机合成轨迹）`);
+      rebuildTrajEntities();
+      rebuildVCards();
+      const t0 = performance.now();
+      let tickN = 0;
+      const emit = () => {
+        const t = (performance.now() - t0) / 1000;
+        tickN += 1;
+        for (let vid = 0; vid < n; vid++) {
+          const ph = vid * 0.9;
+          const e = 190 * Math.sin(t * 0.12 + ph * 0.6) + 40 * Math.cos(t * 0.05 + ph);
+          const nn = 150 * Math.cos(t * 0.10 + ph * 0.6) + 30 * Math.sin(t * 0.07 + ph);
+          const u = 95 + 28 * Math.sin(t * 0.16 + ph) + vid * 6;
+          const de = 190 * 0.12 * Math.cos(t * 0.12 + ph * 0.6) - 40 * 0.05 * Math.sin(t * 0.05 + ph);
+          const dn = -150 * 0.10 * Math.sin(t * 0.10 + ph * 0.6) + 30 * 0.07 * Math.cos(t * 0.07 + ph);
+          const du = 28 * 0.16 * Math.cos(t * 0.16 + ph);
+          const { lon, lat } = enuToLonLat(e, nn);
+          const alt = ORIGIN.alt + u;
+          const ecef = engine.Cartesian3.fromDegrees(lon, lat, alt);
+          const yaw = Math.atan2(dn, de);
+          const soc = Math.max(0.15, Math.min(1, 0.88 - t * 0.0006 + vid * 0.015));
+          const events = (tickN % 40 === 0 && vid === 0)
+            ? [{ type: 'waypoint_reached', payload: { wp: (tickN / 40) % 2, radius_m: 20 } }] : [];
+          applyFrame({
+            vehicle_id: vid, sim_t_s: t,
+            pos_enu: [e, nn, u], pos_ecef: [ecef.x, ecef.y, ecef.z],
+            vel_e: [de, dn, du], quat: [Math.cos(yaw / 2), 0, 0, Math.sin(yaw / 2)],
+            battery: { soc, voltage_v: 22.4, remaining_s_est: soc / 0.0006 }, events,
+          });
+        }
+      };
+      emit();
+      offlineTimer = setInterval(emit, 200);
+    }
     function connectSse(file, seed) {
       closeSse();
       // 切场景复位运行态（城市不动：官方 swarm 族 8 场景 origin 实测全一致）
@@ -421,18 +492,9 @@
         `${SIM_URL}/stream?scenario=${encodeURIComponent(SPEC_DIR + file)}` +
         `&seed=${encodeURIComponent(seed)}`);
       es.addEventListener('frame', (ev) => {
-        // 无效帧红线（借鉴 WilhasonOceanMaster R9）：坏 JSON / pos_enu 缺失或非有限 →
-        // 丢弃本帧（保持上一有效帧渲染，绝不渲染 NaN 瞬移）；计数进 __DASH.badFrames
         let f = null;
         try { f = JSON.parse(ev.data); } catch (e) { badFrames += 1; return; }
-        const p = f && f.pos_enu;
-        if (!Array.isArray(p) || p.length < 2 || !p.every(Number.isFinite)) { badFrames += 1; return; }
-        sseMsgCount += 1;
-        if (sseState !== 'done') sseState = 'online';
-        const vid = f.vehicle_id ?? 0;
-        vehiclesLatest[vid] = f;
-        sampleTraj(vid, f);
-        handleEvents(vid, f);
+        applyFrame(f);
       });
       es.addEventListener('done', () => {
         sseState = 'done';
@@ -574,7 +636,8 @@
         if (spec.origin.lon !== ORIGIN.lon || spec.origin.lat !== ORIGIN.lat) {
           pushAlert({ type: 'sys' }, '警告：新场景 origin 与城市锚点不一致，白模可能偏离航线');
         }
-        connectSse(file, seed);
+        curFile = file; curSeed = seed;
+        if (LIVE_SIM) connectSse(file, seed); else startOfflineSim();
       });
     }
     document.getElementById('seedInput').value = INIT_SEED;
@@ -682,12 +745,9 @@
             orientation: { heading: hdg, pitch: -60 * Math.PI / 180, roll: 0 },
           });
         } else if (hM > CEIL_H) {
-          // 拉远超限顶回全景构图（12.8 万 km 无底洞 → 2km 俯瞰白膜全景，
+          // 拉远超限顶回全景构图（12.8 万 km 无底洞 → 回到默认航拍机位，
           // 直接定位 ORIGIN——缩放锚点漂移后的 lon/lat 不保证城市在画）
-          c.setView({
-            destination: { lon: ORIGIN.lon, lat: ORIGIN.lat, height: 2000 },
-            orientation: { heading: 0, pitch: -60 * Math.PI / 180, roll: 0 },
-          });
+          c.setView(aerialView());
         } else {
           // 城市出画判据 = 真实视锥投影(2026-09-30 实锤:单次 1200px 左拖后相机
           // 城市东侧 475m 朝北看,城市横向出画——"背后点积"与 dHoriz>1500 双双
@@ -703,10 +763,7 @@
           const sinceInput = performance.now() - lastInputEnd;
           if (lastInputEnd > 0 && sinceInput >= 600 && sinceInput < 3000) {
             if (hM > 2500 || dHoriz > 1500) {
-              c.setView({
-                destination: { lon: ORIGIN.lon, lat: ORIGIN.lat, height: 300 },
-                orientation: { heading: 0, pitch: -60 * Math.PI / 180, roll: 0 },
-              });
+              c.setView(aerialView());
               lastDragEnd = 0; lastWheelEnd = 0; // 已拉回，清标志防重复触发
               return;
             }
@@ -946,7 +1003,7 @@
         const fwd = quatRotateVec(f.quat, [1, 0, 0]);
         const mag = Math.hypot(fwd[0], fwd[1]) || 1;
         const hdE = fwd[0] / mag, hdN = fwd[1] / mag;   // 机头水平单位向量
-        const BACK_M = 90, UP_M = 55;
+        const BACK_M = 260, UP_M = 170;   // 拉远跟拍（原 90/55 贴机背，灰盒楼体几乎顶满画面）
         const cam = enuToLonLatAlt(e - hdE * BACK_M, n - hdN * BACK_M, u + UP_M);
         viewer.camera.setView({
           destination: { lon: cam.lon, lat: cam.lat, height: cam.alt },
@@ -1003,6 +1060,7 @@
           + (sseState === 'online' ? ' on' : sseState === 'done' ? ' done' : '');
         sseText.textContent =
           sseState === 'online' ? `SSE 在线（帧 ${sseMsgCount}）`
+          : sseState === 'offline' ? `演示模式（离线编队 · 帧 ${sseMsgCount}）`
           : sseState === 'connecting' ? 'SSE 连接中…'
           : sseState === 'done' ? '仿真完成'
           : sseState === 'error' ? 'SSE 断线重连中…' : 'SSE 未连接';
@@ -1032,8 +1090,8 @@
         ({ viewer: v } = await DemoUtils.startup({
           engine,
           // DemoUtils 内部走 fromDegrees（未压扁系），减去两系地表差值把开场
-          // 航拍放到压扁城市上空 1500m（城市 2026-09-30 迁入压扁世界贴影像）。
-          view: [ORIGIN.lon, ORIGIN.lat + 0.0015, 1500 - flatDropM()],
+          // 航拍放到城市南侧 640 m / 高 770 m 的斜俯视机位（城市 2026-09-30 迁入压扁世界贴影像）。
+          view: [ORIGIN.lon, ORIGIN.lat - AERIAL_DIST_M / 110540, AERIAL_H - flatDropM()],
           imagery: 'tianditu',
           title: 'F71 · 低空指挥大屏',
         }));
@@ -1044,21 +1102,18 @@
       }
       try {
         await demo(v, engine);
-        // 启动定位：白膜中心上空 300m 俯瞰（默认自由模式，第一眼就是白膜——2026-09-29 用户需求；
+        // 启动定位：默认斜俯视航拍机位（默认自由模式，城市白膜居中占画面中部——原 300m 贴城俯瞰灰盒占大半；
         // 跟拍按钮文案/高亮同步为关，点「跟随长机」才接管相机）
         try {
           document.getElementById('btnFollow')?.classList.remove('on');
           document.getElementById('btnFollow').textContent = '跟随长机: 关';
           document.getElementById('btnFree')?.classList.add('on');
-          v.camera.setView({
-            destination: { lon: ORIGIN.lon, lat: ORIGIN.lat, height: 300 },
-            orientation: { heading: 0, pitch: -60 * Math.PI / 180, roll: 0 },
-          });
+          v.camera.setView(aerialView());
         } catch (e) { console.warn('[97] 初始定位失败', e && e.message); }
         window.__DEMO_OK = true;
         window.__DASH.demoOk = true;
-        // 就绪即接通 SSE（URL scenario+seed；左栏点击走 switchScenario 重连）
-        connectSse(INIT_FILE, INIT_SEED);
+        // 就绪即接通数据：默认离线演示编队；URL 显式 ?simUrl=/?live=1 才连 SSE（scenario+seed，左栏点击走 switchScenario 重连）
+        if (LIVE_SIM) connectSse(INIT_FILE, INIT_SEED); else { curFile = INIT_FILE; curSeed = INIT_SEED; startOfflineSim(); }
       } catch (err) {
         window.__DEMO_OK = false;
         window.__DASH.initError = String((err && err.message) || err);

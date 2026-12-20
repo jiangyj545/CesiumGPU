@@ -77,11 +77,28 @@
 
     async function demo(viewer) {
       const $ = (id) => document.getElementById(id);
-      // 相机：中心南侧 ~920 m 俯视（pitch −0.62 rad ≈ −35.5°）
+      // 相机：B 区（gizmo 所在街区）正南 ~800 m、高 330 m、pitch −0.26 rad（≈ −15°）斜俯视——
+      // 引擎 fov 60° 作用于宽边，fovy=36°：pitch −15° 时上边缘 +3° → 天空与地平线入画（pitch −45° 时
+      // 上边缘 −27° 仍无天空）；原 290 m / pitch −31.5° 无天空，画面被米黄楼块铺满四边且蓝轴顶出画
       viewer.camera.setView({
-        destination: { lon: 114.4224, lat: 30.516, height: 920 },
-        orientation: { heading: 0, pitch: -0.62, roll: 0 },
+        destination: { lon: 114.4224, lat: 30.5178, height: 330 },
+        orientation: { heading: 0, pitch: -0.26, roll: 0 },
       });
+
+      // 物理大气天空：地平线以上画瑞利渐变天（无天空 pass 时顶部是一条纯黑带）；sunDirection 指向太阳
+      {
+        const lonR = 114.4224 * Math.PI / 180, latR = 30.5250 * Math.PI / 180;
+        const sE = [-Math.sin(lonR), Math.cos(lonR), 0];
+        const sN = [-Math.sin(latR) * Math.cos(lonR), -Math.sin(latR) * Math.sin(lonR), Math.cos(latR)];
+        const sU = [Math.cos(latR) * Math.cos(lonR), Math.cos(latR) * Math.sin(lonR), Math.sin(latR)];
+        const sunDir = [sE[0] * 0.45 - sN[0] * 0.35 + sU[0] * 0.82, sE[1] * 0.45 - sN[1] * 0.35 + sU[1] * 0.82, sE[2] * 0.45 - sN[2] * 0.35 + sU[2] * 0.82];
+        const sky = new engine.AtmosphereSky(viewer.context, {
+          sunDirection: sunDir, starIntensity: 0, sunIntensity: 8.5, sunDiskIntensity: 0.5,
+          mieG: 0.80, mieScale: 0.35, rayleighScale: 1.05,
+        });
+        sky.setDepthView(() => (viewer.scene.gbufferPass ? viewer.scene.gbufferPass.getDepthView() : null));
+        viewer.scene.effects.add(sky);
+      }
 
       // ── 1. 真实 Tileset3D（sample-city b3dm，武汉光谷）────────────────
       const tileset = new engine.Tileset3D({
@@ -141,9 +158,32 @@
         for (const ax of ['x', 'y', 'z']) {
           const pts = mode === 'rotate' ? axes.rings[ax] : axes.lines[ax];
           gizmoEntities.push(viewer.scene.entities.add({
-            polyline: { positions: pts, width: 3.5, color: axisCols[ax] },
+            polyline: { positions: pts, width: 7, color: axisCols[ax] },
           }));
         }
+        if (mode !== 'rotate') {
+          // 箭头：三轴端点各画两片垂直 V 翼（3D 锥形箭头的线框读法），中心白色手柄点
+          const RE = 6378137, AR = 22 / RE, HW = 10 / RE;
+          const dirOf = { x: axes.axisX, y: axes.axisY, z: axes.axisZ };
+          const perpOf = { x: [axes.axisY, axes.axisZ], y: [axes.axisZ, axes.axisX], z: [axes.axisX, axes.axisY] };
+          for (const ax of ['x', 'y', 'z']) {
+            const tip = axes.lines[ax][1], d = dirOf[ax];
+            for (const u of perpOf[ax]) {
+              const wing = (s) => new engine.Cartesian3(
+                tip.x - d.x * AR + u.x * HW * s,
+                tip.y - d.y * AR + u.y * HW * s,
+                tip.z - d.z * AR + u.z * HW * s,
+              );
+              gizmoEntities.push(viewer.scene.entities.add({
+                polyline: { positions: [wing(1), tip, wing(-1)], width: 6, color: axisCols[ax] },
+              }));
+            }
+          }
+        }
+        gizmoEntities.push(viewer.scene.entities.add({
+          position: gizmoOrigin,
+          point: { color: new engine.Color(1, 1, 1, 1), pixelSize: 12 },
+        }));
       }
 
       const flatFrame = viewer.scene.entities.add({

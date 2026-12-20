@@ -86,9 +86,23 @@
         controls.appendChild(btn);
       }
 
-      // 相机自发射点以西 30° 侧视（正俯视会压扁粒子柱）
+      // ── 大气天空 + 太阳方向（粒子柱衬在蓝天上，避免黑底裁边）──────────
+      const SUN = [-0.341, 0.687, 0.642]; // 北京上空白天太阳方向（归一化 ECEF）
+      try {
+        viewer.scene.lights[0].direction = [-SUN[0], -SUN[1], -SUN[2]];
+        const sky = new engine.AtmosphereSky(viewer.context, {
+          sunDirection: SUN, starIntensity: 0, sunIntensity: 8.5, sunDiskIntensity: 0.5,
+          mieG: 0.8, mieScale: 0.05, rayleighScale: 1.15,
+        });
+        sky.setDepthView(() => viewer.scene.gbufferPass ? viewer.scene.gbufferPass.getDepthView() : null);
+        viewer.scene.effects.add(sky);
+      } catch (err) { console.warn('AtmosphereSky 初始化失败', err); }
+
+      // 相机置于发射点以西约 600 km、海拔 450 km，向东俯视 -35°：
+      // 发射点落在画面中央，粒子柱向上伸展居中立柱（旧机位顶视偏 30° 把粒子挤出右缘）
       viewer.camera.setView({
-        destination: engine.Cartesian3.fromDegrees(EMITTER.lon - 30, EMITTER.lat, 4_000_000),
+        destination: { lon: EMITTER.lon - 7, lat: EMITTER.lat, height: 450_000 },
+        orientation: { heading: engine.CesiumMath.toRadians(90), pitch: engine.CesiumMath.toRadians(-35) },
       });
 
       setMode('fire');
@@ -100,7 +114,7 @@
       try {
         ({ viewer } = await DemoUtils.startup({
           engine,
-          view: [86.391, 39.907, 4_000_000],
+          view: [109.391, 39.907, 450_000],
           imagery: 'tianditu',
           title: '09 · 粒子系统 ParticleSystem',
         }));
