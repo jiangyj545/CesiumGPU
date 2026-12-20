@@ -1307,7 +1307,10 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
   // >2.2m 区域零回归（原本就不该 lime，青蓝 shallow 基色还原）。
   baseCol = mix( baseCol, lime, smoothstep( 2.2, 0.5, shoreDepth ) * 0.45 );
   // W4-look R2：tropical 水下更深蓝青（旧值对亮 Snell 窗对比不足 → 乳白雾）。
-  let uwWater = select( vec3<f32>( 0.05, 0.24, 0.34 ), vec3<f32>( 0.02, 0.15, 0.29 ), lookT );
+  // UW1：tropical 档水下水面色压深（旧 [0.02,0.15,0.29] 仰/平视读作浅蓝墙，
+  // 与暖沙、光柱对比不足）——掠射全反射看的是深处暗水，深蓝才衬得出光柱。
+  // 仅 underwater uw 分支消费（水上/ default 档该分量传不到着色）。
+  let uwWater = select( vec3<f32>( 0.05, 0.24, 0.34 ), vec3<f32>( 0.008, 0.070, 0.190 ), lookT );
   let waterTint = select( baseCol, uwWater, uw );
 
   // ── L5 物大气视觉：逐像素天空反射（T1）/ 太阳高光染色（T2）/ SSS（T3）──
@@ -1380,8 +1383,10 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
   // 0.78→0.92（bandCalm 谷 0.235→0.08，反射 ≈0.05、水体 L≈73<90）；峰带
   // 全量不动（条带白亮节奏保留）；40-120m 过渡带同门渐变、120m 外零回归。
   let bandCalm = 1.0 - 0.92 * nearW * ( 1.0 - swellBand );
+  // UW1：水下相机时反射天空项只留 0.14（水下 TIR 反射的是深处水体而非天空，
+  // 旧 1.0 让水下仰/平视水面读作亮蓝水墙；水上路径 select 恒 1 逐字节不变）。
   var col = waterTint * ( 0.88 + 0.12 * clamp( 1.0 - divg * 0.5, 0.0, 1.0 ) ) * albedoJit
-    + mix( skyRad, boatCol, objRefl ) * fresnel * 0.9 * bandCalm * shadowF * cloudF
+    + mix( skyRad, boatCol, objRefl ) * fresnel * 0.9 * bandCalm * shadowF * cloudF * select( 1.0, 0.14, uw )
     + vec3<f32>( spec ) * mix( vec3<f32>( 1.0 ), sunTint, flagSpecTint ) * bandCalm * shadowF * cloudF;
 
   // ── T-TROPICAL look 档（2026-10-22 复刻 threejswaterpro TROPICAL 观感）──
@@ -1683,7 +1688,10 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
     // 窗外 TIR 暗区：压向深青（基色 ×(0.10,0.28,0.34) + 常量暗青底），
     // tir 权重与窗权重互补——窗缘平滑、窗外沉暗。
     let tir = 1.0 - snell;
-    col = mix( col, col * vec3<f32>( 0.10, 0.28, 0.34 ) + vec3<f32>( 0.020, 0.075, 0.095 ), tir * 0.85 );
+    // UW1：tropical 档水下 TIR 暗区再压深（旧底 (0.020,0.075,0.095) 在
+    // 潜水水平构图读作浅蓝水墙，与暖沙/光柱对比不足）；default 档逐字节不变。
+    let tirDark = select( vec3<f32>( 0.020, 0.075, 0.095 ), vec3<f32>( 0.008, 0.032, 0.050 ), lookT );
+    col = mix( col, col * vec3<f32>( 0.10, 0.28, 0.34 ) + tirDark, tir * 0.85 );
     // 近边界亮 fringe：全反射率在临界角附近陡升——掠射内带（ndv≈0.61）
     // 最亮，乘波面斜率分量（slopeX/Z，FFT 法线）→ 亮带随浪起伏明暗摆动。
     let fr = ( ndv - 0.61 ) / 0.045;

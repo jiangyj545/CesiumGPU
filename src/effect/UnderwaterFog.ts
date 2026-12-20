@@ -59,6 +59,12 @@ export interface UnderwaterFogOptions {
    * Default: `6`
    */
   seabedDepthM?: number;
+  /**
+   * 清透热带海底观感档（UW1）：true 时走 shader 的 waterColor.w>0.5 新调色
+   * （纯 Beer 路长雾无基底薄纱、青绿→深蓝水体色阶、多尺度暖白海雪、体积
+   * 光柱片网）。默认 false → waterColor.w=0 → 旧路径逐字节零回归。
+   */
+  clearWater?: boolean;
 }
 
 /** 参数 UBO：5 x vec4 = 80 字节（布局见 UnderwaterFogShader 的 UWParams）。 */
@@ -96,6 +102,8 @@ export class UnderwaterFog implements IPass {
   private _sunDirOverride: [number, number, number] | null = null;
   /** 参考海床深度（米；水下俯视背景像素的水路长基准，0 = 关闭全雾）。 */
   private _seabedDepthM: number;
+  /** UW1 清透水下观感档（写 UBO waterColor.w；false = 0 旧路径零回归）。 */
+  private _clearWater: boolean;
   /** 效果时间尺度（0 = 冻结动画；与 OceanFFTWater.setTimeScale 同语义）。 */
   private _timeScale = 1;
   /** 缩放后累积时钟（UBO params0.x 的唯一来源；增量累积避免滑杆拖动跳变）。 */
@@ -138,11 +146,19 @@ export class UnderwaterFog implements IPass {
     this._particleDensity = opts?.particleDensity ?? 0.5;
     this._sunShaftIntensity = opts?.sunShaftIntensity ?? 0;
     this._seabedDepthM = opts?.seabedDepthM ?? 6;
+    this._clearWater = opts?.clearWater ?? false;
   }
 
   /** 手动开关水下模式（B1 在相机入水判定后调用）。 */
   setUnderwater(on: boolean): void {
     this._underwater = on;
+  }
+
+  /**
+   * UW1 清透水下观感档开关（UBO waterColor.w：1 = 新调色，0 = 旧路径）。
+   */
+  setClearWater(on: boolean): void {
+    this._clearWater = on;
   }
 
   /**
@@ -406,6 +422,7 @@ export class UnderwaterFog implements IPass {
     p[8]  = this._waterColor[0];
     p[9]  = this._waterColor[1];
     p[10] = this._waterColor[2];
+    p[11] = this._clearWater ? 1 : 0; // waterColor.w：UW1 新调色档（0 = 旧路径零回归）
     // 太阳方向（地球→太阳，归一化 ECEF；与 PostProcessManager.projectSun 同源约定）
     // 检查四轮：太阳双时间源脱钩修复——墙钟 SunPosition 与页面昼夜循环
     //（CelestialClock timeOfDay/dayOfYear）是两套太阳，脱钩时 godRay 瓣朝

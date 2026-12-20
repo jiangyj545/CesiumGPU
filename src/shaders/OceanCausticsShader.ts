@@ -205,7 +205,8 @@ struct FloorParams {
   seabed_uv: vec4<f32>,  // @112
   /** swashUv 仿射（P[32..35]）：swash 纹理米域 → [0,1]；scale 0 = 未绑定 → 解析路径。 */
   swash_uv : vec4<f32>,  // @128
-  /** gain.x：焦散增益（<=0 视为 1 旧值；96 页水下视图设 0.6 防沙面焦散过曝发白）。 */
+  /** gain.x：焦散增益（<=0 视为 1 旧值；96 页水下视图设 0.85 防沙面焦散过曝发白）；
+   *  gain.y：UW1 水下效果时刻（s，仅 uwCam 沙面分支的解析焦散网动画读；wet.y 恒为原 time）。 */
   gain     : vec4<f32>,  // @144
 }
 
@@ -252,6 +253,37 @@ fn vnoise( p : vec2<f32> ) -> f32 {
   let c = hash21( i + vec2<f32>( 0.0, 1.0 ) );
   let d = hash21( i + vec2<f32>( 1.0, 1.0 ) );
   return mix( mix( a, b, u.x ), mix( c, d, u.x ), u.y );
+}
+// ── UW1 水下沙面细节（仅 uwCam 分支使用，水上路径不调用）────────────────
+// 风浪沙波高度场：方向性主波列（λ≈0.75 m）+ 二次谐波（不对称脊）+ 交叉次级
+// 波（λ≈0.31 m）；低频 vnoise 扭曲相位让波脊弯曲分叉。返回 [-1,1]（相对幅度）。
+fn sandRipple( p : vec2<f32> ) -> f32 {
+  let warp = vnoise( p * 0.85 + vec2<f32>( 3.1, 7.7 ) ) * 2.4
+           + vnoise( p * 2.3 + vec2<f32>( 11.3, 5.9 ) ) * 0.55;
+  let ph  = dot( p, vec2<f32>( 0.82, 0.57 ) ) * 8.38 + warp;
+  let ph2 = dot( p, vec2<f32>( -0.45, 0.89 ) ) * 20.3 + warp * 1.6 + 1.9;
+  return ( sin( ph ) + 0.35 * sin( 2.0 * ph + 0.6 ) ) * 0.75 + sin( ph2 ) * 0.25;
+}
+// 逐像素解析焦散网（水下近景用）：经典折射光子迭代网（亮细丝 ↔ 暗网胞），
+// 清晰度不依赖 4096 焦散纹理的 0.122 m/texel（近景放大 20-80× 时纹理欠采样
+// 成软斑）。tt 为动画时间（s）。返回 ~[0, 1+]（高次幂收细亮丝）。
+fn causticWeb( p : vec2<f32>, tt : f32 ) -> f32 {
+  let TAU = 6.2831853;
+  var q = p * TAU;
+  q = q - floor( q / TAU ) * TAU - 250.0;
+  var ip = q;
+  var c = 1.0;
+  let inten = 0.005;
+  for ( var n = 0; n < 3; n = n + 1 ) {
+    let tn = tt * ( 1.0 - ( 3.5 / f32( n + 1 ) ) );
+    ip = q + vec2<f32>( cos( tn - ip.x ) + sin( tn + ip.y ), sin( tn - ip.y ) + cos( tn + ip.x ) );
+    c = c + 1.0 / length( vec2<f32>( q.x / ( sin( ip.x + tn ) / inten ), q.y / ( cos( ip.y + tn ) / inten ) ) );
+  }
+  c = c / 3.0;
+  c = 1.17 - pow( c, 1.4 );
+  // 阈值整形（阈值 0.58 / 域宽 0.30）：把原始网值的中段压回 0（暗网胞），
+  // 高段拉成亮脊——旧 pow(abs(c),6) 胞底 ~0.15-0.25 不黑，整片沙面发灰。
+  return pow( clamp( ( abs( c ) - 0.58 ) / 0.30, 0.0, 1.0 ), 1.45 );
 }
 @vertex
 fn vs_main( input : VSIn ) -> VSOut {
@@ -397,13 +429,74 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
 
   cNet *= select( 1.0, floorParams.gain.x, floorParams.gain.x > 0.0 );
 
+  // 水下相机旗标提前到着色分支前（UW1 水下沙面材质用）；与下方旧声明同值
+  let uwCam = floorParams.sunLocal.w > 0.5;
+  let distM = max( length( camPos - input.worldPos ), 1e-9 ) * EARTH_SCALE;
+
   // 沙色 × 焦散 + 深水衰减蓝（红先被吸收，越深越偏蓝）
   var col = floorParams.sandCol.rgb * cNet;
+
+  // ── UW1 水下沙面材质（仅 uwCam；水上路径逐字节不变）──────────────────────
+  // 旧水墨「沙色×cNet + 蓝雾」在水下读作泛白蓝软塌沙面（无沙纹/颗粒、焦散
+  // 糊斑；4096 纹理近景 0.122 m/texel 放大成软块）。水下重做：暖沙反照率
+  //（沙纹脊槽 + 大尺度斑驳 + 近场细颗粒）→ 阳关照度（近景逐像素解析焦散网
+  // × 纹理大尺度调制 × 沙纹 N·L，暖白）⊕ 天光/水体环境光（青蓝）→ 高光
+  // 软膝 → 水柱光谱吸收（红先失：近暖远青）。远景解析网淡出回纹理重映射网。
+  if ( uwCam ) {
+    let eps = 0.03;
+    let hR  = sandRipple( input.planeXZ );
+    let hRx = sandRipple( input.planeXZ + vec2<f32>( eps, 0.0 ) );
+    let hRz = sandRipple( input.planeXZ + vec2<f32>( 0.0, eps ) );
+    // 距离淡出：footM（米/像素）超过纹波波长 1/6 即隐没，防远场摩尔纹/噪点
+    let ripK = 1.0 - smoothstep( 0.05, 0.13, footM );
+    let dHx = ( hRx - hR ) / eps;
+    let dHz = ( hRz - hR ) / eps;
+    let nRip = normalize( vec3<f32>( - dHx * 0.13 * ripK, 1.0, - dHz * 0.13 * ripK ) );
+    // 折射后的太阳方向：refract 返回「下行」方向（y<0），沙面受光方向取其反
+    let Ls0 = refract( - floorParams.sunLocal.xyz, vec3<f32>( 0.0, 1.0, 0.0 ), 1.0 / 1.333 );
+    let LsUp = normalize( vec3<f32>( - Ls0.x, - Ls0.y, - Ls0.z ) );
+    let ndl = clamp( dot( nRip, LsUp ), 0.0, 1.0 );
+    let ripShade = clamp( ndl / max( LsUp.y, 0.15 ), 0.26, 1.62 );
+    // 沙质斑驳（大尺度，米级）+ 沙纹脊槽色调
+    let sandPatch = 0.82 + 0.36 * vnoise( input.planeXZ * 0.16 + vec2<f32>( 5.2, 2.7 ) );
+    let rippleTone = 0.80 + 0.30 * hR * ripK;
+    // 近场细颗粒（高频 vnoise + 中频碎斑），按足迹淡出防亚像素噪点
+    let grainFade = 1.0 - smoothstep( 0.004, 0.014, footM );
+    let fleckFade = 1.0 - smoothstep( 0.02, 0.06, footM );
+    let grain = vnoise( input.planeXZ * 70.0 ) - 0.5;
+    let fleck = vnoise( input.planeXZ * 23.0 + vec2<f32>( 9.1, 4.3 ) ) - 0.5;
+    let albedo = vec3<f32>( 1.00, 0.78, 0.44 ) * sandPatch * rippleTone
+               * ( 1.0 + grain * 0.34 * grainFade + fleck * 0.22 * fleckFade );
+
+    // 焦散网：近景走逐像素解析网（细亮丝清晰、随波摇曳）× 纹理大尺度调制
+    // （与 OceanCaustics 波场同步）；远景足迹超解析网 Nyquist 后淡回纹理
+    // 重映射网（按 lod 足迹抗混叠）。
+    let wtU = floorParams.gain.y; // UW1 brain/heart 时钟走空闲字段 gain.y（wet.y 恒为原 time，水上门控零影响）
+    let procFade = 1.0 - smoothstep( 0.025, 0.09, footM );
+    let texK = clamp( ( causticTex - 0.55 ) / 0.60, 0.0, 1.4 );
+    let pA = causticWeb( input.planeXZ * 0.72, wtU * 0.55 );
+    let pB = causticWeb( input.planeXZ * 1.85 + vec2<f32>( 7.3, 3.1 ), wtU * 0.80 + 1.7 );
+    let webP = clamp( pA + pB * 0.45, 0.0, 2.2 );
+    let tN = clamp( ( causticTex - 0.74 ) / 0.46, 0.0, 1.0 );
+    let webT = pow( tN, 2.0 ) + pow( tN, 5.0 ) * 0.8;
+    let net = min( mix( webT, webP * ( 0.28 + 1.10 * texK ), procFade ), 1.2 );
+    let crest = min( mix( pow( tN, 5.0 ), pow( pA, 2.0 ) * 0.9 + pow( pB, 2.5 ) * 0.35, procFade ), 1.4 );
+    // 阳关照度（暖白）× 沙纹 N·L ⊕ 天光/水体环境光（青蓝）：暗网胞沉到
+    // 暖沙中间调、亮脊推到近白——高对比细丝网是 lumStd/adjDlum 的直接来源。
+    // 沙纹 N·L 对直射项钳 [0.32,1.55]（防迎光脊叠满网成纯白炫光斑）。
+    let ripSun = clamp( ndl / max( LsUp.y, 0.15 ), 0.32, 1.55 );
+    let sunL = vec3<f32>( 1.00, 0.86, 0.62 ) * ( 0.062 + 4.9 * net ) * ripSun;
+    let ambL = vec3<f32>( 0.030, 0.060, 0.080 ) * ( 0.60 + 0.40 * ripShade );
+    col = albedo * ( sunL + ambL ) + vec3<f32>( 1.0, 0.96, 0.86 ) * crest * 0.95;
+    // 高光软膝（Reinhard 式）：脊芯不裁成整块纯白，保留内部丝状层次
+    col = col / ( 1.0 + 0.10 * col );
+    // 水柱光谱吸收（红先失）：近暖远青（散射染色交给 uwFog 的 in-scatter）
+    col *= exp( - distM * vec3<f32>( 0.018, 0.007, 0.004 ) );
+  }
 
   // ── 湿沙线（海洋 L4-B，tidewater Terrain.js 静态 fallback 直译）────────
   // shoreStrength=0 时 wetK/swashLine 恒 0，两个 mix 逐字节回到原着色；
   // 干沙（h > 2.0m）smoothstep 饱和为 0，完全不变色。
-  let distM = max( length( camPos - input.worldPos ), 1e-9 ) * EARTH_SCALE;
   let shoreStrength = max( floorParams.wet.x, 0.0 );
   let wt = floorParams.wet.y;
   // 掠射条纹修复：seabedH 从顶点插值（3.28m/quad，掠射角混叠成竖条）升级为
@@ -426,7 +519,7 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
   // 水下相机（sunLocal.w=1）：湿沙/深水/swash 浸水吸收是「水上隔水看沙」
   // 的近似，水下视角由 uwFog 水柱统一处理——双重叠加把整片水底压到近黑
   // （2026-09-30 实测 ~14×）。水下只留基础湿润（×0.85）+ 太阳仰角因子。
-  let uwCam = floorParams.sunLocal.w > 0.5;
+  // （uwCam 已在 UW1 沙面分支前声明）
   // 干湿过渡带斑驳 + 湿沙变暗（0.58）+ 轻去饱和偏蓝（0.97,0.98,1.00）
   let mottle = 0.7 + 0.3 * nz2;
   let wetK = smoothstep( 1.7, 0.5, seabedH + nz * 0.3 ) * shoreStrength * mottle * shoreFade;
@@ -501,8 +594,11 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
       // 动态湿沙带：海床低于当前水位即湿（前沿推进由模拟给出），0.3m 毛细
       // 边缘带 + 刚退出的湿痕渐隐
       let underW = smoothstep( 0.30, -0.10, seabedH - etaSw );
+      // UW1：水下相机仅沿岸浅水带（seabedH>-1.5m）保留 swash 湿润衰减；深水
+      // 沙面本就不在冲刷带内，旧式 underW≡1 把整片水下暖沙再压 14% 且偏蓝。
+      let underWU = underW * select( 1.0, smoothstep( -1.5, -0.2, seabedH ), uwCam );
       col = mix( col, col * select( 0.45, 0.72, uwCam ) * vec3<f32>( 0.96, 0.98, 1.0 ),
-                 min( underW * swashAmt * shoreFade, 1.0 ) );
+                 min( underWU * swashAmt * shoreFade, 1.0 ) );
       // 着水色联动：动态水深（与解析路径同款 ±0.15 钳制防过冲）；水下相机跳过
       let dkDyn = select( clamp( dSw * 0.08, 0.0, 0.5 ), 0.0, uwCam );
       col = mix( col, col * vec3<f32>( 0.45, 0.72, 1.0 ),
@@ -579,8 +675,8 @@ fn fs_main( input : VSOut ) -> @location(0) vec4<f32> {
   // 2026-10-06 Round4 检查差距3（远处发暗青黑回归）：暗青 fogCol 在远沙面
   // fog 高值区混出近黑青（uw-diag-r4 实锤）。改偏蓝 (0.01,0.16,0.28)——
   // 红先吸收的真实水色方向，近景（fog≈0）逐字节不变，远景混入偏蓝不闷黑。
-  let fogCol = select( floorParams.skyCol.rgb, vec3<f32>( 0.01, 0.16, 0.28 ), uwCam );
-  col = mix( col, fogCol, fog * select( 0.9, 0.35, uwCam ) );
+  let fogCol = select( floorParams.skyCol.rgb, vec3<f32>( 0.01, 0.11, 0.17 ), uwCam );
+  col = mix( col, fogCol, fog * select( 0.9, 0.22, uwCam ) );
   let b = max( abs( input.planeXZ.x ), abs( input.planeXZ.y ) ) / ( floorParams.spacing.y * 0.5 );
   let edge = 1.0 - smoothstep( bEdge, 1.0, b );
   // alpha 随雾衰减水下同款放宽（0.85→0.45）：旧值让远沙面 floor 透到

@@ -417,21 +417,16 @@
       //      → caustics(纹理生成) → floor(半透明叠画在水面上)
       //      → spray(船首喷雾粒子，GBuffer 深度测试) → uwFog(全屏罩)
       const uwFog = new engine.UnderwaterFog(context, {
-        // W4-look R2：水下过曝发白（下半亮度 188 / 白 51.9%）→ 更强更蓝的水色雾、粒子少些
-        intensity: 3.0,
-        waterColor: [0.004, 0.07, 0.21],  // 青绿（2026-11-01 检查差距3：水体灰白
-                                         // →青绿——红光先被水吸收，G≥B 碧透；
-                                         // 与 UnderwaterFog 默认值同步。旧
-                                         // [0.02,0.14,0.16] 偏暗蓝绿、雾发灰）
-        particleDensity: 0.18,           // W4-look R2：0.28→0.18（减少近景糊粒）
+        // UW1 清透热带海底观感档（clearWater → UBO waterColor.w=1 新调色）：
+        // 纯 Beer 路长雾（无基底薄纱）+ 青绿→深蓝水色阶 + 多尺度海雪 + 体积
+        // 光柱。旧档（W4-look R2 的 3.0 / [0.004,0.07,0.21]）把暖沙罩成泛白蓝。
+        clearWater: true,
+        intensity: 1.0,                  // 新调色曲线：纯 Beer 强度倍率（1.0 标定）
+        waterColor: [0.05, 0.33, 0.30],  // 新档 shader 内自带近青远蓝，此值仅旧路径用
+        particleDensity: 0.50,           // UW1：三层随机软颗粒海雪（0.18 旧档近景无物）
         seabedDepthM: 5,                 // 水下俯视参考海床深（沙洲周边 4-6 m）
       });
-      uwFog.setSunShaftIntensity(0.60); // W4-look R2：0.9→0.55（水下整体降亮） // Track G：水下太阳光柱（潜水观感）
-                                         // 0.45→0.9（2026-11-01 检查二轮差距2：
-                                         // 旧 pow5.5 瓣在低平潜水构图全帧塌到
-                                         // ~1/255；shader 改三瓣 + 穹顶 pow2.2 +
-                                         // 浅水归一化后按 0.9 标定差分 8-15+/255。
-                                         // 默认值保持 0 = godRays.spec 零回归钉）
+      uwFog.setSunShaftIntensity(0.85); // 体积光柱 + HG 眩光（refreshSun 按昼光倍率下发）
       // 距离衰减雾（水下应该是透明的）：G-Buffer worldPos 重建水下路径长，
       // 近处海床/沙洲/焦散透出、远处渐蓝（未绑定为均匀俯仰近似）
       uwFog.setScenePosView(() => viewer.scene.gbufferPass
@@ -519,7 +514,7 @@
         viewer.scene.lights[0].direction = [-sun[0], -sun[1], -sun[2]];
         // 夜间收敛：水下光柱随昼光衰减；焦散在民用暮光以下整体关闭
         //（floor 保留——湿沙不受光随 sunLocal 翻到背光面自然变暗）
-        uwFog.setSunShaftIntensity(sunShaftOn ? 0.60 * daylight : 0);
+        uwFog.setSunShaftIntensity(sunShaftOn ? 0.85 * daylight : 0);
         caustics.show = causticsUserOn && daylight > 0.02;
         const elEl = document.getElementById('sunElVal');
         if (elEl) elEl.textContent = elDeg.toFixed(1);
@@ -605,7 +600,10 @@
       bindSlider('windDir', 'windDirVal', (v) => String(Math.round(v)), (v) => ocean.setWindDirection(v));
       bindSlider('choppiness', 'choppinessVal', (v) => v.toFixed(2), (v) => ocean.setChoppiness(v));
       bindSlider('foamBias', 'foamBiasVal', (v) => v.toFixed(2), (v) => ocean.setFoamBias(v));
-      bindSlider('timeScale', 'timeScaleVal', (v) => v.toFixed(1), (v) => { ocean.setTimeScale(v); uwFog.setTimeScale(v); });
+      // UW1：floor.setTimeScale 写 FloorParams.gain.y（仅水下沙面解析焦散网读，
+      // wet.y 出口恒为原 time）→ 水下沙面/焦散动画与海面/水下雾同钟（默认 1.6、
+      // 0 = 冻结），水上湿沙/runup/swash 相位与旧版逐字节一致。
+      bindSlider('timeScale', 'timeScaleVal', (v) => v.toFixed(1), (v) => { ocean.setTimeScale(v); uwFog.setTimeScale(v); floor.setTimeScale(v); });
 
       // ── 8. 巡航船：程序化盒体（无外部模型），沿椭圆航线 arc-length 巡航 ─
       function boxGeo(sx, sy, sz, ox = 0, oy = 0, oz = 0) {
@@ -804,12 +802,16 @@
           // 根本不在此构图的画面主体内。潜水改为飞到沙洲 tile 南缘上方水下 3 m、
           // -25° 俯视沙面：焦散网（CausticsFloor 500m tile）满画幅，网纹直接
           // 进中央 40% 评测区；上浮仍回 savedAbove 水上机位。
+          // UW1 潜水构图重定：旧机位朝北（heading 0）而 day170 15:30 太阳在
+          // 西偏南（方位 273.9°、仰角 43.4°），光柱/前向散射全在画面外；沙面
+          // 又是 -15° 平视的泛白带。新机位在沙洲东缘外侧 160 m、水下 2.4 m，
+          // 朝西对着太阳（heading 274°、-8°）：近景沙纹/细焦散网（4 m 上方沙
+          // 面）、中景沙洲斜坡与亮沙（~50 m 处岸线）、上方 1/4 画面为水体与
+          // 光柱；上浮仍恢复 savedAbove 水上机位。
+          const [diveLon, diveLat] = planeToLonLat(-410, -520); // 沙洲中心(-570,-500) 东 160 m / 南 20 m
           viewer.camera.flyTo({
-            destination: { lon: sbLon, lat: sbLat - 0.0022, height: -3 },
-            // W4-look R3.5：俯仰 -25°→-15°——-25° 满画幅沙面焦散网读作「平面白网 +
-            // 奶蓝罩」无纵深；-15° 下沙洲水下斜坡成远岸山脊线、上方露出深蓝水体，
-            // 近清远浊的水路层次直接进画（焦散网仍占画面下 2/3）。
-            orientation: { heading: 0, pitch: -15 * Math.PI / 180 }, // 俯视沙面焦散网
+            destination: { lon: diveLon, lat: diveLat, height: -2.4 },
+            orientation: { heading: 274 * Math.PI / 180, pitch: -8 * Math.PI / 180 },
           });
         } else if (savedAbove) {
           viewer.camera.flyTo({
@@ -1031,6 +1033,7 @@
         setTimeScale(v) {
           ocean.setTimeScale(v);
           uwFog.setTimeScale(v); // 检查三轮差距2：水下雾/光柱同钟冻结（A/B 纯瓣差分）
+          floor.setTimeScale(v); // UW1：写 gain.y（仅水下沙面解析焦散网读；水上 wet.y 不变）
           const el = document.getElementById('timeScale');
           if (el) { el.value = String(v); document.getElementById('timeScaleVal').textContent = v.toFixed(1); }
         },

@@ -46,7 +46,7 @@ struct CameraUniforms {
 struct UWParams {
   params0    : vec4<f32>,   // @0   x = time (s), y = intensity, z = particleDensity, w = hasScenePos(0/1)
   viewport   : vec4<f32>,   // @16  xy = 画布尺寸 (px), z = 海面球半径（归一化 ECEF）, w = 参考海床深（米，0=关）
-  waterColor : vec4<f32>,   // @32  rgb = 水体染色, w = unused
+  waterColor : vec4<f32>,   // @32  rgb = 水体染色（旧路径）, w = UW1 clearWater 档（0=关旧路径 / 1=清透热带海底档）
   sunShaft   : vec4<f32>,   // @48  xyz = 太阳方向（归一化 ECEF，指向太阳）, w = sunShaftIntensity（默认 0 = 关）
   hgLobes    : vec4<f32>,   // @64  x = 双叶 HG 前向强瓣 g1（默认 0.85）, y = 宽瓣 g2（默认 0.25）, z/w = 预留 pad 0
 }
@@ -89,6 +89,46 @@ fn particleLayer(p: vec2<f32>, cells: f32, t: f32, seed: f32) -> f32 {
   let spark = 1.0 - smoothstep(0.0, 0.05, length(local));
   let tw    = 0.55 + 0.45 * sin(t * (1.1 + h1 * 1.7) + h1 * 6.2832);
   return spark * tw;
+}
+
+// ── UW1 清透热带海底观感（waterColor.w > 0.5 新档；默认 0 走旧路径零回归）──
+// 海雪层：每格一枚随机原点/大小/亮度的软颗粒（半数格为空 + 软边 → 不规则，
+// 不再规则点阵），缓慢漂移 + 独立呼吸闪烁。
+fn snowLayer(p: vec2<f32>, cells: f32, t: f32, seed: f32) -> f32 {
+  let g  = p * cells;
+  let id = floor(g);
+  let h1 = hash21(id + seed + 1.3);
+  let h2 = hash21(id + seed + 7.9);
+  let h3 = hash21(id + seed + 13.1);
+  let h4 = hash21(id + seed + 23.7);
+  let center = vec2<f32>(0.28 + 0.44 * h1, 0.28 + 0.44 * h2)
+    + vec2<f32>(sin(t * (0.10 + 0.08 * h3) + h4 * 6.2832),
+                cos(t * (0.08 + 0.06 * h1) + h2 * 6.2832)) * 0.10;
+  let d = fract(g) - center;
+  let size = 0.022 + 0.060 * h3 * h3;
+  let b = 1.0 - smoothstep(size * 0.15, size, length(d));
+  let tw = 0.50 + 0.50 * sin(t * (0.8 + 1.2 * h4) + h1 * 6.2832);
+  return b * tw * step(0.50, h4);
+}
+
+// 体积光柱片网（太阳方向正交平面坐标，米域）：经典折射光子网近似——
+// 亮细线网 ↔ 暗格，t 缓慢推进产生光柱摇曳。返回 ~[0,1+]，pow 收细亮丝。
+fn shaftNet(p: vec2<f32>, t: f32) -> f32 {
+  let TAU = 6.2831853;
+  var q = p * TAU;
+  q = q - floor(q / TAU) * TAU - 250.0;
+  var ip = q;
+  var c = 1.0;
+  let inten = 0.005;
+  for (var n = 0; n < 3; n = n + 1) {
+    let tt = t * (1.0 - (3.5 / f32(n + 1)));
+    ip = q + vec2<f32>(cos(tt - ip.x) + sin(tt + ip.y), sin(tt - ip.y) + cos(tt + ip.x));
+    c = c + 1.0 / length(vec2<f32>(q.x / (sin(ip.x + tt) / inten), q.y / (cos(ip.y + tt) / inten)));
+  }
+  c = c / 3.0;
+  c = 1.17 - pow(c, 1.4);
+  // pow11 收细亮丝 + ×2 抬峰（pow5 底面太高成均匀辉光，pow16 过稀）
+  return pow(abs(c), 11.0) * 2.0;
 }
 
 @fragment
@@ -140,6 +180,9 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   var pathFade = 0.0;  // Beer 路长因子（0 近 → 1 远），供红光吸收用
   let fogBase = mix(0.22, 0.45, lookDown);
   var fog     = 0.0;
+  // UW1：像素水路长（米）透出分支（体积光柱积分用）；无场景位置时取 8 m
+  let newMode = uw.waterColor.w > 0.5;
+  var waterPath = 0.0;
   if ( uw.params0.w > 0.5 ) {
     // 世界射线（与 AtmosphereSky.fs_main 同式：view 行 = 相机基，proj 对角）
     let camR = vec3<f32>(cam.viewMatrix[0][0], cam.viewMatrix[1][0], cam.viewMatrix[2][0]);
@@ -181,7 +224,10 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
       // =1px 硬线）。出射距同样封顶 50m：掠射带雾与俯视侧等值 C0 连续，
       // 地平带成宽软平台（雾 ~0.63），沙洲辉光上缘软溶解；陡仰角（>6°，
       // 出射 <50m）不受影响，抬头 3m 即透的既定观感不变。
-      distPx = min( max(tExit, 0.0) * 6378137.0, 50.0 );
+      // UW1：新档仰视背景（掠射水面 TIR）路程封顶 50→200 m——掠射看的是
+      // 深处暗水（深蓝水墙），不再透出浅蓝水面本色，衬出暖沙与光柱对比。
+      let bgCap = select(50.0, 200.0, newMode);
+      distPx = min( max(tExit, 0.0) * 6378137.0, bgCap );
     } else {
       distPx = length( wp - ro ) * 6378137.0;
     }
@@ -197,8 +243,19 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     // 观感（σ=0.015 本体密度）不变。
     fogDist = mix( fogDist, fogDist * fogDist * ( 3.0 - 2.0 * fogDist ), 0.35 );
     pathFade = fogDist;
-    fog = clamp( ( fogBase * 0.22 + fogDist * 1.0 ) * intensity, 0.0, 0.92 );
+    waterPath = distPx;
+    if ( newMode ) {
+      // UW1 清透水色：无均匀基底薄纱（旧 fogBase×0.22×intensity 把近景暖沙
+      // 也罩上一层青纱）——纯 Beer 路长曲线，近清远浊（3 m≈0.11、10 m≈0.33、
+      // 20 m≈0.55、50 m≈0.86，强度倍率走 intensity）。
+      let fdNew = 1.0 - exp( - distPx * 0.024 );
+      pathFade = fdNew;
+      fog = clamp( fdNew * intensity, 0.0, 0.92 );
+    } else {
+      fog = clamp( ( fogBase * 0.22 + fogDist * 1.0 ) * intensity, 0.0, 0.92 );
+    }
   } else {
+    waterPath = 8.0;
     fog = clamp( fogBase * ( 0.6 + 0.4 * vig ) * intensity, 0.0, 0.85 );
   }
 
@@ -215,12 +272,32 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   tint = min(tint, vec3<f32>(1.0));
   tint = mix(tint, tint * 0.55, vig * 0.6);
   tint = mix(tint, tint * depthDim, 0.35);
+  if (newMode) {
+    // UW1 水体色阶：近处水体散射 = 透光青绿（暖沙能透出来），随路长沉入
+    // 深蓝（青绿→深蓝）；抬头/朝光方向略提亮（前向散射），边缘轻暗角。
+    let nearC = vec3<f32>(0.022, 0.11, 0.15);
+    let deepC = vec3<f32>(0.002, 0.012, 0.062);
+    let kFar  = smoothstep(0.08, 0.80, pathFade);
+    tint = mix(nearC, deepC, kFar);
+    tint = tint * (0.88 + 0.32 * lookUp);
+    tint = tint * mix(1.0, depthDim, 0.30);
+    tint = tint * (1.0 - 0.30 * vig);
+    // 边缘暗角叠加到雾浓度：四角更深的水色（纵深暗角），压暗边缘提层次
+    fog = clamp(fog + vig * 0.20, 0.0, 0.92);
+  }
 
   // ── 2、浮动颗粒：两层 hash 点阵，密度受 particleDensity 调制 ───────
   let sp = vec2<f32>(in.uv.x * aspect, in.uv.y);
   let p1 = particleLayer(sp,  9.0, t, 0.0);
   let p2 = particleLayer(sp, 17.0, t * 1.35 + 3.7, 19.19);
-  let particles = clamp(p1 + p2 * 0.6, 0.0, 1.0) * dens * intensity;
+  var particles = clamp(p1 + p2 * 0.6, 0.0, 1.0) * dens * intensity;
+  if (newMode) {
+    // UW1 海雪：三层随机软颗粒（大稀 / 中 / 细密），迎光暖白闪点
+    let sA = snowLayer(sp,  7.0, t, 0.0);
+    let sB = snowLayer(sp, 15.0, t * 1.2 + 4.3, 19.19);
+    let sC = snowLayer(sp, 33.0, t * 0.8 + 9.1, 37.7);
+    particles = clamp(sA + sB * 0.75 + sC * 0.50, 0.0, 1.6) * dens * intensity;
+  }
 
   // ── 3、焦散光斑：两层正弦波纹相乘缓动（抬头方向权重更大）──────────
   // 2026-09-30 假波纹收敛：真焦散网（CausticsFloor）已是水下主体后，此
@@ -229,8 +306,16 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   // 的光斑语义不变），pow 2.6→3.2 收窄。
   let w1 = sin(sp.x * 9.0 + sp.y * 4.0 + t * 1.70);
   let w2 = sin(sp.x * 3.5 - sp.y * 7.5 - t * 1.15);
-  let shimmer = pow(clamp(w1 * w2, 0.0, 1.0), 3.2);
-  let shafts  = shimmer * (0.04 + 0.66 * lookUp) * intensity;
+  var shimmer = pow(clamp(w1 * w2, 0.0, 1.0), 3.2);
+  var shafts  = shimmer * (0.04 + 0.66 * lookUp) * intensity;
+  if (newMode) {
+    // UW1：旧 w1·w2 大格点在仰视被 ×0.66·intensity 放大成「bokeh 雪片」——
+    // 改高频细碎水面亮斑，只作光柱的微闪调制、不单独成斑
+    let sw1 = sin(sp.x * 31.0 + sp.y * 9.0 + t * 1.9);
+    let sw2 = sin(sp.x * 11.0 - sp.y * 27.0 - t * 1.3);
+    shimmer = pow(clamp(sw1 * sw2 * 0.5 + 0.5, 0.0, 1.0), 3.0);
+    shafts  = shimmer * 0.10 * intensity * (0.25 + 0.75 * lookUp);
+  }
 
   // ── 4、水下太阳光柱（Track G 联动，god rays 的水下侧近似）───────────
   // 检查差距1（2026-11-01 重写）：旧版只有屏幕空间 HG 中心亮斑（hg 随屏幕
@@ -327,6 +412,30 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         // lookUp 权只保留给 HG 眩光项（「朝上看穿透水面被眩光」语义）。
         sunBeam = vec3<f32>(ph * streak * shimmer) * above * sInt * (0.35 + 0.65 * lookUp)
                 + vec3<f32>(godRay) * above * sInt * 0.85;
+        if (newMode) {
+          // UW1 体积光柱：沿视线积分太阳正交平面上的光束片网（shaftNet）——
+          // 亮片沿折射太阳方向延伸，视线穿过累积成斜射光柱；朝太阳侧更强
+          // （前向散射），与上方 HG 眩光/瓣并存但压到 0.45 权重让光柱成主体。
+          let LsU = refract(-sunDir, up, 1.0 / 1.333);
+          let e1r = cross(LsU, up);
+          let e1  = e1r / max(length(e1r), 1e-4);
+          let e2  = cross(LsU, e1);
+          let pathLen = clamp(waterPath, 0.6, 26.0);
+          var acc = 0.0;
+          // 片网：pow11 细亮丝；8 步积分（步长 ~pathLen/8 < 片胞 5 m，防 5 步
+          // 4 m 步长与胞周期同量级的采样混叠 → 束状噪点/宽辉光）
+          for (var k = 0; k < 8; k = k + 1) {
+            let s = pathLen * (f32(k) + 0.5) * 0.125;
+            let q = rdB * s;
+            acc = acc + shaftNet(vec2<f32>(dot(q, e1), dot(q, e2)) * 0.20, t) * exp(-s * 0.07);
+          }
+          acc = acc * pathLen * 0.125;
+          let fwd = 0.25 + 0.75 * pow(cosA, 2.5);
+          let volBeam = min(acc * fwd * shallowK * above * sInt * 0.24, 1.15);
+          // UW1：新档以体积光束为主体——旧平滑 godRay 穹顶/瓣（全帧均匀 +0.2）
+          // 会把深蓝水体垫成平亮蓝墙，压成 0.12 只留一层暖雾底。
+          sunBeam = sunBeam * 0.12 + vec3<f32>(1.0, 0.94, 0.84) * volBeam * 1.15;
+        }
       }
     }
   }
@@ -334,10 +443,16 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   // ── 输出：premultiplied（rgb 已乘覆盖权重），高光在薄雾区
   //    自然呈加性提亮；intensity = 0 且 sInt = 0 → rgb/alpha 全 0 →
   //    dst 原样保留（零贡献/零回归）──
-  let lift   = (particles * 0.35 + shafts * 0.30) * vec3<f32>(0.55, 0.85, 0.90)
+  var lift   = (particles * 0.35 + shafts * 0.30) * vec3<f32>(0.55, 0.85, 0.90)
              + sunBeam * 0.5 * vec3<f32>(0.55, 0.85, 0.90) * mix(1.0, depthDim, 0.5);
+  var alpha  = clamp(fog + (particles + shafts) * 0.25 + dot(sunBeam, vec3<f32>(0.3333)) * 0.4, 0.0, 1.0);
+  if (newMode) {
+    // UW1：海雪偏暖白、光柱暖白金（水下散射的白日暖光），浓度随深度衰减
+    lift  = (particles * 0.50 + shafts * 0.20) * vec3<f32>(0.86, 0.93, 0.82)
+          + sunBeam * 0.55 * vec3<f32>(0.76, 0.94, 0.90) * mix(1.0, depthDim, 0.4);
+    alpha = clamp(fog + (particles + shafts) * 0.22 + dot(sunBeam, vec3<f32>(0.3333)) * 0.35, 0.0, 1.0);
+  }
   let rgb    = tint * fog + lift;
-  let alpha  = clamp(fog + (particles + shafts) * 0.25 + dot(sunBeam, vec3<f32>(0.3333)) * 0.4, 0.0, 1.0);
   return vec4<f32>(rgb, alpha);
 }
 `;

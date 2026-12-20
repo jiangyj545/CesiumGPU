@@ -119,6 +119,17 @@ export class CausticsFloor implements IPass {
   private _failed = false;
   /** T5 真 HDR：当前管线目标格式（构造期 = preferredFormat，Scene 逐帧下发后跟随）。 */
   private _targetFormat: GPUTextureFormat;
+  /**
+   * UW1 水下效果时间尺度（同 OceanFFTWater / UnderwaterFog.setTimeScale 语义）：
+   * 0 = 冻结水下程序化焦散网（A/B 差分纯形态）。缩放后时刻写 gain.y（P[37]），
+   * 仅 uwCam 分支消费；wet.y（P[25]）恒为原 time，水上路径逐字节不变。首次
+   * 调用后在当前时刻锚定，按 (time − 锚点)·scale 累积（切换无跳变）。
+   */
+  private _timeScale = 1;
+  private _timeActive = false;
+  private _timeAnchorRaw = 0;
+  private _timeAnchorEff = 0;
+  private _lastTime = 0;
 
   constructor(context: Context, options: CausticsFloorOptions) {
     const [lon, lat] = options.center;
@@ -259,6 +270,26 @@ export class CausticsFloor implements IPass {
    */
   setSwash(intensity: number): void {
     this.swash = Number.isFinite(intensity) ? Math.min(1, Math.max(0, intensity)) : 0;
+  }
+
+  /**
+   * UW1 水下效果时间尺度（0 = 冻结水下程序化焦散网；≥0 有效，与
+   * OceanFFTWater.setTimeScale 同语义；非法值抛错）。缩放后时刻写 gain.y，
+   * 仅水下沙面分支消费——wet.y 恒为原 time（水上湿沙/runup/swash 相位不变）。
+   */
+  setTimeScale(v: number): void {
+    if (!Number.isFinite(v) || v < 0) {
+      throw new Error(`CausticsFloor.setTimeScale: 非法 ${v}`);
+    }
+    if (this._timeActive) {
+      this._timeAnchorEff += (this._lastTime - this._timeAnchorRaw) * this._timeScale;
+      this._timeAnchorRaw = this._lastTime;
+    } else {
+      this._timeActive = true;
+      this._timeAnchorRaw = this._lastTime;
+      this._timeAnchorEff = this._lastTime;
+    }
+    this._timeScale = v;
   }
 
   /** 绑定焦散纹理来源（OceanCaustics 实例，读其 causticsTexture / 焦面深度配置）。 */
@@ -402,6 +433,11 @@ export class CausticsFloor implements IPass {
   execute(encoder: GPUCommandEncoder, target: GPUTextureView, time: number): void {
     this.prepare();
     if (this._failed) return;
+    // 效果时刻（UW1）：未调 setTimeScale → 逐字节透传；调用后按锚定累积
+    const tEff = this._timeActive
+      ? this._timeAnchorEff + (time - this._timeAnchorRaw) * this._timeScale
+      : time;
+    this._lastTime = time;
 
     const cam = this._camera;
     const caustics = this._source?.causticsTexture ?? null;
@@ -446,6 +482,7 @@ export class CausticsFloor implements IPass {
     P.set(SKY_COLOR, 20);
     P[24] = Number.isFinite(this.shoreStrength) ? Math.max(0, this.shoreStrength) : 0; // wet.x 湿沙强度（0=关）
     P[36] = this._causticGain;                             // gain.x 焦散增益（1=旧值）
+    P[37] = tEff;                                          // gain.y UW1 水下效果时刻（仅 uwCam 分支读；wet.y 恒为原 time）
     P[25] = time;                                          // wet.y 效果时间（s，浪痕呼吸）
     P[26] = this._seabed ? 1.0 : 0.0;                      // wet.z 高度模式（1=ECEF 已含海拔）
     P[27] = Number.isFinite(this.swash) ? Math.min(1, Math.max(0, this.swash)) : 0; // wet.w swash 冲刷强度（0=关）
