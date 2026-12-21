@@ -36,6 +36,7 @@
 - `OceanFFTWater` 未绑定大气时的占位 UBO（`OceanFFTAtmoFallbackUBO`）64 B → `max(AtmosphereParams 64 B, SkyParams 96 B)`：关「大气反射」（`setSkyReflect(false)`）后 binding 18 的 96 B 布局校验失败并停帧。
 - 96_oceanFFT 细丝泡沫贴图加载竞态：命中缓存时 `FoamFilamentsTexture.load()` 在 `const ocean = new …` 前兑现，`then` 里引用 `ocean` 抛 TDZ `ReferenceError` 被当作「加载失败」吞掉 → 细丝泡沫从未生效；改为 `ocean` 构造后再挂 `then`。
 - `scripts/bench/diag.mjs` 写 `frames.json` 时顶层键 `frames` 重复（请求帧数覆盖帧数组），请求帧数改记 `requestedFrames`。
+- 镜像同步 `.github/workflows/mirror-sync.yml` 对要求登录的 gitee 仓 clone 失败（`fatal: could not read Username for 'https://gitee.com'`）：GitHub 仓配置 `GITEE_USERNAME` / `GITEE_TOKEN` 两个仓库 Secret 时，clone 改用 Gitee 私人令牌 Basic 认证（凭据经 `git -c http.extraHeader` 传递，不拼进 URL、不打印到日志；clone 后清掉可能写入镜像仓 config 的凭据头，避免与推 GitHub 的 `GITHUB_TOKEN` 头叠加）；两个 Secret 都未配置时保持匿名克隆，只配一个直接报错退出。`GIT_TERMINAL_PROMPT=0` 让缺凭据 / 认证失败快速报错而不是等待输入。Secret 配置与私人令牌生成步骤见该文件顶部注释与 `docs/releasing.md`。
 
 ## [0.1.0] - 2026-12-20
 

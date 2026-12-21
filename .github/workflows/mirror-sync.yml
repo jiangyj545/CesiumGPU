@@ -4,7 +4,12 @@
 # 执行；在 gitee 主仓里它不产生任何动作（Gitee 不运行 GitHub Actions）。
 #
 # 做什么：每日定时（UTC 03:17）或手动触发时，在 GitHub 托管的 ubuntu runner 上
-#   1. 无需凭据 `git clone --mirror` gitee 公开主仓（要求 gitee 仓保持 public）；
+#   1. `git clone --mirror` gitee 主仓：
+#      - 仓库 Secrets 配了 `GITEE_USERNAME` + `GITEE_TOKEN` 时，用 Gitee 私人令牌做 Basic
+#        认证（凭据经 `git -c http.extraHeader="AUTHORIZATION: basic ..."` 传递，不拼进 URL、
+#        不打印到日志；gitee 仓为私有仓或匿名 clone 被要求登录时走这条）；
+#      - 两者都未配置时退回匿名 HTTPS clone（要求 gitee 仓保持 public）；
+#      - 只配了其中一个视为配置错误，直接失败（不静默退回匿名 clone）。
 #   2. `git push --mirror` 到本镜像仓，使用仓库自带的临时 `GITHUB_TOKEN`
 #      （`permissions: contents: write` 已在 workflow 级显式声明，无需自建 PAT/secret）；
 #      token 不拼进 remote URL，而是经 `git -c http.extraHeader="AUTHORIZATION: basic ..."` 传递
@@ -12,19 +17,29 @@
 #   3. 推送失败最多重试 2 次（共 3 次尝试，退避 10s / 20s）。
 #
 # ── Owner bootstrap（首次启用步骤，凭据与仓权限由 owner 配置，不在仓库写 token）──
-#   1. 先保证 gitee 主仓为公开仓，且本地已完成首次手动同步（运行 `node scripts/sync-github.mjs`
-#      把 main + tags 推到 GitHub）；本 workflow 文件随该次推送进入镜像仓后才会出现在
-#      GitHub Actions 列表中。若此前已在 GitHub 仓手动建过仓库，直接用上面的脚本推送即可。
-#   2. GitHub 仓 Settings → Actions → General：确认 Actions 允许运行（默认启用）；
+#   1. 准备 gitee 克隆凭据（二选一）：
+#      - gitee 主仓为公开仓：可跳过，clone 走匿名 HTTPS；
+#      - gitee 主仓为私有仓（或匿名 clone 报 `fatal: could not read Username for 'https://gitee.com'`）：
+#        GitHub 仓 Settings → Secrets and variables → Actions → New repository secret，新建两个
+#        仓库级 Secret（名字必须完全一致）：
+#          · `GITEE_USERNAME`：Gitee 账号用户名（个人主页 https://gitee.com/<用户名> 里的名字；
+#            该账号须对 gitee 主仓 jiangyunjie/cesium-gpu 有读权限）；
+#          · `GITEE_TOKEN`：Gitee 私人令牌（Personal Access Token），生成方法见下节。
+#   2. 本地已完成首次手动同步（运行 `node scripts/sync-github.mjs` 把 main + tags 推到 GitHub）；
+#      本 workflow 文件也随该次推送才进入镜像仓，改动需推送后才会在 GitHub Actions 里生效。
+#   3. GitHub 仓 Settings → Actions → General：确认 Actions 允许运行（默认启用）；
 #      本 workflow 已在顶层声明 `permissions: contents: write`，若组织策略禁用了
 #      workflow 写权限，需 owner 在仓库设置中放行。
-#   3. 手动验证一次：GitHub 仓 Actions → “Mirror Sync” → Run workflow，确认日志显示
-#      push 成功、镜像 main 与 gitee main 一致（`git ls-remote` 对比提交号）。
-#   4. 之后每日自动同步；定时任务只同步分支与 tag（`--mirror` 为强镜像语义：GitHub 侧
+#   4. 手动验证一次：GitHub 仓 Actions → “Mirror Sync” → Run workflow，确认日志显示
+#      clone 与 push 成功、镜像 main 与 gitee main 一致（`git ls-remote` 对比提交号）。
+#   5. 之后每日自动同步；定时任务只同步分支与 tag（`--mirror` 为强镜像语义：GitHub 侧
 #      独有提交/分支会被 gitee 状态覆盖或删除，因此不要直接向 GitHub 镜像仓提交）。
-#   5. 若 gitee 仓改为私有：需 owner 在 GitHub 仓 Settings → Secrets 配置 gitee 账号与
-#      令牌（如 `GITEE_USERNAME` / `GITEE_TOKEN`），并在下方 clone URL 中带上凭据；
-#      仓库默认不假设存在这些秘密。
+#
+# ── 生成 Gitee 私人令牌（`GITEE_TOKEN`）──
+#   登录 Gitee → 右上角头像 → 设置 → 安全设置 → 私人令牌
+#   （https://gitee.com/profile/personal_access_tokens）→ 生成新令牌 → 勾选至少 `projects`
+#   （仓库读写）权限 → 提交并立即复制令牌（只显示一次）。令牌等同密码：只存进 GitHub 仓库
+#   Secret，不要写进本文件、提交历史或日志；令牌过期 / 吊销后按上面第 1 步更新 Secret。
 #
 # 说明：GitHub 托管的 public 仓 `GITHUB_TOKEN` 无法触发其他 workflow 的 push 事件链：
 # 本 workflow 用 `GITHUB_TOKEN` 推送后，镜像仓里由 `push` 触发的 workflow（如 pages.yml）
@@ -54,15 +69,41 @@ jobs:
       - name: Clone gitee mirror and push to GitHub
         env:
           GITEE_URL: https://gitee.com/jiangyunjie/cesium-gpu.git
+          GITEE_USERNAME: ${{ secrets.GITEE_USERNAME }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TARGET_REPO: ${{ github.repository }}
+          # 无 TTY 的 runner 上禁用交互式凭据提示：缺凭据 / 认证失败时立即报错而不是等待输入。
+          GIT_TERMINAL_PROMPT: '0'
         run: |
           set -euo pipefail
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
-          echo "Cloning $GITEE_URL ..."
-          git clone --mirror "$GITEE_URL" "$tmp/mirror.git"
+          # gitee 克隆凭据：两个 Secret 都配了才启用 Basic 认证；都没配退回匿名克隆；
+          # 只配一个视为配置错误，直接失败（避免静默退回匿名克隆后再次登录失败）。
+          if [ -n "${GITEE_TOKEN:-}" ] && [ -z "${GITEE_USERNAME:-}" ]; then
+            echo "GITEE_TOKEN is set but GITEE_USERNAME is empty: configure both repository secrets (or neither)." >&2
+            exit 1
+          fi
+          if [ -n "${GITEE_USERNAME:-}" ] && [ -z "${GITEE_TOKEN:-}" ]; then
+            echo "GITEE_USERNAME is set but GITEE_TOKEN is empty: configure both repository secrets (or neither)." >&2
+            exit 1
+          fi
+          if [ -n "${GITEE_TOKEN:-}" ]; then
+            # Gitee HTTPS Git 接受 Basic <用户名>:<私人令牌>；凭据经 http.extraHeader 传递，
+            # 不拼进 URL、不 echo 到日志；ubuntu runner 的 base64 用 tr 去换行。
+            gitee_auth="$(printf '%s:%s' "$GITEE_USERNAME" "$GITEE_TOKEN" | base64 | tr -d '\n')"
+            echo "Cloning gitee repo with token auth ..."
+            git -c "http.extraHeader=AUTHORIZATION: basic ${gitee_auth}" clone --mirror "$GITEE_URL" "$tmp/mirror.git"
+          else
+            echo "Cloning $GITEE_URL (anonymous; GITEE_USERNAME / GITEE_TOKEN not configured) ..."
+            git clone --mirror "$GITEE_URL" "$tmp/mirror.git"
+          fi
           cd "$tmp/mirror.git"
+          # 若 git 把 clone -c 的配置写进了镜像仓 config（取决于 git 版本），这里清掉：
+          # 残留的 gitee Authorization 头会和下面推 GitHub 的凭据一起发送导致认证失败。
+          # 键不存在（git config 退出码 5）视为正常，其它错误照常失败。
+          git config --unset-all http.extraHeader || [ $? -eq 5 ]
           # GitHub 拒绝更新隐藏的 refs/pull/*；若 gitee 侧以后暴露 PR refs，先剔除以免整次推送失败。
           if git for-each-ref --format='%(refname)' 'refs/pull/*' | grep -q .; then
             echo "Dropping gitee pull refs (GitHub rejects updates to hidden refs/pull/*)."
