@@ -4,7 +4,7 @@
 
 当前状态（2026-12-24）：
 
-- `package.json` 版本已升到 `0.2.0`；[CHANGELOG.md](../CHANGELOG.md) 的 `[0.2.0] - 2026-12-24` 段已定格（相对 tag `v0.1.0` 共 11 个提交），顶部 `[Unreleased]` 是空模板。
+- `package.json` 版本已升到 `0.2.0`；[CHANGELOG.md](../CHANGELOG.md) 的 `[0.2.0] - 2026-12-25` 段已定格（实际打 tag / 发布日；相对 tag `v0.1.0` 共 11 个内容提交），顶部 `[Unreleased]` 是空模板。
 - 已存在：tag `v0.1.0`（`e603557`，2026-12-20；gitee 与 GitHub 镜像都有）与 GitHub Release「CesiumGPU v0.1.0」（没有附件）。
 - 还没做：npm 上没有 `cesiumgpu`（2026-12-24 实测官方 registry 返回 404，包名空闲）；`v0.2.0` 的 tag、npm 发布、双端 Release 都待 owner 按下面步骤执行。
 - 发布前不要在对外文案里宣称已发布（`README.en.md` 仍标 pre-release、not yet published）。
