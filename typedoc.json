@@ -41,6 +41,7 @@
     "src/dataSource/BillboardStyle.ts:DistanceDisplayCondition",
     "src/scene/EllipsoidGeometry.ts:EllipsoidGeometryOptions",
     "src/effect/VegetationPlacement.ts:EnuFrame",
+    "src/effect/ForestScene.ts:ForestScene",
     "src/scene/Camera.ts:FlyToOptions",
     "src/analysis/CameraCoverage.ts:Footprint",
     "src/sensors/SensorCam.ts:FrameRecordInput",

@@ -152,6 +152,7 @@ window.EXAMPLES_CONFIG = {
         { name: '百万级 GPU 散点/结构熵描边/林火蔓延 CA', fileName: '117_millionPointsOutlineFire.html' },
         { name: '沙尘暴/FXAA/电弧球/月光', fileName: '120_effectsPack.html' },
         { name: '植被布设/旗帜布料/人群疏散', fileName: '121_vegetationClothCrowd.html' },
+        { name: '百万棵森林 · 替身图集步进（Impostor March）', fileName: '143_forestImpostor.html' },
       ],
     },
     {

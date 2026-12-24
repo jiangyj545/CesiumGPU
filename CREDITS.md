@@ -86,6 +86,14 @@ CesiumGPU 是**独立实现的 WebGPU 三维球引擎**：
 
 **Radix 许可证：MIT（2026-12-10 核实）**——版权 **Copyright © 2026 WORLD LABS TECHNOLOGIES, INC.**；核实依据：本地参考副本 `.omc/tmp/radix/LICENSE`（副本提交 `3239102c2fc7208ce4c0d82328c3f7b1f22d4605`）。按 MIT 条款，本仓库须在分发时保留该版权声明与许可声明（全文见 `NOTICE` 第 12 条）。
 
+### SmartImposter-WebGPU（SamG-Coder/SmartImposter-WebGPU，MIT）
+
+| 本仓库文件 | 上游源文件 | 内容与证据 |
+|---|---|---|
+| `src/shaders/ForestMarchShader.ts` | `harness/src/techniques/forest/march.wgsl`、`harness/src/techniques/forest/shared.wgsl`、`harness/src/shaders/common.wgsl` | 植被替身（impostor）片元步进的 WGSL 移植：图集取帧与八面体映射、帧内落点判定与覆盖率采样、步进 / 回退细化（`atlas_uv / in_frame / solid / coverage_at / march_frame / pick_frame`）、每（像素, 帧, 株）随机数（`plant_lod_rand`）、哈希与八面体编码（`pcg / hash2 / rnd01`、`oct_* / hemi_oct_*`、`frame_basis / frame_dir`）、叶色变化（`tree_tint`）。与本仓库的口径差异（相机 UBO、单层 mip 链图集、深度写回 G-Buffer 等）逐条写在头注。头注 `src/shaders/ForestMarchShader.ts:45`，WGSL 内 `:334`、`:342`、`:969` |
+
+**SmartImposter-WebGPU 许可证：MIT（2026-12-24 核实）**——版权 **Copyright (c) 2026 SamG-Coder**；核实依据：本地参考副本 `.omc/tmp/ref-untrusted/SmartImposter-WebGPU/LICENSE`（副本提交 `a7097fd7947a1d15a3873a9575be92decb92c033`）。按 MIT 条款，本仓库须在分发时保留该版权声明与许可声明（全文见 `NOTICE` 第 15 条）。**本仓库未使用其任何美术资产**：上游演示用的 Megascans 植被扫描模型与贴图不随本仓库分发，示例页 `public/examples/143_forestImpostor.html` 的 3 个树种全部由 `src/effect/ProceduralTree.ts` 程序化生成，替身图集在运行时由 `src/effect/ForestAtlas.ts` 现场烘焙。
+
 ## 表 2 · 素材
 
 ### CesiumJS 官方示例模型（Apache-2.0，Copyright Analytical Graphics, Inc. / Cesium GS）

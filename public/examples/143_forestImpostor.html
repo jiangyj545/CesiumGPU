@@ -1,0 +1,657 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 143：百万棵森林 · 替身图集步进（Impostor March） - CesiumGPU</title>
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;min-width:400px;max-width:480px;
+      padding:12px 14px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);
+      font:13px/1.6 system-ui,sans-serif}
+    .cg-panel h1{font-size:15px;margin:0 0 6px;color:#9fd0ff}
+    .cg-panel .desc{font-size:12px;line-height:1.6;color:#9db4d0;margin-bottom:8px}
+    .cg-panel .desc b{color:#cfe4ff;font-weight:600}
+    .cg-panel label{display:flex;align-items:center;gap:8px;margin:4px 0}
+    .cg-panel input[type=range]{flex:1;min-width:0}
+    .cg-panel select{background:#12233a;color:#d8e8ff;border:1px solid rgba(120,180,255,.3);border-radius:4px;padding:2px 6px}
+    .cg-panel .val{min-width:56px;text-align:right;color:#8fc7ff;font-variant-numeric:tabular-nums}
+    .cg-panel .metrics{margin-top:8px;padding:8px;background:rgba(20,38,62,.65);border-radius:6px;font-size:12px;white-space:pre-line}
+    .cg-panel .status{margin-top:6px;font-size:11px;color:#8fa8c8;white-space:pre-line}
+    .cg-panel .hidden{display:none}
+    .cg-panel canvas{display:block;width:100%;height:auto;margin-top:6px;background:#08101c;border:1px solid rgba(120,180,255,.2);border-radius:4px}
+    .cg-panel button{background:#1d3a5c;color:#d8e8ff;border:1px solid rgba(120,180,255,.35);border-radius:4px;padding:3px 10px;margin:0 6px 0 0;cursor:pointer}
+    .cg-panel button:hover{background:#27507c}
+    .cg-panel button.on{background:#2b6a4a;border-color:rgba(110,230,150,.6)}
+  </style>
+</head>
+<body style="margin:0;background:#000">
+  <div id="cesiumContainer" style="position:absolute;inset:0"></div>
+  <div class="cg-panel">
+    <h1>143 百万棵森林 · 替身图集步进（Impostor March）</h1>
+    <div class="desc">
+      <b>替身图集</b>（Impostor Atlas）：把 3 种程序化树（阔叶 / 高窄阔叶 / 云杉）各从上半球 144 个方向正交「拍照」，
+      颜色、法线、沿视线的深度与覆盖率烘成三张 12×12 的图集（每个变体一层），再生成 mip 链。<br />
+      <b>图集步进</b>（Impostor March）：每棵树先画不可见的包围盒（近处）或朝相机矩形（远处），片元着色器沿视线
+      在烘焙深度里走到第一片叶子并自己写深度——绕着看有真实视差，树与树、树与地形互相遮挡；树冠按球面法线
+      受光（向阳亮、背光暗），再按树脚下的地形坡向整体调明暗（朝阳坡亮、背阴坡暗 → 林冠的明暗跟着山形走），
+      每株脚下有随太阳高度角变化的椭圆落影。<br />
+      <b>远景 LOD</b>：120 万棵按 60/25/15 混栽在武夷山一带 ±2.1 km 的盆地山林里；外面再套两圈「径向渐变替身」
+      （树自内向外由 1.2× 平滑放大到 3.6× / 3.6× 到 4×，间距按同比例拉大，着色与 mip 按到相机的距离连续过渡）
+      铺到 ±5.6 km 外那圈环抱山脊的脊线上——远处一棵树只有
+      几个像素，放大后的林冠在屏幕上与近景一样密，林海一直爬到山脊被雾收住。覆盖率阈值按（像素 · 帧 · 株）
+      随机化，由引擎 <b>TAA</b>（时域抗锯齿）累积收敛；雾只在 1.5 km 以外起作用、颜色取地平线天色。
+    </div>
+    <label>机位
+      <button data-view="hill" class="on">山坡</button>
+      <button data-view="ground">林内</button>
+      <button data-view="aerial">空中</button>
+    </label>
+    <label>数量
+      <select id="countSel">
+        <option value="100000">10 万</option>
+        <option value="500000">50 万</option>
+        <option value="1200000" selected>120 万（默认）</option>
+        <option value="2000000">200 万</option>
+      </select>
+    </label>
+    <label>太阳高度角<input type="range" id="sunEl" min="8" max="80" step="1" value="38" /><span class="val" id="sunElVal">38°</span></label>
+    <label>
+      <button id="atlasBtn">显示图集</button>
+      <select id="atlasLayer"><option value="0" selected>阔叶层</option><option value="1">高窄层</option><option value="2">云杉层</option></select>
+      <input type="checkbox" id="hideChk" /> 隐藏森林
+    </label>
+    <canvas id="atlasCanvas" class="hidden" width="768" height="768"></canvas>
+    <div class="metrics" id="metrics">构建中…</div>
+    <div class="status" id="status">地形与森林构建中…</div>
+  </div>
+  <script src="./js/demo-utils.js"></script>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+    import { buildTreeVariants } from '/src/effect/ProceduralTree.ts';
+    import { bakeForestAtlas, readForestAtlasAlbedo } from '/src/effect/ForestAtlas.ts';
+    import { buildForestInstances, mergeForestData } from '/src/effect/ForestInstances.ts';
+    import { ForestScene } from '/src/effect/ForestScene.ts';
+    import { EARTH_SEMI_MAJOR_M, enuBasis, enuToEcefNormalized } from '/src/effect/VegetationPlacement.ts';
+
+    const DEG = Math.PI / 180;
+    const URL_PARAMS = new URLSearchParams(location.search);
+    /** 调试用数值 URL 参数（缺省 / 非有限数回退）。 */
+    function numParam(name, fallback) {
+      const raw = URL_PARAMS.get(name);
+      const v = Number(raw);
+      return raw !== null && raw !== '' && Number.isFinite(v) ? v : fallback;
+    }
+    // 锚点：福建武夷山一带（真实山林影像：大片绿色、无城区 / 大河；?lon=&lat= 可换点对比）
+    const ANCHOR = { lon: numParam('lon', 117.66), lat: numParam('lat', 27.70) };
+    const SEED = 20261223;
+    const SUN_AZIMUTH_DEG = 135;                     // 东南方向（0 = 北、顺时针）
+    const M_PER_DEG_LAT = 111132.95;
+    const M_PER_DEG_LON = 111319.49 * Math.cos(ANCHOR.lat * DEG);
+    const GROUND_EYE_M = 1.7;                        // 林内机位眼高
+    const TREE_SINK_M = 0.25;                        // 树根下沉：吸收合成地形网格与解析面的插值误差
+    const SKY_HORIZON = [0.64, 0.77, 0.88];          // 地平线天空色（显示域）；雾色取它的线性值（ForestScene 缺省）
+    const HILL_AGL_M = 52;                           // 山坡机位：林内小高地上离地 52 m
+    const HILL_HEADING_DEG = numParam('heading', 0); // 山坡机位朝向（?heading= 度；调构图用）
+    // 空中机位（第 7 轮重定构图，第 8 轮俯角 −17° → −15.5°）：离地 300 m、水平视场 62°，相机在空地北缘 AERIAL_TARGET 正南 700 m。
+    // 几何：600 m / −35° 时一株树冠只剩 3~6 px；取 300 m 后画面下缘看到约 476 m 外的林冠 → 近处树冠 10~18 px（冠形与受光 / 背光可辨）。
+    // 俯角 −15.5° + fov 62°：画面上缘到 +3.2° 仰角、越过环抱山脊（脊线 y≈65）→ 近林冠 → 中景起伏林冠 → 雾里的山脊 → 顶部 ~9% 饱和些的蓝天
+    //（−17° 时天空只剩 4% 且是地平线附近的灰蓝，比下方雾带还暗 → 第 8 轮把俯角放缓一点、同时把远带压暗到天空之下）。
+    const AERIAL_AGL_M = 300;
+    const AERIAL_PITCH_DEG = -15.5;
+    const AERIAL_FOV_DEG = 62;
+    const AERIAL_BACK_M = 700;                       // 相机在 AERIAL_TARGET 正南的水平距离（米）
+
+    /** 近景区（真实尺度的树）：锚点 ±NEAR_HALF_M 的方形。120 万株 → 平均间距 3.5 m、树冠宽 4.2 m：林冠闭合。 */
+    const NEAR_HALF_M = 1950;
+    /** 密度噪声阈值（缺省 0.35 → 约四分之一面积是空地）：近景取 0（不随机留空），林冠连成一片；
+     *  空地只留 CLEARINGS 那一块指定位置的「林间空地」（落在影像鲜亮处，空中机位对准它）。 */
+    const NEAR_DENSITY_THRESHOLD = 0;
+    /**
+     * 远景 LOD 环（第 8 轮重做：径向尺度渐变 → 近景 ↔ 远景不再有尺度 / 密度 / 亮度的台阶）：
+     * 同一份替身往远处铺，内孔 = 近景方形（切比雪夫坐标 c = max(|e|,|n|)）。尺度沿 c 线性渐变（scaleRamp.from → to）：
+     *  · 环 A：内孔边（c = 1930）处从 1.2× 起步（近景尺度分布 0.65~1.5×、均值 ≈ 0.9× 同量级）→ 外沿（c = 3600）渐增到 3.6×；
+     *    株距随尺度同比放大（ForestInstances 按 1/scale² 做候选接受）→ 交界线两侧冠幅 / 间距连续，没有方形边界与直角。
+     *  · 环 B：3.6× 起 → 外沿（c = 5600，盖过山脊脊线 5.1 km 及其背坡的凹口）4.0×（= FOREST_SCALE_LIMIT）。
+     * 树种：环 A 与近景同配比（缺省 60/25/15）衔接；环 B 略偏针叶（4.2 / 2.3 / 3.5 成）→ 破「满山同一种花椰菜」的同形感。
+     * 株数：环 A 0.42×、环 B 0.32×（合计仍 0.74× = 888,000 株）；factor = 候选网格密度倍数（环 A 渐变到 3.6× 后按 1/scale² 稀疏，
+     * 需 count×5.6 量级的候选才一轮凑满；环 B 5.6 → 4.0 区间 2.0 即够）。
+     */
+    const FAR_RINGS = [
+      { name: 'A', innerM: 1930, outerM: 3600, ramp: { from: 1.2, to: 3.6 }, ratio: 0.42, factor: 5.6 },
+      { name: 'B', innerM: 3580, outerM: 5600, ramp: { from: 3.6, to: 4.0 }, ratio: 0.32, factor: 2.0, variantWeights: [0.42, 0.23, 0.35] },
+    ];
+    const FOREST_EDGE_M = FAR_RINGS[FAR_RINGS.length - 1].outerM;  // 5600：森林铺过环抱山脊脊线（5.1 km）到背坡（凹口处不漏出裸地）
+    const ANALYZE_LEVEL = 14;                        // 合成地形预载层级（与渲染最高级一致 → 贴地不漂）
+    const TERRAIN_MARGIN_M = 600;                    // 预载外扩（米）
+    /** 明确留空的林间空地（几只不同半径的圆叠成不规则的一块）：空中机位对准它的北缘。 */
+    const CLEARINGS = [
+      { eM: 10, nM: 700, radiusM: 85 }, { eM: 95, nM: 760, radiusM: 62 },
+      { eM: -75, nM: 655, radiusM: 58 }, { eM: 30, nM: 790, radiusM: 50 },
+    ];
+    const AERIAL_TARGET = { e: 20, n: 815 };         // 空中机位瞄准点：空地北缘
+    /** 空地毛边（第 7 轮）：留空圆的有效半径只向外随 13 m 噪声在 1.0r~1.30r 起伏 → 眼平看空地时林墙基线不再是直线、草地里不长树。 */
+    const CLEARING_JITTER = 0.2;
+    /**
+     * 林缘矮灌木 / 幼树（第 7 轮）：从近景株数里拨出 SHRUB_COUNT 株，复用现有变体缩到 0.26~0.68×，成丛种在每只空地圆
+     * 外缘 0.98r~1.26r 的环带里（正落在毛边后的林缘内外 → 站在高林墙的前面）→ 空地与林墙之间多出一层 2.5~10 m 高、
+     * 参差不齐的幼林，眼平看空地时林墙基线被这层打散（株数口径不变：近景仍是下拉框的数）。
+     */
+    const SHRUB_COUNT = 5000;
+    const SHRUB_ANNULI = CLEARINGS.map((c) => ({ eM: c.eM, nM: c.nM, rMin: c.radiusM * 0.98, rMax: c.radiusM * 1.26 }));
+    // 幼林段只需覆盖环带本身（e ∈ [−141, 199]、n ∈ [586, 825]）：域缩小到 ±860 m 方区（候选密度 ×6.5）→ 候选数从 700 万降到 ~150 万，
+    // 布点 4.8 s → ~0.2 s（第 8 轮：首帧就绪 8.7 s → 回到 ~2.5 s）
+    const SHRUB_HALF_M = 860;
+    // 林内机位搜索中心：空地北缘往里约 20 m 的林子里（第 7 轮 862 → 876：空地毛边只向外长到 1.0r~1.30r、外缘再种一圈
+    // 矮灌木，北圆（n = 790, r = 50）的林缘推到 n ≈ 840~855、灌木带到 861 —— 站位相应北移，仍站在密林里朝空地看）
+    const GROUND_ORIGIN = { e: 30, n: 876 };
+    // 林内机位朝向：正南（180°）——站在密林里朝那块林间空地看：近处树干夹道、头顶枝叶压下来，望出去是
+    // 斜阳照亮的空地（地上有被拉长的树影）与对岸的林墙——「林下暗、空地亮」一张图里看全。
+    // 太阳在东南（135°），从画面左前方斜射进来
+    const GROUND_HEADING_DEG = numParam('gheading', 180);
+
+    /**
+     * 解析地形（米；e / n = 相对锚点的东 / 北米数）= 盆地 + 环抱山脊 + 一条谷地。
+     *  - 盆地（半径 3.6 km 内）：三档起伏（丘陵 / 中波 / 细波，相对高差约 100 m）+ 中央小高地（山坡机位站它顶上）；
+     *  - 环抱山脊：半径 5.1 km 的一圈山（比盆地高约 320 m），脊线随方位起伏 ±25%；5.26 km 以外快速落回
+     *    盆地基准面——从盆地里的低机位看，脊线背后永远看不到「森林铺到头」的区域边界；
+     *  - 谷地：沿 n ≈ 60 + 420·sin(e / 1300) 下凹约 30 m 的蜿蜒洼地，从东西两侧穿过山脊。
+     * 各项都取 (0.5 + 0.5·sin/cos) 的 ≥ 0 形式，保证谷底也不低于椭球面。
+     */
+    const RIDGE = { r0: 5100, w: 1250, h: 320, fade0: 5260 };
+    function smoothstep(a, b, x) {
+      const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
+      return t * t * (3 - 2 * t);
+    }
+    function terrainHeight(e, n) {
+      const r = Math.hypot(e, n);
+      const th = Math.atan2(n, e);
+      const crest = 1 + 0.2 * Math.sin(th * 3 + 0.7) + 0.1 * Math.sin(th * 7 + 2.1) + 0.05 * Math.sin(th * 13 + 0.3);
+      const x = (r - RIDGE.r0) / RIDGE.w;
+      const ridge = RIDGE.h * crest * Math.exp(-(x * x)) * (1 - smoothstep(RIDGE.fade0, FOREST_EDGE_M, r));
+      const hills = 50 * (0.5 + 0.5 * Math.sin(e / 390 + 0.9)) * (0.5 + 0.5 * Math.cos(n / 340 - 0.5));
+      const mid = 24 * (0.5 + 0.5 * Math.sin((0.7 * e + n) / 215 + 1.3));
+      const fine = 8 * (0.5 + 0.5 * Math.cos((n - 0.4 * e) / 95));
+      const kn2 = ((e / 330) ** 2) + (((n + 40) / 270) ** 2);
+      const knoll = 26 * Math.exp(-kn2);
+      const vdn = (n - 420 * Math.sin(e / 1300) - 60) / 280;
+      const valley = 30 * Math.exp(-(vdn * vdn));
+      return 72 + hills + mid + fine + knoll + ridge - valley;
+    }
+    const toEN = (lon, lat) => [(lon - ANCHOR.lon) * M_PER_DEG_LON, (lat - ANCHOR.lat) * M_PER_DEG_LAT];
+    const demFn = (lon, lat) => terrainHeight(...toEN(lon, lat));
+    /** 布点用：地面高程（米，已扣树根下沉）。 */
+    const heightAt = (lon, lat) => demFn(lon, lat) - TREE_SINK_M;
+    /**
+     * 地表坡向查找表：±5600 m 内每 16 m 一个高程采样（701²），`normalAt` 用它双线性插值出东 / 北坡度
+     * → 单位法线 [东, 天, 北]。比逐株中心差分快一个量级（布点 160+ 万株时省下约 1.5 s）。
+     */
+    const SLOPE_STEP_M = 16, SLOPE_HALF_M = 5600, SLOPE_N = (2 * SLOPE_HALF_M) / SLOPE_STEP_M + 1, SLOPE_DELTA_M = 6;
+    const slopeLattice = new Float32Array(SLOPE_N * SLOPE_N);
+    for (let j = 0; j < SLOPE_N; j++) {
+      const n = j * SLOPE_STEP_M - SLOPE_HALF_M;
+      for (let i = 0; i < SLOPE_N; i++) slopeLattice[j * SLOPE_N + i] = terrainHeight(i * SLOPE_STEP_M - SLOPE_HALF_M, n);
+    }
+    /** 查找表双线性插值高程（e / n 相对锚点的东 / 北米数）。 */
+    function latticeHeight(e, n) {
+      const fx = Math.min(SLOPE_N - 1.001, Math.max(0, (e + SLOPE_HALF_M) / SLOPE_STEP_M));
+      const fz = Math.min(SLOPE_N - 1.001, Math.max(0, (n + SLOPE_HALF_M) / SLOPE_STEP_M));
+      const i = Math.floor(fx), j = Math.floor(fz);
+      const tx = fx - i, tz = fz - j;
+      const o = j * SLOPE_N + i;
+      const a = slopeLattice[o], b = slopeLattice[o + 1], c = slopeLattice[o + SLOPE_N], d = slopeLattice[o + SLOPE_N + 1];
+      return (a + (b - a) * tx) * (1 - tz) + (c + (d - c) * tx) * tz;
+    }
+    /** 布点用：地表法线（锚点 ENU：[东, 天, 北]），由查找表中心差分 → 树冠受光随坡向调明暗。 */
+    function normalAt(lon, lat) {
+      const [e, n] = toEN(lon, lat);
+      const dE = (latticeHeight(e + SLOPE_DELTA_M, n) - latticeHeight(e - SLOPE_DELTA_M, n)) / (2 * SLOPE_DELTA_M);
+      const dN = (latticeHeight(e, n + SLOPE_DELTA_M) - latticeHeight(e, n - SLOPE_DELTA_M)) / (2 * SLOPE_DELTA_M);
+      const len = Math.hypot(dE, 1, dN);
+      return [-dE / len, 1 / len, -dN / len];
+    }
+    const nextFrame = () => new Promise((resolve) => requestAnimationFrame(() => resolve()));
+
+    async function demo(viewer) {
+      const $ = (id) => document.getElementById(id);
+      const params = URL_PARAMS;
+      const scene = viewer.scene;
+      const device = viewer.context.device;
+      const enu = enuBasis(ANCHOR.lon, ANCHOR.lat);
+      // 第 8 轮：相机离地高度（米，每帧由相机位置反算 → forest.cameraAglM → 着色器俯瞰调色档门限 aerK = smoothstep(170, 250, AGL)）。
+      // 用相机自身离地高度而非「高出各株树根多少」：空中机位与山脊几乎同高，山脊上的树若按后者判会被误当成低机位 → 远脊发亮成带。
+      const anchorNorm = enuToEcefNormalized(ANCHOR.lon, ANCHOR.lat, 0, 0, 0);
+      function refreshCameraAgl() {
+        if (!forest) return;
+        const p = viewer.camera.position;
+        const [ex, ey, ez] = enu.east; const [nx, ny, nz] = enu.north; const [ux, uy, uz] = enu.up;
+        const rx = p.x - anchorNorm[0], ry = p.y - anchorNorm[1], rz = p.z - anchorNorm[2];
+        const e = (rx * ex + ry * ey + rz * ez) * EARTH_SEMI_MAJOR_M;
+        const n = (rx * nx + ry * ny + rz * nz) * EARTH_SEMI_MAJOR_M;
+        const u = (rx * ux + ry * uy + rz * uz) * EARTH_SEMI_MAJOR_M;
+        forest.cameraAglM = u - terrainHeight(e, n);
+      }
+
+      // ── 0. 天空底色 + 大气天空 + TAA（覆盖率阈值逐帧随机 → 靠时域累积收敛；缺省渲染循环持续出帧）──
+      // 背景色 = 地平线天空色（AtmosphereSky 不可用时的兜底）；ForestScene.fogColor 缺省 (0.375, 0.563, 0.755) 正是它的线性值
+      scene.backgroundColor = new engine.Color(SKY_HORIZON[0], SKY_HORIZON[1], SKY_HORIZON[2], 1);
+      // 第 5 轮（N6）：用引擎的物理大气天空（Hillaire 2020：渐变 + 日晕 + 低太阳暖色）取代纯色底。
+      // AtmosphereSky 是挂在 scene.effects 的场景层特效：只写 G-Buffer 深度 == 1.0 的背景像素（树 / 地形挡住的地方不盖），
+      // 在 TAA resolve 之前执行；setDepthView 传 getter（G-Buffer resize 会重建纹理）
+      const sky = (() => {
+        try {
+          const s = new engine.AtmosphereSky(viewer.context, {
+            starIntensity: 0, sunIntensity: 8.0, sunDiskIntensity: 0.5, mieG: 0.8, mieScale: 0.05, rayleighScale: 1.15,
+          });
+          s.setDepthView(() => (scene.gbufferPass ? scene.gbufferPass.getDepthView() : null));
+          scene.effects.add(s);
+          return s;
+        } catch (err) {
+          console.warn('[143] AtmosphereSky 不可用，保留纯色天空底色', err);
+          return null;
+        }
+      })();
+      scene.taa.enabled = true;
+      // 地形关光照（原始影像直出）：① 卫星影像自带山体明暗，再叠一遍方向光 + 0.3 倍下限是双重压暗；
+      // ② 引擎地表光照尾段按视线掠射角加蓝色大气霾（limbFactor³），林下地面 / 空地 / 远处背阴坡会被染成
+      //    夜蓝——树盖住的地方看不出来，但空地、林内地面一眼就露馅。树自己用 ForestU 里的同一盏太阳。
+      viewer.globe.enableLighting = false;
+
+      // ── 1. 合成地形：解析函数 + 预载（与森林构建并行）──────────────────────
+      viewer.globe.setTerrainProvider(new engine.SyntheticTerrainProvider({ heightFunction: demFn, maximumLevel: ANALYZE_LEVEL }));
+      const marginLon = (FOREST_EDGE_M + TERRAIN_MARGIN_M) / M_PER_DEG_LON;
+      const marginLat = (FOREST_EDGE_M + TERRAIN_MARGIN_M) / M_PER_DEG_LAT;
+      const terrainReady = viewer.globe.terrainLayer
+        .ensureRegion({ west: ANCHOR.lon - marginLon, east: ANCHOR.lon + marginLon, south: ANCHOR.lat - marginLat, north: ANCHOR.lat + marginLat }, ANALYZE_LEVEL)
+        .catch((err) => { console.warn('[143] 地形预载部分失败（合成源应即时返回）', err); });
+
+      // ── 2. 太阳：天空（AtmosphereSky）、地形（场景首盏平行光）与树（forest.sunDir / 落影顺阳拉伸）用同一个太阳 ──
+      const sun = { elevationDeg: Number($('sunEl').value) };
+      let trees = null, atlas = null, data = null, forest = null;
+      let nearTotal = 0, farTotal = 0, mainNearTotal = 0;  // 近景株数（下拉选的）/ 远景 LOD 环合计 / 近景里的乔木株数（不含矮灌木）
+      const timing = { treeMs: 0, bakeMs: 0, placeMs: 0, uploadMs: 0 };
+      /** ForestScene 缺省的天光 / 地面回弹光（线性 RGB）：低太阳角时在此基础上调。 */
+      const FOREST_AMBIENT_BASE = { sky: [0.36, 0.44, 0.38], ground: [0.20, 0.24, 0.12] };
+      const mix3 = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+      /** 低太阳角暖色权重（0~1，smoothstep）：太阳高度角 ≥ 25° 为 0、8° 为 1——随滑杆连续变化，没有跳变。 */
+      function lowSunWarmth(elDeg) {
+        const t = Math.min(1, Math.max(0, (25 - elDeg) / 17));
+        return t * t * (3 - 2 * t);
+      }
+      function applySun() {
+        const el = sun.elevationDeg * DEG;
+        const az = SUN_AZIMUTH_DEG * DEG;
+        const dE = Math.cos(el) * Math.sin(az);
+        const dN = Math.cos(el) * Math.cos(az);
+        const dU = Math.sin(el);
+        const s = [0, 1, 2].map((k) => enu.east[k] * dE + enu.north[k] * dN + enu.up[k] * dU); // 指向太阳（ECEF）
+        const warm = lowSunWarmth(sun.elevationDeg);
+        // DirectionalLight.direction = 光传播方向（指向场景）= −指向太阳；替换缺省太阳，地形与树同源。
+        // 强度 / 环境光配平：真实影像自带山体明暗，再乘 1.2/0.08 会把背阴坡压到 0.3 倍（发黑发蓝）；
+        // 改成 0.66 / 0.38：平地 = 0.62×0.66+0.38 = 0.79（与旧 0.82 相当），背阴坡 0.38（不再压黑）
+        scene.lights[0] = new engine.DirectionalLight({
+          direction: [-s[0], -s[1], -s[2]], color: mix3([1.0, 0.98, 0.92], [1.0, 0.86, 0.68], warm), intensity: 0.66, ambientIntensity: 0.38,
+        });
+        if (sky) sky.setSunDirection(s);                // 天空太阳方向（日晕位置、天空渐变随太阳走）
+        if (forest) {
+          forest.sunDir = s;                            // 落影顺阳拉伸随之变化：shadowStretch = 0 → 1.0 / tan(高度角)（夹到 [0.55, 3.4]）
+          forest.sunColor = mix3([1.0, 0.96, 0.88], [1.0, 0.76, 0.50], warm);   // 低太阳：偏暖（线性插值）
+          forest.sunIntensity = 1.24 * (1 + 0.30 * warm);                        // 直射强度（第 6 轮 1.12 → 1.24：球面法线改横向重建后林冠整体压暗，基线抬回 82~92 亮度带；低太阳再 ×1.30）
+          // 林冠整体对比加大：天光 / 地面回弹略降（amb），且回弹光随低太阳转暖（R 基本不降、G 略降、B 多降）→
+          // 暗部偏暖黄绿而不是发青；直射与环境的比值变大、色温分开 → 明暗与冷暖对比都更明显（随滑杆连续，无跳变）。
+          // 第 6 轮再加大（0.14 → 0.26 → 0.42）：地面机位 38° vs 8° 的直射 / 环境比与色温差更明显
+          const amb = 1 - 0.48 * warm;
+          const warmTint = (c) => [c[0] * (1 - 0.02 * warm) * amb, c[1] * (1 - 0.32 * warm) * amb, c[2] * (1 - 0.68 * warm) * amb];
+          forest.skyColor = warmTint(FOREST_AMBIENT_BASE.sky);
+          forest.groundColor = warmTint(FOREST_AMBIENT_BASE.ground);
+          forest.fogColor = mix3([0.375, 0.563, 0.755], [0.55, 0.56, 0.57], warm);   // 远处雾色也随低太阳转暖灰
+          forest.shadowStrength = 0.62 - 0.20 * warm;   // 第 6 轮：低太阳时落影更暗（0.62 → 0.42）
+        }
+        $('sunElVal').textContent = `${Math.round(sun.elevationDeg)}°`;
+      }
+
+      // ── 3. 流程：建 3 个树变体 → 烘 3 层图集 → 布点 → 建 ForestScene → scene.setVegetation ──
+      let rebuildSeq = 0;
+      async function rebuild(count) {
+        const seq = ++rebuildSeq;
+        const t0 = performance.now();
+        if (!trees) trees = buildTreeVariants(SEED);
+        timing.treeMs = performance.now() - t0;
+        const t1 = performance.now();
+        if (!atlas) atlas = bakeForestAtlas(device, trees);
+        timing.bakeMs = performance.now() - t1;
+        $('status').textContent = `布点 ${count.toLocaleString()} 株中…`;
+        await nextFrame(); // 让 HUD 先刷新再占主线程
+        if (seq !== rebuildSeq) return;
+        const t2 = performance.now();
+        const maxTreeRadius = Math.max(...trees.map((t) => t.radius));
+        const place = { lon0: ANCHOR.lon, lat0: ANCHOR.lat, seed: SEED, heightAt, normalAt };
+        // 近景（真实尺度，含带毛边的林间空地）+ 空地外缘的矮灌木环 + 两圈远景 LOD 环（放大替身），合成一份实例缓冲
+        const parts = [buildForestInstances({
+          ...place, halfSizeM: NEAR_HALF_M, count: count - SHRUB_COUNT, clearings: CLEARINGS, clearingJitter: CLEARING_JITTER,
+          densityThreshold: NEAR_DENSITY_THRESHOLD,
+          treeRadiusM: maxTreeRadius * 1.35 + 1,   // 格包围球外扩：最大变体包围球 × 最大尺度 + 余量
+        })];
+        parts.push(buildForestInstances({
+          ...place, halfSizeM: SHRUB_HALF_M, count: SHRUB_COUNT, annuli: SHRUB_ANNULI, annulusThreshold: 0.42,
+          // 同样带留空圆 + 毛边：环带互相咬进别的圆内部的部分被剔除 → 灌木只长在空地的外缘，空地中心保持干净亮斑
+          clearings: CLEARINGS, clearingJitter: CLEARING_JITTER,
+          scaleRange: [0.26, 0.68], variantWeights: [0.5, 0.3, 0.2], candidateFactor: 1000,
+          treeRadiusM: maxTreeRadius * 0.68 + 1,
+        }));
+        for (const ring of FAR_RINGS) {
+          parts.push(buildForestInstances({
+            ...place, halfSizeM: ring.outerM, innerSizeM: ring.innerM, densityThreshold: 0,
+            // 第 8 轮：径向尺度渐变（内孔边 from× → 外沿 to×），株距随尺度同比放大 → 近景 ↔ 远景连续
+            scaleRamp: { fromM: ring.innerM, toM: ring.outerM, from: ring.ramp.from, to: ring.ramp.to },
+            candidateFactor: ring.factor, count: Math.round(count * ring.ratio),
+            variantWeights: ring.variantWeights,
+            treeRadiusM: maxTreeRadius * ring.ramp.to + 1,
+          }));
+        }
+        nearTotal = parts[0].count + parts[1].count;
+        mainNearTotal = parts[0].count;             // 林内机位找站位只数乔木（矮灌木在实例缓冲里排在后面，不算「夹道的树」）
+        farTotal = parts[2].count + parts[3].count;
+        data = mergeForestData(parts);
+        timing.placeMs = performance.now() - t2;
+        const t3 = performance.now();
+        const next = new ForestScene(viewer.context, data, atlas, trees);
+        next.shadowLiftM = TREE_SINK_M + 0.15;    // 落影四边形高于树根（盖住下沉量 + 地形网格插值误差）
+        next.maxDistanceM = 9000;                 // 画到环抱山脊外坡（远景环最远角 ~7.9 km），末段 20% 溶解
+        next.brightness = 1.38;                   // 第 6 轮：林冠整体亮度倍率（横向球面法线 + 环境项下调让冠缘更暗后，把空中机位均值抬进 82~92）
+        next.clearings = CLEARINGS;               // 第 6 轮：空地圆交给地表合成 → 空地铺偏亮的受光草地色，不再读作暗洞
+        // 地表程序化林地着色要读回场景色（离屏 + 回写），要求场景色目标可作纹理采样：本页 TAA 开启（场景画进 TAA 自持的
+        // 离屏 RT）即成立。不去读 scene.postProcess（惰性建后处理，有副作用）；TAA 关掉的构建退回旧乘法合成
+        next.groundShading = scene.taa.enabled === true;
+        timing.uploadMs = performance.now() - t3;
+        const old = forest;
+        forest = next;
+        applySun();
+        forest.show = !$('hideChk').checked;
+        scene.setVegetation(forest);   // 懒创建 VegetationPass，插在 Background 之后
+        old?.destroy();
+        scene.taa.reset();             // 换数据源：丢弃 TAA 历史
+        window.__forestReady = true;
+      }
+
+      // ── 4. 机位（URL ?view=hill|ground|aerial，面板按钮同名）──────────────────
+      // 【引擎规则】camera.setView 的 Cartesian3 目的地按「米制 ECEF」解释（resolveDestination 再 ÷R）：
+      // ENU（米）→ 归一化 ECEF 后必须 ×R，否则相机会落到地心附近（整屏无地形、森林全被剔除）
+      const localToCartesian = (e, n, u) => {
+        const p = enuToEcefNormalized(ANCHOR.lon, ANCHOR.lat, e, n, u);
+        return new engine.Cartesian3(p[0] * EARTH_SEMI_MAJOR_M, p[1] * EARTH_SEMI_MAJOR_M, p[2] * EARTH_SEMI_MAJOR_M);
+      };
+      /** 盆地内部（|e|,|n| ≤ 1200）的最高点 = 中央小高地顶：山坡机位站在这块林内小高地上。 */
+      function hillSpot() {
+        let best = { e: 0, n: 0, h: -Infinity };
+        for (let e = -1200; e <= 1200; e += 20) {
+          for (let n = -1200; n <= 1200; n += 20) {
+            const h = terrainHeight(e, n);
+            if (h > best.h) best = { e, n, h };
+          }
+        }
+        return best;
+      }
+      /**
+       * 林内机位：在 GROUND_ORIGIN 附近（±45 m）找一处站位——第 5 轮起 30 m 内的树直接画程序化真网格（枝叶是实心几何，
+       * 云杉低垂枝 / 阔叶侧枝能伸到 2.5 m 外），所以贴脸距离比替身时代放宽：4.2 m 内没有树（树冠不糊脸、树干不堵画面）、
+       * 视线正前方 11 m 内是一条 ±2.4 m 的空走廊（望得出去）、7 m 内还有几棵树夹道、走廊尽头 11~24 m 内
+       * 有树（人站在林子里，不是站在林缘朝外看）。离搜索中心最近的合格点胜出；找不到就用中心。
+       * 只扫近景记录（远景环的放大替身不参与）。
+       */
+      function groundView() {
+        const hd = GROUND_HEADING_DEG * DEG;
+        const level = { heading: hd, pitch: 4 * DEG, roll: 0 }; // 仰角 +4°：看得到近树的树冠与树间透光
+        const fx = Math.sin(hd), fz = Math.cos(hd);             // 视线水平方向（东 / 北分量）
+        const lx = Math.cos(hd), lz = -Math.sin(hd);            // 视线右侧
+        const { e: e0, n: n0 } = GROUND_ORIGIN;
+        const span = 45, cellM = 8;
+        const [ex, ey, ez] = enu.east;
+        const [nx, ny, nz] = enu.north;
+        const R = EARTH_SEMI_MAJOR_M;
+        const hash = new Map();                              // 8 m 哈希：中心 ±span 内的近景树（东 / 北米数）
+        const f32 = new Float32Array(data.records);
+        for (let i = 0; i < mainNearTotal; i++) {
+          const o = i * 5;
+          const te = (f32[o] * ex + f32[o + 1] * ey + f32[o + 2] * ez) * R;
+          const tn = (f32[o] * nx + f32[o + 1] * ny + f32[o + 2] * nz) * R;
+          if (Math.abs(te - e0) > span + 24 || Math.abs(tn - n0) > span + 24) continue;
+          const k = `${Math.floor(te / cellM)},${Math.floor(tn / cellM)}`;
+          const arr = hash.get(k);
+          if (arr) arr.push(te, tn); else hash.set(k, [te, tn]);
+        }
+        const around = (e, n, rad, visit) => {
+          const i0 = Math.floor((e - rad) / cellM), i1 = Math.floor((e + rad) / cellM);
+          const j0 = Math.floor((n - rad) / cellM), j1 = Math.floor((n + rad) / cellM);
+          for (let i = i0; i <= i1; i++) {
+            for (let j = j0; j <= j1; j++) {
+              const arr = hash.get(`${i},${j}`);
+              if (!arr) continue;
+              for (let q = 0; q < arr.length; q += 2) visit(arr[q], arr[q + 1]);
+            }
+          }
+        };
+        let best = null;
+        for (let n = n0 - span; n <= n0 + span; n += 2) {
+          for (let e = e0 - span; e <= e0 + span; e += 2) {
+            const d2 = ((e - e0) ** 2) + ((n - n0) ** 2);
+            if (best && d2 >= best.d2) continue;
+            let ok = true, near7 = 0, ahead = 0;
+            around(e, n, 26, (te, tn) => {
+              const de = te - e, dn = tn - n;
+              const d = Math.hypot(de, dn);
+              const fwd = de * fx + dn * fz, lat = de * lx + dn * lz;
+              if (d < 4.2) ok = false;                       // 真网格枝叶伸出 ~2.5 m：4.2 m 内算贴脸
+              if (fwd > 0 && fwd < 11 && Math.abs(lat) < 2.4) ok = false; // 正前方空走廊（±2.4 m、11 m 深）
+              if (d < 7) near7++;
+              if (fwd > 11 && d < 24 && Math.abs(lat) < 8) ahead++;       // 走廊尽头要有树（不是站在林缘朝外看）
+            });
+            if (ok && near7 >= 3 && ahead >= 2) best = { e, n, d2 };
+          }
+        }
+        const e = best ? best.e : e0;
+        const n = best ? best.n : n0;
+        return { destination: localToCartesian(e, n, terrainHeight(e, n) + GROUND_EYE_M), orientation: level };
+      }
+      const VIEWS = {
+        hill: () => {
+          // 林内小高地上离地 52 m、俯角 −7°，朝 HILL_HEADING_DEG（缺省正北）看：最近可见的树冠 ~90 m，
+          // 盆地林海 → 两圈远景 LOD 环 → 5.1 km 外的环抱山脊，脊线以上才是天空
+          const s = hillSpot();
+          const hd = HILL_HEADING_DEG * DEG;
+          return {
+            destination: localToCartesian(s.e, s.n, s.h + HILL_AGL_M),
+            orientation: { heading: Math.atan2(Math.sin(hd), Math.cos(hd)), pitch: -7 * DEG, roll: 0 },
+          };
+        },
+        ground: groundView,
+        aerial: () => {
+          // 相机在空地北缘 AERIAL_TARGET 正南 AERIAL_BACK_M 米、离地 AERIAL_AGL_M 米，俯角 AERIAL_PITCH_DEG：
+          // 空地（n 600~850）落在画面 y ≈ 460~640 的亮斑；中景林冠铺满画面中部；画面顶部 ~35 px 是雾里的环抱山脊脊线 + 一条天空
+          const { e: tE, n: tN } = AERIAL_TARGET;
+          const cN = tN - AERIAL_BACK_M;
+          const cAlt = terrainHeight(tE, cN) + AERIAL_AGL_M;
+          return { destination: localToCartesian(tE, cN, cAlt), orientation: { heading: 0, pitch: AERIAL_PITCH_DEG * DEG, roll: 0 } };
+        },
+      };
+      let currentView = 'hill';
+      function setView(name) {
+        if (!VIEWS[name] || !data) return;
+        currentView = name;
+        viewer.camera.frustum.fov = (name === 'aerial' ? AERIAL_FOV_DEG : 60) * DEG;   // 空中机位 62°（含山脊），其余用引擎缺省水平视场 60°
+        viewer.camera.setView(VIEWS[name]());
+        // 【引擎规则】缺省近平面 = 椭球高 × 0.1（下限 3e-7 ≈ 1.9 m）：合成地形在椭球面之上 100~250 m，
+        // 林内机位（离地 1.7 m）时缺省近平面会被抬到 10~25 m，把近处地面整片裁掉（露出天空底色与瓦片裙边）。
+        // 仅林内机位把近平面覆写为 1.0 m（< 眼高 1.7 m），山坡 / 空中恢复动态策略。
+        viewer.camera.setNearOverrideM(name === 'ground' ? 1.0 : null);
+        scene.taa.reset();
+        for (const b of document.querySelectorAll('[data-view]')) b.classList.toggle('on', b.dataset.view === name);
+      }
+
+      // ── 5. HUD / 帧间隔统计 / 图集预览 ──────────────────────────────────────
+      const frameTimes = new Float64Array(60);
+      const renderCounts = new Float64Array(60); // 同一时刻的已渲染帧号（forest.stats.frame）
+      let frameIdx = 0, frameSamples = 0, lastFrameAt = 0;
+      viewer.preRender = () => {
+        refreshCameraAgl();                         // 每帧：相机离地高度 → forest.cameraAglM（俯瞰调色档门限）
+        const now = performance.now();
+        if (lastFrameAt > 0) {
+          frameTimes[frameIdx] = now - lastFrameAt;
+          renderCounts[frameIdx] = forest ? forest.stats.frame : 0;
+          frameIdx = (frameIdx + 1) % 60;
+          frameSamples = Math.min(60, frameSamples + 1);
+        }
+        lastFrameAt = now;
+      };
+      function frameStats() { // 最近 ≤ 60 个 rAF 间隔的中位数；renderFps = 同一窗口里真实出帧数 / 墙钟
+        if (frameSamples === 0) return { frameMs: 0, fps: 0, renderFps: 0 };
+        const full = frameSamples >= 60;
+        const oldest = full ? frameIdx : 0;
+        const newest = (frameIdx + 59) % 60;
+        const arr = Array.from(frameTimes.subarray(0, frameSamples)).sort((a, b) => a - b);
+        const med = arr[arr.length >> 1];
+        let elapsed = 0;
+        for (let k = oldest; k !== newest; k = (k + 1) % 60) elapsed += frameTimes[k];
+        const rendered = renderCounts[newest] - renderCounts[oldest];
+        return { frameMs: med, fps: med > 0 ? 1000 / med : 0, renderFps: elapsed > 0 ? rendered * 1000 / elapsed : 0 };
+      }
+      function updateHud() {
+        if (!forest || !data || !atlas) return;
+        const s = forest.stats, f = frameStats();
+        const tris = trees.map((t) => `${(t.triangleCount / 1000).toFixed(1)}k`).join(' / ');
+        $('metrics').textContent =
+          `株数 ${nearTotal.toLocaleString()}（近景）+ ${farTotal.toLocaleString()}（远景环 ${FAR_RINGS.map((r) => r.name).join('/')} · 径向渐变替身）· 剔除格 ${data.cells.length}（128 m）· 记录 ${(data.records.byteLength / 1048576).toFixed(1)} MB\n` +
+          `绘制 ${s.drawnTrees.toLocaleString()} 株 · draw call ${s.drawCalls}（替身树 + 近景真网格 + 林荫遮罩）· CPU 剔除/编码 ${s.cpuMs.toFixed(2)} ms\n` +
+          `帧间隔中位数 ${f.frameMs.toFixed(1)} ms（rAF ≈ ${f.fps.toFixed(0)} Hz）· 场景出帧 ≈ ${f.fps.toFixed(0)} fps${forest.show ? ` · 森林 pass ${f.renderFps.toFixed(0)} fps` : ' · 森林 pass —（已隐藏）'}\n` +
+          `图集 ${atlas.grid}×${atlas.grid} 帧 × ${atlas.layers} 层 / ${atlas.baseRes}→${atlas.baseRes >> (atlas.levels - 1)} 纹素 / ${atlas.levels} 级 · 显存 ${(atlas.gpuBytes / 1048576).toFixed(0)} MB\n` +
+          `3 变体三角形 ${tris} · 树高 ${trees.map((t) => t.heightM.toFixed(1)).join(' / ')} m · 画幅 ±${trees.map((t) => t.frameHalf.toFixed(1)).join(' / ')} m\n` +
+          `建树 ${timing.treeMs.toFixed(0)} ms · 烘焙 ${timing.bakeMs.toFixed(0)} ms（含提交）· 布点+排序 ${timing.placeMs.toFixed(0)} ms · 建缓冲 ${timing.uploadMs.toFixed(0)} ms\n` +
+          `机位 ${currentView} · 太阳 ${Math.round(sun.elevationDeg)}° / 东南 · 画距 ${forest.maxDistanceM} m · 雾 1/e ≈ ${(1 / forest.fogDensity / 1000).toFixed(1)} km · 近景真网格 ${forest.nearMeshM} m（抖动带 ${forest.nearMeshBandM} m）· 遮罩强度 ${forest.maskStrength} · 林地地表${forest.groundShading ? '程序化' : '原影像'} · 森林${forest.show ? '显示' : '隐藏'} · TAA 开${sky ? ' · 大气天空' : ''}`;
+      }
+      setInterval(() => {
+        updateHud();
+        const st = viewer.globe.terrainLayer.stats;
+        $('status').textContent = `地形缓存 ${st.cachedMeshes} 块 / 渲染 ${st.renderTiles} 块 · 预载 z${ANALYZE_LEVEL} · 锚点 ${ANCHOR.lon.toFixed(3)}°E ${ANCHOR.lat.toFixed(3)}°N · 近景 ±${NEAR_HALF_M} m + 远景环 → ±${FOREST_EDGE_M} m`;
+      }, 500);
+      /** 回读 albedoAO 图集某层某级 → 画到面板 canvas（逐帧竖直翻转：图集 v 轴朝帧向上）→ PNG data URL。 */
+      async function atlasToDataURL(layer = 0, level = 1) {
+        const img = await readForestAtlasAlbedo(device, atlas, { layer, level });
+        const w = img.width, grid = atlas.grid, s = w / grid;
+        const tmp = document.createElement('canvas');
+        tmp.width = w; tmp.height = w;
+        tmp.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(img.rgba), w, w), 0, 0);
+        const cv = $('atlasCanvas');
+        cv.width = w; cv.height = w;
+        const ctx = cv.getContext('2d');
+        for (let j = 0; j < grid; j++) {
+          for (let i = 0; i < grid; i++) {
+            ctx.save();
+            ctx.translate(i * s, (j + 1) * s);
+            ctx.scale(1, -1);
+            ctx.drawImage(tmp, i * s, j * s, s, s, 0, 0, s, s);
+            ctx.restore();
+          }
+        }
+        ctx.strokeStyle = 'rgba(255,255,255,0.28)';
+        for (let k = 0; k <= grid; k++) {
+          ctx.beginPath(); ctx.moveTo(k * s, 0); ctx.lineTo(k * s, w); ctx.stroke();
+          ctx.beginPath(); ctx.moveTo(0, k * s); ctx.lineTo(w, k * s); ctx.stroke();
+        }
+        return cv.toDataURL('image/png');
+      }
+      async function toggleAtlas() {
+        const btn = $('atlasBtn'), cv = $('atlasCanvas');
+        if (!cv.classList.contains('hidden')) { cv.classList.add('hidden'); btn.textContent = '显示图集'; return; }
+        btn.textContent = '读取中…';
+        await atlasToDataURL(Number($('atlasLayer').value), 1);
+        cv.classList.remove('hidden');
+        btn.textContent = '收起图集';
+      }
+
+      // ── 6. 控件 + 调试钩子（给独立检查用）──────────────────────────────────
+      const report = (what) => (err) => { console.error(`[143] ${what}`, err); DemoUtils.showError(what, err); };
+      for (const b of document.querySelectorAll('[data-view]')) b.onclick = () => setView(b.dataset.view);
+      $('countSel').onchange = () => { rebuild(Number($('countSel').value)).catch(report('重建森林失败')); };
+      $('sunEl').oninput = () => { sun.elevationDeg = Number($('sunEl').value); applySun(); };
+      $('atlasBtn').onclick = () => { toggleAtlas().catch(report('读取图集失败')); };
+      $('atlasLayer').onchange = () => {
+        if (!$('atlasCanvas').classList.contains('hidden')) toggleAtlas().catch(report('读取图集失败'));
+      };
+      $('hideChk').onchange = () => { if (forest) forest.show = !$('hideChk').checked; scene.taa.reset(); };
+      window.__forest = {
+        get total() { return nearTotal; },
+        get farTotal() { return farTotal; },
+        // 缺省回读第 0 层的 base mip（level 0 = 2× 超采样，3072²）；layer = 变体层 0/1/2；面板用 level 1（名义 128/帧）
+        atlasDataURL: (layer = 0, level = 0) => atlasToDataURL(layer, level),
+        setView,
+        // 调试机位（度 / 米）：e / n = 相对锚点的东 / 北米数；agl = 离地高度（米）或 u = 椭球高（米）；
+        // heading = 朝向（0 = 北、顺时针）、pitch = 俯仰（+ 仰 / − 俯）、roll；near = 近平面（米）。返回 false = 森林未就绪
+        setCamera: (o = {}) => {
+          if (!data) return false;
+          const e = Number(o.e ?? GROUND_ORIGIN.e), n = Number(o.n ?? GROUND_ORIGIN.n);
+          const u = Number.isFinite(o.u) ? o.u : terrainHeight(e, n) + (Number.isFinite(o.agl) ? o.agl : GROUND_EYE_M);
+          // 镜头：setCamera 缺省恢复引擎水平视场 60°（与三机位一致）；给 fov（度）则临时改镜头（如长焦俯瞰）
+          viewer.camera.frustum.fov = (Number.isFinite(o.fov) ? Number(o.fov) : 60) * DEG;
+          viewer.camera.setView({
+            destination: localToCartesian(e, n, u),
+            orientation: { heading: (Number(o.heading) || 0) * DEG, pitch: (Number(o.pitch) || 0) * DEG, roll: (Number(o.roll) || 0) * DEG },
+          });
+          // 近平面：近景树干 / 树冠离镜头几十厘米也要画得出来（同 setView 对林内机位的处理）
+          viewer.camera.setNearOverrideM(Number.isFinite(o.near) ? o.near : 0.3);
+          currentView = 'custom';
+          scene.taa.reset();
+          for (const b of document.querySelectorAll('[data-view]')) b.classList.remove('on');
+          return true;
+        },
+        // 太阳高度角（度）：与面板滑杆同一条路径（天空 / 地形 / 树 / 落影拉伸一起变）
+        setSun: (deg) => {
+          const v = Math.min(80, Math.max(8, Number(deg)));
+          if (!Number.isFinite(v)) return false;
+          $('sunEl').value = String(v);
+          sun.elevationDeg = v;
+          applySun();
+          return true;
+        },
+        sky: () => sky,
+        hide: (hidden) => { $('hideChk').checked = !!hidden; $('hideChk').onchange(); },
+        stats: () => ({ drawnTrees: forest.stats.drawnTrees, drawCalls: forest.stats.drawCalls, cpuMs: forest.stats.cpuMs, ...frameStats() }),
+        scene: () => forest, data: () => data, trees: () => trees, atlas: () => atlas,
+      };
+
+      // ── 7. 启动流程：建树 → 烘焙 → 布点 → 挂载 → 机位 → 等地形 ───────────────
+      applySun();
+      await rebuild(Number($('countSel').value));
+      const viewParam = params.get('view');
+      setView(['hill', 'ground', 'aerial'].includes(viewParam) ? viewParam : 'hill');
+      await terrainReady;
+      updateHud();
+    }
+
+    // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return）────────
+    (async () => {
+      let viewer;
+      window.viewer = null; // debug hook for QA probes
+      try {
+        ({ viewer } = await DemoUtils.startup({
+          engine,
+          view: null, // 机位由 demo() 按 ?view= 设置
+          imagery: 'tianditu',
+          title: '143 · 百万棵森林 · 替身图集步进',
+        }));
+      } catch (err) {
+        window.__DEMO_OK = false;
+        return; // 错误面板已由 DemoUtils 显示（无 WebGPU 环境属正常降级）
+      }
+      try {
+        window.viewer = viewer; // debug hook for QA probes
+        await demo(viewer);
+        DemoUtils.showCode(demo, '143 · 百万棵森林 · 替身图集步进 · 核心代码');
+        window.__DEMO_OK = true; // 初始化 + 地形挂载 + 森林构建 + 机位 + UI 绑定全部成功
+      } catch (err) {
+        window.__DEMO_OK = false;
+        DemoUtils.showError('示例逻辑执行失败', err);
+      }
+    })();
+  </script>
+</body>
+</html>

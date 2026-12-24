@@ -10,6 +10,8 @@ import { SplatPass } from './passes/SplatPass';
 import { SplatCollection } from '../splats/SplatCollection';
 import { PointCloudPass } from './passes/PointCloudPass';
 import { PointCloudCollection } from './PointCloudCollection';
+import { VegetationPass } from './passes/VegetationPass';
+import type { ForestScene } from '../effect/ForestScene';
 import { Color } from '../math/Color';
 import {
   Primitive,
@@ -429,6 +431,13 @@ export class Scene {
   private _splatPass: SplatPass | null = null;
   /** 点云 pass（Splat 之后、Overlay 之前；空集合时 execute 零命令、不建资源）。 */
   private _pointCloudPass: PointCloudPass | null = null;
+  /**
+   * 植被 pass（森林替身图集步进；Background 之后、Splat 之前）。**懒创建**：只有页面调用
+   * {@link setVegetation} 才建并插进 `_renderPasses`——不调用的页面仍是原 7 个 pass，命令流不变。
+   */
+  private _vegetationPass: VegetationPass | null = null;
+  /** 待挂 / 已挂的森林数据源（`setVegetation` 存源；GPU 资源释放时置 null）。 */
+  private _forest: ForestScene | null = null;
 
   /**
    * Frame pipeline: render()/resize()/destroy() walk this array in order
@@ -1103,6 +1112,8 @@ export class Scene {
       this._ensureGpuTimer();
 
       this._prepared = true;
+      // 植被 pass 插槽：页面在 initialize() 完成前就调了 setVegetation 的情形——此时才建并插入
+      this._syncVegetationPass();
     })();
 
     return this._initPromise;
@@ -1132,6 +1143,53 @@ export class Scene {
       primitive.buildOpaqueBindGroup(this._opaquePipeline);
     }
     this.primitives.add(primitive);
+  }
+
+  /**
+   * 挂载 / 摘除森林植被（替身图集步进，`VegetationPass`；森林数据由页面用 `ForestScene` 构建）。
+   *
+   * - **不调用（缺省）**：`_renderPasses` 仍是 gbuffer → lighting → background → splat → pointCloud →
+   *   overlay → transparent 这 7 个 pass，渲染命令流与 GPU 资源逐字节不变；
+   * - `forest` 非 null：懒创建 pass 并插在 background 之后（splat 之前）；本 pass 写 **TAA 之前**的场景色，
+   *   并把树深度写进 G-Buffer 深度——之后的 Splat / PointCloud / Overlay / Transparent 与 TAA 重投影
+   *   都按同一深度。重复调用只换数据源，不多建 pass；`forest.show === false` 时该 pass 零命令；
+   * - `null`：从 `_renderPasses` 摘掉并销毁 pass（恢复 7 个 pass）；
+   * - 设备丢失恢复（`recover()` / `destroy()`）：森林的 GPU 缓冲随旧设备失效，本类**不自动重挂**
+   *   （数据源置 null），页面须重建 `ForestScene` 后再次调用本方法。
+   */
+  setVegetation(forest: ForestScene | null): void {
+    this._forest = forest;
+    this._syncVegetationPass();
+  }
+
+  /**
+   * 按数据源同步植被 pass（仅 `_prepared` 后生效）：有源 → 建（若未建）并插入、注入；无源 → 摘除并销毁。
+   * `_backgroundPass` 恒在 `_renderPasses` 里，插入点用 `indexOf` 动态找（不写死下标）。
+   */
+  private _syncVegetationPass(): void {
+    if (!this._prepared) return;
+    const forest = this._forest;
+    if (!forest) {
+      const pass = this._vegetationPass;
+      if (pass) {
+        const index = this._renderPasses.indexOf(pass);
+        if (index >= 0) this._renderPasses.splice(index, 1);
+        pass.destroy();
+        this._vegetationPass = null;
+      }
+      return;
+    }
+    if (!this._vegetationPass && this._gbufferPass && this._cameraUniformBuffer) {
+      this._vegetationPass = new VegetationPass(
+        this._context,
+        this._gbufferPass,
+        this._cameraUniformBuffer,
+        this._sceneColorFormat,
+      );
+      const at = this._backgroundPass ? this._renderPasses.indexOf(this._backgroundPass) : -1;
+      this._renderPasses.splice(at >= 0 ? at + 1 : this._renderPasses.length, 0, this._vegetationPass);
+    }
+    this._vegetationPass?.setForest(forest);
   }
 
   /**
@@ -1401,6 +1459,11 @@ export class Scene {
     // 点云顶点着色器读共享相机 UBO 的 viewRotProj（Scene 已把抖动写进去，与 G-Buffer 同投影）。
     this._pointCloudPass?.setTargetFormat(effectTargetFormat);
     this._pointCloudPass?.setToneMapped(
+      !(this.postProcess.enabled && this.postProcess.toneMapping === 'none'),
+    );
+    // 植被 pass（仅页面 setVegetation 后非 null）：目标格式 / 线性输出与 PointCloud 同源。
+    this._vegetationPass?.setTargetFormat(effectTargetFormat);
+    this._vegetationPass?.setToneMapped(
       !(this.postProcess.enabled && this.postProcess.toneMapping === 'none'),
     );
     // ── 统一线性 HDR：透明 / 标注写入方逐帧同步输出域（同值幂等早退；仅在切换帧重建管线）──
@@ -1686,6 +1749,10 @@ export class Scene {
     this._backgroundPass  = null;
     this._splatPass = null;
     this._pointCloudPass = null;
+    // 植被 pass 已在上面的循环里 destroy（在 `_renderPasses` 中时）；森林的 GPU 缓冲随设备失效，
+    // 数据源置 null = 不自动重挂（页面须在 onRecover 里重建 ForestScene 并重新 setVegetation）
+    this._vegetationPass = null;
+    this._forest = null;
     if (recovering) {
       this.globe.disposeGpu(); // 保留 layers / terrainLayer / 影像壳缩放
     } else {
