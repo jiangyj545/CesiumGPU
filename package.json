@@ -1,6 +1,6 @@
 {
   "name": "cesiumgpu",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A Cesium-like WebGPU 3D rendering engine",
   "main": "dist-lib/cesiumgpu.umd.js",
   "module": "dist-lib/cesiumgpu.es.mjs",
@@ -50,6 +50,7 @@
     "api:snapshot": "node scripts/api-surface/snapshot.mjs snapshot --out scripts/api-surface/baseline.json",
     "api:report": "node scripts/api-surface/snapshot.mjs report --baseline scripts/api-surface/baseline.json",
     "smoke:lib": "node scripts/smoke-lib-consumer.mjs",
+    "release:check": "node scripts/release-check.mjs",
     "diag:roundtrip": "node scripts/diag-roundtrip.mjs",
     "docs:check": "node scripts/docs-check.mjs",
     "imports:check": "node scripts/check-imports.mjs",

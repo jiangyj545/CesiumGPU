@@ -5,7 +5,7 @@
 An independent **WebGPU** 3D globe rendering engine with a CesiumJS-like API, written in TypeScript.
 CesiumGPU contains no CesiumJS source code and does not depend on CesiumJS.
 
-> **Project status**: pre-release (`0.1.0`). The package is not yet published to npm — build from
+> **Project status**: pre-release (`0.2.0`). The package is not yet published to npm — build from
 > source for now. The API is a compatible subset of CesiumJS, not a drop-in replacement; see the
 > [migration guide from CesiumJS](docs/guides/migration-from-cesium.md) (Chinese).
 

@@ -1,8 +1,18 @@
 # 更新日志
 
-本项目首个版本 `0.1.0` 的条目已于 2026-12-20 定格；后续改动记入新的 `[Unreleased]` 段。格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本（SemVer）。
+版本条目按发布顺序排列：`[Unreleased]` 收纳已合入但尚未定格的改动（当前为空模板）；`[0.2.0]` 的条目已于 2026-12-24 定格（相对 tag `v0.1.0`）；`[0.1.0]` 的条目已于 2026-12-20 随 tag `v0.1.0` 定格。格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本（SemVer）。
 
 ## [Unreleased]
+
+### Added
+
+### Changed
+
+### Fixed
+
+## [0.2.0] - 2026-12-24
+
+> 相对 tag `v0.1.0`（`e603557`）共 **11 个提交**：10 个功能 / 修复（W4 GPU 背压门控与性能归因、96_oceanFFT 热带海面与水下观感重做、全示例默认观感整改、百万棵森林 `VegetationPass`、mirror-sync 认证修复等）+ 1 个合规提交（字形 pbf 换为 OFL 字体 Noto Sans CJK SC 重生成）。按 SemVer 升 **minor**（`0.1.0 → 0.2.0`，`0.x` 预发布系列）：按 `scripts/api-surface/baseline.json`，顶层导出符号数 1819 → 1819，无新增 / 移除 / 改名；本版新能力均以既有导出的新选项、新方法、新成员提供（见下）。
 
 ### Added
 
@@ -15,6 +25,7 @@
 
 ### Changed
 
+- **合规 · 字形许可收口（item 99 D14）**：`public/data/json/mapbox_glyphs/` 的 SDF 字形由商业字体家族数据（Arial Unicode MS Regular，原 `CREDITS.md` 待确认 #7）整套换为 **SIL OFL 1.1** 开源字体 **Noto Sans CJK SC Regular v2.004** 重生成的 `Noto Sans CJK SC Regular/`。来源字体：`notofonts/noto-cjk` tag `Sans2.004`（commit `523d033d6cb47f4a80c58a35753646f5c3608a78`）的 `Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf`（16,437,364 字节；下载件 git blob SHA-1 `dc15562470b4f842321894787a0d066879ccff8b` 与 GitHub API 核对一致）；许可证全文与版权声明随附为 `Noto Sans CJK SC Regular/LICENSE.txt`。产物与原 Arial 一套**相同的 256 个 range 文件名**（181 非空 + 75 空占位）、42,220 个字形（CJK 统一表意 20,976、扩展 A 6,582、谚文音节 11,172、全半角 225 等）、总计 31,923,701 字节。生成按 Mapbox fontnik / `sdf-glyph-foundry` `RenderSDF` 规格（24 px 无 hint、buffer 3 px、cutoff 25%、半径 8 px；`glyphs` protobuf 包装；`left/top` 为 zigzag sint32，`top = bbox_ymax − ascender`），两次独立生成 256 文件 sha256 全一致。**无代码 / 样式改动**：`src/` 没有任何字形消费代码，`public/data/json/mapbox4.json` 的 `glyphs` 模板是 `{fontstack}` 占位符，无需改引用。`CREDITS.md` 表 2 更新、待确认 #7 标记已解决、新登记 #10（另一套 `Open Sans Regular` 字形来源 / 版本未记录，本次未改动）；`NOTICE` 新增第 16 条并把 Arial 字形移出待确认段落。**覆盖取舍**：较 0.1.0 共有 34,781 码位，新增 7,439（CJK 扩展 A 6,582、康熙部首 226 等），不再覆盖 4,136 个非 CJK 次要文字码位（泰 / 老挝 / 藏、阿拉伯文及其呈现形式、印度系各文字、扩展希腊西里尔、中东欧变音拉丁字母、IPA 等）；拉丁基本区 / 拉丁 1 区 / CJK / 谚文 / 假名 / 全角保留。已知小差异：`｜`(U+FF5C)、`￤`(U+FFE4)、`︲`(U+FE32) 在 Noto 中为恰好 1 px 的发丝线，SDF 峰值恰为边缘值 191，渲染可见但比 Arial 版细。验证：字形验收脚本全量回读 PASS（256 文件 `bad=0`；CJK 统一表意 20,976 字全部实心），5 个注入缺陷变异全部判红；MapLibre GL JS 6.23.1 关闭本机表意字回退后加载本套字形渲染中文 / 拉丁 / 数字 / 标点 / 扩展 A 正常（0 错误）。
 - **96_oceanFFT 热带海面观感重做**（`OceanFFTShader` tropical 分支 + 页面参数；`look:'tropical'` 门控，`default` 档 / 其它 `AtmosphereSky` 页面逐字节零回归——48_ocean、138_pbrMaterials 逐像素 diffPx=0）：
   - 太阳高光：逐像素 `pow(NdotH, 6000)` 锐瓣（半角 0.9°，在 σ≈9° 的 12 m/s 海面上命中率 ~1% → 离散白点簇）改 **Cox-Munk 坡度统计光路** `pathP = exp(-½(m_u²/σ_u² + m_c²/σ_c²))`（σ²=0.003+1.92e-3·U / 0.003+1.007e-3·U，风速 U 由谱峰频率反解）× `pow(pathP,1.2)` × 像素坡度匹配 glint 的连续光路 `glitter`；细闪点 `sparkleNarrow` 复用宽瓣抗混叠 `widen`（指数 `6000/(rough·widen)`、峰值 `1.3/√widen`）并乘 `pixMatch`；高太阳（仰角 >~20°）`sunTint` 中性化。
   - 白冠：波峰门改按有效波高 Hs 归一（`Hs = 4√(0.303·α·g²·ωp⁻⁴)`，12 m/s ≈ 2.6 m），沿风向拉长的群带噪声 × 低频软边调制 × 远场 `swellBand` 排列，再乘 pattern 孔洞 `patMix` + 蕾丝噪声 `laceMix`（近场 1.1–3.7 m / 远场 4–9 m 双尺度，900–2500 m 淡出）、近景压 0.7 / 远场不透明度 `farGate` 0.92 且 >400–780 m 门限放宽（0.28/0.74→0.15/0.55）×`farOpaque` 2.9（800 m 俯视时白帽从淡蓝半透明抹痕变真白帽）；`foamMask` 阈值软边 ±0.04→±0.12（tropical）、`foamErode` 改 2.2 m 低频软侵蚀、近景（<90 m）泡沫压制 + 细碎调制（lacy 双尺度 1.4 m/14 m）；泡沫 `fN` 高频噪声 150–500 m 淡到常数 0.5（去盐椒颗粒）；**泡沫图案 `foamPattern` 按屏幕像素足迹手动选 mip**（纹素 5.5 cm、上限 mip 4，旧式恒 LOD 0 在 >50 m 每像素覆盖 5–30 纹素阈值化成「雪花」噪声；`look:'default'` 档 lod 恒 0 逐字节不变）。
@@ -44,6 +55,10 @@
   - 基准：`points-1m` 场景 `minValidSamples.gpu` 50 → 100（第四波硬指标 N ≥ 100）；`points-1m` 的 `gpuStride` 4 → 1（门控 + 保持帧下回读不再饿死）；**所有引擎基准页的采样窗改按「真渲染帧」计**（门控 + 无节流 rAF 下即使 GPU 很轻的场景也只有 ~5–10% 的 rAF 真渲染（实测 city-tiles 300 rAF 只剩 20 次 Scene.render）：预热 = `WARMUP` rAF + 再等 `max(60, WARMUP/4)` 次真渲染，采样等 `FRAMES` 次 `Scene.render`，兜底 200000 rAF / 60 s，`state.samplingWindow` 记 `targetRenderedFrames / renderedFrames / rafFrames / capped / warmupCapped`（采样窗撞兜底 / 预热等待撞 30 s 兜底 → `check.warnings` 的 `sampling-window-capped` / `sampling-warmup-capped`）；门控关闭或垂直同步页与旧 rAF 口径逐帧等价）。
   - 基准门禁指标扩展：`budgets.json` 的 `limits` / `regression` 新增可判 `cpu.p95Ms` 与 `frame.p95Ms`（`BUDGET_METRICS` / `REPEAT_VALUE_METRICS` 同步，基线条目写入这两项及各自 `spreadPct`）；报告 `fps` 行在门控生效（`state.gpuGatedFrames > 0`）时改标为「rAF 节拍 fps」并附采样窗真渲染帧数，不再与有效渲染帧率混淆。
 
+### Removed
+
+- **合规 · 旧字形**：`public/data/json/mapbox_glyphs/Arial Unicode MS Regular/`（256 个 pbf、38,917 个字形、27,798,329 字节；Arial Unicode MS 属商业字体家族）整目录移出仓库（`git rm`），替换为 OFL 字体重生成的 `Noto Sans CJK SC Regular/`（见 Changed「合规 · 字形许可收口」）。旧字形仅保留在 git 历史（`1b2bb1fa` 及更早）；该套字形原本就不随 npm 包分发（`public/` 在 `files` 白名单之外）。
+
 ### Fixed
 
 - `OceanFFTWater.execute()` 每帧重写 `RP[0..2]` 太阳方向（此前只在首次建资源时写一次：昼夜循环 / 预设切换时刻后天空、云、阴影已换太阳，海面高光/SSS/染色仍停在初始太阳）。
@@ -51,7 +66,7 @@
 - `OceanFFTWater` 未绑定大气时的占位 UBO（`OceanFFTAtmoFallbackUBO`）64 B → `max(AtmosphereParams 64 B, SkyParams 96 B)`：关「大气反射」（`setSkyReflect(false)`）后 binding 18 的 96 B 布局校验失败并停帧。
 - 96_oceanFFT 细丝泡沫贴图加载竞态：命中缓存时 `FoamFilamentsTexture.load()` 在 `const ocean = new …` 前兑现，`then` 里引用 `ocean` 抛 TDZ `ReferenceError` 被当作「加载失败」吞掉 → 细丝泡沫从未生效；改为 `ocean` 构造后再挂 `then`。
 - `scripts/bench/diag.mjs` 写 `frames.json` 时顶层键 `frames` 重复（请求帧数覆盖帧数组），请求帧数改记 `requestedFrames`。
-- 镜像同步 `.github/workflows/mirror-sync.yml` 对要求登录的 gitee 仓 clone 失败（`fatal: could not read Username for 'https://gitee.com'`）：GitHub 仓配置 `GITEE_USERNAME` / `GITEE_TOKEN` 两个仓库 Secret 时，clone 改用 Gitee 私人令牌 Basic 认证（凭据经 `git -c http.extraHeader` 传递，不拼进 URL、不打印到日志；clone 后清掉可能写入镜像仓 config 的凭据头，避免与推 GitHub 的 `GITHUB_TOKEN` 头叠加）；两个 Secret 都未配置时保持匿名克隆，只配一个直接报错退出。`GIT_TERMINAL_PROMPT=0` 让缺凭据 / 认证失败快速报错而不是等待输入。Secret 配置与私人令牌生成步骤见该文件顶部注释与 `docs/releasing.md`。
+- 镜像同步 `.github/workflows/mirror-sync.yml` 对要求登录的 gitee 仓 clone 失败（`fatal: could not read Username for 'https://gitee.com'`）：GitHub 仓配置 `GITEE_USERNAME` / `GITEE_TOKEN` 两个仓库 Secret 时，clone 改用 Gitee 私人令牌 Basic 认证（凭据经 `git -c http.extraHeader` 传递，不拼进 URL、不打印到日志；clone 后清掉可能写入镜像仓 config 的凭据头，避免与推 GitHub 的 `GITHUB_TOKEN` 头叠加）；两个 Secret 都未配置时保持匿名克隆，只配一个直接报错退出。`GIT_TERMINAL_PROMPT=0` 让缺凭据 / 认证失败快速报错而不是等待输入。Secret 配置与私人令牌生成步骤见该文件顶部注释与 `docs/releasing.md`。`f04eab7` 再把认证头 scheme 改为首字母大写的 `Authorization: Basic`（Gitee 会无视小写的 `basic`，按匿名请求回 401）。
 - `OverlayPass` 屏幕空间 billboard 纹理上传 usage 缺少 `RENDER_ATTACHMENT`（`copyExternalImageToTexture` 目标仅 `COPY_DST | TEXTURE_BINDING`）：本机 Edge 158 WebGPU 校验报 `Destination texture needs to have CopyDst and RenderAttachment usage` 并作废整帧（142_entityGraphics 控制台 3 条错误 + `__errors` 1 条）；补 `| GPUTextureUsage.RENDER_ATTACHMENT`（与 Label/Model/Imagery 等其余上传目标一致）。
 - 示例页数据/逻辑缺陷（全示例整改中发现并修复）：81/82 `makeBall` 顶点 stride 9→8（原几何错位成金色碎片）；31 珠串椭球 position 误再除 `S`（落到地心不可见）；29 `haloLines` 漏 push（脉冲 0 个、按钮空转）；52 航线取色 `r[0]%7` 前 70 条集中单色 → `idx%7`；06/03 标签被同深度多边形/ G-Buffer 裁掉（`disableDepthTestDistance`）；41 环绕圆心用大地纬度当地心纬度 + 球半径基准偏差（改 ENU 基底 + WGS84 半径，约 21 km 偏移）；59 隐藏影像层仍占四叉树导致底座球不画（改 `layers.remove(layer,false)` + `globe.primitive.color`）；93 墙钟 `JulianDate.now()` 取到夜晚太阳 + `CircleScan` 漏 `setCamera`（固定 2026-06-21 正午 + 补绑定）；76 `Measure.area` Girard 无符号拐角对含凹折线环面积虚高（页面侧 `ringAreaM2` 球面鞋带绕开）；141 CZML 实体用球面投影坐标悬空 ~8 km（页面侧 `fromDegreesNormalized` + 贴地规避）；37 字面量 TDZ 静默失败、`panView` 与初始机位不同步；44/51/16 等页删除不可达的 `127.0.0.1:8890` 本地瓦片依赖；多个示例页补 `<link rel="icon" href="data:,">` 消 favicon 404。
 - 已知遗留（未在本批修，留给后续引擎侧专项）：`Measure.area` Girard 公式符号问题（应改带符号拐角/球面鞋带）；glTF 动画节点 yaw∈[90°,360°) 在 transSplit/RTC 渲染路径呈散落平板（139 页以摆转规避）；`CzmlDataSource`/`KmlParser` 经纬度→归一化坐标球面投影 vs 椭球（实体浮空 ~8 km）；高空地球视角 `AtmosphereSky` 背景偏平灰、缺大气 limb 层次；示例默认离线服务（8890/8888/8892/7777）不可用时依赖页的降级路径。
