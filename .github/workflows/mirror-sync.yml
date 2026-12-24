@@ -6,13 +6,13 @@
 # 做什么：每日定时（UTC 03:17）或手动触发时，在 GitHub 托管的 ubuntu runner 上
 #   1. `git clone --mirror` gitee 主仓：
 #      - 仓库 Secrets 配了 `GITEE_USERNAME` + `GITEE_TOKEN` 时，用 Gitee 私人令牌做 Basic
-#        认证（凭据经 `git -c http.extraHeader="AUTHORIZATION: basic ..."` 传递，不拼进 URL、
+#        认证（凭据经 `git -c http.extraHeader="Authorization: Basic ..."` 传递，不拼进 URL、
 #        不打印到日志；gitee 仓为私有仓或匿名 clone 被要求登录时走这条）；
 #      - 两者都未配置时退回匿名 HTTPS clone（要求 gitee 仓保持 public）；
 #      - 只配了其中一个视为配置错误，直接失败（不静默退回匿名 clone）。
 #   2. `git push --mirror` 到本镜像仓，使用仓库自带的临时 `GITHUB_TOKEN`
 #      （`permissions: contents: write` 已在 workflow 级显式声明，无需自建 PAT/secret）；
-#      token 不拼进 remote URL，而是经 `git -c http.extraHeader="AUTHORIZATION: basic ..."` 传递
+#      token 不拼进 remote URL，而是经 `git -c http.extraHeader="Authorization: Basic ..."` 传递
 #      （避免出现在进程参数 / 错误日志里的 URL 中，也可安全重试）；
 #   3. 推送失败最多重试 2 次（共 3 次尝试，退避 10s / 20s）。
 #
@@ -90,11 +90,12 @@ jobs:
             exit 1
           fi
           if [ -n "${GITEE_TOKEN:-}" ]; then
-            # Gitee HTTPS Git 接受 Basic <用户名>:<私人令牌>；凭据经 http.extraHeader 传递，
+            # Gitee HTTPS Git 接受 Basic <用户名>:<私人令牌>；scheme 必须写成首字母大写的 Basic
+            # （Gitee 无视小写的 basic 头、按匿名请求回 401）。凭据经 http.extraHeader 传递，
             # 不拼进 URL、不 echo 到日志；ubuntu runner 的 base64 用 tr 去换行。
             gitee_auth="$(printf '%s:%s' "$GITEE_USERNAME" "$GITEE_TOKEN" | base64 | tr -d '\n')"
             echo "Cloning gitee repo with token auth ..."
-            git -c "http.extraHeader=AUTHORIZATION: basic ${gitee_auth}" clone --mirror "$GITEE_URL" "$tmp/mirror.git"
+            git -c "http.extraHeader=Authorization: Basic ${gitee_auth}" clone --mirror "$GITEE_URL" "$tmp/mirror.git"
           else
             echo "Cloning $GITEE_URL (anonymous; GITEE_USERNAME / GITEE_TOKEN not configured) ..."
             git clone --mirror "$GITEE_URL" "$tmp/mirror.git"
@@ -110,12 +111,12 @@ jobs:
             git for-each-ref --format='delete %(refname)' 'refs/pull/*' | git update-ref --stdin
           fi
           # 凭据经 http.extraHeader 传递（不拼进 URL，避免 token 出现在 URL / 日志中）。
-          # GitHub HTTPS 接受 basic x-access-token:<token>；ubuntu runner 的 base64 用 tr 去换行。
+          # GitHub HTTPS 接受 Basic x-access-token:<token>；ubuntu runner 的 base64 用 tr 去换行。
           auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
           target="https://github.com/${TARGET_REPO}.git"
           for attempt in 1 2 3; do
             echo "Push attempt ${attempt}/3 ..."
-            if git -c http.extraHeader="AUTHORIZATION: basic ${auth}" push --mirror "$target"; then
+            if git -c http.extraHeader="Authorization: Basic ${auth}" push --mirror "$target"; then
               echo "Mirror sync succeeded on attempt ${attempt}."
               exit 0
             fi
