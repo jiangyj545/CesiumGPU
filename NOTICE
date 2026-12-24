@@ -241,9 +241,38 @@ third-party sources:
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
 
+16. SDF glyph fontstack "Noto Sans CJK SC Regular" (assets)
+    Files: public/data/json/mapbox_glyphs/Noto Sans CJK SC Regular/*.pbf
+    (256 Unicode range files, 42,220 glyphs) together with the license text
+    public/data/json/mapbox_glyphs/Noto Sans CJK SC Regular/LICENSE.txt.
+    Source font: Noto Sans CJK SC Regular, Version 2.004
+    (NotoSansCJKsc-Regular.otf), from https://github.com/notofonts/noto-cjk
+    tag Sans2.004 (commit 523d033d6cb47f4a80c58a35753646f5c3608a78), path
+    Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf
+    (16,437,364 bytes).
+    License: SIL Open Font License, Version 1.1 (SPDX: OFL-1.1).
+    Copyright: © 2014-2021 Adobe (http://www.adobe.com/).
+    Verified 2026-12-24: the downloaded font (sha256 2c76254f6fc379fddfce0a
+    7e84fb5385bb135d3e399294f6eeb6680d0365b74b) and the upstream LICENSE
+    file (4,301 bytes) match the git blob SHA-1s reported by the GitHub API
+    for that tag (dc15562470b4f842321894787a0d066879ccff8b and
+    d952d62c065f3f35fb83a173496e90b21525aef3); the font's name table
+    (IDs 0/5/13/14) states Version 2.004 and the SIL OFL 1.1.
+    Used for: Mapbox/MapLibre SDF glyph PBFs for the local demo style
+    public/data/json/mapbox4.json (its glyphs URL template carries a
+    {fontstack} placeholder; "Noto Sans CJK SC Regular" is the stack name
+    and directory name). The PBFs were regenerated from this font with the
+    Mapbox fontnik SDF settings (24 px, 3 px buffer, 25% cutoff, 8 px radius)
+    for the same 256 range files as the removed "Arial Unicode MS Regular"
+    stack, which is no longer part of the repository. The PBFs are a
+    derivative of the Font Software and remain under the SIL OFL 1.1; the
+    full copyright notice and license text are reproduced verbatim in
+    LICENSE.txt next to the .pbf files. These assets live under public/ and
+    are not included in the npm package.
+
 Other assets of unrecorded origin (geojson/json datasets, skybox and image
-files, Mapbox SDF glyph fonts) are listed in CREDITS.md as pending
-confirmation.
+files, and the separate "Open Sans Regular" Mapbox SDF glyph stack) are
+listed in CREDITS.md as pending confirmation.
 TODO(confirm source): EarthView-CesiumModelTool converted models (CVN-76,
 J10C, MisYJ88, DF26, 750kV transformer, z9), city.gltf, and other
 unattributed data files require source and license confirmation.
