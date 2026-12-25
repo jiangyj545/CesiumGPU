@@ -225,12 +225,12 @@ export class CompositeImageryProvider implements ImageryProvider {
    * 拉取并合成一块瓦片：任一子层失败跳过；全部失败 → null（调用方按
    * 父级回退处理）。合成主线程 OffscreenCanvas + 纯函数像素数学。
    *
-   * 产物 createImageBitmap(canvas)（06f426b 原版语义）：真机 GPU 环境
+   * 产物 createImageBitmap(canvas)（7fb0b9b 原版语义）：真机 GPU 环境
    * 实证唯一健康的路径——canvas 直传与 blob 中转在同一真机浏览器上引擎
    * 管线输出黑球（该环境独立诊断页四路径全部健康，唯引擎实际渲染黑，
    * 疑在 _createTileTexture 的 MipmapGenerator render-pass blit 与上传
    * 源的组合行为，独立诊断无 mip 生成测不到）。同浏览器同 profile A/B
-   * 铁证：8def4b0（本路径）正常 / f2a86d6（blob）黑球。
+   * 铁证：b709d0c（本路径）正常 / 7dac52e（blob）黑球。
    */
   async requestTile(key: TileKey): Promise<ImageBitmap | HTMLCanvasElement | OffscreenCanvas | null | typeof PLACEHOLDER_TILE> {
     const children = await fetchChildTiles(this.layers, key);

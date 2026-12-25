@@ -245,7 +245,7 @@
     });
     /** SSE 帧位姿 ENU → 绝对经纬高 */
     const enuToLonLatAlt = (e, n, u) => ({ ...enuToLonLat(e, n), alt: ORIGIN.alt + u });
-    // ── 引擎地表世界（TRUE WGS84 椭球，600f5ef 起）──────────────────────
+    // ── 引擎地表世界（TRUE WGS84 椭球，65071c0 起）──────────────────────
     // 历史：2026-09-30「白膜飘在空中」时本页一度把城市/相机/机标/轨迹全部迁入
     // 「线性压扁系」(cosφcosλ, ρ·cosφsinλ, ρ·sinφ)·(1+h/a)。2026-10-22 引擎归一化
     // ECEF 统一为真椭球参数化后，CityBlockBuilder flattenedWorld / WindFieldBuilder
@@ -275,7 +275,7 @@
       (Math.hypot(p.x, p.y, p.z) / engine.Camera.surfaceRadius(p) - 1) * 6378137;
     /** 相机（归一化 ECEF）→ 大地经纬度（度）：引擎大地反算 Cartographic.fromCartesian
      *  （入参米制 = 归一化分量 × R_EARTH）。相机位置来自 setView/flyTo 的
-     *  {lon,lat,height} / 米制 ECEF 分支，都在 TRUE WGS84 椭球系里（600f5ef 起）——
+     *  {lon,lat,height} / 米制 ECEF 分支，都在 TRUE WGS84 椭球系里（65071c0 起）——
      *  旧的「y/z 先除 FLAT_RHO 还原再 atan2」是线性压扁系的解析逆，对真椭球位置
      *  武汉原点处经度偏 −0.07°、纬度偏 −0.15°（合计 ≈18 km），回读喂回 setView
      *  会让相机在贴地保护/重瞄每次触发时整体跳位。 */

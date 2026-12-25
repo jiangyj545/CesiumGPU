@@ -758,7 +758,7 @@
       const HERO_LAT = CEN_LAT - (HERO_DIST_M * Math.cos(HERO_HEADING)) / METERS_PER_DEG;
 
       // ── 9b. L3 潜水：水上机位 ↔ 海面下 3 m 机位互切 ────────────────────
-      // 归一化 ECEF → [lon, lat, heightM]。引擎自 2026-10-22（600f5ef）起
+      // 归一化 ECEF → [lon, lat, heightM]。引擎自 2026-10-22（65071c0）起
       // ecefFromLonLatHeight / Camera.resolveDestination 统一为 TRUE WGS84 椭球
       // 参数化：x = n·cosφ·cosλ，y = n·cosφ·sinλ，z = n(1−e²)·sinφ，高度沿
       // 径向缩放 s = 1 + h/R。逆解必须同约定：

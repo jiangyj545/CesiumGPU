@@ -183,7 +183,7 @@ export function motionBlurSubSampleOffsetS(shutterS: number, samples: number, k:
 /**
  * 采集位姿 → setView 米制 ECEF 目的地（真 WGS84 椭球约定）。
  *
- * 背景（febba8d 后的双约定世界）：`Camera.resolveDestination` 的
+ * 背景（7ecb361 后的双约定世界）：`Camera.resolveDestination` 的
  * `{lon,lat,height}` 分支已改为引擎线性归一化压扁世界（Globe/海洋/地形
  * 系），而传感器数据链路——CityBlockBuilder 城市顶点、90 页 SSE
  * `pos_ecef` 伴飞盒、`SensorFrameMeta.camPosEcefM`（"与 fromDegrees 同
@@ -192,7 +192,7 @@ export function motionBlurSubSampleOffsetS(shutterS: number, samples: number, k:
  * ~11km（31°N 两约定地表模长差），seg/depth 全空（2026-09-26 回归）。
  *
  * 因此 SensorCam 一律显式传米制 ECEF——setView 的 x/y/z 分支
- * （`×1/EARTH_SCALE` 归一化）两个约定共用，未被 febba8d 改动。
+ * （`×1/EARTH_SCALE` 归一化）两个约定共用，未被 7ecb361 改动。
  */
 export function sensorCamEcefDestination(pose: SensorPose): Cartesian3 {
   // 米制 ECEF 直传优先（见 SensorPose.posEcefM 注释）：setView 的 x/y/z
@@ -2013,7 +2013,7 @@ export class SensorRecorder {
     } finally {
       // 先归还在飞槽位再排空：即使消费方 onFrame 回调抛异常，槽位也不会泄漏
       //（否则 maxInFlight 被永久占满 → 后续 tick 全部记 droppedMs；旧实现
-      // eb92a65 的 catch/finally 每帧自恢复，此处保持同一语义）
+      // 532402f 的 catch/finally 每帧自恢复，此处保持同一语义）
       this._inFlightCount -= 1;
       this._drainReady();
     }

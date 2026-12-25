@@ -4,7 +4,7 @@ import { join } from 'node:path';
 
 /**
  * 示例页「归一化 ECEF 逆变换」约定静态守卫（2026-11-23 96/92 页数值错位防回归）：
- *  - 引擎自 2026-10-22（600f5ef）起 ecefFromLonLatHeight / Camera.resolveDestination
+ *  - 引擎自 2026-10-22（65071c0）起 ecefFromLonLatHeight / Camera.resolveDestination
  *    统一为 TRUE WGS84 椭球参数化（x = n·cosφ·cosλ，y = n·cosφ·sinλ，
  *    z = n(1−e²)·sinφ，高度沿径向缩放 s = 1 + h/R）。示例页若仍按旧的「y/z 逐
  *    分量乘/除 ρ」线性压扁约定手写逆解，就是纯数值错位：页面内联

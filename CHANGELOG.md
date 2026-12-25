@@ -12,7 +12,7 @@
 
 ## [0.2.0] - 2026-12-25
 
-> 相对 tag `v0.1.0`（`e603557`）共 **11 个提交**：10 个功能 / 修复（W4 GPU 背压门控与性能归因、96_oceanFFT 热带海面与水下观感重做、全示例默认观感整改、百万棵森林 `VegetationPass`、mirror-sync 认证修复等）+ 1 个合规提交（字形 pbf 换为 OFL 字体 Noto Sans CJK SC 重生成）。按 SemVer 升 **minor**（`0.1.0 → 0.2.0`，`0.x` 预发布系列）：按 `scripts/api-surface/baseline.json`，顶层导出符号数 1819 → 1819，无新增 / 移除 / 改名；本版新能力均以既有导出的新选项、新方法、新成员提供（见下）。
+> 相对 tag `v0.1.0`（`2604b7f`）共 **11 个提交**：10 个功能 / 修复（W4 GPU 背压门控与性能归因、96_oceanFFT 热带海面与水下观感重做、全示例默认观感整改、百万棵森林 `VegetationPass`、mirror-sync 认证修复等）+ 1 个合规提交（字形 pbf 换为 OFL 字体 Noto Sans CJK SC 重生成）。按 SemVer 升 **minor**（`0.1.0 → 0.2.0`，`0.x` 预发布系列）：按 `scripts/api-surface/baseline.json`，顶层导出符号数 1819 → 1819，无新增 / 移除 / 改名；本版新能力均以既有导出的新选项、新方法、新成员提供（见下）。
 
 ### Added
 
@@ -57,7 +57,7 @@
 
 ### Removed
 
-- **合规 · 旧字形**：`public/data/json/mapbox_glyphs/Arial Unicode MS Regular/`（256 个 pbf、38,917 个字形、27,798,329 字节；Arial Unicode MS 属商业字体家族）整目录移出仓库（`git rm`），替换为 OFL 字体重生成的 `Noto Sans CJK SC Regular/`（见 Changed「合规 · 字形许可收口」）。旧字形仅保留在 git 历史（`1b2bb1fa` 及更早）；该套字形原本就不随 npm 包分发（`public/` 在 `files` 白名单之外）。
+- **合规 · 旧字形**：`public/data/json/mapbox_glyphs/Arial Unicode MS Regular/`（256 个 pbf、38,917 个字形、27,798,329 字节；Arial Unicode MS 属商业字体家族）整目录移出仓库（`git rm`），替换为 OFL 字体重生成的 `Noto Sans CJK SC Regular/`（见 Changed「合规 · 字形许可收口」）。该套字形原本就不随 npm 包分发（`public/` 在 `files` 白名单之外）；2026-12-25 发版前已用 `git filter-repo` 重写 git 历史，把该目录从全部历史提交中清除——重写后仓库任意历史提交与本 tag 均不再含它。
 
 ### Fixed
 
@@ -66,7 +66,7 @@
 - `OceanFFTWater` 未绑定大气时的占位 UBO（`OceanFFTAtmoFallbackUBO`）64 B → `max(AtmosphereParams 64 B, SkyParams 96 B)`：关「大气反射」（`setSkyReflect(false)`）后 binding 18 的 96 B 布局校验失败并停帧。
 - 96_oceanFFT 细丝泡沫贴图加载竞态：命中缓存时 `FoamFilamentsTexture.load()` 在 `const ocean = new …` 前兑现，`then` 里引用 `ocean` 抛 TDZ `ReferenceError` 被当作「加载失败」吞掉 → 细丝泡沫从未生效；改为 `ocean` 构造后再挂 `then`。
 - `scripts/bench/diag.mjs` 写 `frames.json` 时顶层键 `frames` 重复（请求帧数覆盖帧数组），请求帧数改记 `requestedFrames`。
-- 镜像同步 `.github/workflows/mirror-sync.yml` 对要求登录的 gitee 仓 clone 失败（`fatal: could not read Username for 'https://gitee.com'`）：GitHub 仓配置 `GITEE_USERNAME` / `GITEE_TOKEN` 两个仓库 Secret 时，clone 改用 Gitee 私人令牌 Basic 认证（凭据经 `git -c http.extraHeader` 传递，不拼进 URL、不打印到日志；clone 后清掉可能写入镜像仓 config 的凭据头，避免与推 GitHub 的 `GITHUB_TOKEN` 头叠加）；两个 Secret 都未配置时保持匿名克隆，只配一个直接报错退出。`GIT_TERMINAL_PROMPT=0` 让缺凭据 / 认证失败快速报错而不是等待输入。Secret 配置与私人令牌生成步骤见该文件顶部注释与 `docs/releasing.md`。`f04eab7` 再把认证头 scheme 改为首字母大写的 `Authorization: Basic`（Gitee 会无视小写的 `basic`，按匿名请求回 401）。
+- 镜像同步 `.github/workflows/mirror-sync.yml` 对要求登录的 gitee 仓 clone 失败（`fatal: could not read Username for 'https://gitee.com'`）：GitHub 仓配置 `GITEE_USERNAME` / `GITEE_TOKEN` 两个仓库 Secret 时，clone 改用 Gitee 私人令牌 Basic 认证（凭据经 `git -c http.extraHeader` 传递，不拼进 URL、不打印到日志；clone 后清掉可能写入镜像仓 config 的凭据头，避免与推 GitHub 的 `GITHUB_TOKEN` 头叠加）；两个 Secret 都未配置时保持匿名克隆，只配一个直接报错退出。`GIT_TERMINAL_PROMPT=0` 让缺凭据 / 认证失败快速报错而不是等待输入。Secret 配置与私人令牌生成步骤见该文件顶部注释与 `docs/releasing.md`。`dd523fe` 再把认证头 scheme 改为首字母大写的 `Authorization: Basic`（Gitee 会无视小写的 `basic`，按匿名请求回 401）。
 - `OverlayPass` 屏幕空间 billboard 纹理上传 usage 缺少 `RENDER_ATTACHMENT`（`copyExternalImageToTexture` 目标仅 `COPY_DST | TEXTURE_BINDING`）：本机 Edge 158 WebGPU 校验报 `Destination texture needs to have CopyDst and RenderAttachment usage` 并作废整帧（142_entityGraphics 控制台 3 条错误 + `__errors` 1 条）；补 `| GPUTextureUsage.RENDER_ATTACHMENT`（与 Label/Model/Imagery 等其余上传目标一致）。
 - 示例页数据/逻辑缺陷（全示例整改中发现并修复）：81/82 `makeBall` 顶点 stride 9→8（原几何错位成金色碎片）；31 珠串椭球 position 误再除 `S`（落到地心不可见）；29 `haloLines` 漏 push（脉冲 0 个、按钮空转）；52 航线取色 `r[0]%7` 前 70 条集中单色 → `idx%7`；06/03 标签被同深度多边形/ G-Buffer 裁掉（`disableDepthTestDistance`）；41 环绕圆心用大地纬度当地心纬度 + 球半径基准偏差（改 ENU 基底 + WGS84 半径，约 21 km 偏移）；59 隐藏影像层仍占四叉树导致底座球不画（改 `layers.remove(layer,false)` + `globe.primitive.color`）；93 墙钟 `JulianDate.now()` 取到夜晚太阳 + `CircleScan` 漏 `setCamera`（固定 2026-06-21 正午 + 补绑定）；76 `Measure.area` Girard 无符号拐角对含凹折线环面积虚高（页面侧 `ringAreaM2` 球面鞋带绕开）；141 CZML 实体用球面投影坐标悬空 ~8 km（页面侧 `fromDegreesNormalized` + 贴地规避）；37 字面量 TDZ 静默失败、`panView` 与初始机位不同步；44/51/16 等页删除不可达的 `127.0.0.1:8890` 本地瓦片依赖；多个示例页补 `<link rel="icon" href="data:,">` 消 favicon 404。
 - 已知遗留（未在本批修，留给后续引擎侧专项）：`Measure.area` Girard 公式符号问题（应改带符号拐角/球面鞋带）；glTF 动画节点 yaw∈[90°,360°) 在 transSplit/RTC 渲染路径呈散落平板（139 页以摆转规避）；`CzmlDataSource`/`KmlParser` 经纬度→归一化坐标球面投影 vs 椭球（实体浮空 ~8 km）；高空地球视角 `AtmosphereSky` 背景偏平灰、缺大气 limb 层次；示例默认离线服务（8890/8888/8892/7777）不可用时依赖页的降级路径。

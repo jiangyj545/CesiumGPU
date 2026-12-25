@@ -974,7 +974,7 @@
       const gridClock = () => recorder._opts.clockMode === 'grid';
       const poseToView = (pose) => viewer.camera.setView({
         // 米制 ECEF（真椭球——城市顶点/SSE pos_ecef 同约定；setView 的
-        // {lon,lat,height} 分支自 febba8d 起贴 Globe 压扁世界，会让跟随
+        // {lon,lat,height} 分支自 7ecb361 起贴 Globe 压扁世界，会让跟随
         // 视锥偏离城市 ~11km，见 SensorCam.sensorCamEcefDestination）。
         destination: engine.Cartesian3.fromDegrees(pose.lonDeg, pose.latDeg, pose.heightM),
         orientation: { heading: pose.headingRad, pitch: pose.pitchRad, roll: pose.rollRad },

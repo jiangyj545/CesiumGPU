@@ -23,7 +23,7 @@ import { Camera } from '../../src/scene/Camera';
 
 const EARTH_SCALE = 6378137;
 
-// ── 采集相机大地基准约定（febba8d 后的双约定世界） ────────────────────────────
+// ── 采集相机大地基准约定（7ecb361 后的双约定世界） ────────────────────────────
 
 describe('sensorCamEcefDestination（采集相机=真椭球 ECEF，与城市/SSE pos_ecef 同约定）', () => {
   const POSE: SensorPose = {
@@ -39,7 +39,7 @@ describe('sensorCamEcefDestination（采集相机=真椭球 ECEF，与城市/SSE
     expect(d.z).toBe(ref.z);
   });
 
-  it('与回归前（f86e541）resolveDestination 路径 Cartographic 真椭球等价——修复保持历史数据语义', () => {
+  it('与回归前（9886c7c）resolveDestination 路径 Cartographic 真椭球等价——修复保持历史数据语义', () => {
     const d = sensorCamEcefDestination(POSE);
     const metres = Cartographic.fromDegrees(
       POSE.lonDeg, POSE.latDeg, POSE.heightM / EARTH_SCALE,
@@ -52,7 +52,7 @@ describe('sensorCamEcefDestination（采集相机=真椭球 ECEF，与城市/SSE
   });
 
   it('resolveDestination 已统一真椭球：31.14°N 与传感器 ECEF 地表矢长一致 <50m（2026-10-22 坐标系统一签名）', () => {
-    // 历史（febba8d）：resolveDestination 走压扁线性分支，与真椭球 ECEF 在
+    // 历史（7ecb361）：resolveDestination 走压扁线性分支，与真椭球 ECEF 在
     // 121.65°E/31.14°N 地表矢长差 ~11.3km——彼时的「回归特征签名」。
     // 2026-10-22 影像/地形/相机全链统一真椭球后差归零：本测试守护「不再分裂」。
     const truth = Cartesian3.fromDegrees(121.65, 31.14, 0);

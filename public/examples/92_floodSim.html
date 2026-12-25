@@ -65,7 +65,7 @@
     const POLAR_RATIO = 0.9966472; // WGS84 极/赤半轴比
     const E2 = 1 - POLAR_RATIO * POLAR_RATIO; // 第一偏心率平方
 
-    /** 归一化 ECEF → (lonDeg, latDeg)。引擎自 2026-10-22（600f5ef）起为 TRUE WGS84
+    /** 归一化 ECEF → (lonDeg, latDeg)。引擎自 2026-10-22（65071c0）起为 TRUE WGS84
      *  椭球参数化（x = n·cosφcosλ, y = n·cosφsinλ, z = n(1−e²)·sinφ），逆解同约定：
      *  lon = atan2(y, x)，lat = atan2(z, (1−e²)·hypot(x, y))。2026-11-23 修复：此前按
      *  旧的「y/z 逐分量除 ρ」线性压扁约定逆解，框选分析区纬度整体偏 ~0.15°（≈19 km）。 */

@@ -13,7 +13,7 @@
 | CPU / 内存 | Intel Core i7-14700KF（28 逻辑核）/ 196 GB |
 | GPU | NVIDIA Blackwell 架构（适配器架构标识；支持 `timestamp-query`） |
 | 浏览器 | Chrome 158.0.8127.108，无头（`--headless=new --enable-unsafe-webgpu`），1280×720 dpr 1，**解除帧率/VSync/后台节流**（5 个 flag，见 README） |
-| Node / 构建 | Node v25.9.0、Vite 5.4.21、`main` = `136ca3a`（第一波 9 笔已推送）+ 本波工作树 |
+| Node / 构建 | Node v25.9.0、Vite 5.4.21、`main` = `1a18830`（第一波 9 笔已推送）+ 本波工作树 |
 | 采样 | 每场景预热 120–240 帧、采样 300 帧、重复 3 次取中位（`--repeat 3`） |
 
 ## 2. 引擎基准（`npm run bench -- --repeat 3 --write-baseline --force`）

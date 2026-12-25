@@ -6,7 +6,7 @@ import { join } from 'node:path';
  * 示例页「坐标约定」静态守卫（第 2 弹）。第 1 弹 pageEcefInverse.spec.ts 管的是
  * 「y/z 分量 ÷ ρ」旧逆解，并有意放过了「正变换乘 ρ」——那类遗留由本文件接手。
  *
- * 引擎自 2026-10-22（600f5ef）起 ecefFromLonLatHeight / Camera.resolveDestination
+ * 引擎自 2026-10-22（65071c0）起 ecefFromLonLatHeight / Camera.resolveDestination
  * 统一为 TRUE WGS84 椭球参数化（x = n·cosφ·cosλ，y = n·cosφ·sinλ，
  * z = n(1−e²)·sinφ）。示例页若仍按旧「线性压扁」约定
  * (cosφcosλ, ρ·cosφsinλ, ρ·sinφ)·(1+h/a) 手写正/反变换，就是纯数值错位：

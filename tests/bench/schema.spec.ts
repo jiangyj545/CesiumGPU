@@ -40,7 +40,7 @@ function validResult() {
     runId: '20261218-153000',
     startedAt: '2026-12-18T07:30:00.000Z',
     durationMs: 1234,
-    git: { commit: '136ca3a', dirty: false },
+    git: { commit: '1a18830', dirty: false },
     env: buildEnv(SESSION_ENV, { repoRoot: process.cwd(), viteVersion: '5.4.21' }),
     scenes: entries,
     comparisons: [],

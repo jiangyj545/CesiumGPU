@@ -5,7 +5,7 @@
 当前状态（2026-12-24）：
 
 - `package.json` 版本已升到 `0.2.0`；[CHANGELOG.md](../CHANGELOG.md) 的 `[0.2.0] - 2026-12-25` 段已定格（实际打 tag / 发布日；相对 tag `v0.1.0` 共 11 个内容提交），顶部 `[Unreleased]` 是空模板。
-- 已存在：tag `v0.1.0`（`e603557`，2026-12-20；gitee 与 GitHub 镜像都有）与 GitHub Release「CesiumGPU v0.1.0」（没有附件）。
+- 已存在：tag `v0.1.0`（`2604b7f`，2026-12-20；gitee 与 GitHub 镜像都有）与 GitHub Release「CesiumGPU v0.1.0」（没有附件）。
 - 还没做：npm 上没有 `cesiumgpu`（2026-12-24 实测官方 registry 返回 404，包名空闲）；`v0.2.0` 的 tag、npm 发布、双端 Release 都待 owner 按下面步骤执行。
 - 发布前不要在对外文案里宣称已发布（`README.en.md` 仍标 pre-release、not yet published）。
 
@@ -153,7 +153,7 @@ npm run release:check                         # 现在应显示「tag v0.2.0 指
    awk '/^## \[0\.2\.0\]/{f=1} f && /^## \[0\.1\.0\]/{exit} f' CHANGELOG.md > /path/to/release-notes-0.2.0.md
    ```
 
-2. **同步 GitHub 镜像**（tag 必须先出现在 GitHub，GitHub Release 才选得到它）。镜像可能落后：本次发布准备期间（2026-12-24）实测 GitHub `main` 曾停在 `f04eab7`（比 gitee `main` 少 1 个提交），之后经再次同步才追平——定时同步（UTC 03:17）与手动触发都可能滞后，发布后请手动同步一次并确认成功（run 结论 success、`origin/main` 等于发布提交）。两种做法任选：
+2. **同步 GitHub 镜像**（tag 必须先出现在 GitHub，GitHub Release 才选得到它）。镜像可能落后：本次发布准备期间（2026-12-24）实测 GitHub `main` 曾停在 `dd523fe`（比 gitee `main` 少 1 个提交），之后经再次同步才追平——定时同步（UTC 03:17）与手动触发都可能滞后，发布后请手动同步一次并确认成功（run 结论 success、`origin/main` 等于发布提交）。两种做法任选：
    - **本地脚本**：
 
      ```bash
@@ -165,7 +165,7 @@ npm run release:check                         # 现在应显示「tag v0.2.0 指
      - 脚本不内嵌凭据：推送依赖本机 git 已配置的凭据（Git Credential Manager 或返回 PAT 的 credential helper）。
      - 若 `origin` 使用了 gh-proxy 前缀导致预检不过或凭据不匹配，可临时 `git remote set-url origin https://github.com/<owner>/<repo>.git` 直连，推完再改回。
    - **GitHub Actions 手动触发**：镜像仓 Actions → **Mirror Sync (gitee -> GitHub)** → Run workflow（`workflow_dispatch`）。它 `git clone --mirror` gitee 主仓后 `git push --mirror` 到镜像仓（含 tags，剔除 `refs/pull/*`），用仓库自带的 `GITHUB_TOKEN`（`permissions: contents: write`）。
-     - gitee 仓公开时走匿名 clone；要求登录时在镜像仓配 `GITEE_USERNAME` / `GITEE_TOKEN` 两个 Secret，凭据经 `git -c http.extraHeader` 传递，不拼进 URL、不打印到日志。scheme 必须是首字母大写的 `Basic`——Gitee 会无视小写的 `basic` 并按匿名请求回 401（该修复 `f04eab7` 已在镜像 `main` 上，2026-12-24 手动运行 success）。
+     - gitee 仓公开时走匿名 clone；要求登录时在镜像仓配 `GITEE_USERNAME` / `GITEE_TOKEN` 两个 Secret，凭据经 `git -c http.extraHeader` 传递，不拼进 URL、不打印到日志。scheme 必须是首字母大写的 `Basic`——Gitee 会无视小写的 `basic` 并按匿名请求回 401（该修复 `dd523fe` 已在镜像 `main` 上，2026-12-24 手动运行 success）。
      - 只配了其中一个 Secret 视为配置错误，workflow 直接失败，不会静默退回匿名 clone。
    - 同步后核对：
 

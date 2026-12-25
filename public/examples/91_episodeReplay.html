@@ -534,7 +534,7 @@
       // （pitch -70° 落点在相机以北约 h/tan70）对准航线中心 30.5（同 89 页构图做法）
       viewer.camera.setView({
         // 米制 ECEF（真椭球——episode 城市数据同约定；{lon,lat,height} 分支
-        // 自 febba8d 起贴 Globe 压扁世界，俯瞰构图会偏离城市 ~11km）
+        // 自 7ecb361 起贴 Globe 压扁世界，俯瞰构图会偏离城市 ~11km）
         destination: engine.Cartesian3.fromDegrees(114.39, 30.4972, 950),
         orientation: { heading: 0, pitch: engine.CesiumMath.toRadians(-70) },
       });

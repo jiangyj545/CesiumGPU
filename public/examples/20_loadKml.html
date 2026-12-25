@@ -148,7 +148,7 @@
       // 依据要素经纬 bbox 飞行
       function flyToEntities() {
         let minLon = 1e9, maxLon = -1e9, minLat = 1e9, maxLat = -1e9;
-        // 引擎是真 WGS84 椭球（600f5ef 起）：对归一化 ECEF 做球面反算
+        // 引擎是真 WGS84 椭球（65071c0 起）：对归一化 ECEF 做球面反算
         // atan2(z, hypot(x, y)) 得到的是地心纬度，中纬度比大地纬度小 ~0.19°
         // （≈21 km）——包围盒必须用大地经纬度（Cartographic.fromCartesian，入参米制
         // = 归一化分量 × S）。

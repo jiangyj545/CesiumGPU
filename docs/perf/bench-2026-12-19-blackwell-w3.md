@@ -1,6 +1,6 @@
 # 第三波复测：稳态快路径 + 3DGS 环绕变体（NVIDIA Blackwell / Chrome 158）
 
-日期 2026-12-19 ｜ 机器指纹 `nvidia-blackwell-chrome158-1280x720` ｜ 基线 `bfc768b` → 第三波工作树
+日期 2026-12-19 ｜ 机器指纹 `nvidia-blackwell-chrome158-1280x720` ｜ 基线 `7bb3b34` → 第三波工作树
 ｜ 最终门禁轮次 `runId 20261219-130955`（`npm run bench:check`，10 场景 PASS、0 告警）
 
 本篇是 [主报告](./bench-2026-12-19-blackwell.md) 的第三波增补：同一台机器、同一套夹具与口径，
@@ -75,7 +75,7 @@ GPU 中位 0.162 / p95 0.189 ms（预算版环绕比全量环绕 GPU 中位低 3
   其它机器只做相对回归判定（`referenceMachine` 不匹配时 `limits.max` 跳过）。
 - 快路径的「不改画面」由单测（`tests/terrain/terrainLayerFastPath.spec.ts`、`tests/scene/globeFastPath.spec.ts`、
   `tests/imagery/imageryLayerFastPath.spec.ts`、`tests/tileset/tileset3dFastPath.spec.ts`）与逐像素对比共同守门，
-  基准本身不验证像素：基线树 `bfc768b` vs 改后 14 页（全局冻结时钟口径）——13 页直接逐像素一致
+  基准本身不验证像素：基线树 `7bb3b34` vs 改后 14 页（全局冻结时钟口径）——13 页直接逐像素一致
   （`pix-compare-w3baseH-w3mainH.json`），63_elevation 首轮抓到主树首帧过渡、复抓后逐像素一致
   （`pix-compare-w3baseH-w3mainH2.json`）；上一轮渲染冻结口径也给出 11 页直接一致 + 3 页冻结复跑一致
   （`pix-compare-w3base-w3main.json` / `pix-compare-w3baseG-w3mainG.json`）。

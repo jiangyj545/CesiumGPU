@@ -40,7 +40,7 @@
 
     const ES = engine.Camera.EARTH_SCALE;
 
-    // 引擎自 600f5ef（2026-10-22）起为 TRUE WGS84 椭球（x = n·cosφcosλ，
+    // 引擎自 65071c0（2026-10-22）起为 TRUE WGS84 椭球（x = n·cosφcosλ，
     // y = n·cosφsinλ，z = n(1−e²)·sinφ），位置必须用 ecefFromLonLatHeight 生成。
     // 旧的「线性压扁」手写公式 (cosφcosλ, ρ·cosφsinλ, ρ·sinφ)·(1+h/a) 与现行
     // 参数化在本页纬度相差约 22 km，会让模型落到地表下约 10 km（被地球挡住，

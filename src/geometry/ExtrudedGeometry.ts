@@ -36,7 +36,7 @@ export interface ExtrudedGeometryOptions {
    */
   semanticId?: number;
   /**
-   * 地表放置分支（默认 false）。引擎自 2026-10-22（600f5ef）起为 TRUE WGS84
+   * 地表放置分支（默认 false）。引擎自 2026-10-22（65071c0）起为 TRUE WGS84
    * 椭球参数化，**两个分支的地表已是同一曲面**（旧「单位球方向 ×(1+h/a)、
    * y/z × ρ 线性压扁」约定已淘汰，不再有「两系在中纬度差 ~13km」）：
    * - false：`Cartesian3.fromDegreesNormalized`——真椭球大地坐标（卯酉圈曲率

@@ -97,17 +97,17 @@ async function main() {
     const tex = mkTex();
     device.queue.copyExternalImageToTexture({ source: cv }, { texture: tex }, { width: SIZE, height: SIZE });
     const px = await readback(device, tex);
-    row('B. canvas 直传（f43d6f4 方案）', healthy(px), 'px=' + px.join(','));
+    row('B. canvas 直传（b84fa56 方案）', healthy(px), 'px=' + px.join(','));
   } catch (e) { row('B. canvas 直传', false, '抛错 ' + e.message); }
 
-  // 路径 C：canvas → createImageBitmap（06f426b 原方案）
+  // 路径 C：canvas → createImageBitmap（7fb0b9b 原方案）
   try {
     const cv = mkCanvas();
     const bm = await createImageBitmap(cv);
     const tex = mkTex();
     device.queue.copyExternalImageToTexture({ source: bm }, { texture: tex }, { width: SIZE, height: SIZE });
     const px = await readback(device, tex);
-    row('C. canvas→bitmap（06f426b 原方案）', healthy(px), 'px=' + px.join(','));
+    row('C. canvas→bitmap（7fb0b9b 原方案）', healthy(px), 'px=' + px.join(','));
   } catch (e) { row('C. canvas→bitmap', false, '抛错 ' + e.message); }
 
   // D. 15 页合成层实际产物

@@ -25,7 +25,7 @@ function makeResult({ detailsOver = {}, check = true, baselines = {} } = {}) {
     runId: '20261218-153000',
     startedAt: '2026-12-18T07:30:00.000Z',
     durationMs: 4321,
-    git: { commit: '136ca3a', dirty: true },
+    git: { commit: '1a18830', dirty: true },
     env: buildEnv({
       browser: 'Chrome/158.0.0.0', browserMajor: 158, browserPath: 'C:/chrome.exe',
       adapter: { vendor: 'nvidia', architecture: 'blackwell', device: 'rtx', description: 'NVIDIA GeForce RTX 5090', timestampQuery: true, maxStorageBufferBindingSize: 134217728, maxTextureDimension2D: 32768 },
@@ -125,7 +125,7 @@ describe('bench/lib/report：--compare 趋势表（仅信息展示）', () => {
     const cmp = buildCompareSummary(cur.scenes, prev, { file: 'prev/result.json' });
     expect(cmp.file).toBe('prev/result.json');
     expect(cmp.prevRunId).toBe('20261217-120000');
-    expect(cmp.prevGitCommit).toBe('136ca3a');
+    expect(cmp.prevGitCommit).toBe('1a18830');
     expect(cmp.rows.map((r) => r.scene)).toEqual(['city-tiles']);
     const row = cmp.rows[0];
     expect(row.prevFound).toBe(true);
@@ -153,7 +153,7 @@ describe('bench/lib/report：--compare 趋势表（仅信息展示）', () => {
     cur.compare = buildCompareSummary(cur.scenes, prev, { file: 'prev/result.json' });
     const md = renderReport(cur);
     expect(md).toContain('## 与上次对比（--compare）');
-    expect(md).toContain('prev: `prev/result.json`（runId 20261218-153000，git 136ca3a');
+    expect(md).toContain('prev: `prev/result.json`（runId 20261218-153000，git 1a18830');
     expect(md).toContain('| scene | metric | prev | current | Δ | Δ% |');
     expect(md).toContain('| city-tiles | gpu.medianMs | 4.000 | 5.000 | +1.000 | +25.0% |');
     expect(md).toContain('不参与预算判定与退出码');
