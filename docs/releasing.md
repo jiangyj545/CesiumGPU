@@ -2,12 +2,12 @@
 
 本文是 **owner 专用** 的发布分步清单：把 `cesiumgpu` 发布到 npm、打 tag 与建 Release、以及把 gitee 主仓同步到 GitHub 镜像。仓库里的脚本只做校验与同步，**不会代替 owner 执行发布**；npm 账号、双因素认证（2FA）、GitHub 镜像凭据与仓库写权限均由 owner 自己配置，仓库不保存任何 token 或密钥。
 
-当前状态（2026-12-24）：
+当前状态（2026-12-25）：
 
-- `package.json` 版本已升到 `0.2.0`；[CHANGELOG.md](../CHANGELOG.md) 的 `[0.2.0] - 2026-12-25` 段已定格（实际打 tag / 发布日；相对 tag `v0.1.0` 共 11 个内容提交），顶部 `[Unreleased]` 是空模板。
-- 已存在：tag `v0.1.0`（`2604b7f`，2026-12-20；gitee 与 GitHub 镜像都有）与 GitHub Release「CesiumGPU v0.1.0」（没有附件）。
-- 还没做：npm 上没有 `cesiumgpu`（2026-12-24 实测官方 registry 返回 404，包名空闲）；`v0.2.0` 的 tag、npm 发布、双端 Release 都待 owner 按下面步骤执行。
-- 发布前不要在对外文案里宣称已发布（`README.en.md` 仍标 pre-release、not yet published）。
+- 已发布：`cesiumgpu@0.2.0` 已发布到 npm 官方源（2026-12-25；`latest` → `0.2.0`；npm 记录的 gitHead = `7bf5a5b`）。gitee 与 GitHub 镜像的 `main` 都是 `7bf5a5b`，tag `v0.2.0`（附注对象 `df2426c`）指向它、两端都有；GitHub Release「CesiumGPU v0.2.0」已创建，Gitee 发行版由 owner 在网页上创建。
+- 历史重写：发布前已用 `git filter-repo` 重写历史、清除旧字形目录，提交号整体变化——`v0.2.0` = `7bf5a5b`、`v0.1.0` = `2604b7f`，重写前的旧提交号作废。
+- npm 占位版本：版本列表里会看到 `0.0.0-stage`，这是 npm 对令牌发布做发布期扫描 / 暂存时放的公开占位版本（只有 package.json 和占位 README，不含代码），不是发布内容，不要当作异常。
+- 文档与下一版：`README.en.md` 已改为已发布状态；[CHANGELOG.md](../CHANGELOG.md) 的 `[0.2.0] - 2026-12-25` 段已定格，下一版的改动记入新的 `[Unreleased]`，按下面的步骤发布。
 
 ---
 
@@ -48,12 +48,12 @@ node scripts/docs-check.mjs --strict
   - R3 复用 `scripts/check-pack.mjs` 跑 `npm pack --dry-run` 的包清单断言（需要先有 `dist-lib/`，缺了会提示先构建）。
 - `node scripts/docs-check.mjs --strict`：文档一致性（链接、锚点、`npm run <name>` 是否存在、仓库路径是否存在）。
 - 若在发布前修改过 `src/index.ts` 导出，需先按 [CONTRIBUTING.md](../CONTRIBUTING.md) 重新生成 API 基线（`npm run api:snapshot`），并确保 `npm run api:report` 无意外差异。
-- **README.en 能力表与导出基线人工核对**：`README.en.md` 的 Highlights 表（Entity 13 类 graphics、`GeoJsonDataSource` / `CzmlDataSource` / `KmlDataSource`、XYZ / WMS / WMTS / TMS / ArcGIS MapServer / Bing 影像 provider 等）必须与 `src/index.ts` 的实际导出一致，不得出现「in development / not yet」类过时表述（Project status 行的「not yet published」除外）。核对命令（期望每项都有命中）：
+- **README.en 能力表与导出基线人工核对**：`README.en.md` 的 Highlights 表（Entity 13 类 graphics、`GeoJsonDataSource` / `CzmlDataSource` / `KmlDataSource`、XYZ / WMS / WMTS / TMS / ArcGIS MapServer / Bing 影像 provider 等）必须与 `src/index.ts` 的实际导出一致，不得出现「in development / not yet」类过时表述（Project status 行已是已发布状态，不设例外）。核对命令（第一条期望每项都有命中，第二条期望无输出）：
 
   ```bash
   git grep -n -e 'CzmlDataSource' -e 'KmlDataSource' -e 'GeoJsonDataSource' -e 'TmsImageryProvider' \
     -e 'ArcGisMapServerImageryProvider' -e 'BingMapsImageryProvider' -e 'WmtsImageryProvider' src/index.ts
-  git grep -n -i -e 'not yet' -e 'in development' README.en.md   # 期望只命中「未发布到 npm」的项目状态说明
+  git grep -n -i -e 'not yet' -e 'in development' README.en.md   # 期望无输出（退出码 1）
   ```
 
 - **文本完整性核对**：跟踪的文本文件不得含 NUL 字节（会把 grep / typedoc 当二进制跳过）也不得为空文件。下面两条命令期望**无输出**（第一条列出的是空文件或被 git 判为二进制的文本文件；第二条列出空文件）：
@@ -113,7 +113,7 @@ npm run release:check                         # 现在应显示「tag v0.2.0 指
    ```bash
    npm whoami --registry https://registry.npmjs.org   # 期望打印账号名；401 = 未登录或令牌已失效
    npm login --registry https://registry.npmjs.org    # 浏览器登录 + 2FA
-   npm view cesiumgpu version --registry https://registry.npmjs.org   # 首次发布应报 404（包名未被占用）
+   npm view cesiumgpu@<新版本号> version --registry https://registry.npmjs.org   # 期望 404：这个版本号还没发布过
    ```
 
 3. **预演**，核对包名、版本、文件名与包内容（应看到 `dist-lib/cesiumgpu.es.mjs`，且不含 `.map` 与 `public/`）：
