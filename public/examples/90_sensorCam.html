@@ -789,8 +789,14 @@
        * action.sim_t/pos/quat/vel/ang_rate/motor ← SimKernel 帧；
        * battery/wind/gnss ← 场景参数或合理常量（对齐 dataset-tools validator 约束：
        * battery.v>0、soc∈[0,1]、gnss.hdop>0、wind.params 全 number、quat 单位范数）。
+       * 占位诚实（P3-12 消费方）：sse.battery 显式为 null/缺省，或 sse.placeholder_fields
+       * 点名 battery（SITL 桥在飞控从未报有效电量时就是这样）→ 不再把 null 悄悄当满电：
+       * 仍填 validator 要求的数值形状，但带 source:'placeholder'，并在帧 placeholder_fields 点名。
+       * sim-kernel 给真实数值电量时行为不变，不带 source 标记。
        */
       function patchWithSse(rec, sse) {
+        const ssePh = new Set(Array.isArray(sse.placeholder_fields) ? sse.placeholder_fields : []);
+        const battPlaceholder = sse.battery == null || ssePh.has('battery');
         rec.sim_time_s = sse.sim_t_s;
         rec.action.pos_ecef = [...sse.pos_ecef];
         rec.action.pos_enu = [...sse.pos_enu];
@@ -798,19 +804,44 @@
         rec.action.vel_e = [...sse.vel_e];
         rec.action.ang_rate_e = [...sse.ang_rate_e];
         rec.action.motor_rpm = [...sse.motor];
-        rec.action.battery = {
-          v: 22.2,
-          a: 8.5,
-          soc: Math.min(1, Math.max(0, Number(sse.battery) || 1)),
-        };
-        const w = (SCENARIO_SPEC && SCENARIO_SPEC.wind)
-          || { mean_vec: [0, 0, 0], gust_model: 'none', gust_params: {} };
-        rec.environment.wind = {
-          vec: [...w.mean_vec],
-          gust_model: (w.gust_model === 'dryden' || w.gust_model === 'const') ? w.gust_model : 'none',
-          params: { ...(w.gust_params || {}) },
-        };
-        rec.environment.gnss = { sv_visible: 18, hdop: 0.9, nlos_masked: [], noise_std_m: 1.5 };
+        rec.action.battery = battPlaceholder
+          ? { v: 22.2, a: 8.5, soc: 1, source: 'placeholder' }
+          : {
+            v: 22.2,
+            a: 8.5,
+            soc: Math.min(1, Math.max(0, Number(sse.battery) || 1)),
+          };
+        // 来源（如 SITL 桥）明确声明 environment.wind / environment.gnss 是占位时：
+        // 必须照来源给的值记（零风 + source:'placeholder'），不得把场景 spec 里的风场
+        // 当成实测真值写进帧——SITL 帧里风并未真正注入，spec.wind 只是简化档的配置。
+        const sseEnv = (sse.environment && typeof sse.environment === 'object') ? sse.environment : {};
+        const srcWindPh = ssePh.has('environment.wind') && sseEnv.wind && Array.isArray(sseEnv.wind.vec);
+        if (srcWindPh) {
+          rec.environment.wind = {
+            vec: [...sseEnv.wind.vec],
+            gust_model: (sseEnv.wind.gust_model === 'dryden' || sseEnv.wind.gust_model === 'const') ? sseEnv.wind.gust_model : 'none',
+            params: { ...(sseEnv.wind.params || {}) },
+            source: 'placeholder',
+          };
+        } else {
+          const w = (SCENARIO_SPEC && SCENARIO_SPEC.wind)
+            || { mean_vec: [0, 0, 0], gust_model: 'none', gust_params: {} };
+          rec.environment.wind = {
+            vec: [...w.mean_vec],
+            gust_model: (w.gust_model === 'dryden' || w.gust_model === 'const') ? w.gust_model : 'none',
+            params: { ...(w.gust_params || {}) },
+          };
+        }
+        rec.environment.gnss = (ssePh.has('environment.gnss') && sseEnv.gnss && typeof sseEnv.gnss === 'object')
+          ? { ...sseEnv.gnss, source: 'placeholder' }
+          : { sv_visible: 18, hdop: 0.9, nlos_masked: [], noise_std_m: 1.5, source: 'placeholder' };
+        // 占位清单（点路径）：本页 GNSS 恒为常量占位；电量仅在来源给真值时不算占位；
+        // 风仅当来源声明占位并给出占位值时列入
+        rec.placeholder_fields = [
+          ...(battPlaceholder ? ['action.battery'] : []),
+          'environment.gnss',
+          ...(srcWindPh ? ['environment.wind'] : []),
+        ];
         // F32：取走锁存事件（含采样窗口内到达的全部瞬态事件——near_miss/
         // waypoint_reached/gnss_degraded/done；splice 清空，下帧窗口重新累计）
         rec.events = pendingEvents.splice(0);
