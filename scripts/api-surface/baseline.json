@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "entry": "src/index.ts",
   "tsVersion": "5.9.3",
-  "generatedAt": "2026-12-26T09:26:19.420Z",
+  "generatedAt": "2026-12-26T14:03:35.630Z",
   "exportCount": 1961,
   "exports": [
     {
@@ -2263,7 +2263,7 @@
       "name": "FOG_FLOW_AMP",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 271,
+      "line": 283,
       "fingerprint": "f3c9000b31d9ce04"
     },
     {
@@ -2333,7 +2333,7 @@
       "name": "FOG_SCATTER_GAIN",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 263,
+      "line": 275,
       "fingerprint": "f3c9000b31d9ce04"
     },
     {
@@ -2760,35 +2760,35 @@
       "name": "GOD_RAYS_INTENSITY_SCALE",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 313,
+      "line": 325,
       "fingerprint": "f3c9000b31d9ce04"
     },
     {
       "name": "GOD_RAYS_MIN_ELEVATION_SIN",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 349,
+      "line": 361,
       "fingerprint": "f93c0df6dd73c1df"
     },
     {
       "name": "GOD_RAYS_SOFT_LIMIT",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 344,
+      "line": 356,
       "fingerprint": "f3c9000b31d9ce04"
     },
     {
       "name": "GOD_RAYS_THRESHOLD_SCALE",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 323,
+      "line": 335,
       "fingerprint": "f3c9000b31d9ce04"
     },
     {
       "name": "GOD_RAYS_WEIGHT_SCALE",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 332,
+      "line": 344,
       "fingerprint": "f3c9000b31d9ce04"
     },
     {
@@ -3642,8 +3642,8 @@
       "name": "LIGHTNING_INTENSITY_VOLUME_CLOUD",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 177,
-      "fingerprint": "0d1f136744490f32"
+      "line": 189,
+      "fingerprint": "bdf63481b0e18319"
     },
     {
       "name": "LOCAL_LIGHT_HEADER_FLOATS",
@@ -7835,28 +7835,28 @@
       "name": "VOLUMETRIC_FOG_AMBIENT_GAIN",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 297,
+      "line": 309,
       "fingerprint": "f3c9000b31d9ce04"
     },
     {
       "name": "VOLUMETRIC_FOG_SIGMA_GAIN",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 281,
+      "line": 293,
       "fingerprint": "f3c9000b31d9ce04"
     },
     {
       "name": "VOLUMETRIC_FOG_SUN_GAIN",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 289,
+      "line": 301,
       "fingerprint": "f3c9000b31d9ce04"
     },
     {
       "name": "VOLUMETRIC_FOG_UNIFORM_HEIGHT_M",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 305,
+      "line": 317,
       "fingerprint": "2894475d3a56b376"
     },
     {
@@ -8388,7 +8388,7 @@
       "name": "WEATHER_QUALITY_PRESETS",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 398,
+      "line": 410,
       "fingerprint": "18b6d58120792d3a"
     },
     {
@@ -8584,7 +8584,7 @@
       "name": "WeatherQuality",
       "kind": "type",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 357,
+      "line": 369,
       "fingerprint": "7a3013632b237e9c"
     },
     {
@@ -8598,7 +8598,7 @@
       "name": "WeatherQualityPreset",
       "kind": "interface",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 360,
+      "line": 372,
       "fingerprint": "138b2d1d3118bb52"
     },
     {
@@ -8612,14 +8612,14 @@
       "name": "WeatherSystem",
       "kind": "class",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 817,
+      "line": 829,
       "fingerprint": "3fe6fb87f8ca457c"
     },
     {
       "name": "WeatherSystemOptions",
       "kind": "interface",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 427,
+      "line": 439,
       "fingerprint": "e105de610f47d186"
     },
     {
@@ -13631,7 +13631,7 @@
       "name": "weatherGust",
       "kind": "function",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 808,
+      "line": 820,
       "fingerprint": "0ed07c33c3b6728d"
     },
     {

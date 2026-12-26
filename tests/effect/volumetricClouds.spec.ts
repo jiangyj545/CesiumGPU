@@ -2883,7 +2883,7 @@ describe('VolumetricClouds — W8 运行时质量档 setQuality', () => {
  * E2（波 F）云内放电通道（filamentary intra-cloud discharge）· R2 解析求交版。六属性：
  *  - 状态：bolt 落点 xy / 云底云顶（bandLo/bandHi）/ directional / boltDrive / 每像素解析量（chanA、haloA、tHit、hasHit）；
  *  - 转移：directional == 0 → 不进通道块 → chanA/haloA/tHit ≡ 0、hasHit = false、dischargeE ≡ 0、flashAtten ≡ 1.0（逐位同旧）；
- *    directional > 0 → 4 分支 × SEGMENTS 段折线最近点 → chan/halo/tHit → flashAtten 电离晕加成 + 跨步发光（wStep·Tdis·E'）；
+ *    directional > 0 → 6 分支 × 18 段折线最近点（108 段 / 像素 ≤ 120）→ chan/halo/tHit → flashAtten 电离晕加成 + 跨步发光（wStep·Tdis·E'）；
  *  - 前置条件：通道仅存在于高度带 [START_H, END_H] 内（折线顶点 z = bandLo + u·spanZ，u ∈ {1/SEGMENTS … 1}）；
  *  - 后置条件：底端钉在落点列（u=0 偏移 0）、顶端收敛（u=1 偏移 ≤ 0.15·AMP·amp）；E 经 CAP 软限幅 ≤ CAP；tHit ∈ [tLo, tHi]；
  *    跨步权重 Σ wStep ≡ 1（连续步区间上恰含 tHit 的一步覆盖，无抖动量调制）；未跨过时由循环后余量补 1 次（不重复）；
@@ -2906,14 +2906,14 @@ describe('VolumetricClouds — E2 云内放电通道（VC_DISCHARGE_*）', () =>
   const branchParams = (bx: number, by: number, k: number): { az: number; amp: number; wgt: number; f1: number; f2: number; ph1: number; ph2: number; seedH: number } => {
     const seedH = fract(Math.sin(bx * 12.9898 + by * 78.233) * 43758.5453);
     let az = 0.6, amp = 0.25, wgt = 1.0;
-    if (k === 1) { az = 2.5; amp = 0.8; wgt = 0.75; } else if (k === 2) { az = 4.1; amp = 0.9; wgt = 0.65; } else if (k === 3) { az = 5.4; amp = 1.0; wgt = 0.55; }
+    if (k === 1) { az = 2.5; amp = 0.8; wgt = 0.75; } else if (k === 2) { az = 4.1; amp = 0.9; wgt = 0.65; } else if (k === 3) { az = 5.4; amp = 1.0; wgt = 0.55; } else if (k === 4) { az = 3.3; amp = 0.6; wgt = 0.50; } else if (k === 5) { az = 6.05; amp = 0.95; wgt = 0.45; }
     az += (fract(seedH + k * 0.618) - 0.5) * 0.5;
     return {
       az, amp, wgt, seedH,
       ph1: fract(seedH * 7.31 + k * 1.37) * 6.2831853,
       ph2: fract(seedH * 3.71 + k * 2.53) * 6.2831853,
-      f1: 5.3 + fract(seedH + k * 0.317) * 1.1,
-      f2: 11.7 + fract(seedH * 1.91 + k * 0.419) * 3.1,
+      f1: 8.4 + fract(seedH + k * 0.317) * 1.9,
+      f2: 18.3 + fract(seedH * 1.91 + k * 0.419) * 4.1,
     };
   };
   /** 高度分数 u 处分支 k 的中心点（局部 ENU 米）。 */
@@ -2993,7 +2993,7 @@ describe('VolumetricClouds — E2 云内放电通道（VC_DISCHARGE_*）', () =>
   const RD: readonly number[] = [1, 0, 0];
   const TLO = 0, THI = 6000;
 
-  it('不变量：VC_DISCHARGE_* 导出常量 = WGSL 同名 const；设计终值（分支 4、段数 10、高度带、core<halo、CAP 3.6、ION 0.6、PIERCE 0.08）；骨架端点固定且确定性', () => {
+  it('不变量：VC_DISCHARGE_* 导出常量 = WGSL 同名 const；设计终值（分支 6、段数 18、高度带、core<halo、CAP 4.8、ION 0.30、PIERCE 0.08）；骨架端点固定且确定性', () => {
     const code = blankWgslComments(VC_RAY_WGSL);
     const wgslConst = (name: string): number => {
       const re = new RegExp('const\\s+' + name + '\\s*:\\s*f32\\s*=\\s*([0-9.eE+-]+)\\s*;');
@@ -3010,23 +3010,34 @@ describe('VolumetricClouds — E2 云内放电通道（VC_DISCHARGE_*）', () =>
       ['VC_DISCHARGE_SEGMENTS', VC_DISCHARGE_SEGMENTS], ['VC_DISCHARGE_PIERCE', VC_DISCHARGE_PIERCE],
     ];
     for (const [name, v] of pairs) expect(wgslConst(name), name).toBe(v);
-    expect([VC_DISCHARGE_BRANCHES, VC_DISCHARGE_START_H, VC_DISCHARGE_END_H, VC_DISCHARGE_AMP_M]).toEqual([4, 0.04, 0.85, 1300]);
-    expect([VC_DISCHARGE_CORE_RADIUS_M, VC_DISCHARGE_HALO_RADIUS_M, VC_DISCHARGE_CORE_GAIN, VC_DISCHARGE_HALO_GAIN]).toEqual([70, 420, 6.0, 0.6]);
-    expect([VC_DISCHARGE_ION_GAIN, VC_DISCHARGE_CAP]).toEqual([0.6, 3.6]);
-    expect([VC_DISCHARGE_SEGMENTS, VC_DISCHARGE_PIERCE]).toEqual([10, 0.08]);
-    expect(VC_DISCHARGE_CAP).toBeGreaterThanOrEqual(3.2);
-    expect(VC_DISCHARGE_CAP).toBeLessThanOrEqual(4.0);
-    expect(VC_DISCHARGE_SEGMENTS).toBeGreaterThanOrEqual(8);
-    expect(VC_DISCHARGE_SEGMENTS).toBeLessThanOrEqual(12);
+    expect([VC_DISCHARGE_BRANCHES, VC_DISCHARGE_START_H, VC_DISCHARGE_END_H, VC_DISCHARGE_AMP_M]).toEqual([6, 0.04, 0.85, 1300]);
+    expect([VC_DISCHARGE_CORE_RADIUS_M, VC_DISCHARGE_HALO_RADIUS_M, VC_DISCHARGE_CORE_GAIN, VC_DISCHARGE_HALO_GAIN]).toEqual([42, 280, 10.5, 0.28]);
+    expect([VC_DISCHARGE_ION_GAIN, VC_DISCHARGE_CAP]).toEqual([0.30, 4.8]);
+    expect([VC_DISCHARGE_SEGMENTS, VC_DISCHARGE_PIERCE]).toEqual([18, 0.08]);
+    expect(VC_DISCHARGE_CAP).toBeGreaterThanOrEqual(4.6);
+    expect(VC_DISCHARGE_CAP).toBeLessThanOrEqual(5.6);
+    expect(VC_DISCHARGE_SEGMENTS).toBeGreaterThanOrEqual(16);
+    expect(VC_DISCHARGE_SEGMENTS).toBeLessThanOrEqual(22);
     expect(VC_DISCHARGE_PIERCE).toBeGreaterThanOrEqual(0.07);
     expect(VC_DISCHARGE_PIERCE).toBeLessThanOrEqual(0.10);
+    // G1 锐化设计区间：细丝变细（core 36–48）、亮晕砍掉（halo 240–300 / HALO_GAIN 0.22–0.32 / ION 0.25–0.40）、每像素段数 ≤ 120
+    expect(VC_DISCHARGE_CORE_RADIUS_M).toBeGreaterThanOrEqual(36);
+    expect(VC_DISCHARGE_CORE_RADIUS_M).toBeLessThanOrEqual(48);
+    expect(VC_DISCHARGE_HALO_RADIUS_M).toBeGreaterThanOrEqual(240);
+    expect(VC_DISCHARGE_HALO_RADIUS_M).toBeLessThanOrEqual(300);
+    expect(VC_DISCHARGE_HALO_GAIN).toBeGreaterThanOrEqual(0.22);
+    expect(VC_DISCHARGE_HALO_GAIN).toBeLessThanOrEqual(0.32);
+    expect(VC_DISCHARGE_ION_GAIN).toBeGreaterThanOrEqual(0.25);
+    expect(VC_DISCHARGE_ION_GAIN).toBeLessThanOrEqual(0.40);
+    expect(VC_DISCHARGE_BRANCHES * VC_DISCHARGE_SEGMENTS).toBeLessThanOrEqual(120);
     // R3 终值含义：PIERCE 0.08 → τ=10 时 Tdis = e^−0.8 ≈ 0.449、τ=20 时 e^−1.6 ≈ 0.202（深部通道仍可辨、向上自然渐弱）
     expect(Math.exp(-10 * VC_DISCHARGE_PIERCE)).toBeCloseTo(0.449, 3);
     expect(Math.exp(-20 * VC_DISCHARGE_PIERCE)).toBeCloseTo(0.202, 3);
-    // R3：软上限峰值 E'（drive = 1、chan = halo = 1）≈ 2.08–2.33 radiance（CAP 2.4 时 1.62–1.76 抬峰不足）
+    // G1：软上限峰值 E'（drive = 1、chan = halo = 1）≈ (3.04, 3.15, 3.32) radiance（R3 为 2.08/2.18/2.33 → 抬峰 ~45%）
     const peakE = [0.78 * VC_DISCHARGE_CORE_GAIN + 0.45 * VC_DISCHARGE_HALO_GAIN, 0.86 * VC_DISCHARGE_CORE_GAIN + 0.60 * VC_DISCHARGE_HALO_GAIN, 1.0 * VC_DISCHARGE_CORE_GAIN + 1.0 * VC_DISCHARGE_HALO_GAIN].map((x) => x / (1 + x / VC_DISCHARGE_CAP));
-    expect(peakE[0]).toBeCloseTo(2.084, 3);
-    expect(peakE[2]).toBeCloseTo(2.329, 3);
+    expect(peakE[0]).toBeCloseTo(3.043, 3);
+    expect(peakE[1]).toBeCloseTo(3.154, 3);
+    expect(peakE[2]).toBeCloseTo(3.321, 3);
     expect(peakE[2]).toBeLessThan(VC_DISCHARGE_CAP);
     expect(VC_DISCHARGE_START_H).toBeGreaterThan(0);
     expect(VC_DISCHARGE_START_H).toBeLessThan(VC_DISCHARGE_END_H);
@@ -3041,7 +3052,7 @@ describe('VolumetricClouds — E2 云内放电通道（VC_DISCHARGE_*）', () =>
       const off1 = Math.hypot(c1[0] - BX, c1[1] - BY);
       expect(off1).toBeLessThanOrEqual(0.15 * VC_DISCHARGE_AMP_M * pr.amp + 1e-9);
       expect(pr.amp).toBeGreaterThanOrEqual(0.25);
-      expect(pr.wgt).toBeLessThanOrEqual(1); expect(pr.wgt).toBeGreaterThanOrEqual(0.55);
+      expect(pr.wgt).toBeLessThanOrEqual(1); expect(pr.wgt).toBeGreaterThanOrEqual(0.45);
     }
     const a = mirror(RO, RD, TLO, THI, BX, BY, 1, 1);
     const b = mirror(RO, RD, TLO, THI, BX, BY, 1, 1);
@@ -3109,7 +3120,7 @@ describe('VolumetricClouds — E2 云内放电通道（VC_DISCHARGE_*）', () =>
       return [bestT, bestD];
     };
     for (let k = 0; k < VC_DISCHARGE_BRANCHES; k++) {
-      for (const j of [0, 4, 9]) {
+      for (const j of [0, 8, 17]) {
         const pa = centerAt(BX, BY, k, j / VC_DISCHARGE_SEGMENTS);
         const pb = centerAt(BX, BY, k, (j + 1) / VC_DISCHARGE_SEGMENTS);
         const mid = [(pa[0] + pb[0]) / 2, (pa[1] + pb[1]) / 2, (pa[2] + pb[2]) / 2];
@@ -3179,6 +3190,10 @@ describe('VolumetricClouds — E2 云内放电通道（VC_DISCHARGE_*）', () =>
     expect(ray).toContain('let dischargeE = discharge0 / (1.0 + discharge0 / VC_DISCHARGE_CAP);');
     expect(ray).toContain('let zigS = smoothstep(0.0, 0.18, u1) * (1.0 - 0.85 * smoothstep(0.8, 1.0, u1));');
     expect(ray).toContain('let seedH = fract(sin(dot(vc.bolt.xyz.xy, vec2<f32>(12.9898, 78.233))) * 43758.5453);');
+    // G1 锐化：6 分支（新增 k=4 / k=5 方位·摆幅·权重）+ 更密锯齿频率（f1 8.4–10.3 / f2 18.3–22.4）→ 与 spec 镜像 branchParams 同式
+    expect(ray).toContain('} else if (k == 4) { az = 3.3; amp = 0.6; wgt = 0.50; } else if (k == 5) { az = 6.05; amp = 0.95; wgt = 0.45; }');
+    expect(ray).toContain('let f1 = 8.4 + fract(seedH + f32(k) * 0.317) * 1.9;');
+    expect(ray).toContain('let f2 = 18.3 + fract(seedH * 1.91 + f32(k) * 0.419) * 4.1;');
     // R1 per-step 高斯求和彻底删除（解析版取代，不两套叠加）；S 不再含 discharge
     expect(ray).not.toContain('chanSum');
     expect(ray).not.toContain('haloSum');

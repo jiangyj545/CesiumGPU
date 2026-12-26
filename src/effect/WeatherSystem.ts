@@ -27,7 +27,7 @@
  *   （保住地形–天空衔接）；旧 `CloudLayer` / 无云分支保持缺省 E0（10°，不调新 setter、命令流不变）；`destroy()` 恢复基准。
  * - W2-R3 远场霾色：体积云分支的 `setLighting` 还带 `hazeColor = this._fogCur.tint`（当前天气雾色，线性 rgb，与 FogEffect 同一个派生量；
  *   晴 = 晴空霾色、雷暴 = 中性暗灰；过渡 / 重定目标逐帧跟随；`destroy()` 写回构造时 `stats().hazeColor` 基准，读不到则不传）。
- * - W2-R5 体积云宿主的三处差异：自建闪电整屏强度 {@link LIGHTNING_INTENSITY_VOLUME_CLOUD} = 0.18（旧分支 0.85）；灯光 / 天空的闪电脉冲
+ * - W2-R5 体积云宿主的三处差异：自建闪电整屏强度 {@link LIGHTNING_INTENSITY_VOLUME_CLOUD} = 0.045（波 G2-R2 终值，旧分支 0.85）；灯光 / 天空的闪电脉冲
  *   × `VC_FLASH_PULSE_SCALE` 0.35（`setLightningFlash(flash)` 不缩放）；`setWeatherState` 过渡中带 `cloudTypeMix = { from, to, t }`
  *   （t = 连续过渡进度；稳态 / 同型不传；中途改目标从当前显示的混合续上）。旧 `CloudLayer` / 无云分支逐位不变。
  * - W2-R7 体积云宿主的闪电暗底余量：自建闪电的余辉 `afterglow` 0.30 → 0.24（`LIGHTNING_AFTERGLOW_SEC` 的体积云专用覆盖值
@@ -167,14 +167,26 @@ const WEATHER_SNOW_MAX_COUNT = 16000;
  * 俯角 −30°）可见雨丝集中在相机前方 11–56 m，旧区间会把它们整屏压暗 → 收到只挡贴脸 1.2→4.0 m。雪仍用 flakeM×4..×14（未改）。
  */
 export const WEATHER_RAIN_NEAR_FADE_M: readonly [number, number] = Object.freeze([1.2, 4.0] as const);
-const LIGHTNING_INTENSITY = 0.85;
+/** W2-R5：旧 `CloudLayer` / 无云分支的自建闪电整屏叠层强度（波 G2 起导出仅供 spec 钉值守卫；行为不变：0.85）。 */
+export const LIGHTNING_INTENSITY = 0.85;
 /**
  * W2-R5：云是体积云宿主（`VolumetricClouds`）时自建闪电的整屏叠层强度（旧 `CloudLayer` 分支仍是 0.85）。
  * 体积云自己有「云内照亮」（`setLightningFlash`），整屏再叠 0.85 会把云区与地面一起洗亮（真机：云区 +79~82/255、
  * 地面 +103~112/255，云 ÷ 地 ≈ 0.71–0.78，判据 > 1.2）→ 0.30（R5）；R5b 真机复测比值 1.01–1.10 仍不够，再收到 0.18，
  * 并配合灯光 / 天空脉冲压低（见 `_apply` 的 `VC_FLASH_PULSE_SCALE`）；云区 / 天空的抬升由云的闪电项承担。
+ * 波 G（G2）再收到 0.07：波 F-R3 把云内照亮增益 `VC_BOLT_GAIN` 2.40 → 1.55（给细丝留对比度）后，云内照亮贡献从
+ * R2 的 +58~+73 降到 +26.75，0.18 的整屏叠层反客为主 —— 真机归因（far / thunderstorm / strike ×5 峰值帧，flash-attr.cjs）
+ * 整屏叠层全关 → Δsky +26.75 / Δgnd +1.8（下半带 +42 几乎全来自叠层；受光雨丝 / 湿面 / 相机灯只占 ~+1.8）。
+ * 手动扫参（**钉住 rng 的手动 strike**，Δsky / Δgnd，云 ÷ 地判据 ≥ 1.2，沿用波 B R5/R5b）：0.18 → +32.4 / +42.2（0.77）、0.09 → +30.2 / +26.9（1.12）、
+ * 0.08 → +28.8 / +24.7（1.17）、0.07 → +28.2 / +22.4（1.26）✓（显示域在暗地面上是非线性的，线性估算偏乐观 → 0.09 不到 1.2）。
+ * 波 G2-R2：独立检查（round G-R1 FAIL · G2-a）指出 1.26 只对钉住 rng 的手动采样成立 —— 不打桩的自然雷击路径 0.07 两轮 23 击
+ * Δsky +27.19 / Δgnd +23.13 = 1.176（13/23 单帧 < 1.2，单帧 1.056–1.288）；钉住 rng 手动 11 击 1.247（4/11 单帧 < 1.2）；
+ * 合并 34 击 1.198 正压阈值 → 余量不够。自然路径扫参：0.065 → 1.282（7 击，最低 1.203）；0.06 → 1.342（9 击，2 帧 < 1.2，最低 1.158）；
+ * 0.05 → 1.521（n=10，0/10 < 1.2，但单帧最低 1.201 压线）。
+ * 终值 0.045（自然路径两轮 n=23：Δsky +26.01 / Δmid +2.19 / Δgnd +17.15 ≈ 1.52；单帧 1.399–1.631，0/23 < 1.2；Δgnd 区间 15.83–18.79）
+ * —— 兼顾「云 ÷ 地 ≥ 1.2 有余量」与「下半带 Δgnd ≥ +12 仍可见」（叠层全关时下半带仅 +1.8）。自然路径 = 不打桩、每击首张可捕获帧。
  */
-export const LIGHTNING_INTENSITY_VOLUME_CLOUD = 0.18;
+export const LIGHTNING_INTENSITY_VOLUME_CLOUD = 0.045;
 /**
  * W2-R5：体积云宿主时灯光（首盏灯直射强度与向闪电色的插值）与天空 `sunIntensity` 闪电脉冲的整体缩放
  * （R5 0.5 → R5b 0.35：灯 1.2 → 0.42、天 0.6 → 0.21）—— 地面的闪亮主要来自这两处；传给云的

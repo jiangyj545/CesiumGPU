@@ -48,6 +48,7 @@ import {
   WEATHER_DEFAULT_TRANSITION_SEC,
   WEATHER_VOLUME_CLOUD_FOG_SKY_E0_RAD,
   LIGHTNING_INTENSITY_VOLUME_CLOUD,
+  LIGHTNING_INTENSITY,
   WEATHER_WET_RISE_PER_SEC,
   WEATHER_WET_FALL_PER_SEC,
   WEATHER_SNOW_RISE_PER_SEC,
@@ -1862,10 +1863,16 @@ describe('WeatherSystem · W2 体积云宿主（VolumetricClouds 结构桩）', 
   });
 
   // ── W2-R5 / R5b：体积云宿主的三处差异（整屏闪电减弱 / 灯光与天空脉冲压低 / 云型混合插值）────────────────────────
-  it('【状态 / 转移 / 后置条件 · R5b】体积云宿主：自建闪电整屏强度 0.18（旧分支 0.85）；闪击时灯光 / 天空脉冲增益 ×0.35（灯 1.2 → 0.42、天 0.6 → 0.21）、灯色插值同步 ×0.35（旧分支逐位不变）；setLightningFlash 仍传原值', () => {
+  it('【状态 / 转移 / 后置条件 · R5b】体积云宿主：自建闪电整屏强度 0.045（旧分支 0.85）；闪击时灯光 / 天空脉冲增益 ×0.35（灯 1.2 → 0.42、天 0.6 → 0.21）、灯色插值同步 ×0.35（旧分支逐位不变）；setLightningFlash 仍传原值', () => {
     // R5b 钉值：R5（0.30 / 0.5）真机复测云区Δ÷地面Δ = 1.01–1.10（判据 > 1.2）→ 再收一档；旧 CloudLayer 分支保持 0.85 / 不缩放。
+    // 波 G2：波 F-R3 云内照亮增益收到 1.55 后整屏叠层反客为主（真机归因 Δgnd +42 几乎全来自叠层）→ 0.18→0.07（手动扫参 1.26）。
+    // 波 G2-R2：0.07 的 1.26 只对钉住 rng 的手动采样成立；自然雷击（不打桩、每击首张帧）23 击均值 1.176、13/23 单帧 < 1.2 → 终值 0.045
+    // （自然两轮 n=23：Δsky +26.01 / Δgnd +17.15 ≈ 1.52，单帧 1.399–1.631，0/23 < 1.2；Δgnd 区间 15.83–18.79，下半带仍可见闪亮）。
     const PULSE = 0.35;
-    expect(LIGHTNING_INTENSITY_VOLUME_CLOUD).toBe(0.18);
+    expect(LIGHTNING_INTENSITY_VOLUME_CLOUD).toBe(0.045);
+    expect(LIGHTNING_INTENSITY_VOLUME_CLOUD).toBeLessThanOrEqual(0.055);   // 波 G2-R2 守卫：防回弹（0.06 自然 1.342 但 2/9 单帧 < 1.2 最低 1.158；0.065 均值仅 1.282）
+    expect(LIGHTNING_INTENSITY_VOLUME_CLOUD).toBeGreaterThanOrEqual(0.035); // 守卫：防被误关（叠层全关下半带只剩 +1.8；0.035 估算 Δgnd ≈ +13 仍高于 +12 下限）
+    expect(LIGHTNING_INTENSITY).toBe(0.85);                               // 旧 CloudLayer / 无云分支整屏叠层不动
     const v = vcSetup();
     expect(v.ws.lightning.params.intensity).toBe(LIGHTNING_INTENSITY_VOLUME_CLOUD);
     expect(v.ws.lightning.params.intensity).not.toBe(0.85);

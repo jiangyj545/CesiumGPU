@@ -93,7 +93,7 @@ export const VC_BOLT_GAIN = 1.55;
 /**
  * E2（波 F）云内放电通道（filamentary intra-cloud discharge）常数（WGSL 同名 const 与此逐值一致，spec 对账）：
  * 以落点列 (bolt.x, bolt.y) 为轴、在高度带 [mix(shell.x,shell.y,START_H), mix(shell.x,shell.y,END_H)] 内放
- * {@link VC_DISCHARGE_BRANCHES} 条锯齿分叉发光通道（主通道近竖直略斜 + 3 条向固定方位张开的分叉；端点固定、骨架连续）。
+ * {@link VC_DISCHARGE_BRANCHES} 条锯齿分叉发光通道（主通道近竖直略斜 amp 0.25 + 5 条向不同方位张开的分叉 amp 0.6–1.0 / wgt 0.45–0.75；端点固定、骨架连续）。
  * 仅 `directional > 0`（`vc.bolt.w > 0`）时计算；静止帧零开销；`bolt.w == 0` 时逐位同旧（不进分支、不进发光式）。
  * R2（解析求交版）：R1 的「步进点 × 高斯」被 80–200 m 主步长欠采样抹成宽斑（真机脊线占比反降 2.6% → 0.08%），
  * 现改为每像素一次「光线–折线最近距离」：每条分支中心线按 {@link VC_DISCHARGE_SEGMENTS} 段折线近似，逐段解析求最近点
@@ -102,26 +102,33 @@ export const VC_BOLT_GAIN = 1.55;
  * 透射 Tdis = exp(−tau·{@link VC_DISCHARGE_PIERCE})（穿云衰减：前方云仍压制但不归零，多次散射 / 次表面透出）。
  * R3（真机 R2 只剩云底亮点 → 通道全长可见）：主循环在 tau > VC_TAU_EXIT 处提前 break，深部 tHit 永远走不到 →
  * 循环结束后若 hasHit && !hitDone，用退出时累积的 tauExit 作 τ(tHit) 的上界估计（最亮估计）补一次发光，
- * 通道沿全长都亮、遮挡只经 Tdis 衰减；PIERCE 0.24 → 0.08（τ=10 → Tdis ≈ 0.449、τ=20 → ≈ 0.202）让上段仍可辨、比云底自然渐弱；
- * 细丝过软上限 CAP 3.6（峰值 E' ≈ 2.08–2.33 radiance，抬峰到 235–248 显示域），云底处最亮、向上渐暗。
- *  - CORE 70 m：蓝白细丝核心（高斯），HALO 420 m：电离晕；CORE_GAIN 6.0 / HALO_GAIN 0.6 蓝白配色 (0.78,0.86,1.0)/(0.45,0.60,1.0)；
- *  - ION_GAIN 0.6（R2 从 1.4 下调）：电离晕加成到 flashAtten 的幅度——宽域光晕不把细丝周围洗白；HALO_GAIN 0.6 保留（晕乘同一 Tdis）；
- *  - CAP 3.6（R3 从 2.4 上调）：放电通道发光软限幅（亮而不纯白；峰值 E' = d0/(1+d0/3.6)，d0.b = 6.6 → ≈ 2.33）；
- *  - SEGMENTS 10：每条分支折线段数（4 × 10 = 40 段最近点 / 像素，仅 directional > 0 帧）；
- *  - PIERCE 0.08（R3 从 0.24 下调，建议区间 0.07–0.10）：穿云衰减系数（τ=10 → e^−0.8 ≈ 0.449；τ=20 → e^−1.6 ≈ 0.202）；
- *  - AMP_M 1300：分叉水平摆幅上限（主通道 amp 0.25 → ≤325 m，分叉 amp 0.8–1.0 → ≤1300 m）。
+ * 通道沿全长都亮、遮挡只经 Tdis 衰减；PIERCE 0.08（τ=10 → Tdis ≈ 0.449、τ=20 → ≈ 0.202）让上段仍可辨、比云底自然渐弱。
+ * G1（波 G 锐化，检查方 F-R1：8° 机位读作宽软光带 → 要细亮锯齿细丝）：core/halo 全缩、峰值全抬、锯齿更密：
+ *  - CORE 42 m（70 → 42：8°/24° 投影 FWHM ≈ 10–16 px，不再读作宽亮带）+ CORE_GAIN 10.5（6 → 10.5）：
+ *    细丝峰值 E' ≈ (3.04, 3.15, 3.32) radiance（CAP 4.8 软限幅，显示域目标 240–248、绝不 ≥250）；
+ *  - HALO 280 m（420 → 280）× HALO_GAIN 0.28（0.6 → 0.28）：±150–400 m 的宽光晕几乎砍光，对比来自细丝自身；
+ *  - ION_GAIN 0.30（0.6 → 0.30）：flashAtten 电离晕加成减半以下（通道两侧回落云体本色）；
+ *  - SEGMENTS 18（10 → 18）+ 锯齿频率 f1 5.3–6.4 → 8.4–10.3、f2 11.7–14.8 → 18.3–22.4：折线细密贴合锯齿、不读作直条带；
+ *  - BRANCHES 6（4 → 6）：新增 k=4（az 3.3 / amp 0.6 / wgt 0.50）、k=5（az 6.05 / amp 0.95 / wgt 0.45）两条不同方位/摆幅分叉，
+ *    8° 机位也能多看到 ≥1 条分叉；每像素段数 6 × 18 = 108 ≤ 120，仅 directional > 0 帧计算。
+ *  - CORE 42 m：蓝白细丝核心（高斯），HALO 280 m：窄电离晕；CORE_GAIN 10.5 / HALO_GAIN 0.28 蓝白配色 (0.78,0.86,1.0)/(0.45,0.60,1.0)；
+ *  - ION_GAIN 0.30（G1 从 0.6 下调）：电离晕加成到 flashAtten 的幅度——通道两侧回落到云体本色（不再铺宽亮带）；
+ *  - CAP 4.8（G1 从 3.6 上调）：放电通道发光软限幅（亮而不纯白；峰值 E' = d0/(1+d0/4.8)，d0.b = 10.78 → ≈ 3.32）；
+ *  - SEGMENTS 18（G1 从 10 上调）：每条分支折线段数（6 × 18 = 108 段最近点 / 像素，仅 directional > 0 帧）；
+ *  - PIERCE 0.08（R3 定值，建议区间 0.07–0.10）：穿云衰减系数（τ=10 → e^−0.8 ≈ 0.449；τ=20 → e^−1.6 ≈ 0.202）；
+ *  - AMP_M 1300：分叉水平摆幅上限（主通道 amp 0.25 → ≤325 m，分叉 amp 0.6–1.0 → ≤1300 m）。
  */
-export const VC_DISCHARGE_BRANCHES = 4;
+export const VC_DISCHARGE_BRANCHES = 6;
 export const VC_DISCHARGE_START_H = 0.04;
 export const VC_DISCHARGE_END_H = 0.85;
 export const VC_DISCHARGE_AMP_M = 1300;
-export const VC_DISCHARGE_CORE_RADIUS_M = 70;
-export const VC_DISCHARGE_HALO_RADIUS_M = 420;
-export const VC_DISCHARGE_CORE_GAIN = 6.0;
-export const VC_DISCHARGE_HALO_GAIN = 0.6;
-export const VC_DISCHARGE_ION_GAIN = 0.6;
-export const VC_DISCHARGE_CAP = 3.6;
-export const VC_DISCHARGE_SEGMENTS = 10;
+export const VC_DISCHARGE_CORE_RADIUS_M = 42;
+export const VC_DISCHARGE_HALO_RADIUS_M = 280;
+export const VC_DISCHARGE_CORE_GAIN = 10.5;
+export const VC_DISCHARGE_HALO_GAIN = 0.28;
+export const VC_DISCHARGE_ION_GAIN = 0.30;
+export const VC_DISCHARGE_CAP = 4.8;
+export const VC_DISCHARGE_SEGMENTS = 18;
 export const VC_DISCHARGE_PIERCE = 0.08;
 
 const VC_PARAMS_STRUCT_WGSL = /* wgsl */`
@@ -590,18 +597,20 @@ const VC_FLASH_CORE: f32 = 0.6;
 const VC_BOLT_RADIUS_M: f32 = 1600.0;
 const VC_BOLT_BASE: f32 = 0.10;
 const VC_BOLT_GAIN: f32 = 1.55;
-// E2-R2 云内放电通道（= VolumetricCloudShader.ts 导出的 VC_DISCHARGE_*，spec 对账；解析求交版）
-const VC_DISCHARGE_BRANCHES: f32 = 4.0;
+// G1（波 G 锐化）云内放电通道终值（= VolumetricCloudShader.ts 导出的 VC_DISCHARGE_*，spec 对账；解析求交版）：
+// 细丝变细变亮（CORE 42 / CORE_GAIN 10.5 / CAP 4.8）、宽晕砍掉（HALO 280 / HALO_GAIN 0.28 / ION 0.30）、
+// 锯齿更密（SEGMENTS 18、f1 8.4+·1.9、f2 18.3+·4.1）、分叉 6 条（新增 az 3.3 amp 0.6 wgt 0.50 与 az 6.05 amp 0.95 wgt 0.45）。
+const VC_DISCHARGE_BRANCHES: f32 = 6.0;
 const VC_DISCHARGE_START_H: f32 = 0.04;
 const VC_DISCHARGE_END_H: f32 = 0.85;
 const VC_DISCHARGE_AMP_M: f32 = 1300.0;
-const VC_DISCHARGE_CORE_RADIUS_M: f32 = 70.0;
-const VC_DISCHARGE_HALO_RADIUS_M: f32 = 420.0;
-const VC_DISCHARGE_CORE_GAIN: f32 = 6.0;
-const VC_DISCHARGE_HALO_GAIN: f32 = 0.6;
-const VC_DISCHARGE_ION_GAIN: f32 = 0.6;
-const VC_DISCHARGE_CAP: f32 = 3.6;
-const VC_DISCHARGE_SEGMENTS: f32 = 10.0;
+const VC_DISCHARGE_CORE_RADIUS_M: f32 = 42.0;
+const VC_DISCHARGE_HALO_RADIUS_M: f32 = 280.0;
+const VC_DISCHARGE_CORE_GAIN: f32 = 10.5;
+const VC_DISCHARGE_HALO_GAIN: f32 = 0.28;
+const VC_DISCHARGE_ION_GAIN: f32 = 0.30;
+const VC_DISCHARGE_CAP: f32 = 4.8;
+const VC_DISCHARGE_SEGMENTS: f32 = 18.0;
 const VC_DISCHARGE_PIERCE: f32 = 0.08;
 // 视线光学厚度超过它即停止步进（透射率 < 0.03%，后方的云不可见）。
 const VC_TAU_EXIT: f32 = 8.0;
@@ -703,7 +712,7 @@ fn vcRaymarch(rd: vec3<f32>, px: vec2<f32>) -> VcMarch {
   // 按指数插值、且指数用 deckW²（过渡带起点处只挪几 km，没有「55 km → 百 km」的单帧台阶）：deckW 0.06 → 57 km、0.33 → 160 km、1 → 1e9。
   let renderMax = VC_RENDER_MAX_M * pow(1.0e9 / VC_RENDER_MAX_M, deckW * deckW);
   // ── E2-R2 云内放电通道：光线–折线解析最近距离（每像素一次，不随步进欠采样；仅 directional > 0 计算）──
-  // R1 按步进点高斯（chanSum / haloSum）被 80–200 m 主步长抹成宽斑 → R2 改为：4 条分支中心线各取 SEGMENTS 段折线，
+  // R1 按步进点高斯（chanSum / haloSum）被 80–200 m 主步长抹成宽斑 → R2 改为：6 条分支中心线各取 SEGMENTS(18) 段折线，
   // 逐段做光线–线段最近点（钳 [t0, endT]），全局取最近段 → chan / halo / tHit 均为每像素常量（帧间稳定，无欠采样闪烁）。
   // directional == 0（bolt.w == 0 / null / 强度 0）→ 不进本块 → chanA = haloA = 0、hasHit = false → 循环内不发光（逐位同旧）。
   let directional = clamp(vc.bolt.w, 0.0, 1.0);
@@ -727,12 +736,12 @@ fn vcRaymarch(rd: vec3<f32>, px: vec2<f32>) -> VcMarch {
       var az: f32 = 0.6;
       var amp: f32 = 0.25;
       var wgt: f32 = 1.0;
-      if (k == 1) { az = 2.5; amp = 0.8; wgt = 0.75; } else if (k == 2) { az = 4.1; amp = 0.9; wgt = 0.65; } else if (k == 3) { az = 5.4; amp = 1.0; wgt = 0.55; }
+      if (k == 1) { az = 2.5; amp = 0.8; wgt = 0.75; } else if (k == 2) { az = 4.1; amp = 0.9; wgt = 0.65; } else if (k == 3) { az = 5.4; amp = 1.0; wgt = 0.55; } else if (k == 4) { az = 3.3; amp = 0.6; wgt = 0.50; } else if (k == 5) { az = 6.05; amp = 0.95; wgt = 0.45; }
       az = az + (fract(seedH + f32(k) * 0.618) - 0.5) * 0.5;
       let ph1 = fract(seedH * 7.31 + f32(k) * 1.37) * 6.2831853;
       let ph2 = fract(seedH * 3.71 + f32(k) * 2.53) * 6.2831853;
-      let f1 = 5.3 + fract(seedH + f32(k) * 0.317) * 1.1;
-      let f2 = 11.7 + fract(seedH * 1.91 + f32(k) * 0.419) * 3.1;
+      let f1 = 8.4 + fract(seedH + f32(k) * 0.317) * 1.9;
+      let f2 = 18.3 + fract(seedH * 1.91 + f32(k) * 0.419) * 4.1;
       // 折线顶点：u0 = 0 时 zigS(0) = 0 → 底端钉在 (bolt.x, bolt.y, bandLo)；段端点共享（上一段终点 = 本段起点）。
       var pPrev = vec3<f32>(vc.bolt.xyz.x, vc.bolt.xyz.y, bandLo);
       for (var j: i32 = 0; j < i32(VC_DISCHARGE_SEGMENTS); j = j + 1) {

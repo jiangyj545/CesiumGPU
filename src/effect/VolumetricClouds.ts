@@ -1023,8 +1023,9 @@ export class VolumetricClouds implements IPass, TargetFormatAware {
    *   驱动源 boltDrive = max(vc.misc.x, directional)（R2 根因二）：与 {@link setLightningFlash} 的整层标量取大者 ——
    *   直接 `bolt.strike()` 而 legacy 整层为 0 时仍按方位项独立发光；legacy > 0 时两者同源同量级、方位项只做空间再分配；
    *   directional == 0 时 boltDrive ≡ vc.misc.x、权重恒 1.0 → 与旧式逐位一致。
-   *   E2-R2：directional > 0 时着色器每像素做一次「光线–折线解析最近距离」（4 条程序化分叉各 SEGMENTS 10 段折线；蓝白细丝 core 70 m /
-   *   电离晕 halo 420 m；软限幅 CAP 3.6；电离晕按 ION_GAIN 0.6 加成到 flashAtten）；发光在跨过命中深度 tHit 的那一步以
+   *   E2-G1：directional > 0 时着色器每像素做一次「光线–折线解析最近距离」（6 条程序化分叉各 SEGMENTS 18 段折线；蓝白细丝 core 42 m /
+   *   窄电离晕 halo 280 m × HALO_GAIN 0.28；软限幅 CAP 4.8；电离晕按 ION_GAIN 0.30 加成到 flashAtten——通道两侧回落云体本色；
+   *   锯齿频率 f1 8.4–10.3 / f2 18.3–22.4 让主干与分支呈折线锯齿）；发光在跨过命中深度 tHit 的那一步以
    *   Tdis·E'·wStep 并入射线积分（Tdis = exp(−tau·PIERCE)，PIERCE 0.08；不乘 1−exp(−σds)，云隙也发光）；
    *   R3：主循环在 tau > VC_TAU_EXIT 提前 break 时深部 tHit 走不到 → 循环后 hasHit && !hitDone 以退出 tau（tauExit，透射上界）
    *   补一次 Tdis·E' → 通道沿全长可见、向上随 tau 自然渐弱 ——
