@@ -816,12 +816,23 @@
         // 当成实测真值写进帧——SITL 帧里风并未真正注入，spec.wind 只是简化档的配置。
         const sseEnv = (sse.environment && typeof sse.environment === 'object') ? sse.environment : {};
         const srcWindPh = ssePh.has('environment.wind') && sseEnv.wind && Array.isArray(sseEnv.wind.vec);
+        // P1-5：来源给出**非占位的注入风真值**（SITL 桥把场景 sitl_wind 经 SIM_WIND_* 注入飞控并回读确认后
+        // 标 source:'sitl-sim'）→ 照来源真值记；不能落到下面的 else 去拿 SCENARIO_SPEC.wind（那是简化档的
+        // 配置，dryden/阵风，与飞控实际受到的 const 风不是一回事）。只认 'sitl-sim'，其它来源照旧走原逻辑。
+        const srcWindTruth = !srcWindPh && sseEnv.wind && Array.isArray(sseEnv.wind.vec) && sseEnv.wind.source === 'sitl-sim';
         if (srcWindPh) {
           rec.environment.wind = {
             vec: [...sseEnv.wind.vec],
             gust_model: (sseEnv.wind.gust_model === 'dryden' || sseEnv.wind.gust_model === 'const') ? sseEnv.wind.gust_model : 'none',
             params: { ...(sseEnv.wind.params || {}) },
             source: 'placeholder',
+          };
+        } else if (srcWindTruth) {
+          rec.environment.wind = {
+            vec: [...sseEnv.wind.vec],
+            gust_model: (sseEnv.wind.gust_model === 'dryden' || sseEnv.wind.gust_model === 'const') ? sseEnv.wind.gust_model : 'none',
+            params: { ...(sseEnv.wind.params || {}) },
+            source: sseEnv.wind.source,
           };
         } else {
           const w = (SCENARIO_SPEC && SCENARIO_SPEC.wind)
