@@ -17,6 +17,7 @@ import {
   CLOUD_RENDER_WGSL,
   CLOUD_SHADOW_BAKE_WGSL,
   CLOUD_SHADOW_RECEIVER_MODULE,
+  cloudShadowReceiverModule,
   CLOUD_CAMERA_UBO_BYTES,
   CLOUD_PARAMS_UBO_BYTES,
   CIRRUS_PARAMS_UBO_BYTES,
@@ -434,8 +435,17 @@ describe('CloudShader 源串结构', () => {
 
   it('主云散射升级：Beer-Powder + 银边 + 半球环境光 + 3 方向能量传播', () => {
     // Beer-Powder：穿透项 × 粉末项（峰形能量，云心亮边缘透光）。
-    expect(CLOUD_RENDER_WGSL).toContain('exp(-cont * CLOUD_EXTINCTION)');
-    expect(CLOUD_RENDER_WGSL).toContain('1.0 - exp(-cont * CLOUD_EXTINCTION * 2.0)');
+    expect(CLOUD_RENDER_WGSL).toContain('exp(-contS * CLOUD_EXTINCTION)');
+    expect(CLOUD_RENDER_WGSL).toContain('1.0 - exp(-contS * CLOUD_EXTINCTION * 2.0)');
+    // W2-R2b：满云着色软化 —— 新增无平台平滑场 cloudFieldSoft（tanh 软饱和），overcast>0 时 contS 渐变为它；
+    // overcast=0 时 contS 逐位等于旧 cont（不采样额外 FBM），旧画面零回归。
+    expect(CLOUD_RENDER_WGSL).toContain('fn cloudFieldSoft(planeM: vec2<f32>, windKm: vec2<f32>, aa: f32, fw: f32) -> f32 {');
+    expect(CLOUD_RENDER_WGSL).toContain('return 0.5 + 0.44 * tanh((nRaw - 0.5) * 3.0);');
+    expect(CLOUD_RENDER_WGSL).toContain('var contS = cont;');
+    expect(CLOUD_RENDER_WGSL).toContain('if (overcast > 0.0) {\n      let ov = clamp(overcast, 0.0, 1.0);\n      let nSoft = cloudFieldSoft(planeM, cloud.params1.xy, aa, fw);');
+    expect(CLOUD_RENDER_WGSL).toContain('let contSoft = 0.5 + (nSoft - 0.5) * 0.72;');
+    expect(CLOUD_RENDER_WGSL).toContain('contS = cont * (1.0 - ov) + contSoft * ov;');
+    expect(CLOUD_RENDER_WGSL).toContain('var mCol = mix(cloud.tintHigh.rgb, cloud.tintLow.rgb, contS);');
     // 银边：视线朝太阳 × 薄云 (1-dens) 的发丝光。
     expect(CLOUD_RENDER_WGSL).toContain(
       'pow(clamp(dot(rd, cloud.sunDirection.xyz), 0.0, 1.0), 4.0) * (1.0 - dens) * 0.85',
@@ -444,7 +454,7 @@ describe('CloudShader 源串结构', () => {
     expect(CLOUD_RENDER_WGSL).toContain(
       'mix(cloud.tintLow.rgb, cloud.tintHigh.rgb, hemi)',
     );
-    expect(CLOUD_RENDER_WGSL).toContain('(0.35 + 0.45 * cont)'); // 2026-09-30 连续云内深度驱动（cloudFieldN）
+    expect(CLOUD_RENDER_WGSL).toContain('(0.35 + 0.45 * contS)'); // 2026-09-30 连续云内深度驱动（cloudFieldN；R2b 满云改走 contS 平滑场）
     // 多方向能量传播：太阳向 + ±60° 正交抖动，0.5/0.25/0.25 加权。
     expect(CLOUD_RENDER_WGSL).toContain('let dSun = cloudDensity');
     expect(CLOUD_RENDER_WGSL).toContain('let dSideA = cloudDensity');
@@ -475,6 +485,48 @@ describe('CloudShader 源串结构', () => {
     expect(CLOUD_SHADOW_BAKE_WGSL).toContain('struct CloudShadowParams');
     // 消费侧生成器契约零回归：receiver module 无卷云痕迹（逐字节稳定）。
     expect(CLOUD_SHADOW_RECEIVER_MODULE).not.toContain('cirrus');
+  });
+});
+
+describe('W2-R5 cloudShadowFactor 边界羽化（LightingPass 组 3 与 OceanFFT 共用的 receiver 模块）', () => {
+  // smoothstep(0, 0.10, edge) 的 TS 镜像：仅用于钉语义（端点 / 中点 / 单调）。
+  const featherOf = (edge: number): number => {
+    const t = Math.min(Math.max(edge / 0.10, 0), 1);
+    return t * t * (3 - 2 * t);
+  };
+
+  it('【状态·转移】出界 edge<=0 恒 1；距边 <10% 线性淡出（× feather）；区内 feather=1 与旧式逐位相同；旧硬切已退役', () => {
+    for (const m of [CLOUD_SHADOW_RECEIVER_MODULE, cloudShadowReceiverModule(0, 21, 20, 22)]) {
+      // 既有早退与 uv 公式不动。
+      for (const s of [
+        'if (intensity <= 0.0) { return 1.0; }',
+        'if (disc <= 0.0) { return 1.0; }',
+        'var t = -b - sq;',
+        'if (t <= 0.0) { return 1.0; }',
+        ') * cloudShadowParams.params.x + vec2<f32>(0.5);',
+      ]) expect(m, s).toContain(s);
+      // 新：边界羽化（uv 距任一边 < 10% 时阴影线性淡出；正好在边上 edge = 0 → 1.0，连续）。
+      expect(m).toContain('let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));');
+      expect(m).toContain('if (edge <= 0.0) { return 1.0; }');
+      expect(m).toContain('let feather = smoothstep(0.0, 0.10, edge);');
+      expect(m).toContain('textureSampleLevel(cloudShadowTex, cloudShadowSamp, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).r;');
+      expect(m).toContain('return clamp(1.0 - dens * intensity * feather, 0.0, 1.0);');
+      // 旧式硬切（uv 越界直接 return 1）退役。
+      expect(m).not.toContain('if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) { return 1.0; }');
+      expect(m).not.toContain('return clamp(1.0 - dens * intensity, 0.0, 1.0);');
+    }
+    // 语义：edge=0 → 无影（factor 恒 1）；edge=0.05 → 阴影减半；edge ≥ 0.10 → 全量；单调不减。
+    expect(featherOf(0)).toBe(0);
+    expect(featherOf(-0.3)).toBe(0);
+    expect(featherOf(0.05)).toBeCloseTo(0.5, 12);
+    expect(featherOf(0.10)).toBe(1);
+    expect(featherOf(0.5)).toBe(1);
+    let prev = -1;
+    for (let e = 0; e <= 0.2; e += 0.005) {
+      const f = featherOf(e);
+      expect(f).toBeGreaterThanOrEqual(prev);
+      prev = f;
+    }
   });
 });
 
@@ -579,5 +631,64 @@ describe('LightingPass 云影接线', () => {
     pass.execute(encoder, {} as GPUTextureView, 1.0);
     const calls = renderPasses[0].setBindGroup.mock.calls.map((c) => c[0]);
     expect(calls).not.toContain(3);
+  });
+});
+
+describe('CloudLayer - W2-F2 setOvercast（满云阈值下压；缺省 0 零回归）', () => {
+  function runOnce(layer: CloudLayer): void {
+    layer.setDepthView(() => ({ label: 'gbufferDepth' }) as unknown as GPUTextureView);
+    layer.updateCamera(makeCamera());
+    layer.prepare();
+    layer.execute(makeEncoder().encoder, { label: 'target' } as unknown as GPUTextureView, 1.0);
+  }
+
+  it('【不变量·缺省】overcast 缺省 0：params0.w 与烘焙 params.w 均为 0；WGSL 阈值表达式含 overcast 且 overcast=0 时退回旧 thr', () => {
+    const { layer, h } = makeLayer();
+    expect(layer.overcast).toBe(0);
+    runOnce(layer);
+    expect(lastWrite(h, 'CloudLayer.ParamsUBO')!.f32[19]).toBe(0); // params0.w @64+12
+    expect(lastWrite(h, 'CloudLayer.ShadowUBO')!.f32[15]).toBe(0); // shadow.params.w @48+12
+    // 阈值：thrBase = 旧表达式；overcast > 0 才 select 到向 -0.50 下压的值（过饱和：dens ≡ 1 云洞消失；overcast = 0 → 逐位等于 thrBase）。
+    expect(CLOUD_RENDER_WGSL).toContain('let thrBase = mix(0.78, 0.30, clamp(coverage, 0.0, 1.0));');
+    expect(CLOUD_RENDER_WGSL).toContain('let thr = select(thrBase, mix(thrBase, -0.50, clamp(overcast, 0.0, 1.0)), overcast > 0.0);');
+    // 噪声公共段：cloudDensity 新增 overcast 形参并用同一 select；烘焙 compute 传 shadow.params.w（同源锐化）。
+    expect(CLOUD_RENDER_WGSL).toContain('fn cloudDensity(planeM: vec2<f32>, coverage: f32, windKm: vec2<f32>, aa: f32, fw: f32, overcast: f32) -> f32');
+    expect(CLOUD_RENDER_WGSL).toContain('return smoothstep(thr, thr + 0.18, n);');
+    expect(CLOUD_RENDER_WGSL).toContain('let dens = cloudDensity(planeM, coverage, cloud.params1.xy, aa, fw, overcast);');
+    expect(CLOUD_SHADOW_BAKE_WGSL).toContain('cloudDensity(planeM, shadow.params.z, shadow.windOffset.xy, 1.0, 0.0, shadow.params.w)');
+    // 远场 alpha 衰减缺省仍为旧常量 0.62（overcast = 0 → mix 精确等于 0.62）；满云降到 0.08（远场 alpha ≥ 0.93，云盖到地平线）。
+    expect(CLOUD_RENDER_WGSL).toContain('let farAlpha = mix(0.62, 0.08, clamp(overcast, 0.0, 1.0));');
+    expect(CLOUD_RENDER_WGSL).toContain('let densityEff = cloud.params0.y + (max(cloud.params0.y, 1.0) - cloud.params0.y) * clamp(overcast, 0.0, 1.0);');
+    expect(CLOUD_RENDER_WGSL).toContain('let a = clamp(dens * densityEff, 0.0, 1.0) * horizon * (1.0 - farAlpha * far);');
+    // W2-F2（R3 修复）：满云时地平线渐隐带按 (1 − 0.96·overcast) 收窄且下沿从 0.86° 降到 −2.0°（elLo = 0.015 − 0.050·overcast）；
+    // overcast = 1 → smoothstep(−0.035, −0.0308, el)：云层铺到地平线以下 1.76° 的远天背景（远眺 y150–200 亮蓝带被暗云底接管）。
+    // overcast = 0 → elLo = 0.015、系数恒 1 → 与旧表达式逐位相同（旧式 `0.015 + 0.105 * max(cloud.params0.z, 0.001)` 已退役）。
+    expect(CLOUD_RENDER_WGSL).toContain('let skyFade = max(cloud.params0.z, 0.001) * (1.0 - 0.96 * clamp(cloud.params0.w, 0.0, 1.0));');
+    expect(CLOUD_RENDER_WGSL).toContain('let elLo = 0.015 - 0.050 * clamp(cloud.params0.w, 0.0, 1.0);');
+    expect(CLOUD_RENDER_WGSL).toContain('let horizon = smoothstep(elLo, elLo + 0.105 * skyFade, el);');
+    expect(CLOUD_RENDER_WGSL).not.toContain('0.015 + 0.105 * max(cloud.params0.z, 0.001)');
+    expect(CLOUD_RENDER_WGSL).not.toContain('smoothstep(0.015, 0.015 + 0.105 * skyFade, el)');
+    // W2-F2（R3）：满云风暴底自适应压暗偏冷（只作用暗云，雪景亮云 lum > 0.32 不受影响；overcast = 0 时乘 vec3(1)）。
+    // 增益同时乘到 mCol 与远场混合目标 tintHigh·0.85（地平线远云同色系压暗）。
+    expect(CLOUD_RENDER_WGSL).toContain('let stormDark = (1.0 - smoothstep(0.10, 0.32, cloudLum)) * clamp(overcast, 0.0, 1.0);');
+    expect(CLOUD_RENDER_WGSL).toContain('let stormGain = mix(vec3<f32>(1.0), vec3<f32>(0.80, 0.86, 0.96), stormDark);');
+    expect(CLOUD_RENDER_WGSL).toContain('mCol = mCol * stormGain;');
+    expect(CLOUD_RENDER_WGSL).toContain('premul = mix(mCol, cloud.tintHigh.rgb * 0.85 * stormGain, far * 0.55) * a + premul * (1.0 - a);');
+  });
+
+  it('【状态·转移】setOvercast 钳制 0..1、非法值抛错、同值不重传；写入渲染 params0.w 与烘焙 params.w', () => {
+    const { layer, h } = makeLayer();
+    layer.prepare();
+    layer.setOvercast(0.55);
+    expect(layer.overcast).toBe(0.55);
+    expect(lastWrite(h, 'CloudLayer.ParamsUBO')!.f32[19]).toBeCloseTo(Math.fround(0.55), 6);
+    expect(lastWrite(h, 'CloudLayer.ShadowUBO')!.f32[15]).toBeCloseTo(Math.fround(0.55), 6);
+    const writes = h.writes.length;
+    layer.setOvercast(0.55); // 稳态同值：不重算 / 不重传
+    expect(h.writes.length).toBe(writes);
+    layer.setOvercast(1.7); expect(layer.overcast).toBe(1);
+    layer.setOvercast(-3); expect(layer.overcast).toBe(0);
+    expect(() => layer.setOvercast(Number.NaN)).toThrow(/非法值/);
+    expect(layer.overcast).toBe(0);
   });
 });

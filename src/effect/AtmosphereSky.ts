@@ -260,6 +260,23 @@ export class AtmosphereSky implements IPass {
   }
 
   /**
+   * 太阳辐照度（W1 统一天气：`WeatherSystem` 按 `base × (0.25 + 0.75·sunScale)` 压暗天光）。
+   * getter 返回当前值（构造 / 最近一次设置）；setter 写入 atmoData[8..10]（负值 / 非有限值忽略），
+   * 下一帧 `_updatePerFrame` 的字节级 dirty 检测会触发 skyView LUT 重算；`starIntensity` 不受影响。
+   */
+  get sunIntensity(): number {
+    return this._atmoData[8];
+  }
+
+  set sunIntensity(v: number) {
+    if (typeof v !== 'number' || !Number.isFinite(v)) return;
+    const c = v < 0 ? 0 : v;
+    this._atmoData[8] = c;
+    this._atmoData[9] = c;
+    this._atmoData[10] = c;
+  }
+
+  /**
    * 提供深度剔除源（GBufferPass 深度，背景像素 == 1.0）。
    * 传 getter 更稳：GBufferPass resize 会重建纹理，旧 GPUTextureView 随之失效。
    * 未设置时本 pass 不绘制（安全闸：effects 链画在场景之后，无深度剔除会盖球）。

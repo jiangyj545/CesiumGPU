@@ -25,7 +25,7 @@
  *    @16  planeCenter  : vec4<f32>    云高平面中心（归一化 ECEF），w = 云球半径（归一化）
  *    @32  eastDir      : vec4<f32>    ENU 东基（单位方向，×EARTH_SCALE = 米）
  *    @48  northDir     : vec4<f32>    ENU 北基（同上）
- *    @64  params0      : vec4<f32>    x=coverage y=density z=horizonFade w=保留
+ *    @64  params0      : vec4<f32>    x=coverage y=density z=horizonFade w=overcast(0..1, W2-F2；0=旧)
  *    @80  params1      : vec4<f32>    xy=风漂移(公里) z=保留 w=保留
  *    @96  tintLow      : vec4<f32>    云底色（rgb, a 未用）
  *    @112 tintHigh     : vec4<f32>    云顶色（rgb, a 未用）
@@ -40,7 +40,7 @@
  *    @0   planeCenter : vec4<f32>    xyz 云高平面中心（归一化 ECEF），w = 云球半径（归一化）
  *    @16  eastDir     : vec4<f32>
  *    @32  northDir    : vec4<f32>
- *    @48  params      : vec4<f32>    x=extentScale(=EARTH_SCALE/extentM) y=intensity z=coverage w=保留
+ *    @48  params      : vec4<f32>    x=extentScale(=EARTH_SCALE/extentM) y=intensity z=coverage w=overcast(0..1, 同渲染 params0.w)
  *    @64  sunDir      : vec4<f32>    指向太阳（归一化）
  *    @80  windOffset  : vec4<f32>    xy=风漂移(公里)
  *
@@ -130,13 +130,32 @@ fn cloudFieldN(planeM: vec2<f32>, windKm: vec2<f32>, aa: f32, fw: f32) -> f32 {
   return clamp((nRaw - 0.5) * 1.9 + 0.5, 0.0, 1.0);
 }
 
+/** W2-R2b：满云（overcast > 0）着色用平滑场 —— 与 cloudFieldN 同款 5 倍频 FBM 形态，但不做
+ * (n−0.5)·1.9+0.5 的对比拉伸与 clamp：tanh 软饱和到 0.06..0.94，处处 C∞ 连续、无平台无硬边。
+ * 旧 cont 来自被 clamp 的 nC（约 ±1.5σ 处截平），满云时暗/亮平台成片 → 冒烟里「块状/像素化拼块」；
+ * 高 overcast 时用它替换 cont 做云内着色（beer/ambient/tint 混合），密度 dens 仍走 cloudDensity（≡1 不漏天）。 */
+fn cloudFieldSoft(planeM: vec2<f32>, windKm: vec2<f32>, aa: f32, fw: f32) -> f32 {
+  let q = planeM * ( 0.0013 / aa ) + windKm;
+  let fwPx = fw * ( 0.0013 / aa );
+  let warp = vec2<f32>(
+    cloudFbm(q * 0.5, fwPx * 0.5),
+    cloudFbm(q * 0.5 + vec2<f32>(3.7, 9.1), fwPx * 0.5)
+  );
+  let nRaw = cloudFbm(q + warp * 0.6, fwPx);
+  return 0.5 + 0.44 * tanh((nRaw - 0.5) * 3.0);
+}
+
 /** 云密度（0/1 平台化切割）。云缘阈值 thr 随 coverage 移动；渲染端另取
  * cloudFieldN 的连续值做云内体积着色（饱和 dens 云内恒 1 = 平涂色板，
  * 2026-09-30 水上天空「三角/多边形块状伪影」视觉实锤）；烘焙与光照
- * 偏移采样仍走本函数（剪影/云影语义不变）。 */
-fn cloudDensity(planeM: vec2<f32>, coverage: f32, windKm: vec2<f32>, aa: f32, fw: f32) -> f32 {
+ * 偏移采样仍走本函数（剪影/云影语义不变）。
+ * W2-F2：overcast（0..1，CloudLayer.setOvercast 下发）把阈值继续往低压到 -0.50
+ * （过饱和度：n ∈ [0,1] 恒大于 thr+0.18 = -0.32 → dens ≡ 1，云洞彻底消失；overcast = 0 时
+ * select 直接返回旧 thr，逐位不变）。 */
+fn cloudDensity(planeM: vec2<f32>, coverage: f32, windKm: vec2<f32>, aa: f32, fw: f32, overcast: f32) -> f32 {
   let n = cloudFieldN(planeM, windKm, aa, fw);
-  let thr = mix(0.78, 0.30, clamp(coverage, 0.0, 1.0));
+  let thrBase = mix(0.78, 0.30, clamp(coverage, 0.0, 1.0));
+  let thr = select(thrBase, mix(thrBase, -0.50, clamp(overcast, 0.0, 1.0)), overcast > 0.0);
   // R7-R2：边缘过渡 0.10→0.18 —— 检查员「扁平白片/硬边」：更宽的 density
   // 梯度让云缘半透明羽化，同时压低薄缘亮度。
   return smoothstep(thr, thr + 0.18, n);
@@ -255,8 +274,13 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   let up = normalize(ro);
 
   // 地平线渐隐：贴地平的掠射交点拉得极远，alpha 压零防摩尔纹（两层共用）。
+  // W2-F2/R3：满云（params0.w = overcast）时渐隐带按 (1 − 0.96·overcast) 收窄并把下沿从 0.86° 降到 −2.0°
+  //（overcast = 1 → smoothstep(−0.035, −0.0308, el)：云层一直铺到地平线以下 1.76° 的远天背景，远眺低仰角
+  // 的不露亮蓝带、全部由暗云底接管）；overcast = 0 时 elLo 恒 0.015、系数恒 1 → 与旧式逐位相同。
   let el = dot(rd, up);
-  let horizon = smoothstep(0.015, 0.015 + 0.105 * max(cloud.params0.z, 0.001), el);
+  let skyFade = max(cloud.params0.z, 0.001) * (1.0 - 0.96 * clamp(cloud.params0.w, 0.0, 1.0));
+  let elLo = 0.015 - 0.050 * clamp(cloud.params0.w, 0.0, 1.0);
+  let horizon = smoothstep(elLo, elLo + 0.105 * skyFade, el);
 
   // 掠射抗混叠（两层共用预备）：交点米坐标的屏幕导数模长 → 噪声频率降档
   //（点阵颗粒根因是各向同性 FBM 在掠射拉伸下欠采样；AA 除子 1 = 原频率）。
@@ -314,13 +338,25 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   // ── 主云层 ──
   if (hit > 0.0) {
     let coverage = cloud.params0.x;
+    let overcast = cloud.params0.w;
     // 云内深度（连续，0 缘 → 1 芯）：着色专用。饱和 dens 云内恒 1 →
     // 云体平涂单色板 + 硬缘 = 屏上「三角/多边形块」马赛克观感
     //（2026-09-30 视觉模型实锤）；alpha/剪影仍由 dens 驱动（标定不变）。
     let nC = cloudFieldN(planeM, cloud.params1.xy, aa, fw);
-    let thr = mix(0.78, 0.30, clamp(coverage, 0.0, 1.0));
-    let dens = cloudDensity(planeM, coverage, cloud.params1.xy, aa, fw);
+    let thrBase = mix(0.78, 0.30, clamp(coverage, 0.0, 1.0));
+    let thr = select(thrBase, mix(thrBase, -0.50, clamp(overcast, 0.0, 1.0)), overcast > 0.0);
+    let dens = cloudDensity(planeM, coverage, cloud.params1.xy, aa, fw, overcast);
     let cont = clamp((nC - thr) / max(1.0 - thr, 0.15), 0.0, 1.0);
+    // W2-R2b：满云着色软化 —— overcast > 0 时把云内深度从「被 clamp 的 nC」渐变到无平台平滑场
+    // cloudFieldSoft（tanh 软饱和，幅度 0.72）；beer / powder / ambient / tint 混合全部改用 contS。
+    // overcast = 0：不采样额外 FBM，contS 逐位等于 cont（旧画面逐位不变）。
+    var contS = cont;
+    if (overcast > 0.0) {
+      let ov = clamp(overcast, 0.0, 1.0);
+      let nSoft = cloudFieldSoft(planeM, cloud.params1.xy, aa, fw);
+      let contSoft = 0.5 + (nSoft - 0.5) * 0.72;
+      contS = cont * (1.0 - ov) + contSoft * ov;
+    }
     if (dens > 0.004) {
       // 朝太阳切平面方向（两层共用 ENU 基）。
       let sun2 = vec2<f32>(
@@ -335,9 +371,9 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
       let perp2 = vec2<f32>(-sunL2.y, sunL2.x);
       let sideA = (sunL2 + perp2 * 1.732) * 0.5;
       let sideB = (sunL2 - perp2 * 1.732) * 0.5;
-      let dSun = cloudDensity(planeM + sunL2 * 140.0, coverage, cloud.params1.xy, aa, fw);
-      let dSideA = cloudDensity(planeM + sideA * 160.0, coverage, cloud.params1.xy, aa, fw);
-      let dSideB = cloudDensity(planeM + sideB * 160.0, coverage, cloud.params1.xy, aa, fw);
+      let dSun = cloudDensity(planeM + sunL2 * 140.0, coverage, cloud.params1.xy, aa, fw, overcast);
+      let dSideA = cloudDensity(planeM + sideA * 160.0, coverage, cloud.params1.xy, aa, fw, overcast);
+      let dSideB = cloudDensity(planeM + sideB * 160.0, coverage, cloud.params1.xy, aa, fw, overcast);
       let grad3 = (dSun - dens) * 0.5 + (dSideA - dens) * 0.25 + (dSideB - dens) * 0.25;
       let directional = clamp(1.0 + grad3 * 2.2, 0.35, 1.65);
 
@@ -345,8 +381,8 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
       // (1 - exp(-cont*σ*2))——峰形曲线让云心更亮、边缘透光。cont（连续
       // 云内深度）取代饱和 dens：云内光深随深度连续变化 = 体积明暗，
       // 不再是平涂色板。
-      let beer = exp(-cont * CLOUD_EXTINCTION);
-      let powder = 1.0 - exp(-cont * CLOUD_EXTINCTION * 2.0);
+      let beer = exp(-contS * CLOUD_EXTINCTION);
+      let powder = 1.0 - exp(-contS * CLOUD_EXTINCTION * 2.0);
       let beerPowder = beer * powder;
 
       // 云底环境光：半球近似（天顶向云受天光多、地平向偏暗蓝）。光深增亮
@@ -354,7 +390,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
       // 随密度抬升地板，厚芯保持灰白。
       let hemi = 0.5 + 0.5 * dot(rd, up);
       let ambient = mix(cloud.tintLow.rgb, cloud.tintHigh.rgb, hemi)
-                  * (0.35 + 0.45 * cont);
+                  * (0.35 + 0.45 * contS);
 
       // 银边 silver lining：视线朝太阳穿薄云区的向阳轮廓发丝光
       //（薄处 1-dens 增强，厚处无）。
@@ -366,7 +402,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
       // 贴地平线（sunUp ≲ 6°）才进入黄昏染色：白天 dusk 恒 0，云保持中性白。
       let sunUp = dot(cloud.sunDirection.xyz, up);
       let dusk = 1.0 - smoothstep( 0.02, 0.12, sunUp );
-      var mCol = mix(cloud.tintHigh.rgb, cloud.tintLow.rgb, cont);
+      var mCol = mix(cloud.tintHigh.rgb, cloud.tintLow.rgb, contS);
       // 太阳直接散射：Beer-Powder 能量 × 方向传播。2026-09-30 云发灰根因：
       // ×2.6 下受光面全档峰值仅 ~1.0（ACES 后 ~0.5 = 139 灰，实测 p50）；
       // ×3.4 受光面到 ~1.7（ACES ~0.83 云白），云腹仍灰蓝 → 体积感。
@@ -374,14 +410,26 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
       // 银边加色（黄昏偏金），随整体 dusk 透射染色乘法耦合。
       mCol += vec3<f32>(silver) * mix(vec3<f32>(1.0, 0.98, 0.94), vec3<f32>(1.2, 0.72, 0.42), dusk);
       mCol = mix(mCol, mCol * vec3<f32>(1.3, 0.55, 0.32), dusk * 0.85);
+      // W2-F2/R3：满云风暴底再压暗、偏冷 —— 按云底当前亮度自适应，只作用于暗云（雷暴 / 暴雨 / 阴，约 −15%），
+      // 亮灰白云与雪景（lum > 0.32）不受影响；overcast = 0 时 stormDark = 0 → 乘 vec3(1) 逐位不变。
+      let cloudLum = dot(mCol, vec3<f32>(0.2126, 0.7152, 0.0722));
+      let stormDark = (1.0 - smoothstep(0.10, 0.32, cloudLum)) * clamp(overcast, 0.0, 1.0);
+      let stormGain = mix(vec3<f32>(1.0), vec3<f32>(0.80, 0.86, 0.96), stormDark);
+      mCol = mCol * stormGain;
 
       // 远场大气透视（2026-09-30 用户"天空糊墙"二修实测）：>6km 的远云
       // 无衰减铺满地平线带 = 白墙；真实远云被气溶胶洗淡融入天光。按交点
       // 距离收敛 alpha 与色彩——近云（<6km）保形，远云（>36km）融进淡蓝天色。
       let hitM = hit * CLOUD_EARTH_SCALE;
       let far = smoothstep(6000.0, 36000.0, hitM);
-      let a = clamp(dens * cloud.params0.y, 0.0, 1.0) * horizon * (1.0 - 0.62 * far);
-      premul = mix(mCol, cloud.tintHigh.rgb * 0.85, far * 0.55) * a + premul * (1.0 - a);
+      // 满云（overcast）时远云不再被 0.62 的远场衰减洗成半透明：衰减降到 0.08（远场 alpha ≥ 0.93），
+      // 云层一直盖到地平线；overcast = 0 时 mix(a, b, 0) 精确等于旧常量 0.62（逐位不变）。
+      let farAlpha = mix(0.62, 0.08, clamp(overcast, 0.0, 1.0));
+      // 满云时把云体不透明度地板抬到 1.0（density 参数 0.95 的 5% 背景渗漏在暗云下会成蓝点）：
+      // densityEff = y + (max(y,1) − y)·overcast → overcast=0 时精确等于 y（逐位不变），overcast=1 时 ≥ 1。
+      let densityEff = cloud.params0.y + (max(cloud.params0.y, 1.0) - cloud.params0.y) * clamp(overcast, 0.0, 1.0);
+      let a = clamp(dens * densityEff, 0.0, 1.0) * horizon * (1.0 - farAlpha * far);
+      premul = mix(mCol, cloud.tintHigh.rgb * 0.85 * stormGain, far * 0.55) * a + premul * (1.0 - a);
       alpha = a + alpha * (1.0 - a);
     }
   }
@@ -426,7 +474,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let planeM = (uv01 - vec2<f32>(0.5)) / max(shadow.params.x, 1e-9);
   // 烘焙域固定网格采样（无屏幕导数）：aa = 1 原频率 + fw = 0（逐倍频 fade
   // 全开）——与旧版输出逐字节一致。
-  let dens = cloudDensity(planeM, shadow.params.z, shadow.windOffset.xy, 1.0, 0.0);
+  let dens = cloudDensity(planeM, shadow.params.z, shadow.windOffset.xy, 1.0, 0.0, shadow.params.w);
   // 卷云投影叠加（低权重 ×0.3）：地面上淡淡纤维条纹影。
   var total = dens;
   if (cirrus.params0.x > 0.5) {
@@ -470,6 +518,9 @@ struct CloudShadowParams {
  * 世界点云影因子（1 = 无影）。地面点沿 UBO 太阳方向上投云高球面，
  * 平面仿射取 uv 采样烘焙密度：光照 *= 1 - density * intensity。
  * intensity <= 0 短路恒 1（未绑定/关闭路径零影响）。
+ * W2-R5 边界羽化：uv 距覆盖区任一边 < 10% 时阴影按 smoothstep 线性淡出到 0（edge <= 0 即出界恒 1）。
+ * 旧式对出界硬切（uv 越界直接 return 1）—— 体积云影烘焙区扩大（shadowExtentM 8192 → 24576）后，
+ * 覆盖区边界会在屏幕上切出直边暗块；羽化后边界连续，对所有接云影的消费方（LightingPass 组 3 / OceanFFT）一致生效。
  */
 fn cloudShadowFactor(worldPos: vec3<f32>) -> f32 {
   let intensity = cloudShadowParams.params.y;
@@ -488,9 +539,12 @@ fn cloudShadowFactor(worldPos: vec3<f32>) -> f32 {
     dot(d, cloudShadowParams.eastDir.xyz),
     dot(d, cloudShadowParams.northDir.xyz)
   ) * cloudShadowParams.params.x + vec2<f32>(0.5);
-  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) { return 1.0; }
-  let dens = textureSampleLevel(cloudShadowTex, cloudShadowSamp, uv, 0.0).r;
-  return clamp(1.0 - dens * intensity, 0.0, 1.0);
+  // 边界羽化（W2-R5）：距任一边的归一化距离；<= 0（出界）恒 1；< 0.10 时阴影线性淡出。
+  let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+  if (edge <= 0.0) { return 1.0; }
+  let feather = smoothstep(0.0, 0.10, edge);
+  let dens = textureSampleLevel(cloudShadowTex, cloudShadowSamp, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).r;
+  return clamp(1.0 - dens * intensity * feather, 0.0, 1.0);
 }
 `;
 }

@@ -37,6 +37,85 @@ import { LOCAL_LIGHT_PBR_WGSL_MODULE, LOCAL_LIGHT_WGSL_MODULE } from '../scene/L
  */
 export const GLOBE_AMBIENT_FLOOR = 0.3;
 
+// ── W3（波 C）：天气地表参数（湿 / 积雪 / 降水强度 / 积水 / 涟漪 / 溅水）────────────────────
+// WeatherSurfaceParams UBO 32 B（2 × vec4，16 B 对齐）：
+//   params @0  : x=wetness y=snowCover z=precipIntensity w=tileIndexX
+//   anim   @16 : x=timeSec（动画时间，回绕到 [0, 4096) s） y=camRelX z=camRelZ（相机在 16 m tile 内的局部坐标，
+//                归一化 ECEF） w=tileIndexZ
+// 积水量 / 涟漪强度 / 溅水门控由着色器从 wetness / precipIntensity / snowCover 现算（纯函数同式导出供单测）。
+export const WEATHER_SURFACE_UBO_BYTES = 32;
+export const WEATHER_SURFACE_PARAMS_FLOATS = 8;
+export const WEATHER_SURFACE_OFFSETS = Object.freeze({ params: 0, anim: 16 });
+/** 涟漪 / 溅水 / 积水噪声的世界 tile 边长（米）。tile 内按整数格分格，跨 tile 连续。 */
+export const WEATHER_TILE_M = 16;
+/** 动画时间回绕周期（秒）：保持 f32 相位精度（0.34 s 溅水生命期在万秒量级仍可分辨）。 */
+export const WEATHER_TIME_WRAP_SEC = 4096;
+
+const wxClamp01 = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? Math.min(Math.max(v, 0), 1) : 0);
+/**
+ * W3-R2 湿表面调参表（TS ↔ WGSL 字面值一一对应，单测对账）。R1 检查 FAIL 后的重标定：
+ *  - 积水：可见性靠「反射天光 > 被压暗的漫反射」→ 湿膜 / 积水都加 Fresnel 天光反射（AP 用 LUT 但按环境光代理钳幅），
+ *    积水 F0 0.08、Schlick 幂 3.5、增益 1.05；反射强度随湿度的 wetGain 继续上升（0.70→1.45）；
+ *  - 涟漪：法线 ×0.42、环更大更慢；另设加性波峰闪点（gWeatherRippleCrest，只近场 <140 m、只雨）；
+ *  - 溅水：1.0 m 格（16 m tile / 16）、周期 1.0 s、生命 0.34 s、环半径 0→0.30 m、环宽 0.05 m、<60 m 渐隐、只雨。
+ */
+export const WEATHER_SURFACE_TUNING = Object.freeze({
+  wetGainLo: 0.70, wetGainHi: 1.45, sheenGain: 0.04,
+  filmF0: 0.02, filmPow: 5.0, filmGain: 0.38,
+  envHorizon: 1.6, envZenith: 1.0, envApLo: 0.75, envApHi: 2.2,
+  // R2-far：新增反射类项（湿膜 Fresnel / 积水 env / 积水太阳 / 波峰闪点）的远距衰减：distM ≥ hi 时只保留 floor 倍；
+  // A60 ROI（93–222 m）几乎不动，C12/ground（<60 m）不动，远眺（5–36 km）回落接近 R1/R4。
+  farFadeLoM: 220, farFadeHiM: 1000, farFloor: 0.20,
+  puddleWetLo: 0.35, puddleWetHi: 0.90, puddleSolidLo: 0.42, puddleSolidHi: 0.64,
+  puddleF0: 0.08, puddlePow: 3.5, puddleGain: 1.05,
+  puddleSunPow: 220, puddleSunGain: 4.0, puddleSunCap: 0.9,
+  rippleNormal: 0.42, rippleCrestGain: 0.30, rippleFadeLoM: 40, rippleFadeHiM: 140,
+  rippleRateA: 0.85, rippleRateB: 1.4, rippleRadiusA: 0.52, rippleRadiusB: 0.30,
+  rippleFreq: 48, rippleDecay: 5.5,
+  splashPeriodSec: 1.0, splashLifeSec: 0.34, splashRadiusM: 0.30, splashWidthM: 0.05,
+  splashGate: 0.45, splashFadeLoM: 22, splashFadeHiM: 60, splashSkyGain: 0.34, splashSunGain: 0.12,
+});
+/** 纯函数：积水量 = smoothstep(0.35, 0.90, wetness)（R2 提前起量：drizzle 0.50 少量 → rain 0.85 近乎成片 → 暴雨满）。 */
+export function weatherPuddleAmount(wetness: number): number {
+  const t = Math.min(Math.max((wxClamp01(wetness) - 0.35) / 0.55, 0), 1);
+  return t * t * (3 - 2 * t);
+}
+/** 纯函数：雨滴涟漪强度 = clamp(precipIntensity·1.2, 0, 1) · wetness · (1 − smoothstep(0.06, 0.25, snowCover))（雪景严格 0）。 */
+export function weatherRippleStrength(precipIntensity: number, wetness: number, snowCover = 0): number {
+  const s = wxClamp01(snowCover);
+  const t = Math.min(Math.max((s - 0.06) / 0.19, 0), 1);
+  return wxClamp01(wxClamp01(precipIntensity) * 1.2) * wxClamp01(wetness) * (1 - t * t * (3 - 2 * t));
+}
+/** 纯函数：相机位置（归一化 ECEF x/z）→ 所在 16 m tile 的整数索引 + tile 内局部坐标（双精度求差后落 f32）。 */
+export function weatherTileAnchor(camX: number, camZ: number): { tileX: number; tileZ: number; relX: number; relZ: number } {
+  const tileNorm = WEATHER_TILE_M / 6378137.0;
+  const x = Number.isFinite(camX) ? camX : 0;
+  const z = Number.isFinite(camZ) ? camZ : 0;
+  const fx = Math.floor(x / tileNorm);
+  const fz = Math.floor(z / tileNorm);
+  return { tileX: fx, tileZ: fz, relX: x - fx * tileNorm, relZ: z - fz * tileNorm };
+}
+/** 纯函数：打包 WeatherSurfaceParams（8 floats）。缺省全 0（零回归）；非法值按 0 / 0 处理。 */
+export function packWeatherSurface(
+  p: { wetness?: number; snowCover?: number; precipIntensity?: number } | null | undefined,
+  timeSec = 0,
+  anchor: { tileX?: number; tileZ?: number; relX?: number; relZ?: number } | null = null,
+): Float32Array<ArrayBuffer> {
+  // 返回类型收窄到 Float32Array<ArrayBuffer>（TS 5.7+ 泛型 TypedArray）：直接喂 GPUBuffer.writeBuffer 的 BufferSource。
+  const data = new Float32Array(WEATHER_SURFACE_PARAMS_FLOATS);
+  const t = Number.isFinite(timeSec) ? ((timeSec % WEATHER_TIME_WRAP_SEC) + WEATHER_TIME_WRAP_SEC) % WEATHER_TIME_WRAP_SEC : 0;
+  const fin = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+  data[0] = wxClamp01(p?.wetness);
+  data[1] = wxClamp01(p?.snowCover);
+  data[2] = wxClamp01(p?.precipIntensity);
+  data[3] = fin(anchor?.tileX);   // params.w = tileIndexX
+  data[4] = t;                    // anim.x = timeSec
+  data[5] = fin(anchor?.relX);    // anim.y = camRelX
+  data[6] = fin(anchor?.relZ);    // anim.z = camRelZ
+  data[7] = fin(anchor?.tileZ);   // anim.w = tileIndexZ
+  return data;
+}
+
 /**
  * 地球表面着色 TS 镜像（与 LightingShader 地表行为一致，白光特例：
  * light.color = [1,1,1] 时逐通道结果相等）。着色器行为：地表照常走光照循环
@@ -58,7 +137,7 @@ export function globeShade(
   return Math.max(direct + ambient, floor);
 }
 
-const SHADER_CORE = /* wgsl */`
+const CORE_SRC = /* wgsl */`
 // ── Uniforms ──────────────────────────────────────────────────────────────────
 
 // 256B camera UBO — layout single source of truth: src/renderer/CameraUniforms.ts
@@ -93,6 +172,22 @@ struct LightingUniforms {
 
 @group(0) @binding(0) var<uniform> camera   : CameraUniforms;
 @group(0) @binding(1) var<uniform> lighting : LightingUniforms;
+
+// ── W3 天气地表（波 A 湿 / 积雪 + 波 C 积水 / 涟漪 / 溅水；组 0 binding 2，所有变体共有的组 0，
+//    恒绑 32 B UBO）────────────────────────────────────────────────────────────────────────
+// params @0 : x=wetness（0..1）y=snowCover（0..1）z=precipIntensity（0..1）w=tileIndexX
+// anim  @16 : x=timeSec（动画时间，[0,4096) 回绕）y=camRelX z=camRelZ（相机在 16 m tile 内局部坐标，
+//             归一化 ECEF）w=tileIndexZ
+// 缺省全 0：所有新计算都包在 weatherSurface.params.x > 0 || .y > 0 的分支里 → 旧画面逐位不变。
+struct WeatherSurfaceParams {
+  params : vec4<f32>,   // @0  x=wetness y=snowCover z=precipIntensity w=tileIndexX
+  anim   : vec4<f32>,   // @16 x=timeSec y=camRelX z=camRelZ w=tileIndexZ
+}
+@group(0) @binding(2) var<uniform> weatherSurface : WeatherSurfaceParams;
+
+// W3：G-Buffer 深度（组 0 binding 3，仅 LightingPass 恒绑；只用于重建相机相对位置 relW，
+// 给亚米级涟漪 / 溅水提供精确世界坐标 —— worldPos 纹素在归一化 ECEF 下只有 ±0.38 m 量化）。
+@group(0) @binding(3) var gWeatherDepth : texture_depth_2d;
 
 @group(1) @binding(0) var gAlbedo   : texture_2d<f32>;
 @group(1) @binding(1) var gNormal   : texture_2d<f32>;
@@ -134,6 +229,282 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VSOut {
 // computeDirectionalLight 读到，只能走模块变量传递。
 var<private> gGlobeSpecScale : f32 = 1.0;
 
+// W3：天气地表逐片元状态（var<private> 逐调用私有；weatherSurfacePrepare 写入，albedo / PBR / 后段着色读取）。
+// 缺省全 0（weatherSurface 全 0）时不调用 prepare，这些保持初值 → 所有新增项精确为 0（零值恒等）。
+var<private> gWeatherActive : f32 = 0.0;
+var<private> gWeatherUp : f32 = 0.0;
+var<private> gWeatherWetMask : f32 = 0.0;   // wet × (0.35 + 0.65·smoothstep(0, 0.6, up))
+var<private> gWeatherSnow : f32 = 0.0;      // 实际积雪量（含分布场 / 浮雕）
+var<private> gWeatherPuddle : f32 = 0.0;    // 积水掩膜 0..1
+var<private> gWeatherRipple : vec3<f32> = vec3<f32>(0.0, 0.0, 0.0); // 涟漪法线扰动（世界空间，已含强度·k）
+var<private> gWeatherSplash : f32 = 0.0;    // 溅水亮环强度 0..1
+var<private> gWeatherPbr : f32 = 0.0;       // PBR 像素 = 1（PBR_MATERIAL_LOAD 置位）
+var<private> gWeatherWet : f32 = 0.0;      // 原始 wetness 0..1（wetGain 等反射强度随湿度递增用）
+var<private> gWeatherRippleCrest : f32 = 0.0; // 涟漪波峰信号（0..1，已含强度 / 朝上 / 近场淡出；只雨）
+var<private> gWeatherFarFade : f32 = 0.0;  // R2-far 远距衰减系数（prepare 写入；1 = 近景全强，WX_FAR_FLOOR = 远眺残留）
+
+// ── W2-F6 天气地表辅助（湿 / 积雪；缺省 wetness = snowCover = 0 时不改变任何输出）──────────
+// 2D 哈希 + 值噪声 + 2 倍频（积雪分布斑块；与云噪声同风格的轻量自写实现）。
+fn weatherHash21(p: vec2<f32>) -> f32 {
+  var q = fract(p * vec2<f32>(123.34, 456.21));
+  q += dot(q, q + 45.32);
+  return fract(q.x * q.y);
+}
+
+fn weatherVnoise(p: vec2<f32>) -> f32 {
+  let i = floor(p);
+  let f = fract(p);
+  let t = f * f * (3.0 - 2.0 * f);
+  let a = weatherHash21(i);
+  let b = weatherHash21(i + vec2<f32>(1.0, 0.0));
+  let c = weatherHash21(i + vec2<f32>(0.0, 1.0));
+  let d = weatherHash21(i + vec2<f32>(1.0, 1.0));
+  return mix(mix(a, b, t.x), mix(c, d, t.x), t.y);
+}
+
+// 2 倍频积雪分布噪声（0..1，均值约 0.5）。p = worldPos.xz（归一化 ECEF）× 2000 ≈ 3.2 km 一格。
+fn weatherSnowNoise(p: vec2<f32>) -> f32 {
+  return weatherVnoise(p) * 0.65 + weatherVnoise(p * 2.03 + vec2<f32>(17.3, 9.1)) * 0.35;
+}
+
+// W2-R2 积雪分布场（0..1）：大尺度起伏（~3.2 km）+ 细尺度沟壑 / 林窗（~1 km，weatherVnoise × 6000）。
+fn weatherSnowField(xz: vec2<f32>) -> f32 {
+  return weatherSnowNoise(xz * 2000.0) * 0.62 + weatherVnoise(xz * 6000.0 + vec2<f32>(3.1, 7.7)) * 0.38;
+}
+
+// 地表朝上权重 = saturate(N·大地法向)；归一化 ECEF 下大地法向 = normalize(worldPos)。
+fn weatherUpFactor(normal: vec3<f32>, worldPos: vec3<f32>) -> f32 {
+  let upW = normalize(worldPos);
+  return clamp(dot(normal, upW), 0.0, 1.0);
+}
+
+// 湿反照率系数：mix(1, 0.62, wet × (0.35 + 0.65·smoothstep(0, 0.6, up)))。
+fn weatherWetFactor(wetness: f32, up: f32) -> f32 {
+  return mix(1.0, 0.62, clamp(wetness, 0.0, 1.0) * (0.35 + 0.65 * smoothstep(0.0, 0.6, up)));
+}
+
+// 积雪覆盖量（W2-R2）：增大噪声幅度并抬高「完全覆盖」门槛 —— 缓坡也呈斑块（林窗 / 岩脊露底），
+// 陡坡 / 沟壑按 up 露出岩土；snowCover 增益 ×1.35 让雪预设（0.6）仍能整体泛白。
+// cover = smoothstep(0.42, 0.98, up + 0.55·(noise − 0.5))；snow = clamp(snowCover·1.35, 0, 1) · cover。
+fn weatherSnowAmount(snowCover: f32, up: f32, noise01: f32) -> f32 {
+  let cover = smoothstep(0.42, 0.98, up + 0.55 * (noise01 - 0.5));
+  return clamp(snowCover * 1.35, 0.0, 1.0) * cover;
+}
+
+// ── W3（波 C）：高精度世界 tile 坐标（积水掩膜 / 涟漪 / 溅水共用）────────────────────────────
+const WX_EARTH_M : f32 = 6378137.0;
+const WX_TILE_M : f32 = 16.0;            // 与 TS WEATHER_TILE_M 一致
+// W3-R2 调参（与 TS WEATHER_SURFACE_TUNING 字面值一一对应；改一处必须同步另一处 + weatherSurface.spec.ts）。
+const WX_WET_GAIN_LO : f32 = 0.70;       // 湿反射增益 mix(lo, hi, wetness)：越湿反射越强（单调性来源之一）
+const WX_WET_GAIN_HI : f32 = 1.45;
+const WX_SHEEN_GAIN : f32 = 0.04;        // 湿膜环境光加色 proxy·wetMask·k（proxy = 灯色归一 × ambientIntensity）
+const WX_FILM_F0 : f32 = 0.02;           // 湿膜（非积水）Fresnel F0 / 幂（水膜标准 Schlick）
+const WX_FILM_POW : f32 = 5.0;
+const WX_FILM_GAIN : f32 = 0.38;         // 湿膜 Fresnel 天光反射增益（env × Fw × wetMask × (1−puddle) × wetGain × k）
+const WX_ENV_HORIZON : f32 = 1.6;        // 非 AP 环境色方向因子：反射朝地平线（dot(R,up)=0）→ 1.6；朝上 ≥0.6 → 1.0
+const WX_ENV_ZENITH : f32 = 1.0;
+const WX_ENV_AP_LO : f32 = 0.75;         // AP 变体：skyView LUT 值按环境光代理钳幅 [proxy·0.75, proxy·2.2]
+const WX_ENV_AP_HI : f32 = 2.2;
+// R2-far 远距衰减：farFade = mix(1.0, floor, smoothstep(lo, hi, distM))；只乘 R2 新增反射类项，不动湿反照率 / Blinn / sheen。
+const WX_FAR_FADE_LO_M : f32 = 220.0;    // 220 m 内全强（A60 ROI 93–222 m 基本不动；C12/ground 远小于此）
+const WX_FAR_FADE_HI_M : f32 = 1000.0;   // 1 km 起只剩 floor（远眺地面 5–36 km 全部落底）
+const WX_FAR_FLOOR : f32 = 0.20;         // 远距残余比例（保留 20% 湿反射光泽，避免远眺整片泛亮）
+const WX_PUD_WET_LO : f32 = 0.35;        // pudAmt = smoothstep(0.35, 0.90, wet)
+const WX_PUD_WET_HI : f32 = 0.90;
+const WX_PUD_SOLID_LO : f32 = 0.42;      // 积水成片：smoothstep(0.42, 0.64, n)
+const WX_PUD_SOLID_HI : f32 = 0.64;
+const WX_PUD_F0 : f32 = 0.08;            // 积水 Fresnel F0（略高于纯水 0.02：水洼不是理想镜面）
+const WX_PUD_POW : f32 = 3.5;            // Schlick 幂 3.5：中低仰角也有可见天光反射
+const WX_PUD_GAIN : f32 = 1.05;          // 积水天光反射增益（env × F × puddle × wetGain × k）
+const WX_PUD_SUN_POW : f32 = 220.0;      // 积水太阳镜面宽瓣指数（R1: 1200 太尖只几个像素）
+const WX_PUD_SUN_GAIN : f32 = 4.0;       // 积水太阳镜面增益（R1: 3.0）
+const WX_PUD_SUN_CAP : f32 = 0.9;        // 太阳镜面项上限（显示域加色；封顶防白爆 / 过曝亮块）
+const WX_RIPPLE_NORMAL : f32 = 0.42;     // 涟漪法线扰动强度（R1: 0.11）
+const WX_RIPPLE_CREST_GAIN : f32 = 0.30; // 涟漪波峰加性天光闪点增益（proxy × crest × k）
+const WX_RIPPLE_FADE_LO_M : f32 = 40.0;  // 涟漪淡出：40 m 开始、140 m 归零（亚像素环不参与 → 无远处噪点闪烁）
+const WX_RIPPLE_FADE_HI_M : f32 = 140.0;
+const WX_RIPPLE_RATE_A : f32 = 0.85;     // 大层：2 m 格（cells 8）、0.85 Hz、半径 0.52 m
+const WX_RIPPLE_RATE_B : f32 = 1.4;      // 细层：1 m 格（cells 16）、1.4 Hz、半径 0.30 m
+const WX_RIPPLE_RADIUS_A : f32 = 0.52;
+const WX_RIPPLE_RADIUS_B : f32 = 0.30;
+const WX_RIPPLE_FREQ : f32 = 48.0;       // 环纹空间频率 rad/m（波长 ≈ 0.131 m）
+const WX_RIPPLE_DECAY : f32 = 5.5;       // 径向衰减 exp(−dist·5.5)
+const WX_SPLASH_PERIOD : f32 = 1.0;      // 溅水周期 s（每格每周期掷一次门控）
+const WX_SPLASH_LIFE : f32 = 0.34;       // 生命 s（0 → 0.34 s 环扩散淡出；~120 ms 采样可连拍 2–3 帧）
+const WX_SPLASH_RADIUS : f32 = 0.30;     // 环半径 0 → 0.30 m（格 1.0 m，中心 [0.36,0.64] → 不越格界）
+const WX_SPLASH_WIDTH : f32 = 0.05;      // 高斯环宽 m（3σ 尾 ≈ ±0.15 m 仍在格内）
+const WX_SPLASH_GATE : f32 = 0.45;       // gate > 0.45 → 55% 格每周期出环
+const WX_SPLASH_FADE_LO_M : f32 = 22.0;  // 22 m 内全强、60 m 渐隐到 0（远处环亚像素 → 柔和淡出防闪）
+const WX_SPLASH_FADE_HI_M : f32 = 60.0;
+const WX_SPLASH_SKY_GAIN : f32 = 0.34;   // 溅水加色：proxy × kSky + sunCol × kSun
+const WX_SPLASH_SUN_GAIN : f32 = 0.12;
+
+// tile 整数格哈希：先 mod 4096 再进 weatherHash21（tile 索引可达 4e5×格数，大整数直接乘会丢 fract 精度）。
+fn weatherTileHash(i: vec2<f32>) -> f32 {
+  let m = i - floor(i / 4096.0) * 4096.0;
+  return weatherHash21(m * vec2<f32>(0.131, 0.173) + vec2<f32>(0.37, 0.71));
+}
+
+// tile 局部网格值噪声：l = tile 内局部米坐标（0..16），tile = tile 整数索引，cells = 每 tile 格数（整数）。
+// 格索引 = tile·cells + floor(l·cells/16) 跨 tile 连续（相邻 tile 边界取到同一格哈希）。
+fn weatherTileVnoise(l: vec2<f32>, tile: vec2<f32>, cells: f32) -> f32 {
+  let q = l * (cells / WX_TILE_M);
+  let i0 = floor(q);
+  let f = fract(q);
+  let t = f * f * (3.0 - 2.0 * f);
+  let base = tile * cells + i0;
+  let a = weatherTileHash(base);
+  let b = weatherTileHash(base + vec2<f32>(1.0, 0.0));
+  let c = weatherTileHash(base + vec2<f32>(0.0, 1.0));
+  let d = weatherTileHash(base + vec2<f32>(1.0, 1.0));
+  return mix(mix(a, b, t.x), mix(c, d, t.x), t.y);
+}
+
+// 积水分布场：大斑块 8 m（每 tile 2 格）+ 细碎 2 m（每 tile 8 格）→ 0..1。
+fn weatherPuddleField(l: vec2<f32>, tile: vec2<f32>) -> f32 {
+  return weatherTileVnoise(l, tile, 2.0) * 0.70 + weatherTileVnoise(l, tile, 8.0) * 0.30;
+}
+
+// 雨滴涟漪单层（W3-R2）：世界格（每 tile cells 格）内每格一个随机落点，随 time 周期扩散同心环；
+// 返回 vec3(梯度 x, 梯度 y, 有符号环幅 ring)：xy = dir·ring 作法线扰动；z = ring 供波峰加性闪点（只取正峰）。
+fn weatherRippleLayer(l: vec2<f32>, tile: vec2<f32>, cells: f32, time: f32, rate: f32, radiusM: f32) -> vec3<f32> {
+  let q = l * (cells / WX_TILE_M);
+  let cell = floor(q);
+  let f = fract(q);
+  let base = tile * cells + cell;
+  let h1 = weatherTileHash(base);
+  let h2 = weatherTileHash(base + vec2<f32>(37.0, 91.0));
+  let center = vec2<f32>(0.3) + 0.4 * vec2<f32>(h1, h2);
+  let cellM = WX_TILE_M / cells;
+  let d = (f - center) * cellM;
+  let dist = length(d);
+  let period = 1.0 / rate;
+  let ph = fract(time / period + h1 * 7.31);
+  let ringR = ph * radiusM;
+  let ring = sin((dist - ringR) * WX_RIPPLE_FREQ) * exp(-dist * WX_RIPPLE_DECAY) * (1.0 - ph) * smoothstep(0.0, 0.04, dist);
+  let dir = d / max(dist, 1e-5);
+  return vec3<f32>(dir * ring, ring);
+}
+
+// 溅水单格（W3-R2）：1.0 m 格（每 tile cells 16 格），每格按 time 周期（WX_SPLASH_PERIOD = 1.0 s）随机触发
+// （gate > WX_SPLASH_GATE → 55% 格每周期出一次），生命 WX_SPLASH_LIFE = 0.34 s，亮环半径 0 → 0.30 m 线性扩散并淡出，
+// 环宽 WX_SPLASH_WIDTH = 0.05 m。中心 ∈ [0.36, 0.64] m（格内）→ 环（含高斯尾）不越 1 m 格界，不出现方形裁切。
+// 返回亮度系数 0..1。
+fn weatherSplashAt(l: vec2<f32>, tile: vec2<f32>, time: f32) -> f32 {
+  let cells = 16.0;
+  let q = l * (cells / WX_TILE_M);
+  let cell = floor(q);
+  let f = fract(q);
+  let base = tile * cells + cell;
+  let h = weatherTileHash(base);
+  let h2 = weatherTileHash(base + vec2<f32>(53.0, 17.0));
+  let h3 = weatherTileHash(base + vec2<f32>(7.0, 113.0));
+  let cyc = floor(time / WX_SPLASH_PERIOD + h);
+  let ph = fract(time / WX_SPLASH_PERIOD + h);
+  let life = WX_SPLASH_LIFE / WX_SPLASH_PERIOD;
+  let gate = weatherTileHash(base * 0.37 + vec2<f32>(cyc * 1.7 + 11.0, cyc * 2.3 + 5.0));
+  // 注意：WGSL 保留字不能作标识符（active 是保留字，这里用 splashOn）。
+  let splashOn = select(0.0, 1.0, ph < life && gate > WX_SPLASH_GATE);
+  let age = ph / life;
+  let center = vec2<f32>(0.36) + 0.28 * vec2<f32>(h2, h3);
+  let dist = length((f - center) * (WX_TILE_M / cells));
+  let R = age * WX_SPLASH_RADIUS;
+  let u = (dist - R) / WX_SPLASH_WIDTH;
+  let ring = exp(-u * u) * (1.0 - age);
+  return ring * splashOn;
+}
+
+// 计算本片元全部天气地表分量（湿掩膜 / 积雪 / 积水 / 涟漪法线 / 溅水）。只在 weatherSurface 非零时调用；
+// 缺省全 0 不调用 → 模块变量保持 0 → 后续所有新增项恒等 0。
+fn weatherSurfacePrepare(rawNormal: vec3<f32>, rawWorldPos: vec3<f32>, px: vec2<f32>) {
+  gWeatherActive = 0.0;
+  if (dot(rawNormal, rawNormal) < 0.5) { return; }   // unlit 早退像素不参与
+  let w = weatherSurface.params;
+  let wet = clamp(w.x, 0.0, 1.0);
+  let snowCov = clamp(w.y, 0.0, 1.0);
+  let precip = clamp(w.z, 0.0, 1.0);
+  let nrm = normalize(rawNormal);
+  let up = weatherUpFactor(nrm, rawWorldPos);
+  let wetMask = wet * (0.35 + 0.65 * smoothstep(0.0, 0.6, up));
+  // 预算：snowCover = 0（纯雨景）时不进分支、不算雪分布场（5 次哈希），结果与代入 0 逐位相同（snowCover·1.35 = 0）。
+  var snowAmt = 0.0;
+  if (snowCov > 0.0) {
+    snowAmt = weatherSnowAmount(snowCov, up, weatherSnowField(rawWorldPos.xz));
+  }
+  gWeatherUp = up;
+  gWeatherWetMask = wetMask;
+  gWeatherWet = wet;
+  gWeatherSnow = snowAmt;
+  gWeatherPuddle = 0.0;
+  gWeatherRipple = vec3<f32>(0.0, 0.0, 0.0);
+  gWeatherRippleCrest = 0.0;
+  gWeatherSplash = 0.0;
+  // 相机相对位置 relW（深度 + 投影重建，同 CSSM 接收端公式；小量 f32 无损）→ 配合 CPU 给的 16 m tile
+  // 锚点得到世界锚定的 tile 局部米坐标（跨 tile 连续；相机平移不带动花纹）。
+  let depthW = textureLoad(gWeatherDepth, vec2<i32>(px), 0);
+  let ndcW = vec2<f32>(px.x * 2.0 / camera.viewportSize.x - 1.0, 1.0 - px.y * 2.0 / camera.viewportSize.y);
+  let dirCamW = vec3<f32>(ndcW.x / camera.projMatrix[0][0], ndcW.y / camera.projMatrix[1][1], -1.0);
+  let distCamW = camera.projMatrix[3][2] / (depthW + camera.projMatrix[2][2]);
+  let rotCamW = transpose(mat3x3<f32>(camera.viewMatrix[0].xyz, camera.viewMatrix[1].xyz, camera.viewMatrix[2].xyz));
+  let relW = rotCamW * (dirCamW * distCamW);
+  let distM = length(relW) * WX_EARTH_M;
+  // R2-far：远距衰减系数 = mix(1.0, WX_FAR_FLOOR, smoothstep(220, 1000, distM))；只乘 radiance 里的 R2 新增反射项
+  //（湿膜 Fresnel / 积水 env / 积水太阳 / 波峰闪点）。湿反照率、Blinn 光泽、sheen 不乘（这三项 R1 已有，远眺基线不变）。
+  gWeatherFarFade = mix(1.0, WX_FAR_FLOOR, smoothstep(WX_FAR_FADE_LO_M, WX_FAR_FADE_HI_M, distM));
+  let localRaw = (weatherSurface.anim.yz + relW.xz) * WX_EARTH_M;
+  let carry = floor(localRaw / WX_TILE_M);
+  let l = localRaw - carry * WX_TILE_M;
+  let tile = vec2<f32>(weatherSurface.params.w, weatherSurface.anim.w) + carry;
+  let liquid = 1.0 - snowAmt;
+  gWeatherActive = 1.0;
+  // (a) 积水（W3-R2）：pudAmt = smoothstep(0.35, 0.90, wetness) 提前起量、满档成片；朝上（smoothstep(0.55,0.90,up)）+
+  //     噪声成片阈值 smoothstep(0.42, 0.64, n)；积雪处不积水；20 km 外跳过（预算 / 精度）。R1→R2：阈值 (0.45,0.95)/(0.50,0.72)。
+  let pudAmt = smoothstep(WX_PUD_WET_LO, WX_PUD_WET_HI, wet);
+  if (pudAmt > 0.0 && distM < 20000.0) {
+    let n = weatherPuddleField(l, tile);
+    gWeatherPuddle = clamp(pudAmt * smoothstep(WX_PUD_SOLID_LO, WX_PUD_SOLID_HI, n) * smoothstep(0.55, 0.90, up) * liquid, 0.0, 1.0);
+  }
+  // 「只在下雨」门控（W3-R2）：积雪覆盖 ≥ 0.25 即归零 → snow / blizzard 的涟漪与溅水严格为 0（R1 只有 prep 强度因子）。
+  let rainOnly = 1.0 - smoothstep(0.06, 0.25, snowCov);
+  // (b) 雨滴涟漪（W3-R2）：强度 = clamp(precip·1.2, 0, 1)·wetness·(1−snow 分布)·rainOnly；两层（2 m 格 0.85 Hz 半径 0.52 m /
+  //     1 m 格 1.4 Hz 半径 0.30 m）；<140 m 才参与（40→140 m 线性淡出：亚像素环纹不参与 → 远处不闪）。
+  //     输出：gWeatherRipple 法线扰动（× WX_RIPPLE_NORMAL = 0.42）只改法线不改能量；gWeatherRippleCrest 取正环峰作加性天光闪点。
+  let rippleAmt = clamp(precip * 1.2, 0.0, 1.0) * wet * liquid * rainOnly;
+  if (rippleAmt > 0.0 && distM < WX_RIPPLE_FADE_HI_M) {
+    let rA = weatherRippleLayer(l, tile, 8.0, weatherSurface.anim.x, WX_RIPPLE_RATE_A, WX_RIPPLE_RADIUS_A);
+    let rB = weatherRippleLayer(l, tile, 16.0, weatherSurface.anim.x, WX_RIPPLE_RATE_B, WX_RIPPLE_RADIUS_B);
+    let r2 = rA * 0.62 + rB * 0.38;
+    let n3 = vec3<f32>(r2.x, 0.0, r2.y);
+    let tang = n3 - nrm * dot(n3, nrm);
+    let rfade = rippleAmt * smoothstep(0.15, 0.60, up) * (1.0 - smoothstep(WX_RIPPLE_FADE_LO_M, WX_RIPPLE_FADE_HI_M, distM));
+    gWeatherRipple = tang * (rfade * WX_RIPPLE_NORMAL);
+    gWeatherRippleCrest = clamp(max(r2.z, 0.0) * rfade, 0.0, 1.0);
+  }
+  // (c) 溅水（W3-R2）：只在下雨（rainOnly = 0 → rainGate = 0）；<60 m（22→60 m 渐隐）、朝上表面；亮环自发光见 weatherSurfaceRadiance。
+  let rainGate = clamp(precip * 1.2, 0.0, 1.0) * wet * rainOnly * liquid;
+  if (rainGate > 0.02 && distM < WX_SPLASH_FADE_HI_M) {
+    let sp = weatherSplashAt(l, tile, weatherSurface.anim.x);
+    let distFade = 1.0 - smoothstep(WX_SPLASH_FADE_LO_M, WX_SPLASH_FADE_HI_M, distM);
+    gWeatherSplash = clamp(sp * rainGate * distFade * smoothstep(0.35, 0.80, up), 0.0, 1.0);
+  }
+}
+
+// 受天气影响的反照率：缺省（wet = snow = 0）或 unlit 像素原样返回 base；
+// 湿：乘 weatherWetFactor；雪（W2-R2）：向雪色 × 底层影像亮度浮雕混合；积水（W3）：向水的吸收色混合。
+// 各分量已由 weatherSurfacePrepare 写入模块变量（同一片元内先 prepare 后本函数；PBR 二次调用复用同一组值）。
+fn weatherLitAlbedo(base: vec3<f32>, rawNormal: vec3<f32>, rawWorldPos: vec3<f32>) -> vec3<f32> {
+  let w = weatherSurface.params;
+  if (w.x <= 0.0 && w.y <= 0.0) { return base; }
+  if (dot(rawNormal, rawNormal) < 0.5) { return base; }   // unlit 早退像素不参与
+  var a = base * weatherWetFactor(w.x, gWeatherUp);
+  let baseLum = dot(base, vec3<f32>(0.2126, 0.7152, 0.0722));
+  let relief = clamp(baseLum / 0.30, 0.55, 1.12);
+  a = mix(a, vec3<f32>(0.82, 0.85, 0.90) * relief, gWeatherSnow);
+  // W3 积水：反照率趋近水的吸收色（puddle·0.85；gWeatherPuddle 已含积雪 / 朝上 / 量阈值门控）。
+  a = mix(a, vec3<f32>(0.04, 0.05, 0.06), gWeatherPuddle * 0.85);
+  return a;
+}
+
 fn computeDirectionalLight(
   light    : DirectionalLight,
   normal   : vec3<f32>,
@@ -160,7 +531,7 @@ fn computeDirectionalLight(
 fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   let texCoord = in.uv;
 
-  let albedo4   = textureSample(gAlbedo,   gSampler, texCoord);
+  var albedo4   = textureSample(gAlbedo,   gSampler, texCoord);
   let normal4   = textureSample(gNormal,   gSampler, texCoord);
   let worldPos4 = textureSample(gWorldPos, gSampler, texCoord);
 
@@ -168,6 +539,17 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   if (worldPos4.w < 0.5) {
     discard;
   }
+
+  // W3：天气地表态准备（湿掩膜 / 积雪 / 积水 / 涟漪法线 / 溅水）。缺省全 0 时不进 → gWeatherActive 保持 0，
+  // 所有模块变量为 0，后续新增项精确为 0（逐位零回归）。
+  if (weatherSurface.params.x > 0.0 || weatherSurface.params.y > 0.0) {
+    weatherSurfacePrepare(normal4.xyz, worldPos4.xyz, in.pos.xy);
+  }
+  // W2-F6：天气地表（湿 / 积雪 / 积水）在采样后修正反照率（就地写回 var albedo4，下行 pinned 声明不变）；
+  // 缺省 weatherSurface 全 0 时 weatherLitAlbedo 原样返回 albedo4.rgb → 与旧版逐位相同。
+  // albedoRaw3 = 未修正的原始 albedo 采样（PBR 像素在 ② 处解码线性基色时用原始值）。
+  let albedoRaw3 = albedo4.rgb;
+  albedo4 = vec4<f32>(weatherLitAlbedo(albedoRaw3, normal4.xyz, worldPos4.xyz), albedo4.a);
 
   let albedo   = albedo4.rgb;
 
@@ -206,6 +588,12 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   // 阴影内 shadowFactor 乘整个 light 项含 ambient，都会被这里抬回 0.3）。放在
   // 循环后而不是 per-light ambient 行取 max：0.08<0.3 恒等于 0.3，向光面会被
   // 抬到 0.96+0.3=1.26，破坏 ±10% 曝光校准（正对光平地 0.8×1.2+0.08=1.04）。
+  // ── W3 天气地表辐射（湿膜镜面 / 积水反射 / 雨滴涟漪 / 溅水）：gWeatherActive = 0（缺省全 0）时整段不进 ──
+  // 旧 W2 的湿高光 + 环境反射已并入 weatherSurfaceRadiance（同一分支门控 → 零回归语义不变）。
+  if (gWeatherActive > 0.5) {
+    color += weatherSurfaceRadiance(normal, viewDir, worldPos);
+  }
+
   if (isGlobe) {
     color = max(color, albedo * vec3<f32>(${GLOBE_AMBIENT_FLOOR}));
   }
@@ -218,6 +606,124 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
 
   color = color + haze;
 `;
+
+// ── W3 天气地表辐射模块（注入到 fs_main 之前；非 AP 变体用环境光近似，AP 变体改调 atmAerialColor）────
+// 必须放在 AP receiver 模块之后（AP 变体：AP 模块先插在 FRAGMENT_ANCHOR 前，本模块再插在它之后），
+// 这样 AP 变体里的 weatherEnvColor 才能调用前面已声明的 atmAerialColor / aerialParams。
+const W3_PRE = /* wgsl */`
+// W3-R2 天空环境辐射代理（显示域尺度）：灯色方向归一（去掉强度）× ambientIntensity（环境光系数）。
+// computeDirectionalLight 的 ambient = albedo × light.ambientIntensity → ambientIntensity 即「天光漫射强度」代理；
+// 灯被压到 0（sunScale = 0 的夜/暴雪档）时退回页面基准灯色方向 [1, 0.97, 0.92]，仅靠 ambientIntensity 仍得到 proxy。
+fn weatherSkyProxy() -> vec3<f32> {
+  let c = lighting.lights[0].color.rgb;
+  let m = max(max(c.r, c.g), c.b);
+  let tint = select(vec3<f32>(1.0, 0.97, 0.92), c / max(m, 1e-4), m > 1e-3);
+  return tint * lighting.lights[0].ambientIntensity;
+}
+`;
+const W3_SHADE_COMMON = /* wgsl */`
+// W3-R2 天气地表辐射：湿膜光泽（非 PBR Blinn）/ 湿膜 Fresnel 天光反射 / 积水 Fresnel 反射 + 宽瓣太阳镜面 /
+// 涟漪波峰闪点 / 溅水亮环。只在 gWeatherActive > 0.5 时调用；各分量在 prepare 里已按 wetness / snowCover / precip
+// 门控为 0 → 0 强度项精确为 0（不给干燥像素加任何东西）。
+fn weatherSurfaceRadiance(normal: vec3<f32>, viewDir: vec3<f32>, worldPos: vec3<f32>) -> vec3<f32> {
+  var outC = vec3<f32>(0.0);
+  let liquid = 1.0 - gWeatherSnow;
+  let nW = normalize(normal + gWeatherRipple);
+  let skyProxy = weatherSkyProxy();
+  let pbrAtten = mix(1.0, 0.35, gWeatherPbr);      // PBR 像素已由 GGX / IBL 承担大部分 → 附加项 ×0.35（保留）
+  let wetGain = mix(WX_WET_GAIN_LO, WX_WET_GAIN_HI, gWeatherWet);   // 反射增益随湿度继续上升（0.70 → 1.45）
+  // (1) 非 PBR（globe 地表 / legacy 图元）：湿膜 Blinn 光泽 —— 指数 mix(32, 180, wetMask)、强度 mix(0.3, 1.4, wetMask)；
+  //     旧循环已有 pow(N·H, 32)·0.3·gGlobeSpecScale（地表刻意置 0），这里只补「湿后 − 旧有」增量（地表全额）。
+  if (gWeatherPbr < 0.5) {
+    let eWet = mix(32.0, 180.0, gWeatherWetMask);
+    let kWet = mix(0.3, 1.4, gWeatherWetMask);
+    var spec = vec3<f32>(0.0);
+    for (var i: u32 = 0u; i < lighting.lightCount; i++) {
+      let L = normalize(-lighting.lights[i].direction.xyz);
+      let H = normalize(L + viewDir);
+      let ndl = max(dot(normal, L), 0.0);
+      let ndhW = max(dot(nW, H), 0.0);
+      let ndh0 = max(dot(normal, H), 0.0);
+      let gain = pow(ndhW, eWet) * kWet - gGlobeSpecScale * pow(ndh0, 32.0) * 0.3;
+      spec += max(gain, 0.0) * lighting.lights[i].color.rgb * ndl;
+    }
+    outC += spec * liquid;
+  }
+  // (2) 湿膜（非积水）天光：sheen（proxy · wetMask · 0.04）+ Fresnel 天空反射
+  //     env(reflect(−V, nW)) × Fw × wetMask × (1 − puddle) × wetGain × 0.38（Fw = 0.02 + 0.98·(1 − N·V)^5）。
+  //     R1 只有极弱的 skyAmb·wetMask·0.20（skyAmb = 灯色×强度×环境光 ≈ 0.065 暴雨）→ 暴雨下湿膜几乎不增亮。
+  let wetFilm = gWeatherWetMask * (1.0 - gWeatherPuddle) * liquid;
+  if (wetFilm > 0.0) {
+    let upW = normalize(worldPos);
+    let ndvF = clamp(dot(nW, viewDir), 0.0, 1.0);
+    let Fw = WX_FILM_F0 + (1.0 - WX_FILM_F0) * pow(1.0 - ndvF, WX_FILM_POW);
+    let envW = weatherEnvColor(reflect(-viewDir, nW), upW);
+    outC += skyProxy * (gWeatherWetMask * WX_SHEEN_GAIN * liquid * pbrAtten);
+    outC += envW * (Fw * wetFilm * wetGain * WX_FILM_GAIN * gWeatherFarFade * pbrAtten);
+  }
+  // (3) 积水：Fresnel 天光反射 env(reflect(−V, nW)) × F × puddle × wetGain × 1.05（F = 0.08 + 0.92·(1 − N·V)^3.5）；
+  //     太阳镜面宽瓣 pow(N·H, 220) × lightColor × N·L × puddle × 4，逐通道封顶 0.9（不白爆）。
+  if (gWeatherPuddle > 0.0) {
+    let upW = normalize(worldPos);
+    let ndv = clamp(dot(nW, viewDir), 0.0, 1.0);
+    let F = WX_PUD_F0 + (1.0 - WX_PUD_F0) * pow(1.0 - ndv, WX_PUD_POW);
+    let R = reflect(-viewDir, nW);
+    let env = weatherEnvColor(R, upW);
+    outC += env * (F * gWeatherPuddle * wetGain * WX_PUD_GAIN * gWeatherFarFade * pbrAtten);
+    var sun = vec3<f32>(0.0);
+    for (var i: u32 = 0u; i < lighting.lightCount; i++) {
+      let L = normalize(-lighting.lights[i].direction.xyz);
+      let H = normalize(L + viewDir);
+      let ndl = max(dot(normal, L), 0.0);
+      let ndh = max(dot(nW, H), 0.0);
+      sun += pow(ndh, WX_PUD_SUN_POW) * lighting.lights[i].color.rgb * ndl;
+    }
+    outC += min(sun * (gWeatherPuddle * WX_PUD_SUN_GAIN * gWeatherFarFade * pbrAtten), vec3<f32>(WX_PUD_SUN_CAP));
+  }
+  // (4) 涟漪波峰加性闪点：proxy × crest × 0.30（prepare 已按 只雨 / 朝上 / <140 m 近场淡出门控；crest 缺省 0）。
+  if (gWeatherRippleCrest > 0.0) {
+    outC += skyProxy * (gWeatherRippleCrest * WX_RIPPLE_CREST_GAIN * gWeatherFarFade * pbrAtten);
+  }
+  // (5) 溅水亮环（自发光加色）：(proxy × 0.34 + 灯色×强度 × 0.12) × splash（prepare 已按 只雨 / <60 m / 朝上 门控）。
+  if (gWeatherSplash > 0.0) {
+    outC += (skyProxy * WX_SPLASH_SKY_GAIN + lighting.lights[0].color.rgb * WX_SPLASH_SUN_GAIN) * gWeatherSplash;
+  }
+  return outC;
+}
+`;
+const W3_ENV_FALLBACK = /* wgsl */`
+fn weatherEnvColor(dir: vec3<f32>, upW: vec3<f32>) -> vec3<f32> {
+  // 非 AP 变体（示例 144 实走这条）：proxy × mix(1.6, 1.0, smoothstep(0, 0.6, dot(dir, upW))) ——
+  // 反射方向越贴地平线（掠射）越亮（阴雨天光多集中在地平带），朝上 ≥0.6 归 1.0。
+  let upness = clamp(dot(dir, upW), 0.0, 1.0);
+  return weatherSkyProxy() * mix(WX_ENV_HORIZON, WX_ENV_ZENITH, smoothstep(0.0, 0.6, upness));
+}
+`;
+const W3_ENV_AP = /* wgsl */`
+fn weatherEnvColor(dir: vec3<f32>, upW: vec3<f32>) -> vec3<f32> {
+  // AP 变体：沿反射方向查 skyView LUT（atmAerialColor）；暴雨 / 雷暴天 LUT 会被压得很暗、晴天又可能很亮 →
+  // 用环境光代理 proxy 钳幅 [proxy·0.75, proxy·2.2]（下限保暗天光积水仍可读、上限防过曝白爆）。
+  let lut = atmAerialColor(dir, upW, normalize(aerialParams.sunDir));
+  let proxy = weatherSkyProxy();
+  let lo = max(proxy * WX_ENV_AP_LO, vec3<f32>(0.02));
+  let hi = max(proxy * WX_ENV_AP_HI, lo + vec3<f32>(0.04));
+  return clamp(lut, lo, hi);
+}
+`;
+const W3_FRAGMENT_ANCHOR = `@fragment
+fn fs_main(in: VSOut)`;
+
+/** 注入 W3 辐射模块（env 色 + weatherSurfaceRadiance）。`hasSky` = 该变体已含 AP 模块（atmAerialColor 可用）。 */
+function injectWeatherShade(core: string, hasSky: boolean): string {
+  if (!core.includes(W3_FRAGMENT_ANCHOR) || core.includes('fn weatherSurfaceRadiance(')) {
+    throw new Error('LightingShader.injectWeatherShade: FRAGMENT anchor missing or already injected');
+  }
+  const module = W3_PRE + (hasSky ? W3_ENV_AP : W3_ENV_FALLBACK) + W3_SHADE_COMMON;
+  return core.replace(W3_FRAGMENT_ANCHOR, () => module + W3_FRAGMENT_ANCHOR);
+}
+
+/** 非 AP 变体的光照核心（CORE_SRC + W3 辐射模块，fallback env）。 */
+const SHADER_CORE = injectWeatherShade(CORE_SRC, false);
 
 // ── LDR 尾段：内嵌 Reinhard + gamma（地表像素带 !isGlobe 守卫跳过）─────────
 const TAIL_LDR = /* wgsl */`
@@ -583,34 +1089,34 @@ export function injectAPCore(core: string): string {
 }
 
 /** AP + LDR 尾段。 */
-export const LIGHTING_SHADER_AP = injectAPCore(SHADER_CORE) + TAIL_LDR;
+export const LIGHTING_SHADER_AP = injectWeatherShade(injectAPCore(CORE_SRC), true) + TAIL_LDR;
 
 /** AP + HDR 直通尾段（配 ToneMappingPass）。 */
-export const LIGHTING_SHADER_AP_HDR = injectAPCore(SHADER_CORE) + TAIL_HDR;
+export const LIGHTING_SHADER_AP_HDR = injectWeatherShade(injectAPCore(CORE_SRC), true) + TAIL_HDR;
 
 /** AP + CSSM 阴影 + LDR 尾段。 */
 export const LIGHTING_SHADER_AP_SHADOW =
-  injectAPCore(injectShadowCore(SHADER_CORE)) + TAIL_LDR;
+  injectWeatherShade(injectAPCore(injectShadowCore(CORE_SRC)), true) + TAIL_LDR;
 
 /** AP + CSSM 阴影 + HDR 直通尾段。 */
 export const LIGHTING_SHADER_AP_SHADOW_HDR =
-  injectAPCore(injectShadowCore(SHADER_CORE)) + TAIL_HDR;
+  injectWeatherShade(injectAPCore(injectShadowCore(CORE_SRC)), true) + TAIL_HDR;
 
 /** AP + 云影 + LDR 尾段。 */
 export const LIGHTING_SHADER_AP_CLOUD =
-  injectAPCore(injectCloudShadowCore(SHADER_CORE)) + TAIL_LDR;
+  injectWeatherShade(injectAPCore(injectCloudShadowCore(CORE_SRC)), true) + TAIL_LDR;
 
 /** AP + 云影 + HDR 直通尾段。 */
 export const LIGHTING_SHADER_AP_CLOUD_HDR =
-  injectAPCore(injectCloudShadowCore(SHADER_CORE)) + TAIL_HDR;
+  injectWeatherShade(injectAPCore(injectCloudShadowCore(CORE_SRC)), true) + TAIL_HDR;
 
 /** AP + CSSM 阴影 + 云影 + LDR 尾段。 */
 export const LIGHTING_SHADER_AP_SHADOW_CLOUD =
-  injectAPCore(injectCloudShadowCore(injectShadowCore(SHADER_CORE))) + TAIL_LDR;
+  injectWeatherShade(injectAPCore(injectCloudShadowCore(injectShadowCore(CORE_SRC))), true) + TAIL_LDR;
 
 /** AP + CSSM 阴影 + 云影 + HDR 直通尾段（配 ToneMappingPass）。 */
 export const LIGHTING_SHADER_AP_SHADOW_CLOUD_HDR =
-  injectAPCore(injectCloudShadowCore(injectShadowCore(SHADER_CORE))) + TAIL_HDR;
+  injectWeatherShade(injectAPCore(injectCloudShadowCore(injectShadowCore(CORE_SRC))), true) + TAIL_HDR;
 
 // ── 高级光照变体（局部光源 + SSAO，组 3 binding 8 / 9-10）────────────────────
 //
@@ -790,7 +1296,7 @@ export function injectSsaoCore(core: string): string {
 //   ④ 地表下限块（FLOOR_ANCHOR）之前插 `color += pbrIndirect(...)`（IBL + 自发光）。
 // 局部光 / SSAO 注入与 PBR 正交：SSAO 激活时 IBL 再乘 gAmbientOcclusion（AO 只乘间接光）。
 
-/** ① 基色声明锚点（SHADER_CORE 唯一）。 */
+/** ① 基色声明锚点（SHADER_CORE 唯一；天气地表修正已在采样后写回 albedo4，本行文本不变）。 */
 const ALBEDO_ANCHOR = '  let albedo   = albedo4.rgb;';
 /** ② 地表镜面开关块锚点（SHADER_CORE 唯一）。 */
 const GLOBE_SPEC_ANCHOR = `  if (isGlobe) {
@@ -828,7 +1334,17 @@ const PBR_MATERIAL_LOAD = `
     gAo = material4.b;
     gEmissiveColor = pbrSrgbToLinear(textureLoad(gEmissive, gbufPx, 0).rgb);
     // PBR 像素的 albedo RT 存 sRGB 编码的线性基色（8 bit 暗部精度）→ 解码回线性域
-    albedo = pbrSrgbToLinear(albedo4.rgb);
+    // （用未做天气修正的原始采样 albedoRaw3；天气修正在下一分支按线性基色重做）
+    albedo = pbrSrgbToLinear(albedoRaw3);
+    // W3 天气地表（PBR）：湿 → roughness = mix(r, 0.12 + 0.25·r, wetMask)（wetMask 已含朝上权重 / 积雪由下一层覆盖）；
+    // 积水 → 0.04（水膜低粗糙度）；雪 → 0.6。F0 积水在 pbrDirectLight / pbrIndirect 里混向 0.02；
+    // 基色走 weatherLitAlbedo（湿压暗 / 雪浮雕混合 / 积水水色）。缺省全 0 不进分支，逐位零回归。
+    if (weatherSurface.params.x > 0.0 || weatherSurface.params.y > 0.0) {
+      gWeatherPbr = 1.0;
+      let rWetP = mix(gRoughness, 0.12 + 0.25 * gRoughness, gWeatherWetMask);
+      gRoughness = mix(mix(rWetP, 0.04, gWeatherPuddle), 0.6, gWeatherSnow);
+      albedo = weatherLitAlbedo(albedo, normal4.xyz, worldPos4.xyz);
+    }
   }`;
 
 /**
@@ -865,7 +1381,7 @@ function buildPbrCoreModule(hasSky: boolean, occluded: boolean, withLocalLights 
   let nDotV = max(dot(normal, viewDir), 0.0);
   let roughness = clamp(gRoughness, 0.0, 1.0);
   let metallic = clamp(gMetallic, 0.0, 1.0);
-  let f0 = mix(vec3<f32>(PBR_DIELECTRIC_F0), albedo, metallic);
+  let f0 = mix(mix(vec3<f32>(PBR_DIELECTRIC_F0), albedo, metallic), vec3<f32>(0.02), gWeatherPuddle);
   let sunDir = normalize(aerialParams.sunDir);
   // 6 方向余弦加权辐照：天顶 + 仰角 45° 四方位 + 天底（与 src/math/Brdf.ts iblIrradiance6Tap 同式）
   let refAxis = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(up.x) > 0.9);
@@ -1013,7 +1529,7 @@ fn pbrDirectLight(
   let nDotH = max(dot(normal, hVec), 0.0);
   let vDotH = max(dot(viewDir, hVec), 0.0);
   let alpha = pbrAlphaFromRoughness(gRoughness);
-  let f0 = mix(vec3<f32>(PBR_DIELECTRIC_F0), albedo, gMetallic);
+  let f0 = mix(mix(vec3<f32>(PBR_DIELECTRIC_F0), albedo, gMetallic), vec3<f32>(0.02), gWeatherPuddle);
   let dTerm = pbrDggx(nDotH, alpha);
   let gTerm = pbrGsmith(nDotV, nDotL, alpha);
   let fTerm = pbrFschlick(vDotH, f0);

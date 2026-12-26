@@ -133,6 +133,8 @@ export class CloudLayer implements IPass {
   private _sun: [number, number, number];
   private _cloudHeightM: number;
   private _coverage: number;
+  /** W2-F2：满云程度 0..1（0 = 旧行为；阈值继续下压到噪声分布以下 → 无缝满天云）。 */
+  private _overcast = 0;
   private _density: number;
   private _windDeg: number;
   private _windSpeedMps: number;
@@ -224,6 +226,22 @@ export class CloudLayer implements IPass {
     this._flushIfReady();
   }
 
+  /**
+   * W2-F2：满云程度 0..1（钳制；非有限值抛错）。0 = 旧行为逐位不变；> 0 时把云密度阈值
+   * 从 coverage 给出的 thr 继续向 -0.10 插值（满云合拢无缝），并减弱远场 alpha 衰减。
+   * 稳态重复调用同值直接返回（不重算派生几何 / 不重传 UBO）。
+   */
+  setOvercast(amount: number): void {
+    if (!Number.isFinite(amount)) throw new Error(`CloudLayer.setOvercast: 非法值 ${amount}`);
+    const v = CloudLayer._clamp01(amount);
+    if (v === this._overcast) return;
+    this._overcast = v;
+    this._flushIfReady();
+  }
+
+  /** W2-F2：当前满云程度 0..1（缺省 0）。 */
+  get overcast(): number { return this._overcast; }
+
   /** 云体浓度乘数（0-4，α 系数）。 */
   setDensity(v: number): void {
     if (!Number.isFinite(v)) throw new Error(`CloudLayer.setDensity: 非法值 ${v}`);
@@ -295,6 +313,37 @@ export class CloudLayer implements IPass {
 
   setShow(v: boolean): void {
     this._show = v;
+  }
+
+  // ── W1 运行时读数 / 颜色 setter（统一天气系统按基准 × 状态倍率驱动云）──────────
+
+  /** 当前云量 0-1。 */
+  get coverage(): number { return this._coverage; }
+  /** 当前云体浓度乘数（0-4）。 */
+  get density(): number { return this._density; }
+  /** 当前风向（度，见 {@link setWind}）。 */
+  get windDeg(): number { return this._windDeg; }
+  /** 当前风速（米/秒）。 */
+  get windSpeed(): number { return this._windSpeedMps; }
+  /** 当前云底暗部色（线性 RGB，副本）。 */
+  get tintLow(): [number, number, number] { return [this._tintLow[0], this._tintLow[1], this._tintLow[2]]; }
+  /** 当前云顶亮部色（线性 RGB，副本）。 */
+  get tintHigh(): [number, number, number] { return [this._tintHigh[0], this._tintHigh[1], this._tintHigh[2]]; }
+  /** 云层切平面切向基（云风漂移 `setWind` 的 0°/90° 参考方向，ECEF 单位向量副本）。 */
+  get eastDir(): [number, number, number] { return [this._eastDir[0], this._eastDir[1], this._eastDir[2]]; }
+  /** {@link eastDir} 的 90° 方向（`up × east`，ECEF 单位向量副本）。 */
+  get northDir(): [number, number, number] { return [this._northDir[0], this._northDir[1], this._northDir[2]]; }
+
+  /**
+   * 运行时改云底（tintLow）/ 云顶（tintHigh）颜色（线性 RGB；个别通道非有限 / 负值抛错，仿其它 setter）。
+   */
+  setTint(tintLow: readonly [number, number, number], tintHigh: readonly [number, number, number]): void {
+    for (const c of [tintLow[0], tintLow[1], tintLow[2], tintHigh[0], tintHigh[1], tintHigh[2]]) {
+      if (!Number.isFinite(c) || c < 0) throw new Error(`CloudLayer.setTint: 非法颜色分量 ${c}`);
+    }
+    this._tintLow = [tintLow[0], tintLow[1], tintLow[2]];
+    this._tintHigh = [tintHigh[0], tintHigh[1], tintHigh[2]];
+    this._flushIfReady();
   }
 
   /**
@@ -650,7 +699,7 @@ export class CloudLayer implements IPass {
     p[6] = this._planeCenter[2]; p[7] = this._rcNorm;
     p[8] = this._eastDir[0]; p[9] = this._eastDir[1]; p[10] = this._eastDir[2]; p[11] = 0;
     p[12] = this._northDir[0]; p[13] = this._northDir[1]; p[14] = this._northDir[2]; p[15] = 0;
-    p[16] = this._coverage; p[17] = this._density; p[18] = this._horizonFade; p[19] = 0;
+    p[16] = this._coverage; p[17] = this._density; p[18] = this._horizonFade; p[19] = this._overcast;
     p[20] = this._windKm[0]; p[21] = this._windKm[1]; p[22] = 0; p[23] = 0;
     p[24] = this._tintLow[0]; p[25] = this._tintLow[1]; p[26] = this._tintLow[2]; p[27] = 0;
     p[28] = this._tintHigh[0]; p[29] = this._tintHigh[1]; p[30] = this._tintHigh[2]; p[31] = 0;
@@ -676,7 +725,7 @@ export class CloudLayer implements IPass {
     s[12] = Camera.EARTH_SCALE / this._shadowExtentM;
     s[13] = this._shadowIntensity;
     s[14] = this._coverage;
-    s[15] = 0;
+    s[15] = this._overcast;
     s[16] = this._sun[0]; s[17] = this._sun[1]; s[18] = this._sun[2]; s[19] = 0;
     s[20] = this._windKm[0]; s[21] = this._windKm[1]; s[22] = 0; s[23] = 0;
 

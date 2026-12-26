@@ -29,6 +29,16 @@ const SUN_NDC_MARGIN = 1.3;
 /** god rays 屏外余晖放宽边界：|ndc| 1→2.0 线性衰减，太阳刚出画时余晖仍在。 */
 const GODRAYS_SUN_NDC_MARGIN = 2.0;
 
+/** 太阳方向覆盖的最小长度（短于此视为零向量 → 清空覆盖；与 UnderwaterFog.setSunDirection 同阈值）。 */
+const SUN_DIR_MIN_LENGTH = 1e-6;
+
+/**
+ * 屏外判定闭边界容差：|ndc| = margin 视为“在边界内”，但 f64 投影舍入会让恰好落在边界的
+ * 方向算出 margin×(1+几 ulp)（如 1.5·0.8/0.6 = 2.0000000000000004 > 2.0）。加 1e-9 容差后
+ * 闭边界真正成立；真正的屏外（|ndc| 超出 margin 超过 1e-9）仍返回 null。
+ */
+const SUN_NDC_EPSILON = 1e-9;
+
 /** 中间 RT 格式（Manager 自持管线，格式自洽，不与场景管线冲突）。 */
 const INTERNAL_FORMAT: GPUTextureFormat = 'rgba16float';
 
@@ -57,9 +67,12 @@ export type { PostProcessConfig, ToneMappingMode };
  *   // E6 地表旁路：把 GBuffer 法线纹理视图交给后处理，地表像素（显示色）不再被
  *   //   ToneMappingPass 二次 gamma；缺省 null = 关闭（观感与引入前逐像素一致）
  *   scene.postProcess.setGlobeMask(gbufferPass.textures.normalView);
+ *   // D2a 前置（轨 E）：太阳屏幕位置与场景太阳同源；缺省（未调用 / null）= 墙钟天文太阳
+ *   scene.postProcess.setSunDirection(sky.sunDirection);  // 地球→太阳单位方向（ECEF）
  *
- * 太阳屏幕位置：SunPosition 方向（归一化 ECEF）经 camera.viewProjectionMatrix
- * 投 NDC；|ndc|>1.3 或 w≤0 时 flareIntensity=0 跳过 flare；godRays 用放宽的
+ * 太阳屏幕位置：缺省取 SunPosition 方向（归一化 ECEF）经 camera.viewProjectionMatrix
+ * 投 NDC；调用 {@link setSunDirection} 后改用覆盖方向（同一投影，GodRays 与 LensFlare
+ * 共用，当帧生效）。|ndc|>1.3 或 w≤0 时 flareIntensity=0 跳过 flare；godRays 用放宽的
  * 2.0 边界（|ndc| 1→2.0 线性余晖衰减）。
  */
 export class PostProcessManager {
@@ -119,6 +132,12 @@ export class PostProcessManager {
 
   private _width: number;
   private _height: number;
+
+  /**
+   * 太阳方向覆盖（轨 E · D2a 前置）：**地球→太阳**单位方向（ECEF，入口已归一化）；
+   * null = 未设置 → projectSun 走墙钟 SunPosition 默认（零回归）。只存私有副本。
+   */
+  private _sunDirOverride: [number, number, number] | null = null;
 
   private _globeMaskView: GPUTextureView | null = null;   // 地表掩膜（GBuffer 法线纹理视图）；null = 旁路关闭
   private _lastGlobeMaskView: GPUTextureView | null | undefined = undefined; // 上次建 bindGroup 时的掩膜身份
@@ -212,6 +231,55 @@ export class PostProcessManager {
     return this._globeMaskView;
   }
 
+  /**
+   * 注入太阳方向（轨 E · D2a 前置：太阳屏幕位置同源覆盖；先例 UnderwaterFog.setSunDirection）。
+   *
+   * 约定与 `UnderwaterFog.setSunDirection` 一致：入参是**地球→太阳**方向（ECEF，
+   * 归一化单位球上指向太阳）。`AtmosphereSky.sunDirection` / 144 页艺术太阳 `sunDir`
+   * 可直接传入；`DirectionalLight.direction` 是光传播方向，须先取反。缺省路径里
+   * `projectSun` 把 `SunPosition.computeSunDirection`（返回**太阳→地球**）取反后作为
+   * 单位球上的太阳位置——覆盖值与取反后的结果同系同号。
+   *
+   * - 非 null 且合法：入口即归一化存储（任意有限非零长度均可），内部只存副本；
+   *   此后每帧 `execute` 的太阳屏幕投影改用覆盖值，`godRays.enabled` 分支当帧生效
+   *   （无跨帧缓存）。太阳投影落在相机背后（w≤0）或 |ndc| 超出 margin 时与缺省路径
+   *   一样得到 null（不出光束 / 不亮 flare）。GodRays 与 LensFlare 共用这一次投影，
+   *   因此二者随覆盖值同源。
+   * - `null`：清空覆盖，恢复墙钟 `SunPosition.computeSunDirection(JulianDate.now())`
+   *   默认（未调用过 / 传入 null 的实例逐位走旧路径）。
+   * - 非法输入（非数组 / 长度≠3 / 含非有限值 / 零向量 len<1e-6 / 归一化溢出）：**清空
+   *   覆盖**并回退墙钟默认，不抛错（沿用本类 sanitize 约定，不让坏数据打崩渲染循环；
+   *   注意与 UnderwaterFog 对非法输入抛错不同）。失败不会保留上一次的覆盖值。
+   *
+   * 不读写 {@link godRays} / {@link bloom} / {@link lensFlare} / toneMapping / fxaa
+   * 任何配置字段：只决定「太阳在屏幕哪里」。
+   */
+  setSunDirection(dir: readonly [number, number, number] | null): void {
+    if (dir === null) {
+      this._sunDirOverride = null;
+      return;
+    }
+    const d = dir as readonly number[];
+    if (!Array.isArray(dir) || d.length !== 3) {
+      this._sunDirOverride = null;
+      return;
+    }
+    const x = d[0], y = d[1], z = d[2];
+    const len = Math.hypot(x, y, z);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)
+      || !Number.isFinite(len) || len < SUN_DIR_MIN_LENGTH) {
+      this._sunDirOverride = null;
+      return;
+    }
+    this._sunDirOverride = [x / len, y / len, z / len];
+  }
+
+  /** 当前太阳方向覆盖（地球→太阳单位向量副本；null = 未设置 → 墙钟默认）。 */
+  get sunDirectionOverride(): readonly [number, number, number] | null {
+    const o = this._sunDirOverride;
+    return o ? [o[0], o[1], o[2]] : null;
+  }
+
   /** 校验当前配置，返回告警列表（空 = 合法）。 */
   validate(): string[] {
     return validatePostProcessConfig(this.getConfig());
@@ -257,7 +325,8 @@ export class PostProcessManager {
     this._ensureBindGroups(sceneColorView, levels);
 
     // ── 0. 太阳屏幕投影：一次投影两处消费（flare 1.3 边界 / godRays 2.0 余晖）
-    const sun = camera ? PostProcessManager.projectSun(camera, GODRAYS_SUN_NDC_MARGIN) : null;
+    // 缺省走墙钟 SunPosition；setSunDirection 覆盖后同一投影两处消费都改用覆盖方向。
+    const sun = camera ? this._projectSunForFrame(camera, GODRAYS_SUN_NDC_MARGIN) : null;
     const sunMaxNdc = sun ? Math.max(Math.abs(sun.ndc[0]), Math.abs(sun.ndc[1])) : Infinity;
 
     // ── 1. Bloom：Bright → Down ×N → Up ×N ────────────────────────────────
@@ -395,6 +464,7 @@ export class PostProcessManager {
     this._blackTex = null;
     this._blackTexView = null;
     this._globeMaskView = null;
+    this._sunDirOverride = null; // 覆盖随实例销毁复位（W 轨 destroy 也会显式 setSunDirection(null)）
     this._sampler = null;
     this._bindGroupsDirty = true;
   }
@@ -630,7 +700,50 @@ export class PostProcessManager {
     // computeSunDirection 返回"太阳→地球"；取反得到地球→太阳（单位球上的太阳位置）。
     const [dx, dy, dz] = SunPosition.computeSunDirection(JulianDate.now());
     const sx = -dx, sy = -dy, sz = -dz;
+    // 与引入覆盖前同一套算术（不重新归一化：保留桩太阳/真机墙钟方向的逐位结果）。
+    return PostProcessManager._projectSunPoint(camera, sx, sy, sz, margin);
+  }
 
+  /**
+   * 按给定太阳方向投影（纯函数；覆盖路径与单测用）：与 {@link projectSun} 同一套
+   * 投影算术（列主序 viewProj），只是太阳位置由调用方给定。
+   * @param sunDirection **地球→太阳**方向（ECEF；与 {@link setSunDirection} /
+   *        `AtmosphereSky.sunDirection` 同系同号）。任意有限非零长度均可，入口按
+   *        `Math.hypot` 归一化后再作单位球上的太阳位置参与 viewProj 投影。
+   * @returns null = 方向非法（非数组/长度≠3）/含非有限值/零向量（len<1e-6）、
+   *          太阳在相机背后（w≤0）或 |ndc|>margin；否则 uv + 原始 ndc。
+   */
+  static projectSunDirection(
+    camera: Camera,
+    sunDirection: readonly [number, number, number],
+    margin: number = SUN_NDC_MARGIN,
+  ): { uv: [number, number]; ndc: [number, number] } | null {
+    if (!Array.isArray(sunDirection)) return null;
+    const d = sunDirection as readonly number[];
+    if (d.length !== 3) return null;
+    const x = d[0], y = d[1], z = d[2];
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return null;
+    const len = Math.hypot(x, y, z);
+    if (!Number.isFinite(len) || len < SUN_DIR_MIN_LENGTH) return null;
+    return PostProcessManager._projectSunPoint(camera, x / len, y / len, z / len, margin);
+  }
+
+  /** 本帧太阳屏幕投影：有覆盖走覆盖（入口已归一化并校验），否则完全走墙钟默认路径。 */
+  private _projectSunForFrame(camera: Camera, margin: number): { uv: [number, number]; ndc: [number, number] } | null {
+    const dir = this._sunDirOverride;
+    if (dir !== null) return PostProcessManager.projectSunDirection(camera, dir, margin);
+    return PostProcessManager.projectSun(camera, margin);
+  }
+
+  /**
+   * 单位球太阳位置 (sx,sy,sz) → NDC/uv（列主序 viewProj）。
+   * w≤0（相机背后）或 |ndc| > margin + SUN_NDC_EPSILON（闭边界含舍入容差）→ null。
+   */
+  private static _projectSunPoint(
+    camera: Camera,
+    sx: number, sy: number, sz: number,
+    margin: number,
+  ): { uv: [number, number]; ndc: [number, number] } | null {
     // Matrix4.values 列主序（与作为 WGSL mat4x4 上传的内存布局一致）。
     const m = camera.viewProjectionMatrix.values;
     const cx = m[0] * sx + m[4] * sy + m[8]  * sz + m[12];
@@ -640,7 +753,8 @@ export class PostProcessManager {
     if (cw <= 0) return null; // 相机背后
     const nx = cx / cw;
     const ny = cy / cw;
-    if (Math.abs(nx) > margin || Math.abs(ny) > margin) return null;
+    // 闭边界：|ndc| = margin 算可见；+ε 吸收 f64 舍入（否则 1.5·0.8/0.6 会得 2.0000000000000004）。
+    if (Math.abs(nx) > margin + SUN_NDC_EPSILON || Math.abs(ny) > margin + SUN_NDC_EPSILON) return null;
 
     // NDC(y 上) → uv（纹理 y 下，与全屏三角 uv 约定一致）
     return { uv: [nx * 0.5 + 0.5, 0.5 - ny * 0.5], ndc: [nx, ny] };

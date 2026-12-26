@@ -153,6 +153,7 @@ window.EXAMPLES_CONFIG = {
         { name: '沙尘暴/FXAA/电弧球/月光', fileName: '120_effectsPack.html' },
         { name: '植被布设/旗帜布料/人群疏散', fileName: '121_vegetationClothCrowd.html' },
         { name: '百万棵森林 · 替身图集步进（Impostor March）', fileName: '143_forestImpostor.html' },
+        { name: '统一天气系统 · 全场景联动与实时天气（晴/阴/雨/雷暴/雪/雾）', fileName: '144_weatherSystem.html' },
       ],
     },
     {

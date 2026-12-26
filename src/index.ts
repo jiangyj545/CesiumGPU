@@ -9,8 +9,9 @@ export {
   tierFromAdapterInfo,
   qualityFromUrl,
   QUALITY_PRESETS,
+  weatherQualityFromUrl,
 } from './core/QualityTier';
-export type { QualityTierName, QualityPreset } from './core/QualityTier';
+export type { QualityTierName, QualityPreset, WeatherQualityName } from './core/QualityTier';
 // 自动画质（第三梯队第 ① 波）：GPU 帧计时（timestamp-query 环形回读）
 export { GpuFrameTimer } from './renderer/GpuFrameTimer';
 // WebGPU 能力检测与类型化初始化错误（平台鲁棒性 W1）
@@ -331,6 +332,32 @@ export type {
 export { EntityCollection } from './dataSource/EntityCollection';
 export { GeoJsonDataSource } from './dataSource/GeoJsonDataSource';
 export type { GeoJsonLoadOptions } from './dataSource/GeoJsonDataSource';
+// W9 实时天气数据接入（Open-Meteo → MET Norway → wttr.in；只在显式调用 fetchRealtimeWeather 时联网）
+export {
+  fetchRealtimeWeather,
+  normalizeOpenMeteo,
+  normalizeMetNo,
+  normalizeWttr,
+  weatherStateFromObservation,
+  cloudTypeFromObservation,
+  describeWeather,
+  wmoFromMetNoSymbol,
+  wmoFromWwo,
+  buildWeatherUrl,
+  WeatherCache,
+  WEATHER_ATTRIBUTION,
+  WEATHER_PROVIDER_ORDER,
+  WEATHER_FETCH_TIMEOUT_MS,
+  WEATHER_CACHE_GRID_DEG,
+  WEATHER_CACHE_TTL_MS,
+} from './dataSource/RealtimeWeather';
+export type {
+  WeatherObservation,
+  WeatherObservationFields,
+  WeatherProviderId,
+  FetchRealtimeWeatherOptions,
+  CloudTypeObservation,
+} from './dataSource/RealtimeWeather';
 
 // Rendering passes (only the extension point is public — concrete passes
 // are internal scene wiring reachable via deep paths if ever needed)
@@ -355,14 +382,46 @@ export {
 } from './effect/FlowArrowMath';
 export type { FlowArrowPolylineMaterial } from './effect/FlowArrowMath';
 // P2-7 雾 / 闪电
-export { FogEffect, LightningEffect } from './effect/WeatherFx';
+export { FogEffect, LightningEffect, LIGHTNING_AUTO_STEP_MAX_DT } from './effect/WeatherFx';
 export {
   computeFogFactor,
+  fogExtinctionFromVisibility,
+  computeVisibilityFogFactor,
+  FOG_VISIBILITY_ART_FACTOR,
+  enuBasisFromNormalizedEcef,
   lightningEnvelope,
   sanitizeFogParams,
   sanitizeLightningParams,
+  // W5-D1：雾的太阳内散射（双叶 HG 相函数）与流动噪声（风平流位移）纯函数
+  fogDualPhase,
+  fogHenyeyGreenstein,
+  fogFlowOffsetM,
 } from './effect/WeatherMath';
-export type { FogParams, LightningParams } from './effect/WeatherMath';
+export type { FogParams, LightningParams, WeatherEnuBasis, FogFlowOffsetM } from './effect/WeatherMath';
+// W1：端点雾场（FogEffect.setFogFields / WeatherSystem 的过渡混合）与雾的艺术系数
+// W2：WEATHER_FOG_SKY_E0_RAD = 天空雾量仰角衰减的缺省尺度（FogEffect.skyVeilE0 缺省值；体积云模式由 WeatherSystem 收紧为 WEATHER_VOLUME_CLOUD_FOG_SKY_E0_RAD）
+export { WEATHER_FOG_ART_FACTOR, WEATHER_FOG_SKY_E0_RAD } from './effect/WeatherMath';
+export { WEATHER_FX_FOG_FIELDS } from './shaders/WeatherFxShader';
+// W5-D1：雾散射 / 流动追加槽位偏移与相函数 / 噪声常量（FogEffect.setScatter / setFlow 的新槽，旧调用不写它们、全 0）
+export {
+  WEATHER_FX_SCATTER_OFFSET,
+  WEATHER_FX_SUNCOL_OFFSET,
+  WEATHER_FX_PHASE_OFFSET,
+  WEATHER_FX_FLOW_OFFSET,
+  FOG_SCATTER_G1,
+  FOG_SCATTER_G2,
+  FOG_SCATTER_MIX,
+  FOG_SCATTER_PHASE_NORM,
+  FOG_NOISE_MAX_AMP,
+  FOG_NOISE_SCALES_M,
+  FOG_NOISE_WEIGHTS,
+  FOG_NOISE_OCTAVE_OFFSETS,
+  FOG_NOISE_FADE_LO,
+  FOG_NOISE_FADE_HI,
+  FOG_NOISE_REF_VIEWPORT_H,
+} from './shaders/WeatherFxShader';
+export type { WeightedFogField } from './effect/WeatherMath';
+export type { FogCameraLike, FogScatter, FogFlow } from './effect/WeatherFx';
 export type { CircleScanOptions } from './effect/CircleScan';
 
 // Dynamic wall effect (T3.2, 对齐 EV_DynamicWall)
@@ -390,6 +449,19 @@ export type { BoatReflectionOptions, BoatReflectionMeshOptions } from './effect/
 // 海面 OceanFFTWater.bindCloudShadow 双通道消费）
 export { CloudLayer } from './effect/CloudLayer';
 export type { CloudLayerOptions, CloudShadowInfo } from './effect/CloudLayer';
+// 天气 W2 体积云：3D Perlin-Worley 形状 + Worley 细节、半分辨率 raymarch + 时域重投影、light march 多重散射、
+// 三种云型（积云 / 层云 / 积雨云）、三档质量、逐帧云影；WeatherSystem 的 cloud 选项可直接传它（示例 144 缺省云）。
+// VolumetricCloudWeather.cloudTypeMix 引用的 CloudTypeMix、stats() 返回形状 VolumetricCloudStats 与质量档表行类型
+// VolumetricCloudQualityPreset 也一并导出（被导出面引用的类型，typedoc 校验需要）。
+export { VolumetricClouds, VOLUMETRIC_CLOUD_QUALITY_PRESET } from './effect/VolumetricClouds';
+export type {
+  VolumetricCloudsOptions,
+  VolumetricCloudWeather,
+  CloudTypeMix,
+  VolumetricCloudQuality,
+  VolumetricCloudQualityPreset,
+  VolumetricCloudStats,
+} from './effect/VolumetricClouds';
 
 // B1 L2 五件套集成层（焦散 / 物理大气 / 泡沫图案 / 船迹波场）
 export { OceanCaustics } from './effect/OceanCaustics';
@@ -441,7 +513,77 @@ export type {
 
 // Weather effects (T3.5, 对齐 EV_Rain / EV_Snow)
 export { Weather } from './effect/Weather';
-export type { WeatherType, WeatherOptions, WeatherArea } from './effect/Weather';
+export type { WeatherType, WeatherOptions, WeatherArea, WeatherLighting } from './effect/Weather';
+// 统一天气系统（W1：状态/预设/插值/净化 + 驱动器；W2：状态里的云型 CloudType 从这里对外导出一次）
+export {
+  WEATHER_PRESETS,
+  WEATHER_PRESET_NAMES,
+  lerpWeatherState,
+  sanitizeWeatherState,
+  cloneWeatherState,
+  isWeatherPresetName,
+} from './effect/WeatherState';
+export type { WeatherPresetName, WeatherState, CloudType } from './effect/WeatherState';
+export {
+  WeatherSystem,
+  weatherGust,
+  WEATHER_MAX_DT_SEC,
+  WEATHER_DEFAULT_TRANSITION_SEC,
+  WEATHER_VOLUME_CLOUD_FOG_SKY_E0_RAD,
+  LIGHTNING_INTENSITY_VOLUME_CLOUD,
+  // W5-D1 / W6 / D2a：WeatherSystem 按预设查表的驱动表（雾散射增益 / 流动噪声幅度 / GodRays 强度 × 阈值 × 权重倍率）
+  FOG_SCATTER_GAIN,
+  FOG_FLOW_AMP,
+  GOD_RAYS_INTENSITY_SCALE,
+  GOD_RAYS_THRESHOLD_SCALE,
+  GOD_RAYS_WEIGHT_SCALE,
+  GOD_RAYS_MIN_ELEVATION_SIN,
+  // W8：天气质量四档预设表（off / low / medium / high；构造期档，详见 WeatherSystemOptions.quality）
+  WEATHER_QUALITY_PRESETS,
+} from './effect/WeatherSystem';
+export type { WeatherSystemOptions, WeatherQuality, WeatherQualityPreset } from './effect/WeatherSystem';
+// W6（波 D 轨 B）：闪电本体（折线 + 分叉 + 多回击时间表；独立 rng；只读深度遮挡）与云内方位照亮入口 VolumetricClouds.setLightningBolt
+export {
+  LightningBolt,
+  createLightningRng,
+  buildStrokeSchedule,
+  boltStrokeEnvelope,
+  lightningBoltFlashLevel,
+  generateLightningBolt,
+  lightningPolylineLength,
+  placeLightningStrike,
+  buildLightningBoltInstances,
+} from './effect/LightningBolt';
+export type {
+  LightningBoltOptions,
+  LightningStrikeOptions,
+  LightningStrikeEvent,
+  BoltStrokeKind,
+  BoltStroke,
+  BoltSchedule,
+  LightningPolyline,
+  LightningBoltGeometry,
+  LightningBoltGenOptions,
+  LightningBoltInstanceData,
+  BoltCameraLike,
+  BoltTerrainSampler,
+  BoltTerrainHost,
+  LightningPlacementOptions,
+  LightningStrikePlacement,
+} from './effect/LightningBolt';
+// W7（波 D 轨 D）：镜头雨滴（缺省关；采样 scene.sceneColorHistory；强度纯函数）
+export {
+  LensDroplets,
+  lensDropletIntensity,
+  lensCameraElevationDot,
+  lensSmoothstep,
+} from './effect/LensDroplets';
+export type {
+  LensDropletsOptions,
+  LensDropletInput,
+  LensDropletsVec3,
+  LensDropletsCameraLike,
+} from './effect/LensDroplets';
 
 // Gimbal video overlay（云台视频流贴地投影，device_osd 遥测驱动）
 export { VideoOverlay } from './media/VideoOverlay';

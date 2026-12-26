@@ -2,8 +2,8 @@
   "schemaVersion": 1,
   "entry": "src/index.ts",
   "tsVersion": "5.9.3",
-  "generatedAt": "2026-12-23T17:18:45.175Z",
-  "exportCount": 1819,
+  "generatedAt": "2026-12-25T22:04:59.786Z",
+  "exportCount": 1947,
   "exports": [
     {
       "name": "ALL_PLOT_TYPES",
@@ -44,28 +44,28 @@
       "name": "AVG_EDGE_LENGTH_KM",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1888,
+      "line": 2067,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
       "name": "AVG_EDGE_LENGTH_M",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1890,
+      "line": 2069,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
       "name": "AVG_HEX_AREA_KM2",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1884,
+      "line": 2063,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
       "name": "AVG_HEX_AREA_M2",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1886,
+      "line": 2065,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
@@ -206,7 +206,7 @@
       "kind": "class",
       "file": "src/effect/AtmosphereSky.ts",
       "line": 127,
-      "fingerprint": "31c3ec5c1f2805ce"
+      "fingerprint": "94eba900a80a574d"
     },
     {
       "name": "AtmosphereSkyOptions",
@@ -373,21 +373,21 @@
       "name": "BASE_CELL_DATA",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1866,
+      "line": 2045,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
       "name": "BASE_CELL_NEIGHBORS",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1862,
+      "line": 2041,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
       "name": "BASE_CELL_NEIGHBOR_ROT",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1864,
+      "line": 2043,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
@@ -587,6 +587,48 @@
       "fingerprint": "90a811932b848e8a"
     },
     {
+      "name": "BoltCameraLike",
+      "kind": "interface",
+      "file": "src/effect/LightningBolt.ts",
+      "line": 424,
+      "fingerprint": "6127b700915db640"
+    },
+    {
+      "name": "BoltSchedule",
+      "kind": "interface",
+      "file": "src/effect/LightningBolt.ts",
+      "line": 106,
+      "fingerprint": "bf16792b801e5ad2"
+    },
+    {
+      "name": "BoltStroke",
+      "kind": "interface",
+      "file": "src/effect/LightningBolt.ts",
+      "line": 97,
+      "fingerprint": "1a77e093a66ac16b"
+    },
+    {
+      "name": "BoltStrokeKind",
+      "kind": "type",
+      "file": "src/effect/LightningBolt.ts",
+      "line": 94,
+      "fingerprint": "0eaaf48ef313c1e1"
+    },
+    {
+      "name": "BoltTerrainHost",
+      "kind": "interface",
+      "file": "src/effect/LightningBolt.ts",
+      "line": 437,
+      "fingerprint": "9060b95db22df9a1"
+    },
+    {
+      "name": "BoltTerrainSampler",
+      "kind": "type",
+      "file": "src/effect/LightningBolt.ts",
+      "line": 434,
+      "fingerprint": "90eb576887a189ae"
+    },
+    {
       "name": "Borehole",
       "kind": "interface",
       "file": "src/analysis/BoreholeStrata.ts",
@@ -626,7 +668,7 @@
       "kind": "class",
       "file": "src/effect/BowSpray.ts",
       "line": 133,
-      "fingerprint": "6f589fe06c352620"
+      "fingerprint": "916212940169ec2f"
     },
     {
       "name": "BowSprayBoatState",
@@ -640,7 +682,7 @@
       "kind": "interface",
       "file": "src/effect/BowSpray.ts",
       "line": 49,
-      "fingerprint": "892fa05afae07e3b"
+      "fingerprint": "34c9876f35c15bf7"
     },
     {
       "name": "BoxGeometry",
@@ -689,7 +731,7 @@
       "kind": "class",
       "file": "src/effect/BreakSpray.ts",
       "line": 110,
-      "fingerprint": "8db87be6d020516d"
+      "fingerprint": "4638ee5585b79e80"
     },
     {
       "name": "BreakSprayBand",
@@ -703,7 +745,7 @@
       "kind": "interface",
       "file": "src/effect/BreakSpray.ts",
       "line": 51,
-      "fingerprint": "5475f0cbc3d74a66"
+      "fingerprint": "0a318cb712b319b8"
     },
     {
       "name": "BridgeLoadOptions",
@@ -1172,7 +1214,7 @@
       "kind": "class",
       "file": "src/effect/CloudLayer.ts",
       "line": 123,
-      "fingerprint": "31c1453cad045497"
+      "fingerprint": "bfc30ccf173afabc"
     },
     {
       "name": "CloudLayerOptions",
@@ -1187,6 +1229,27 @@
       "file": "src/effect/CloudLayer.ts",
       "line": 20,
       "fingerprint": "ea6631a48e0434b5"
+    },
+    {
+      "name": "CloudType",
+      "kind": "type",
+      "file": "src/effect/VolumetricClouds.ts",
+      "line": 106,
+      "fingerprint": "8fbb8427480efa9b"
+    },
+    {
+      "name": "CloudTypeMix",
+      "kind": "interface",
+      "file": "src/effect/VolumetricClouds.ts",
+      "line": 145,
+      "fingerprint": "7234f7e12ffdcaec"
+    },
+    {
+      "name": "CloudTypeObservation",
+      "kind": "interface",
+      "file": "src/dataSource/RealtimeWeather.ts",
+      "line": 329,
+      "fingerprint": "92af5d907f064398"
     },
     {
       "name": "Color",
@@ -1542,28 +1605,28 @@
       "name": "DIGIT_NEIGHBOR_A",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1880,
+      "line": 2059,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
       "name": "DIGIT_NEIGHBOR_B",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1882,
+      "line": 2061,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
       "name": "DIGIT_NEIGHBOR_CCW",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1878,
+      "line": 2057,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
       "name": "DIGIT_NEIGHBOR_CW",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1876,
+      "line": 2055,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
@@ -1753,7 +1816,7 @@
       "kind": "class",
       "file": "src/handler/DrawHandler.ts",
       "line": 75,
-      "fingerprint": "6748438ed2d50b2e"
+      "fingerprint": "278fa11a44fc4928"
     },
     {
       "name": "DrawType",
@@ -2095,42 +2158,42 @@
       "name": "FACE_AXIS_AZIMUTH",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1856,
+      "line": 2035,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
       "name": "FACE_CENTERS",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1833,
+      "line": 2012,
       "fingerprint": "12f7bad0802dd42e"
     },
     {
       "name": "FACE_IJK_TO_BASE_CELL",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1858,
+      "line": 2037,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
       "name": "FACE_IJK_TO_BC_ROT",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1860,
+      "line": 2039,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
       "name": "FACE_NEIGHBORS_INDEX",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1870,
+      "line": 2049,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
       "name": "FACE_NEIGHBOR_TABLE",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1868,
+      "line": 2047,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
@@ -2197,6 +2260,104 @@
       "fingerprint": "dbaf510d76317f00"
     },
     {
+      "name": "FOG_FLOW_AMP",
+      "kind": "const",
+      "file": "src/effect/WeatherSystem.ts",
+      "line": 267,
+      "fingerprint": "f3c9000b31d9ce04"
+    },
+    {
+      "name": "FOG_NOISE_FADE_HI",
+      "kind": "const",
+      "file": "src/shaders/WeatherFxShader.ts",
+      "line": 356,
+      "fingerprint": "bffb132e2deeb278"
+    },
+    {
+      "name": "FOG_NOISE_FADE_LO",
+      "kind": "const",
+      "file": "src/shaders/WeatherFxShader.ts",
+      "line": 355,
+      "fingerprint": "f4ba44f1b5b23d0d"
+    },
+    {
+      "name": "FOG_NOISE_MAX_AMP",
+      "kind": "const",
+      "file": "src/shaders/WeatherFxShader.ts",
+      "line": 343,
+      "fingerprint": "bffb132e2deeb278"
+    },
+    {
+      "name": "FOG_NOISE_OCTAVE_OFFSETS",
+      "kind": "const",
+      "file": "src/shaders/WeatherFxShader.ts",
+      "line": 349,
+      "fingerprint": "12f7bad0802dd42e"
+    },
+    {
+      "name": "FOG_NOISE_REF_VIEWPORT_H",
+      "kind": "const",
+      "file": "src/shaders/WeatherFxShader.ts",
+      "line": 358,
+      "fingerprint": "a0e9b3710401abd5"
+    },
+    {
+      "name": "FOG_NOISE_SCALES_M",
+      "kind": "const",
+      "file": "src/shaders/WeatherFxShader.ts",
+      "line": 345,
+      "fingerprint": "d225ea4ff42e4c68"
+    },
+    {
+      "name": "FOG_NOISE_WEIGHTS",
+      "kind": "const",
+      "file": "src/shaders/WeatherFxShader.ts",
+      "line": 347,
+      "fingerprint": "d225ea4ff42e4c68"
+    },
+    {
+      "name": "FOG_SCATTER_G1",
+      "kind": "const",
+      "file": "src/shaders/WeatherFxShader.ts",
+      "line": 336,
+      "fingerprint": "a232400654c14a53"
+    },
+    {
+      "name": "FOG_SCATTER_G2",
+      "kind": "const",
+      "file": "src/shaders/WeatherFxShader.ts",
+      "line": 337,
+      "fingerprint": "3492685fef66eaf2"
+    },
+    {
+      "name": "FOG_SCATTER_GAIN",
+      "kind": "const",
+      "file": "src/effect/WeatherSystem.ts",
+      "line": 259,
+      "fingerprint": "f3c9000b31d9ce04"
+    },
+    {
+      "name": "FOG_SCATTER_MIX",
+      "kind": "const",
+      "file": "src/shaders/WeatherFxShader.ts",
+      "line": 338,
+      "fingerprint": "bffb132e2deeb278"
+    },
+    {
+      "name": "FOG_SCATTER_PHASE_NORM",
+      "kind": "const",
+      "file": "src/shaders/WeatherFxShader.ts",
+      "line": 340,
+      "fingerprint": "78d4c2fa2f1dbad1"
+    },
+    {
+      "name": "FOG_VISIBILITY_ART_FACTOR",
+      "kind": "const",
+      "file": "src/effect/WeatherMath.ts",
+      "line": 99,
+      "fingerprint": "07f93306a91a54e4"
+    },
+    {
       "name": "FXAA_DEFAULTS",
       "kind": "const",
       "file": "src/postprocessing/PostProcessConfig.ts",
@@ -2223,6 +2384,13 @@
       "file": "src/tileset/FeatureTable.ts",
       "line": 19,
       "fingerprint": "f0eb7b888d7d250a"
+    },
+    {
+      "name": "FetchRealtimeWeatherOptions",
+      "kind": "interface",
+      "file": "src/dataSource/RealtimeWeather.ts",
+      "line": 455,
+      "fingerprint": "d80a410b94f56d36"
     },
     {
       "name": "FillDepressionsOptions",
@@ -2414,18 +2582,46 @@
       "fingerprint": "898f03c562d81645"
     },
     {
+      "name": "FogCameraLike",
+      "kind": "interface",
+      "file": "src/effect/WeatherFx.ts",
+      "line": 45,
+      "fingerprint": "d7b16e67b4450024"
+    },
+    {
       "name": "FogEffect",
       "kind": "class",
       "file": "src/effect/WeatherFx.ts",
-      "line": 148,
-      "fingerprint": "3f452ba1c997b021"
+      "line": 220,
+      "fingerprint": "d9a2764af84b3669"
+    },
+    {
+      "name": "FogFlow",
+      "kind": "interface",
+      "file": "src/effect/WeatherFx.ts",
+      "line": 71,
+      "fingerprint": "98b2c18210057ecb"
+    },
+    {
+      "name": "FogFlowOffsetM",
+      "kind": "interface",
+      "file": "src/effect/WeatherMath.ts",
+      "line": 535,
+      "fingerprint": "5103d4495bcc157d"
     },
     {
       "name": "FogParams",
       "kind": "interface",
       "file": "src/effect/WeatherMath.ts",
-      "line": 45,
+      "line": 48,
       "fingerprint": "ed0104ad1ff01b80"
+    },
+    {
+      "name": "FogScatter",
+      "kind": "interface",
+      "file": "src/effect/WeatherFx.ts",
+      "line": 59,
+      "fingerprint": "72017e1e667ddaac"
     },
     {
       "name": "Footprint",
@@ -2561,17 +2757,52 @@
       "fingerprint": "bb991a3ab269a0c2"
     },
     {
+      "name": "GOD_RAYS_INTENSITY_SCALE",
+      "kind": "const",
+      "file": "src/effect/WeatherSystem.ts",
+      "line": 278,
+      "fingerprint": "f3c9000b31d9ce04"
+    },
+    {
+      "name": "GOD_RAYS_MIN_ELEVATION_SIN",
+      "kind": "const",
+      "file": "src/effect/WeatherSystem.ts",
+      "line": 302,
+      "fingerprint": "f93c0df6dd73c1df"
+    },
+    {
+      "name": "GOD_RAYS_THRESHOLD_SCALE",
+      "kind": "const",
+      "file": "src/effect/WeatherSystem.ts",
+      "line": 288,
+      "fingerprint": "f3c9000b31d9ce04"
+    },
+    {
+      "name": "GOD_RAYS_WEIGHT_SCALE",
+      "kind": "const",
+      "file": "src/effect/WeatherSystem.ts",
+      "line": 297,
+      "fingerprint": "f3c9000b31d9ce04"
+    },
+    {
+      "name": "GRID_DISK_MAX_K",
+      "kind": "const",
+      "file": "src/analysis/H3Grid.ts",
+      "line": 997,
+      "fingerprint": "d5979bd9cbe95db8"
+    },
+    {
       "name": "GRID_DISTANCE_MAX_STEPS",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1018,
+      "line": 1069,
       "fingerprint": "a8bbe7928bc638aa"
     },
     {
       "name": "GRID_DISTANCE_PENTAGON_MAX_STEPS",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1023,
+      "line": 1074,
       "fingerprint": "8c975fa9b769014d"
     },
     {
@@ -2838,7 +3069,7 @@
       "kind": "class",
       "file": "src/tileset/GoogleTilesProvider.ts",
       "line": 48,
-      "fingerprint": "8f404893c3d39d75"
+      "fingerprint": "23ac3e56c8f1839f"
     },
     {
       "name": "GoogleTiles3DOptions",
@@ -2907,49 +3138,56 @@
       "name": "H3Aggregate",
       "kind": "interface",
       "file": "src/analysis/H3Grid.ts",
-      "line": 63,
+      "line": 72,
       "fingerprint": "8a285fef87ed32ef"
     },
     {
       "name": "H3GeoJsonPolygon",
       "kind": "type",
       "file": "src/analysis/H3Grid.ts",
-      "line": 76,
+      "line": 85,
       "fingerprint": "0dc604d2c9d658f1"
+    },
+    {
+      "name": "H3GridDiskDistances",
+      "kind": "interface",
+      "file": "src/analysis/H3Grid.ts",
+      "line": 999,
+      "fingerprint": "3a73224ca27273cb"
     },
     {
       "name": "H3LatLng",
       "kind": "interface",
       "file": "src/analysis/H3Grid.ts",
-      "line": 50,
+      "line": 59,
       "fingerprint": "d93c2b6154b3c1f1"
     },
     {
       "name": "H3LatLonPair",
       "kind": "type",
       "file": "src/analysis/H3Grid.ts",
-      "line": 55,
+      "line": 64,
       "fingerprint": "391a225469d0460c"
     },
     {
       "name": "H3LineSegments",
       "kind": "interface",
       "file": "src/analysis/H3Grid.ts",
-      "line": 80,
+      "line": 89,
       "fingerprint": "9bf50a822337302a"
     },
     {
       "name": "H3Point",
       "kind": "interface",
       "file": "src/analysis/H3Grid.ts",
-      "line": 57,
+      "line": 66,
       "fingerprint": "445a3c7f4e689b0a"
     },
     {
       "name": "H3Polygon",
       "kind": "interface",
       "file": "src/analysis/H3Grid.ts",
-      "line": 71,
+      "line": 80,
       "fingerprint": "2f0bea5aed412fe3"
     },
     {
@@ -3201,7 +3439,7 @@
       "name": "InjectPbrOptions",
       "kind": "interface",
       "file": "src/shaders/LightingShader.ts",
-      "line": 1045,
+      "line": 1561,
       "fingerprint": "b350c2f597961099"
     },
     {
@@ -3369,22 +3607,36 @@
       "name": "LIGHTING_GROUP3_BINDINGS",
       "kind": "const",
       "file": "src/shaders/LightingShader.ts",
-      "line": 624,
+      "line": 1130,
       "fingerprint": "b08541f52dd84afb"
     },
     {
       "name": "LIGHTING_SHADER_SHADOW",
       "kind": "const",
       "file": "src/shaders/LightingShader.ts",
-      "line": 412,
+      "line": 918,
       "fingerprint": "e06be7826ed4ebdd"
     },
     {
       "name": "LIGHTING_SHADER_SHADOW_HDR",
       "kind": "const",
       "file": "src/shaders/LightingShader.ts",
-      "line": 415,
+      "line": 921,
       "fingerprint": "e06be7826ed4ebdd"
+    },
+    {
+      "name": "LIGHTNING_AUTO_STEP_MAX_DT",
+      "kind": "const",
+      "file": "src/effect/WeatherFx.ts",
+      "line": 78,
+      "fingerprint": "77cfb5fd5487bfea"
+    },
+    {
+      "name": "LIGHTNING_INTENSITY_VOLUME_CLOUD",
+      "kind": "const",
+      "file": "src/effect/WeatherSystem.ts",
+      "line": 175,
+      "fingerprint": "0d1f136744490f32"
     },
     {
       "name": "LOCAL_LIGHT_HEADER_FLOATS",
@@ -3485,6 +3737,41 @@
       "fingerprint": "aa282cb63bfbd87f"
     },
     {
+      "name": "LensDropletInput",
+      "kind": "interface",
+      "file": "src/effect/LensDroplets.ts",
+      "line": 52,
+      "fingerprint": "87c95dbe3c9d9959"
+    },
+    {
+      "name": "LensDroplets",
+      "kind": "class",
+      "file": "src/effect/LensDroplets.ts",
+      "line": 250,
+      "fingerprint": "61ca7cce98dfca33"
+    },
+    {
+      "name": "LensDropletsCameraLike",
+      "kind": "interface",
+      "file": "src/effect/LensDroplets.ts",
+      "line": 106,
+      "fingerprint": "f60f23be3634882c"
+    },
+    {
+      "name": "LensDropletsOptions",
+      "kind": "interface",
+      "file": "src/effect/LensDroplets.ts",
+      "line": 238,
+      "fingerprint": "d067cae94def1717"
+    },
+    {
+      "name": "LensDropletsVec3",
+      "kind": "interface",
+      "file": "src/effect/LensDroplets.ts",
+      "line": 99,
+      "fingerprint": "d38cc7e447a26125"
+    },
+    {
       "name": "LensFlareParams",
       "kind": "interface",
       "file": "src/postprocessing/PostProcessConfig.ts",
@@ -3537,29 +3824,99 @@
       "name": "LightingAdvancedOptions",
       "kind": "interface",
       "file": "src/shaders/LightingShader.ts",
-      "line": 658,
+      "line": 1164,
       "fingerprint": "2f7f06fcab5fe853"
     },
     {
       "name": "LightingOutputOptions",
       "kind": "interface",
       "file": "src/shaders/LightingShader.ts",
-      "line": 1125,
+      "line": 1641,
       "fingerprint": "893afcabd397a87c"
+    },
+    {
+      "name": "LightningBolt",
+      "kind": "class",
+      "file": "src/effect/LightningBolt.ts",
+      "line": 715,
+      "fingerprint": "a2f8603ab6680d5b"
+    },
+    {
+      "name": "LightningBoltGenOptions",
+      "kind": "interface",
+      "file": "src/effect/LightningBolt.ts",
+      "line": 239,
+      "fingerprint": "99dd15520e8575cc"
+    },
+    {
+      "name": "LightningBoltGeometry",
+      "kind": "interface",
+      "file": "src/effect/LightningBolt.ts",
+      "line": 218,
+      "fingerprint": "24234c1878d1020b"
+    },
+    {
+      "name": "LightningBoltInstanceData",
+      "kind": "interface",
+      "file": "src/effect/LightningBolt.ts",
+      "line": 594,
+      "fingerprint": "ac39a20bbe23e0ad"
+    },
+    {
+      "name": "LightningBoltOptions",
+      "kind": "interface",
+      "file": "src/effect/LightningBolt.ts",
+      "line": 684,
+      "fingerprint": "7ac55d892a990c98"
     },
     {
       "name": "LightningEffect",
       "kind": "class",
       "file": "src/effect/WeatherFx.ts",
-      "line": 231,
-      "fingerprint": "f20acf794caed676"
+      "line": 761,
+      "fingerprint": "4bd036c24dec5deb"
     },
     {
       "name": "LightningParams",
       "kind": "interface",
       "file": "src/effect/WeatherMath.ts",
-      "line": 57,
+      "line": 60,
       "fingerprint": "24c1f35e020109c7"
+    },
+    {
+      "name": "LightningPlacementOptions",
+      "kind": "interface",
+      "file": "src/effect/LightningBolt.ts",
+      "line": 442,
+      "fingerprint": "ad710c54af61b80a"
+    },
+    {
+      "name": "LightningPolyline",
+      "kind": "interface",
+      "file": "src/effect/LightningBolt.ts",
+      "line": 202,
+      "fingerprint": "fc9db4935f2edb49"
+    },
+    {
+      "name": "LightningStrikeEvent",
+      "kind": "interface",
+      "file": "src/effect/LightningBolt.ts",
+      "line": 663,
+      "fingerprint": "f23a89f2767d29f2"
+    },
+    {
+      "name": "LightningStrikeOptions",
+      "kind": "interface",
+      "file": "src/effect/LightningBolt.ts",
+      "line": 675,
+      "fingerprint": "ed61fa0d17697362"
+    },
+    {
+      "name": "LightningStrikePlacement",
+      "kind": "interface",
+      "file": "src/effect/LightningBolt.ts",
+      "line": 453,
+      "fingerprint": "323c1d82c7ee196e"
     },
     {
       "name": "LineOfSightResult",
@@ -3691,7 +4048,7 @@
       "name": "LonLatToXyz",
       "kind": "type",
       "file": "src/analysis/H3Grid.ts",
-      "line": 78,
+      "line": 87,
       "fingerprint": "bae29b6c5ed65295"
     },
     {
@@ -3719,7 +4076,7 @@
       "name": "MAX_COORD_SUM",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1872,
+      "line": 2051,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
@@ -3951,7 +4308,7 @@
       "kind": "class",
       "file": "src/scene/Model.ts",
       "line": 133,
-      "fingerprint": "ed7847296a4670c5"
+      "fingerprint": "34fa8b89aef8094c"
     },
     {
       "name": "ModelAnimationInfo",
@@ -3965,7 +4322,7 @@
       "kind": "interface",
       "file": "src/scene/Model.ts",
       "line": 52,
-      "fingerprint": "201935585d41be70"
+      "fingerprint": "ec4a2d2f7fbe7b1f"
     },
     {
       "name": "ModelPlayAnimationOptions",
@@ -4378,14 +4735,14 @@
       "kind": "class",
       "file": "src/loader/OsgbTilesetProvider.ts",
       "line": 252,
-      "fingerprint": "07a1128d9bd8dbc8"
+      "fingerprint": "c6b40a8a16ae41d1"
     },
     {
       "name": "OsgbTilesetOptions",
       "kind": "interface",
       "file": "src/loader/OsgbTilesetProvider.ts",
       "line": 79,
-      "fingerprint": "a912449930a0ea94"
+      "fingerprint": "8729e46a0cab6df9"
     },
     {
       "name": "OsgbTilesetStats",
@@ -4545,7 +4902,7 @@
       "name": "PBR_PARAMS_UBO_BYTES",
       "kind": "const",
       "file": "src/shaders/LightingShader.ts",
-      "line": 650,
+      "line": 1156,
       "fingerprint": "b52728aeab5fa057"
     },
     {
@@ -4672,7 +5029,7 @@
       "kind": "interface",
       "file": "src/effect/ParticleSystem.ts",
       "line": 56,
-      "fingerprint": "f20fdf6cb168b0c3"
+      "fingerprint": "9eca2c624541962f"
     },
     {
       "name": "ParticleOrigin",
@@ -4693,7 +5050,7 @@
       "kind": "class",
       "file": "src/effect/ParticleSystem.ts",
       "line": 104,
-      "fingerprint": "034e01b57a1ffff5"
+      "fingerprint": "944dbcaabd4b2445"
     },
     {
       "name": "PartitionedWaylineOptions",
@@ -4993,8 +5350,8 @@
       "name": "PostProcessManager",
       "kind": "class",
       "file": "src/postprocessing/PostProcessManager.ts",
-      "line": 65,
-      "fingerprint": "0f4f732af9b42563"
+      "line": 78,
+      "fingerprint": "e52dbbf01d5a7e43"
     },
     {
       "name": "PreFrameUpdater",
@@ -5119,15 +5476,15 @@
       "name": "QUALITY_PRESETS",
       "kind": "const",
       "file": "src/core/QualityTier.ts",
-      "line": 33,
-      "fingerprint": "e0dffe19a077f5e7"
+      "line": 42,
+      "fingerprint": "01e1057dc983c893"
     },
     {
       "name": "QualityPreset",
       "kind": "interface",
       "file": "src/core/QualityTier.ts",
-      "line": 20,
-      "fingerprint": "deeb31fcfb0c86f5"
+      "line": 27,
+      "fingerprint": "c8af23e27dc65265"
     },
     {
       "name": "QualityRung",
@@ -5448,7 +5805,7 @@
       "name": "SCALE_BY_RES",
       "kind": "const",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1874,
+      "line": 2053,
       "fingerprint": "d225ea4ff42e4c68"
     },
     {
@@ -5855,7 +6212,7 @@
       "kind": "class",
       "file": "src/scene/Scene.ts",
       "line": 192,
-      "fingerprint": "600a91a27baeb66a"
+      "fingerprint": "6233faadcaa436b8"
     },
     {
       "name": "SceneDiagnostics",
@@ -6023,7 +6380,7 @@
       "kind": "class",
       "file": "src/sensors/SensorCam.ts",
       "line": 602,
-      "fingerprint": "4254e561bb88d5d1"
+      "fingerprint": "5f90e9e8ba89150c"
     },
     {
       "name": "SensorCamOptions",
@@ -6086,7 +6443,7 @@
       "kind": "class",
       "file": "src/sensors/SensorCam.ts",
       "line": 1761,
-      "fingerprint": "2cc2a8c4f8f8e61f"
+      "fingerprint": "89c1620c21cbc83a"
     },
     {
       "name": "SensorRecorderOptions",
@@ -6540,7 +6897,7 @@
       "name": "SsaoReceiverBinding",
       "kind": "interface",
       "file": "src/scene/passes/LightingPass.ts",
-      "line": 55,
+      "line": 59,
       "fingerprint": "66ebfdb668d74f17"
     },
     {
@@ -7136,14 +7493,14 @@
       "kind": "class",
       "file": "src/tileset/Tileset3D.ts",
       "line": 198,
-      "fingerprint": "cf5685279c0770aa"
+      "fingerprint": "a556ffbcae9411ba"
     },
     {
       "name": "Tileset3DOptions",
       "kind": "interface",
       "file": "src/tileset/Tileset3D.ts",
       "line": 99,
-      "fingerprint": "9502223b63ff8e1e"
+      "fingerprint": "0f3b17e24065f492"
     },
     {
       "name": "Tileset3DStats",
@@ -7164,7 +7521,7 @@
       "kind": "class",
       "file": "src/tileset/TilesetModifier.ts",
       "line": 470,
-      "fingerprint": "5fb3684595f611a7"
+      "fingerprint": "df0f789fd07e52f0"
     },
     {
       "name": "TilesetFlattenModifier",
@@ -7461,6 +7818,13 @@
       "fingerprint": "3725e562619bc614"
     },
     {
+      "name": "VOLUMETRIC_CLOUD_QUALITY_PRESET",
+      "kind": "const",
+      "file": "src/effect/VolumetricClouds.ts",
+      "line": 182,
+      "fingerprint": "668e5a80ca2de947"
+    },
+    {
       "name": "VOLUME_SHADER",
       "kind": "const",
       "file": "src/shaders/VolumeShader.ts",
@@ -7675,7 +8039,7 @@
       "kind": "class",
       "file": "src/core/Viewer.ts",
       "line": 171,
-      "fingerprint": "2bb61c40ac9d72ce"
+      "fingerprint": "7d5df1860af14698"
     },
     {
       "name": "ViewerDiagnosticsSnapshot",
@@ -7776,6 +8140,48 @@
       "fingerprint": "e0357dc43e606007"
     },
     {
+      "name": "VolumetricCloudQuality",
+      "kind": "type",
+      "file": "src/effect/VolumetricClouds.ts",
+      "line": 104,
+      "fingerprint": "3fbe2c2eb6ece471"
+    },
+    {
+      "name": "VolumetricCloudQualityPreset",
+      "kind": "interface",
+      "file": "src/effect/VolumetricClouds.ts",
+      "line": 170,
+      "fingerprint": "e45f158f8efe3718"
+    },
+    {
+      "name": "VolumetricCloudStats",
+      "kind": "interface",
+      "file": "src/effect/VolumetricClouds.ts",
+      "line": 615,
+      "fingerprint": "44ba63a749e2143d"
+    },
+    {
+      "name": "VolumetricCloudWeather",
+      "kind": "interface",
+      "file": "src/effect/VolumetricClouds.ts",
+      "line": 152,
+      "fingerprint": "8fea3e39ed8ffb7e"
+    },
+    {
+      "name": "VolumetricClouds",
+      "kind": "class",
+      "file": "src/effect/VolumetricClouds.ts",
+      "line": 715,
+      "fingerprint": "f713d10a7cabb5fd"
+    },
+    {
+      "name": "VolumetricCloudsOptions",
+      "kind": "interface",
+      "file": "src/effect/VolumetricClouds.ts",
+      "line": 109,
+      "fingerprint": "0e5bd42cebecbabd"
+    },
+    {
       "name": "VoronoiCell",
       "kind": "interface",
       "file": "src/analysis/SpatialDataViz.ts",
@@ -7788,6 +8194,132 @@
       "file": "src/analysis/SpatialDataViz.ts",
       "line": 153,
       "fingerprint": "3fa9c84dac677300"
+    },
+    {
+      "name": "WEATHER_ATTRIBUTION",
+      "kind": "const",
+      "file": "src/dataSource/RealtimeWeather.ts",
+      "line": 65,
+      "fingerprint": "850c673c0ac3783f"
+    },
+    {
+      "name": "WEATHER_CACHE_GRID_DEG",
+      "kind": "const",
+      "file": "src/dataSource/RealtimeWeather.ts",
+      "line": 77,
+      "fingerprint": "79a6ee1f3e3888ea"
+    },
+    {
+      "name": "WEATHER_CACHE_TTL_MS",
+      "kind": "const",
+      "file": "src/dataSource/RealtimeWeather.ts",
+      "line": 79,
+      "fingerprint": "78d4c2fa2f1dbad1"
+    },
+    {
+      "name": "WEATHER_DEFAULT_TRANSITION_SEC",
+      "kind": "const",
+      "file": "src/effect/WeatherSystem.ts",
+      "line": 97,
+      "fingerprint": "bd303244f5e58695"
+    },
+    {
+      "name": "WEATHER_FETCH_TIMEOUT_MS",
+      "kind": "const",
+      "file": "src/dataSource/RealtimeWeather.ts",
+      "line": 75,
+      "fingerprint": "5a46e2dcfd9dd301"
+    },
+    {
+      "name": "WEATHER_FOG_ART_FACTOR",
+      "kind": "const",
+      "file": "src/effect/WeatherMath.ts",
+      "line": 168,
+      "fingerprint": "883a346dd41e00c6"
+    },
+    {
+      "name": "WEATHER_FOG_SKY_E0_RAD",
+      "kind": "const",
+      "file": "src/effect/WeatherMath.ts",
+      "line": 208,
+      "fingerprint": "78d4c2fa2f1dbad1"
+    },
+    {
+      "name": "WEATHER_FX_FLOW_OFFSET",
+      "kind": "const",
+      "file": "src/shaders/WeatherFxShader.ts",
+      "line": 333,
+      "fingerprint": "ac5fd74d06f0ed23"
+    },
+    {
+      "name": "WEATHER_FX_FOG_FIELDS",
+      "kind": "const",
+      "file": "src/shaders/WeatherFxShader.ts",
+      "line": 326,
+      "fingerprint": "39ee7155789409e5"
+    },
+    {
+      "name": "WEATHER_FX_PHASE_OFFSET",
+      "kind": "const",
+      "file": "src/shaders/WeatherFxShader.ts",
+      "line": 332,
+      "fingerprint": "d738e86b50f7d982"
+    },
+    {
+      "name": "WEATHER_FX_SCATTER_OFFSET",
+      "kind": "const",
+      "file": "src/shaders/WeatherFxShader.ts",
+      "line": 330,
+      "fingerprint": "2f39b743130a8960"
+    },
+    {
+      "name": "WEATHER_FX_SUNCOL_OFFSET",
+      "kind": "const",
+      "file": "src/shaders/WeatherFxShader.ts",
+      "line": 331,
+      "fingerprint": "8cb10b69db6cc66a"
+    },
+    {
+      "name": "WEATHER_MAX_DT_SEC",
+      "kind": "const",
+      "file": "src/effect/WeatherSystem.ts",
+      "line": 95,
+      "fingerprint": "77cfb5fd5487bfea"
+    },
+    {
+      "name": "WEATHER_PRESETS",
+      "kind": "const",
+      "file": "src/effect/WeatherState.ts",
+      "line": 147,
+      "fingerprint": "43d65093649b1a8b"
+    },
+    {
+      "name": "WEATHER_PRESET_NAMES",
+      "kind": "const",
+      "file": "src/effect/WeatherState.ts",
+      "line": 76,
+      "fingerprint": "20a5c34953c8f3b1"
+    },
+    {
+      "name": "WEATHER_PROVIDER_ORDER",
+      "kind": "const",
+      "file": "src/dataSource/RealtimeWeather.ts",
+      "line": 72,
+      "fingerprint": "dbd6c7e06fc859a3"
+    },
+    {
+      "name": "WEATHER_QUALITY_PRESETS",
+      "kind": "const",
+      "file": "src/effect/WeatherSystem.ts",
+      "line": 349,
+      "fingerprint": "6ee6caedc9d812b2"
+    },
+    {
+      "name": "WEATHER_VOLUME_CLOUD_FOG_SKY_E0_RAD",
+      "kind": "const",
+      "file": "src/effect/WeatherSystem.ts",
+      "line": 145,
+      "fingerprint": "f3b45a07d492f428"
     },
     {
       "name": "WGS84_POLAR_RATIO",
@@ -7905,28 +8437,119 @@
       "name": "Weather",
       "kind": "class",
       "file": "src/effect/Weather.ts",
-      "line": 100,
-      "fingerprint": "accfc26a737a44ea"
+      "line": 440,
+      "fingerprint": "913982f02beefacd"
     },
     {
       "name": "WeatherArea",
       "kind": "interface",
       "file": "src/effect/Weather.ts",
-      "line": 41,
+      "line": 65,
       "fingerprint": "881ecaf038608abd"
+    },
+    {
+      "name": "WeatherCache",
+      "kind": "class",
+      "file": "src/dataSource/RealtimeWeather.ts",
+      "line": 575,
+      "fingerprint": "4a70efa004a6de81"
+    },
+    {
+      "name": "WeatherEnuBasis",
+      "kind": "interface",
+      "file": "src/effect/WeatherMath.ts",
+      "line": 119,
+      "fingerprint": "22f6af43998f9d88"
+    },
+    {
+      "name": "WeatherLighting",
+      "kind": "interface",
+      "file": "src/effect/Weather.ts",
+      "line": 191,
+      "fingerprint": "6d6e80e94af81249"
+    },
+    {
+      "name": "WeatherObservation",
+      "kind": "interface",
+      "file": "src/dataSource/RealtimeWeather.ts",
+      "line": 33,
+      "fingerprint": "3ad58e04188a88b1"
+    },
+    {
+      "name": "WeatherObservationFields",
+      "kind": "type",
+      "file": "src/dataSource/RealtimeWeather.ts",
+      "line": 62,
+      "fingerprint": "7c4c5ad208e86f63"
     },
     {
       "name": "WeatherOptions",
       "kind": "interface",
       "file": "src/effect/Weather.ts",
-      "line": 50,
-      "fingerprint": "796cf31dfcfc7be4"
+      "line": 74,
+      "fingerprint": "a52a7ef792975fa7"
+    },
+    {
+      "name": "WeatherPresetName",
+      "kind": "type",
+      "file": "src/effect/WeatherState.ts",
+      "line": 24,
+      "fingerprint": "f7331019bb016eb3"
+    },
+    {
+      "name": "WeatherProviderId",
+      "kind": "type",
+      "file": "src/dataSource/RealtimeWeather.ts",
+      "line": 30,
+      "fingerprint": "28ee80e64c83b232"
+    },
+    {
+      "name": "WeatherQuality",
+      "kind": "type",
+      "file": "src/effect/WeatherSystem.ts",
+      "line": 310,
+      "fingerprint": "7a3013632b237e9c"
+    },
+    {
+      "name": "WeatherQualityName",
+      "kind": "type",
+      "file": "src/core/QualityTier.ts",
+      "line": 24,
+      "fingerprint": "7a3013632b237e9c"
+    },
+    {
+      "name": "WeatherQualityPreset",
+      "kind": "interface",
+      "file": "src/effect/WeatherSystem.ts",
+      "line": 313,
+      "fingerprint": "4cbb3389871f13ba"
+    },
+    {
+      "name": "WeatherState",
+      "kind": "interface",
+      "file": "src/effect/WeatherState.ts",
+      "line": 37,
+      "fingerprint": "b6cf4840aae502a0"
+    },
+    {
+      "name": "WeatherSystem",
+      "kind": "class",
+      "file": "src/effect/WeatherSystem.ts",
+      "line": 749,
+      "fingerprint": "cd0ae2431b236148"
+    },
+    {
+      "name": "WeatherSystemOptions",
+      "kind": "interface",
+      "file": "src/effect/WeatherSystem.ts",
+      "line": 378,
+      "fingerprint": "a26164379589a77c"
     },
     {
       "name": "WeatherType",
       "kind": "type",
       "file": "src/effect/Weather.ts",
-      "line": 38,
+      "line": 62,
       "fingerprint": "6998e0d49db84db4"
     },
     {
@@ -7984,6 +8607,13 @@
       "file": "src/analysis/BarrierLakeScenario.ts",
       "line": 105,
       "fingerprint": "a8ac41ae3e6a4c5f"
+    },
+    {
+      "name": "WeightedFogField",
+      "kind": "interface",
+      "file": "src/effect/WeatherMath.ts",
+      "line": 287,
+      "fingerprint": "b2a8affb807c02ef"
     },
     {
       "name": "WeightedGeoPoint",
@@ -8318,7 +8948,7 @@
       "name": "aggregatePointsH3",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1771,
+      "line": 1950,
       "fingerprint": "92ec021d595de7d0"
     },
     {
@@ -8388,7 +9018,7 @@
       "name": "areNeighborCells",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 983,
+      "line": 1034,
       "fingerprint": "a78adddd5b3b04e1"
     },
     {
@@ -8430,7 +9060,7 @@
       "name": "averageHexagonEdgeLengthKm",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1527,
+      "line": 1706,
       "fingerprint": "5f3339cc7415b84b"
     },
     {
@@ -8502,6 +9132,13 @@
       "file": "src/imagery/CompositeImageryProvider.ts",
       "line": 30,
       "fingerprint": "39c8a6e054732ec9"
+    },
+    {
+      "name": "boltStrokeEnvelope",
+      "kind": "function",
+      "file": "src/effect/LightningBolt.ts",
+      "line": 174,
+      "fingerprint": "83c177d0009f9934"
     },
     {
       "name": "boreholeLocalOffset",
@@ -8721,6 +9358,13 @@
       "fingerprint": "b9e8692f5e33ff33"
     },
     {
+      "name": "buildLightningBoltInstances",
+      "kind": "function",
+      "file": "src/effect/LightningBolt.ts",
+      "line": 610,
+      "fingerprint": "d77c11c631362bd8"
+    },
+    {
       "name": "buildPbrPipelines",
       "kind": "function",
       "file": "src/scene/Primitive.ts",
@@ -8777,6 +9421,13 @@
       "fingerprint": "a942f9d05cc5a6f3"
     },
     {
+      "name": "buildStrokeSchedule",
+      "kind": "function",
+      "file": "src/effect/LightningBolt.ts",
+      "line": 139,
+      "fingerprint": "0d80e9175230462e"
+    },
+    {
       "name": "buildSyntheticTile",
       "kind": "function",
       "file": "src/terrain/SyntheticTerrainProvider.ts",
@@ -8831,6 +9482,13 @@
       "file": "src/effect/VolumeRenderer.ts",
       "line": 323,
       "fingerprint": "6e05341baaccfca3"
+    },
+    {
+      "name": "buildWeatherUrl",
+      "kind": "function",
+      "file": "src/dataSource/RealtimeWeather.ts",
+      "line": 476,
+      "fingerprint": "1cf7595c4bafb3fd"
     },
     {
       "name": "buildWindField",
@@ -8920,7 +9578,7 @@
       "name": "cellAreaKm2",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1522,
+      "line": 1701,
       "fingerprint": "9336ca6b79479569"
     },
     {
@@ -8934,35 +9592,35 @@
       "name": "cellToBoundary",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1279,
+      "line": 1330,
       "fingerprint": "6d7d5c7a1cdb49ca"
     },
     {
       "name": "cellToCenterChild",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 742,
+      "line": 751,
       "fingerprint": "9540996d0846a8fe"
     },
     {
       "name": "cellToChildPos",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 758,
+      "line": 767,
       "fingerprint": "a59ee1a84d9c8a4a"
     },
     {
       "name": "cellToChildren",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 738,
+      "line": 747,
       "fingerprint": "2ea364b015bf30da"
     },
     {
       "name": "cellToLatLng",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 679,
+      "line": 688,
       "fingerprint": "6b5fd1b4b58774a2"
     },
     {
@@ -8976,21 +9634,35 @@
       "name": "cellToParent",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 734,
+      "line": 743,
       "fingerprint": "54c705fc1493ce9b"
+    },
+    {
+      "name": "cellToVertex",
+      "kind": "function",
+      "file": "src/analysis/H3Grid.ts",
+      "line": 1531,
+      "fingerprint": "cde7bb104462b2ce"
+    },
+    {
+      "name": "cellToVertexes",
+      "kind": "function",
+      "file": "src/analysis/H3Grid.ts",
+      "line": 1527,
+      "fingerprint": "34f5a4668f626002"
     },
     {
       "name": "cellsToDirectedEdge",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1463,
+      "line": 1642,
       "fingerprint": "734f59c7227f5d2f"
     },
     {
       "name": "cellsToLineSegments",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1805,
+      "line": 1984,
       "fingerprint": "0f94e4ec5d2b72aa"
     },
     {
@@ -9039,7 +9711,7 @@
       "name": "childPosToCell",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 784,
+      "line": 793,
       "fingerprint": "cba58e41ed5ee450"
     },
     {
@@ -9092,6 +9764,20 @@
       "fingerprint": "c90c012ad02799aa"
     },
     {
+      "name": "cloneWeatherState",
+      "kind": "function",
+      "file": "src/effect/WeatherState.ts",
+      "line": 179,
+      "fingerprint": "4d6fab92da909507"
+    },
+    {
+      "name": "cloudTypeFromObservation",
+      "kind": "function",
+      "file": "src/dataSource/RealtimeWeather.ts",
+      "line": 363,
+      "fingerprint": "c5c435b2e5993695"
+    },
+    {
       "name": "collectModifierBounds",
       "kind": "function",
       "file": "src/terrain/TerrainHeightModifier.ts",
@@ -9109,7 +9795,7 @@
       "name": "compactCells",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1132,
+      "line": 1183,
       "fingerprint": "d64a057fc09c1dcf"
     },
     {
@@ -9270,7 +9956,7 @@
       "name": "computeFogFactor",
       "kind": "function",
       "file": "src/effect/WeatherMath.ts",
-      "line": 13,
+      "line": 16,
       "fingerprint": "509c751440e48f07"
     },
     {
@@ -9484,6 +10170,13 @@
       "fingerprint": "9dfac14cefb9fb66"
     },
     {
+      "name": "computeVisibilityFogFactor",
+      "kind": "function",
+      "file": "src/effect/WeatherMath.ts",
+      "line": 151,
+      "fingerprint": "6d89f7e7f2c6b97f"
+    },
+    {
       "name": "computeVoronoi",
       "kind": "function",
       "file": "src/analysis/SpatialDataViz.ts",
@@ -9615,6 +10308,13 @@
       "file": "src/physics/RigidBodyWorld.ts",
       "line": 332,
       "fingerprint": "4ca59ca0c2a2a589"
+    },
+    {
+      "name": "createLightningRng",
+      "kind": "function",
+      "file": "src/effect/LightningBolt.ts",
+      "line": 72,
+      "fingerprint": "904ae9486d0fa2ad"
     },
     {
       "name": "createMaterial",
@@ -9841,6 +10541,13 @@
       "fingerprint": "836f67bda803f5c6"
     },
     {
+      "name": "describeWeather",
+      "kind": "function",
+      "file": "src/dataSource/RealtimeWeather.ts",
+      "line": 323,
+      "fingerprint": "a993509d44d591c8"
+    },
+    {
       "name": "detectB3dmLayout",
       "kind": "function",
       "file": "src/tileset/B3dmDecoder.ts",
@@ -9851,8 +10558,8 @@
       "name": "detectQualityPreset",
       "kind": "function",
       "file": "src/core/QualityTier.ts",
-      "line": 76,
-      "fingerprint": "4a63596f206b4493"
+      "line": 97,
+      "fingerprint": "f868022e26bc84d8"
     },
     {
       "name": "detectWebGPUSupport",
@@ -9872,14 +10579,14 @@
       "name": "directedEdgeToBoundary",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1475,
+      "line": 1654,
       "fingerprint": "eabe83621e34f4e3"
     },
     {
       "name": "directedEdgeToCells",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1429,
+      "line": 1608,
       "fingerprint": "23c09e3e44ad2525"
     },
     {
@@ -10014,6 +10721,13 @@
       "file": "src/dataSource/DggsGrid.ts",
       "line": 181,
       "fingerprint": "38c61d0cfb9b633e"
+    },
+    {
+      "name": "enuBasisFromNormalizedEcef",
+      "kind": "function",
+      "file": "src/effect/WeatherMath.ts",
+      "line": 132,
+      "fingerprint": "56944772398498b4"
     },
     {
       "name": "enuToEcefMatrix",
@@ -10191,6 +10905,13 @@
       "fingerprint": "a2b8ff8ad006aba8"
     },
     {
+      "name": "fetchRealtimeWeather",
+      "kind": "function",
+      "file": "src/dataSource/RealtimeWeather.ts",
+      "line": 497,
+      "fingerprint": "c22f10640f4b6cb0"
+    },
+    {
       "name": "fetchTileBitmap",
       "kind": "function",
       "file": "src/imagery/fetchTileBitmap.ts",
@@ -10287,6 +11008,34 @@
       "file": "src/analysis/HydroAnalysis.ts",
       "line": 461,
       "fingerprint": "3336c832837b7adf"
+    },
+    {
+      "name": "fogDualPhase",
+      "kind": "function",
+      "file": "src/effect/WeatherMath.ts",
+      "line": 523,
+      "fingerprint": "b527e89a5c366e13"
+    },
+    {
+      "name": "fogExtinctionFromVisibility",
+      "kind": "function",
+      "file": "src/effect/WeatherMath.ts",
+      "line": 108,
+      "fingerprint": "c2df71633f67da9d"
+    },
+    {
+      "name": "fogFlowOffsetM",
+      "kind": "function",
+      "file": "src/effect/WeatherMath.ts",
+      "line": 548,
+      "fingerprint": "7644ea7b4eb5c833"
+    },
+    {
+      "name": "fogHenyeyGreenstein",
+      "kind": "function",
+      "file": "src/effect/WeatherMath.ts",
+      "line": 506,
+      "fingerprint": "601461d011063b73"
     },
     {
       "name": "footprintOnSphere",
@@ -10401,6 +11150,13 @@
       "fingerprint": "0bc59a7ecd549129"
     },
     {
+      "name": "generateLightningBolt",
+      "kind": "function",
+      "file": "src/effect/LightningBolt.ts",
+      "line": 359,
+      "fingerprint": "74ec0a5d79a095a5"
+    },
+    {
       "name": "generateOceanTsdVolume",
       "kind": "function",
       "file": "src/effect/VolumeRenderer.ts",
@@ -10502,28 +11258,28 @@
       "name": "getBaseCellNumber",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 272,
+      "line": 281,
       "fingerprint": "65361f93a8699cef"
     },
     {
       "name": "getDirectedEdgeDestination",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1419,
+      "line": 1598,
       "fingerprint": "74ca0d5b2b1c1f26"
     },
     {
       "name": "getDirectedEdgeOrigin",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1415,
+      "line": 1594,
       "fingerprint": "a93f095a1673d39f"
     },
     {
       "name": "getResolution",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 269,
+      "line": 278,
       "fingerprint": "63307dd827c820ed"
     },
     {
@@ -10565,14 +11321,21 @@
       "name": "gridDisk",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 969,
+      "line": 983,
       "fingerprint": "9ae41719fb5e7573"
+    },
+    {
+      "name": "gridDiskDistances",
+      "kind": "function",
+      "file": "src/analysis/H3Grid.ts",
+      "line": 1011,
+      "fingerprint": "79adbb9b33159aa3"
     },
     {
       "name": "gridDistance",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1106,
+      "line": 1157,
       "fingerprint": "437f3593330b79c9"
     },
     {
@@ -10698,35 +11461,35 @@
       "name": "injectLinearOutputCore",
       "kind": "function",
       "file": "src/shaders/LightingShader.ts",
-      "line": 315,
+      "line": 821,
       "fingerprint": "77c91b84bb372391"
     },
     {
       "name": "injectLocalLightCore",
       "kind": "function",
       "file": "src/shaders/LightingShader.ts",
-      "line": 752,
+      "line": 1258,
       "fingerprint": "a9494c9f908c64a4"
     },
     {
       "name": "injectPbrCore",
       "kind": "function",
       "file": "src/shaders/LightingShader.ts",
-      "line": 1058,
+      "line": 1574,
       "fingerprint": "4c4f965a62606786"
     },
     {
       "name": "injectShadowCore",
       "kind": "function",
       "file": "src/shaders/LightingShader.ts",
-      "line": 402,
+      "line": 908,
       "fingerprint": "0bf8a4d3077f7930"
     },
     {
       "name": "injectSsaoCore",
       "kind": "function",
       "file": "src/shaders/LightingShader.ts",
-      "line": 770,
+      "line": 1276,
       "fingerprint": "ba19d0ed59714634"
     },
     {
@@ -10775,7 +11538,7 @@
       "name": "isPentagon",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 276,
+      "line": 285,
       "fingerprint": "d05bc94c46514731"
     },
     {
@@ -10789,22 +11552,36 @@
       "name": "isResClassIII",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 255,
+      "line": 264,
       "fingerprint": "5c31529ea54c02f6"
     },
     {
       "name": "isValidCell",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 250,
+      "line": 259,
       "fingerprint": "599833d1e43bd676"
     },
     {
       "name": "isValidDirectedEdge",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1410,
+      "line": 1589,
       "fingerprint": "7f1ee9c12a1c28e6"
+    },
+    {
+      "name": "isValidVertex",
+      "kind": "function",
+      "file": "src/analysis/H3Grid.ts",
+      "line": 1554,
+      "fingerprint": "8a8dff2aaa5e3ec5"
+    },
+    {
+      "name": "isWeatherPresetName",
+      "kind": "function",
+      "file": "src/effect/WeatherState.ts",
+      "line": 161,
+      "fingerprint": "e35c80f15cedefdc"
     },
     {
       "name": "j2000SecFromMs",
@@ -10873,7 +11650,7 @@
       "name": "latLngToCell",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 671,
+      "line": 680,
       "fingerprint": "5e8e1f7d5f25d6ec"
     },
     {
@@ -10898,6 +11675,27 @@
       "fingerprint": "27cc9abb7f711946"
     },
     {
+      "name": "lensCameraElevationDot",
+      "kind": "function",
+      "file": "src/effect/LensDroplets.ts",
+      "line": 115,
+      "fingerprint": "8be624b92095b513"
+    },
+    {
+      "name": "lensDropletIntensity",
+      "kind": "function",
+      "file": "src/effect/LensDroplets.ts",
+      "line": 88,
+      "fingerprint": "acd085948aab4356"
+    },
+    {
+      "name": "lensSmoothstep",
+      "kind": "function",
+      "file": "src/effect/LensDroplets.ts",
+      "line": 74,
+      "fingerprint": "80803acb8ac0c7bf"
+    },
+    {
       "name": "lerpGimbal",
       "kind": "function",
       "file": "src/media/Telemetry.ts",
@@ -10905,11 +11703,32 @@
       "fingerprint": "a76b078f5344776b"
     },
     {
+      "name": "lerpWeatherState",
+      "kind": "function",
+      "file": "src/effect/WeatherState.ts",
+      "line": 204,
+      "fingerprint": "f7d95f294f67fcba"
+    },
+    {
+      "name": "lightningBoltFlashLevel",
+      "kind": "function",
+      "file": "src/effect/LightningBolt.ts",
+      "line": 189,
+      "fingerprint": "88cc7df5eb2f27f2"
+    },
+    {
       "name": "lightningEnvelope",
       "kind": "function",
       "file": "src/effect/WeatherMath.ts",
-      "line": 31,
+      "line": 34,
       "fingerprint": "50a23d21539e8047"
+    },
+    {
+      "name": "lightningPolylineLength",
+      "kind": "function",
+      "file": "src/effect/LightningBolt.ts",
+      "line": 297,
+      "fingerprint": "08f2c61a988c26a4"
     },
     {
       "name": "linearFovDeg",
@@ -11178,11 +11997,32 @@
       "fingerprint": "b6f1fa1761d0f8fb"
     },
     {
+      "name": "normalizeMetNo",
+      "kind": "function",
+      "file": "src/dataSource/RealtimeWeather.ts",
+      "line": 207,
+      "fingerprint": "e1e9aaafe2636c52"
+    },
+    {
+      "name": "normalizeOpenMeteo",
+      "kind": "function",
+      "file": "src/dataSource/RealtimeWeather.ts",
+      "line": 156,
+      "fingerprint": "1df6e94e20e8fc13"
+    },
+    {
       "name": "normalizePixelOffset",
       "kind": "function",
       "file": "src/dataSource/BillboardStyle.ts",
       "line": 86,
       "fingerprint": "2c2979efb6054961"
+    },
+    {
+      "name": "normalizeWttr",
+      "kind": "function",
+      "file": "src/dataSource/RealtimeWeather.ts",
+      "line": 278,
+      "fingerprint": "ccb5c74176ff0151"
     },
     {
       "name": "numberPacker",
@@ -11216,7 +12056,7 @@
       "name": "originToDirectedEdges",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1436,
+      "line": 1615,
       "fingerprint": "be02110eab904cfe"
     },
     {
@@ -11535,6 +12375,13 @@
       "fingerprint": "54708fdf44e3facf"
     },
     {
+      "name": "placeLightningStrike",
+      "kind": "function",
+      "file": "src/effect/LightningBolt.ts",
+      "line": 482,
+      "fingerprint": "155ed782e930fa08"
+    },
+    {
       "name": "placeVegetation",
       "kind": "function",
       "file": "src/effect/VegetationPlacement.ts",
@@ -11608,7 +12455,7 @@
       "name": "polygonToCells",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1651,
+      "line": 1830,
       "fingerprint": "77abfef00ac62a30"
     },
     {
@@ -11643,7 +12490,7 @@
       "name": "qualityFromUrl",
       "kind": "function",
       "file": "src/core/QualityTier.ts",
-      "line": 65,
+      "line": 74,
       "fingerprint": "75a9b888aaf6dcbc"
     },
     {
@@ -11832,7 +12679,7 @@
       "name": "reverseDirectedEdge",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1443,
+      "line": 1622,
       "fingerprint": "0290bd0887c89571"
     },
     {
@@ -12014,7 +12861,7 @@
       "name": "sanitizeFogParams",
       "kind": "function",
       "file": "src/effect/WeatherMath.ts",
-      "line": 73,
+      "line": 76,
       "fingerprint": "cd3c3ef81f0e7101"
     },
     {
@@ -12035,8 +12882,15 @@
       "name": "sanitizeLightningParams",
       "kind": "function",
       "file": "src/effect/WeatherMath.ts",
-      "line": 83,
+      "line": 86,
       "fingerprint": "461d1775cdb98db3"
+    },
+    {
+      "name": "sanitizeWeatherState",
+      "kind": "function",
+      "file": "src/effect/WeatherState.ts",
+      "line": 258,
+      "fingerprint": "d28c587ac8032aa2"
     },
     {
       "name": "secularElements",
@@ -12049,7 +12903,7 @@
       "name": "selectLightingShader",
       "kind": "function",
       "file": "src/shaders/LightingShader.ts",
-      "line": 1147,
+      "line": 1663,
       "fingerprint": "15ee3ee4908e3009"
     },
     {
@@ -12427,7 +13281,7 @@
       "name": "tierFromAdapterInfo",
       "kind": "function",
       "file": "src/core/QualityTier.ts",
-      "line": 50,
+      "line": 59,
       "fingerprint": "51a967aaa34a9ddd"
     },
     {
@@ -12539,7 +13393,7 @@
       "name": "uncompactCells",
       "kind": "function",
       "file": "src/analysis/H3Grid.ts",
-      "line": 1178,
+      "line": 1229,
       "fingerprint": "09a872c03ffa28ca"
     },
     {
@@ -12655,6 +13509,13 @@
       "fingerprint": "7373e2a4867dafac"
     },
     {
+      "name": "vertexToLatLng",
+      "kind": "function",
+      "file": "src/analysis/H3Grid.ts",
+      "line": 1543,
+      "fingerprint": "dd6cccc93f7ae562"
+    },
+    {
       "name": "viewFootprint",
       "kind": "function",
       "file": "src/ui/WidgetsExt.ts",
@@ -12667,6 +13528,27 @@
       "file": "src/analysis/BinocularOptics.ts",
       "line": 139,
       "fingerprint": "651eaeb8c51579f2"
+    },
+    {
+      "name": "weatherGust",
+      "kind": "function",
+      "file": "src/effect/WeatherSystem.ts",
+      "line": 740,
+      "fingerprint": "0ed07c33c3b6728d"
+    },
+    {
+      "name": "weatherQualityFromUrl",
+      "kind": "function",
+      "file": "src/core/QualityTier.ts",
+      "line": 86,
+      "fingerprint": "19e7ad557721296f"
+    },
+    {
+      "name": "weatherStateFromObservation",
+      "kind": "function",
+      "file": "src/dataSource/RealtimeWeather.ts",
+      "line": 411,
+      "fingerprint": "9b00ec0cd1242a74"
     },
     {
       "name": "weightedOverlay",
@@ -12702,6 +13584,20 @@
       "file": "src/geometry/WindFieldBuilder.ts",
       "line": 483,
       "fingerprint": "d69fd322f8ccdd67"
+    },
+    {
+      "name": "wmoFromMetNoSymbol",
+      "kind": "function",
+      "file": "src/dataSource/RealtimeWeather.ts",
+      "line": 194,
+      "fingerprint": "38054e0e71e204bb"
+    },
+    {
+      "name": "wmoFromWwo",
+      "kind": "function",
+      "file": "src/dataSource/RealtimeWeather.ts",
+      "line": 261,
+      "fingerprint": "77f7060cc78ab942"
     },
     {
       "name": "wmtsFormatExtension",

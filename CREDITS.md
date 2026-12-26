@@ -129,6 +129,16 @@ CesiumGPU 是**独立实现的 WebGPU 三维球引擎**：
 | `public/data/json/mapbox_glyphs/Noto Sans CJK SC Regular/`（SDF 字形 pbf ×256 + 随附 `LICENSE.txt`） | **SIL OFL 1.1 开源字体，已核实（2026-12-24）**——替换原 Arial Unicode MS Regular 一套后重新生成。来源字体：**Noto Sans CJK SC Regular，Version 2.004**，上游 [notofonts/noto-cjk](https://github.com/notofonts/noto-cjk) tag `Sans2.004`（commit `523d033d6cb47f4a80c58a35753646f5c3608a78`）的 `Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf`（16,437,364 字节；下载件 git blob SHA-1 `dc15562470b4f842321894787a0d066879ccff8b`、sha256 `2c76254f6fc379fddfce0a7e84fb5385bb135d3e399294f6eeb6680d0365b74b`，与 GitHub API 给出的 tag 下 blob SHA-1 一致）。许可依据：字体 name 表 name ID 0 为 "© 2014-2021 Adobe (http://www.adobe.com/)."、name ID 13/14 声明 SIL Open Font License Version 1.1；上游 `LICENSE`（OFL 1.1 全文 4,301 字节，git blob SHA-1 `d952d62c065f3f35fb83a173496e90b21525aef3`）已逐字随附于 `Noto Sans CJK SC Regular/LICENSE.txt`。生成方式：按 Mapbox fontnik / `sdf-glyph-foundry` 的 `RenderSDF` 规格（24 px 无 hint、buffer 3 px、cutoff 25%、半径 8 px，`glyphs` protobuf，fontstack 名 `Noto Sans CJK SC Regular`）从该 OTF 重生成，range 文件名与原 Arial 一套完全相同（256 个）；结果 42,220 个字形（181 个非空 range + 75 个空占位）：CJK 统一表意 20,976、扩展 A 6,582、谚文音节 11,172、假名/标点/全角/兼容表意等其余。验证：256 个 pbf 全量回读结构 `bad=0`；真实 MapLibre GL JS 6.23.1 关闭本机表意字回退后加载本套字形，中文/拉丁/数字/标点/扩展 A 生僻字渲染正常（0 错误）。覆盖取舍：较原 Arial 一套新增 7,439 个码位（扩展 A 等），不再覆盖泰/老挝/藏/阿拉伯/印度系/亚美尼亚/格鲁吉亚、扩展希腊西里尔、中东欧变音拉丁字母、IPA 等 4,136 个非 CJK 次要文字码位；拉丁基本区、拉丁 1 区、CJK、谚文、假名、全角形式保留。不随 npm 分发。 |
 | `public/data/json/mapbox_glyphs/Open Sans Regular/`（SDF 字形 pbf ×256，未改动） | **来源与版本未记录 → 待确认**（见待确认清单 #10）。Open Sans 字体家族现行许可为 SIL OFL 1.1（Google Fonts `ofl/opensans/OFL.txt`：Copyright 2020 The Open Sans Project Authors；早期版本曾用 Apache-2.0），但本套 pbf 由哪个版本、何种工具生成未核实。实测仅 15 个 range 非空、883 个字形，集中在拉丁/希腊/西里尔字母与标点，CJK 为 0 字形（空占位）。 |
 
+### 实时天气数据（运行时在线获取，不随仓库分发）
+
+示例 144「统一天气系统」的「拉取实时天气」按经纬度请求下列免 Key 公开天气接口；**仅在页面显式点击（或调试钩子 `fetchRealtime` 显式调用）时才请求**，引擎与测试运行时不自动联网（测试用本机探针响应的离线副本 `tests/dataSource/fixtures/realtimeWeather/openmeteo.json`、`metno.json`、`wttr.json`，采集于 2026-12-24）。请求只带取整到 0.01° 的经纬度与固定参数，不附带任何项目 / 用户信息。接入代码：`src/dataSource/RealtimeWeather.ts`。
+
+| 服务 | 接口 | 许可 / 署名要求 | 说明 |
+|---|---|---|---|
+| Open-Meteo（主源） | `https://api.open-meteo.com/v1/forecast` | CC BY 4.0；署名「Weather data by Open-Meteo.com」（页面面板显示） | 全球预报，免 Key，CORS 放开 |
+| MET Norway Locationforecast（备源） | `https://api.met.no/weatherapi/locationforecast/2.0/compact` | CC BY 4.0 / NLOD（挪威开放政府数据许可）；署名「Weather data from MET Norway」 | 全球预报，免 Key；服务条款要求可识别的 User-Agent（浏览器脚本不可改，使用浏览器自带 UA，故仅作备源） |
+| wttr.in（兜底） | `https://wttr.in/<lat>,<lon>?format=j1` | 数据来自 World Weather Online；署名「Weather data via wttr.in (World Weather Online)」 | 免 Key；字段较粗（无降雪量 / 观测时间戳） |
+
 ## 表 3 · 依赖与外部服务
 
 ### 运行时依赖（package.json dependencies）

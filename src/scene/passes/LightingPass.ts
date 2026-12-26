@@ -7,8 +7,12 @@ import { CAMERA_UBO_SIZE, writeCameraUniforms } from '../../renderer/CameraUnifo
 import {
   LIGHTING_GROUP3_BINDINGS,
   PBR_PARAMS_UBO_BYTES,
+  WEATHER_SURFACE_UBO_BYTES,
+  packWeatherSurface,
+  weatherTileAnchor,
   selectLightingShader,
 } from '../../shaders/LightingShader';
+// W3（波 C）：WeatherSurfaceParams 扩为 32 B（2 × vec4，布局 / 打包单一来源 LightingShader.ts）。
 import { AERIAL_PARAMS_UBO_BYTES } from '../../shaders/AtmosphereSkyShader';
 import type { ShadowReceiverBinding } from '../../shadow/ShadowMap';
 import { LOCAL_LIGHT_UBO_BYTES } from '../LocalLight';
@@ -74,6 +78,8 @@ export class LightingPass implements IPass {
   private _pipeline: GPURenderPipeline | null = null;
   private _cameraBindGroup: GPUBindGroup | null = null;
   private _gbufferBindGroup: GPUBindGroup | null = null;
+  /** W3：resize 后组 0（binding 3 = G-Buffer 深度）待重建；在下次 execute 开头惰性重建。 */
+  private _gbufferBg0Dirty = false;
 
   private _cameraUniformBuffer: GPUBuffer;
   private _lightingUniformBuffer: GPUBuffer;
@@ -140,6 +146,20 @@ export class LightingPass implements IPass {
   private _pbrParamsUBO: GPUBuffer;
   /** 当前 IBL 标定系数（缺省 1；`scene.pbr.iblScale` 待真机标定）。 */
   private _pbrIblScale = 1;
+
+  /**
+   * W3 天气地表参数（波 A：wetness / snowCover / precipIntensity；波 C：动画时间 + 相机 16 m tile 锚点）。
+   * 组 0 binding 2 的 32 B UBO；组 0 是全部 16 个变体共有的绑定点，故不加 shader 变体也能对所有变体生效。
+   * 缺省全 0 → 着色器 weatherSurface 分支不进，旧画面逐位不变。时间由本 pass 自持（performance.now()/1000），
+   * 激活期间每帧在 execute 里随相机锚点重传（动画：涟漪 / 溅水）；未激活时 0 次额外上传（零开销零回归）。
+   */
+  private _weatherSurfaceUBO: GPUBuffer;
+  private _weatherWetness = 0;
+  private _weatherSnowCover = 0;
+  private _weatherPrecipIntensity = 0;
+  /** 相机所在 16 m tile 的整数索引 + tile 内局部坐标（归一化 ECEF；updateCamera 用 f64 位置差值求得）。 */
+  private _weatherAnchor: { tileX: number; tileZ: number; relX: number; relZ: number } = { tileX: 0, tileZ: 0, relX: 0, relZ: 0 };
+  private _destroyed = false;
 
   /**
    * A1 CSSM 阴影源（ShadowMap.receiverBinding()）。null = 无阴影管线
@@ -247,6 +267,53 @@ export class LightingPass implements IPass {
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     this._writePbrParams();
+    // W3 WeatherSurface UBO（32 B：params @0 [wet, snow, precip, tileIndexX] + anim @16 [timeSec, camRelX, camRelZ, tileIndexZ]）。
+    // 新建缓冲内容零初始化 = 缺省全 0（零回归闸），无需构造期上传。
+    this._weatherSurfaceUBO = device.createBuffer({
+      label: 'LightingPass.WeatherSurfaceUBO',
+      size:  WEATHER_SURFACE_UBO_BYTES,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+  }
+
+  /** W3 动画时间源（秒）：本 pass 自持，不改 WeatherSystem；性能计时不可用时退回 Date.now()。 */
+  private _nowSec(): number {
+    const perf = (globalThis as { performance?: { now?: () => number } }).performance;
+    if (perf && typeof perf.now === 'function') return perf.now() / 1000;
+    return Date.now() / 1000;
+  }
+
+  /**
+   * W3：天气地表参数（湿 / 积雪 / 降水强度，均钳 0..1；非有限值按 0）。只写 UBO，不重建管线。
+   * 缺省全 0 = 旧画面逐位不变；值未变直接返回（不重复上传）。激活期间 execute 每帧刷新时间 / 相机锚点。
+   */
+  setWeatherSurface(p: { wetness?: number; snowCover?: number; precipIntensity?: number }): void {
+    if (this._destroyed) return;
+    const clamp01 = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v)
+      ? Math.min(Math.max(v, 0), 1) : 0);
+    const w = clamp01(p?.wetness);
+    const s = clamp01(p?.snowCover);
+    const pr = clamp01(p?.precipIntensity);
+    if (w === this._weatherWetness && s === this._weatherSnowCover && pr === this._weatherPrecipIntensity) return;
+    this._weatherWetness = w;
+    this._weatherSnowCover = s;
+    this._weatherPrecipIntensity = pr;
+    this._writeWeatherSurface(this._nowSec());
+  }
+
+  /** WeatherSurfaceParams UBO 写入（packWeatherSurface：8 floats / 32 B，单一来源 LightingShader.ts）。 */
+  private _writeWeatherSurface(timeSec: number): void {
+    const data = packWeatherSurface({
+      wetness: this._weatherWetness,
+      snowCover: this._weatherSnowCover,
+      precipIntensity: this._weatherPrecipIntensity,
+    }, timeSec, this._weatherAnchor);
+    this._context.writeBuffer(this._weatherSurfaceUBO, 0, data);
+  }
+
+  /** 天气地表是否激活（任一参数非零）；未激活时 execute 不上传（缺省零开销 / 零写）。 */
+  private _weatherSurfaceActive(): boolean {
+    return this._weatherWetness > 0 || this._weatherSnowCover > 0 || this._weatherPrecipIntensity > 0;
   }
 
   /**
@@ -435,6 +502,10 @@ export class LightingPass implements IPass {
       entries: [
         { binding: 0, visibility: GPUShaderStage.FRAGMENT | GPUShaderStage.VERTEX, buffer: { type: 'uniform' } },
         { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+        // W2-F6 / W3 天气地表（WeatherSurfaceParams 32 B）：全部变体共有的组 0，缺省全 0 零回归。
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform', minBindingSize: WEATHER_SURFACE_UBO_BYTES } },
+        // W3：G-Buffer 深度（只在天气激活分支里 textureLoad 重建相机相对位置 relW，供亚米级涟漪 / 溅水）。
+        { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
       ],
     });
 
@@ -575,15 +646,9 @@ export class LightingPass implements IPass {
       primitive: { topology: 'triangle-list', cullMode: 'none' },
     });
 
-    // Group 0: camera + lighting uniforms
-    this._cameraBindGroup = device.createBindGroup({
-      label:  'Lighting.BG0',
-      layout: bindGroupLayout0,
-      entries: [
-        { binding: 0, resource: { buffer: this._cameraUniformBuffer } },
-        { binding: 1, resource: { buffer: this._lightingUniformBuffer } },
-      ],
-    });
+    // Group 0: camera + lighting uniforms + weather surface (+ W3 G-Buffer depth for relW reconstruction)
+    this._cameraBindGroup = this._createCameraBindGroup(bindGroupLayout0);
+    this._gbufferBg0Dirty = false;
 
     // Group 1: G-Buffer textures
     const gb = this._gbufferPass.textures;
@@ -665,6 +730,9 @@ export class LightingPass implements IPass {
    * Update camera uniform buffer.
    */
   updateCamera(camera: Camera): void {
+    // W3：相机 16 m tile 锚点（f64 位置减去 tile 原点后落 f32 → tile 内局部坐标亚微米精度；
+    // 必须每帧在去重 early-return 之前更新：相机移动时即使其他载荷未变，锚点也要跟上）。
+    this._weatherAnchor = weatherTileAnchor(camera.position.x, camera.position.z);
     // 复用缓冲：writeCameraUniforms 只写固定下标（未用槽保持 0），与每次 new 的全零数组逐位一致。
     const data = this._cameraUboData;
     // Layout lives in src/renderer/CameraUniforms.ts (single source of truth).
@@ -734,6 +802,30 @@ export class LightingPass implements IPass {
    */
   resize(_width: number, _height: number): void {
     this._rebuildGBufferBindGroup();
+    // W3：组 0 binding 3 也引用 G-Buffer 深度（旧视图随 resize 作废）。这里只打脏标记，
+    // 等下次 execute 开头重建：resize 本身仍只新建 BG1（不破坏「resize 只重建 G-Buffer 组」的既有契约），
+    // 且 resize 后若未再渲染就不做无用创建。
+    if (this._pipeline) this._gbufferBg0Dirty = true;
+  }
+
+  /**
+   * 组 0（相机 + 灯光 + 天气地表 + W3 G-Buffer 深度）。深度视图随 GBufferPass resize 变化，
+   * 变化后由 execute 惰性重建（见 resize）。缺 depthView（仅测试桩）时不发 binding 3。
+   */
+  private _createCameraBindGroup(layout: GPUBindGroupLayout): GPUBindGroup {
+    const entries: GPUBindGroupEntry[] = [
+      { binding: 0, resource: { buffer: this._cameraUniformBuffer } },
+      { binding: 1, resource: { buffer: this._lightingUniformBuffer } },
+      // W2-F6 / W3 天气地表参数（组 0 binding 2，见 BGL0）
+      { binding: 2, resource: { buffer: this._weatherSurfaceUBO } },
+    ];
+    const depthGb0 = this._gbufferPass.textures.depthView;
+    if (depthGb0) entries.push({ binding: 3, resource: depthGb0 });
+    return this._context.device.createBindGroup({
+      label:  'Lighting.BG0',
+      layout,
+      entries,
+    });
   }
 
   /**
@@ -742,8 +834,8 @@ export class LightingPass implements IPass {
   private _rebuildGBufferBindGroup(): void {
     if (!this._pipeline) return;
     const device = this._context.device;
-    const layout = this._pipeline.getBindGroupLayout(1);
     const gb = this._gbufferPass.textures;
+    const layout = this._pipeline.getBindGroupLayout(1);
     this._gbufferBindGroup = device.createBindGroup({
       label:  'Lighting.BG1',
       layout,
@@ -784,6 +876,13 @@ export class LightingPass implements IPass {
       return;
     }
 
+    // W3：resize 后的首次 execute 用新 G-Buffer 深度视图重建组 0（只此一帧创建，之后零开销）。
+    if (this._gbufferBg0Dirty && this._pipeline) {
+      this._gbufferBg0Dirty = false;
+      this._cameraBindGroup = this._createCameraBindGroup(this._pipeline.getBindGroupLayout(0));
+    }
+    // W3：天气地表激活期间每帧刷新 UBO（动画时间 + 相机 tile 锚点）；未激活（全 0）时零上传 → 零回归。
+    if (this._weatherSurfaceActive() && !this._destroyed) this._writeWeatherSurface(this._nowSec());
     // HDR 路径背景更暗（(0,0,0.02,1)）：后续 bloom 阈值提取不被背景抬亮
     this._colorAttachment.view = outputView;
     this._colorAttachment.clearValue = this._hdr ? this._clearHdr : this._clearLdr;
@@ -809,10 +908,12 @@ export class LightingPass implements IPass {
   }
 
   destroy(): void {
+    this._destroyed = true;
     this._cameraUniformBuffer.destroy();
     this._lightingUniformBuffer.destroy();
     this._aerialUBO.destroy();
     this._pbrParamsUBO.destroy();
+    this._weatherSurfaceUBO.destroy();
   }
 }
 

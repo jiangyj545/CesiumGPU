@@ -6,7 +6,8 @@ An independent **WebGPU** 3D globe rendering engine with a CesiumJS-like API, wr
 CesiumGPU contains no CesiumJS source code and does not depend on CesiumJS.
 
 > **Project status**: version `0.2.0` was published to npm on 2026-12-25 — install with
-> `npm install cesiumgpu`. The API is a compatible subset of CesiumJS, not a drop-in
+> `npm install cesiumgpu`. The next version `0.3.0` (unified weather system W1–W9) is in development
+> and not yet published to npm. The API is a compatible subset of CesiumJS, not a drop-in
 > replacement; see the [migration guide from CesiumJS](docs/guides/migration-from-cesium.md) (Chinese).
 
 ## Highlights

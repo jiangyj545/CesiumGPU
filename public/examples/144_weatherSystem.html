@@ -1,0 +1,721 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 144：统一天气系统 · 全场景联动与实时天气 - CesiumGPU</title>
+  <link rel="icon" href="data:," />
+  <style>
+    .cg-panel{position:absolute;top:12px;left:12px;z-index:9000;width:280px;max-width:280px;min-width:0;
+      box-sizing:border-box;padding:8px 10px;background:rgba(10,18,30,.86);border:1px solid rgba(120,180,255,.28);
+      border-radius:8px;color:#d8e8ff;box-shadow:0 2px 14px rgba(0,0,0,.45);
+      font:12px/1.5 system-ui,sans-serif}
+    .cg-panel.collapsed{width:auto;padding:3px 4px}
+    .cg-panel.collapsed #panelBody{display:none}
+    .cg-panel .toggle{float:right;margin:0 0 2px 6px;padding:1px 7px;font-size:11px}
+    .cg-panel h1{font-size:12.5px;line-height:1.4;margin:0 0 5px;color:#9fd0ff}
+    .cg-panel .desc{font-size:11px;line-height:1.5;color:#9db4d0;margin-bottom:6px}
+    .cg-panel .desc b{color:#cfe4ff;font-weight:600}
+    .cg-panel label{display:flex;align-items:center;gap:5px;margin:3px 0;flex-wrap:wrap}
+    .cg-panel button{background:#1d3a5c;color:#d8e8ff;border:1px solid rgba(120,180,255,.35);border-radius:4px;padding:2px 6px;margin:0 2px 2px 0;cursor:pointer;font-size:12px}
+    .cg-panel button:hover{background:#27507c}
+    .cg-panel button.on{background:#2b6a4a;border-color:rgba(110,230,150,.6)}
+    .cg-panel button:disabled{opacity:.5;cursor:default}
+    #presetBtns{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:3px;margin:4px 0}
+    #presetBtns button{margin:0;padding:2px 0;font-size:12px;text-align:center}
+    .cg-panel progress{flex:1;min-width:70px;height:9px}
+    .cg-panel .val{min-width:38px;text-align:right;color:#8fc7ff;font-variant-numeric:tabular-nums}
+    .cg-panel .metrics{margin-top:5px;padding:5px 6px;background:rgba(20,38,62,.65);border-radius:6px;font-size:11px;line-height:1.45;white-space:pre-line;font-variant-numeric:tabular-nums}
+    .cg-panel .sub{margin-top:6px;font-size:11px;color:#cfe4ff;font-weight:600}
+    .cg-panel .status{margin-top:3px;font-size:10.5px;color:#8fa8c8;white-space:pre-line}
+    .cg-panel input[type=number]{width:62px;background:#12233a;color:#d8e8ff;border:1px solid rgba(120,180,255,.3);border-radius:4px;padding:1px 4px}
+  </style>
+</head>
+<body style="margin:0;background:#000">
+  <div id="cesiumContainer" style="position:absolute;inset:0"></div>
+  <div class="cg-panel" id="panel">
+    <button id="panelToggle" class="toggle" title="收起 / 展开面板" aria-expanded="true">收起 ◂</button>
+    <div id="panelBody">
+    <h1>144 统一天气系统 · 全场景联动与实时天气（W1 + W9）</h1>
+    <div class="desc">
+      <b>一个天气状态驱动全场</b>：太阳直射 / 天光、云的厚薄与明暗、雾的浓淡与颜色、雨雪、闪电、曝光都读同一份状态；
+      切天气时整张状态表在 8 秒内平滑过渡（云量按画面变化配速：稀疏积云段加快、云盖成形带放慢；其余字段线性），各部件一起连续变化。<br />
+      <b>实时天气</b>按经纬度拉取公开数据源（Open-Meteo → MET Norway → wttr.in），换算成同一套状态后平滑过渡；
+      只有点击「拉取实时天气」时才联网，不点则完全离线可用。<br />
+      <b>体积云（W2）</b>：默认用 3D 噪声光线步进的体积云（积云 / 层云 / 积雨云随天气切换、云影投在地形上）；
+      面板底部可一键切回旧版 <code>CloudLayer</code> 对照。
+    </div>
+    <div id="presetBtns">
+      <button data-preset="clear" class="on">晴</button><button data-preset="partlyCloudy">多云</button><button data-preset="overcast">阴</button><button data-preset="drizzle">毛毛雨</button><button data-preset="rain">中雨</button><button data-preset="heavyRain">暴雨</button><button data-preset="thunderstorm">雷暴</button><button data-preset="snow">雪</button><button data-preset="blizzard">暴雪</button><button data-preset="fog">雾</button>
+    </div>
+    <label>过渡 8 s <progress id="transBar" max="1" value="1"></progress><span class="val" id="transVal">100%</span></label>
+    <label>机位 <button data-view="far" class="on">远眺</button><button data-view="mid">中景</button><button data-view="ground">近地</button></label>
+    <label>云 <button id="vcToggle" data-testid="vc-toggle" title="在体积云（光线步进 raymarch）与旧版 CloudLayer 之间切换">体积云：开</button><span class="val" id="vcMode">体积（high）</span></label>
+    <label>质量 <button id="wqOff" data-testid="wq-off" title="关：只跑天气状态机，不挂载任何特效（灯 / 天 / 云 / 雨雪 / 闪电 / 后处理都不驱动）">关</button><button id="wqLow" data-testid="wq-low" title="低：仅雨雪粒子 + 灯 / 天 / 云 / 雾（旧粒子：不锚定、不受光），体积云低档；无雾散射 / 流动、无闪电本体 / 云内方位 / 镜头雨滴 / GodRays">低</button><button id="wqMid" data-testid="wq-mid" title="中：全部特效但无涟漪溅水、无雾流动、无镜头雨滴；体积云中档；GodRays 照常">中</button><button id="wqHigh" data-testid="wq-high" class="on" title="高：全部特效（粒子受光 + 世界锚定 + 湿膜积雪涟漪溅水 + 雾散射 / 流动 + 闪电本体 + 云内方位 + 镜头雨滴 + GodRays），体积云保持自身质量档">高</button></label>
+    <label>效果 <button id="boltToggle" data-testid="bolt-toggle" title="闪电几何本体（折线 + 分叉 + 多回击）；关掉只隐藏折线，整屏闪白 / 云内照亮 / 雷声照常">闪电本体：开</button><button id="lensToggle" data-testid="lens-toggle" title="镜头雨滴（仰视淋雨时镜头上的水珠与流痕；采样 sceneColorHistory；晴天零开销）">镜头雨滴：关</button><button id="soundToggle" data-testid="sound-toggle" title="雨声 / 风声 / 雷声（纯 WebAudio 合成；点击后启动，失败不影响渲染）">声音：关</button></label>
+    <div class="metrics" id="readout">初始化中…</div>
+    <div class="sub">实时天气（仅点击按钮时联网；请求只带取整到 0.01° 的经纬度）</div>
+    <label>纬度 <input id="latIn" type="number" step="0.01" value="27.70" /> 经度 <input id="lonIn" type="number" step="0.01" value="117.66" /></label>
+    <label><button id="fetchBtn">拉取实时天气</button></label>
+    <div class="status" id="wxInfo">未拉取 —— 离线可用，只有点击按钮才向天气源发请求。</div>
+    <div class="status" id="status">地形与天气系统初始化中…</div>
+    </div>
+  </div>
+  <script src="./js/demo-utils.js"></script>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+    // W6 声音（波 D 轨 C）：audio 是叶子层、不进引擎 barrel，只能在示例页接线（构造不建 AudioContext）。
+    import { AudioBus } from '/src/audio/AudioBus.ts';
+    import { ThunderSynth } from '/src/audio/ThunderSynth.ts';
+    import { WeatherSoundscape } from '/src/audio/WeatherSoundscape.ts';
+
+    const DEG = Math.PI / 180;
+    const URL_PARAMS = new URLSearchParams(location.search);
+    // 锚点：福建武夷山一带（真实山林影像：大片绿色、无城区 / 大河；与 143 页同区）
+    const ANCHOR = { lon: 117.66, lat: 27.70 };
+    const M_PER_DEG_LAT = 111132.95;
+    const M_PER_DEG_LON = 111319.49 * Math.cos(ANCHOR.lat * DEG);
+    const SUN_AZIMUTH_DEG = 225;   // 西南（0 = 北、顺时针）
+    const SUN_ELEVATION_DEG = 32;
+    const TERRAIN_LEVEL = 14;
+    const GROUND_EYE_M = 1.7;
+    // 观感基准（与 WeatherSystem 的基准快照配合：clear 预设倍率全为 1 → 下面的值就是晴天画面）
+    const SUN_INTENSITY = 1.4;
+    const AMBIENT_INTENSITY = 0.62;
+    const SKY_SUN_INTENSITY = 5.5;
+    const EXPOSURE_BASE = 0.7;
+    const FOG_ART = 0.13;          // 能见度 → 消光系数的艺术系数（WeatherMath.weatherFogSigma 的标定基准：σ = art·(V/40000)^0.6·3.912/V，浓雾区另行加浓；0.22 会让各档雾约 +70%）
+    const HAZE_COLOR = [0.52, 0.62, 0.78]; // 晴空雾色（线性；向地平线天色靠）
+    // W2-F2：云底离地高度（米）。3900 m 让远眺（离地 2500 m + 地形）/ 中景 / 近地三机位的椭球高
+    // 都 ≤ 云底 − 600 m（stats() 输出 camAltM / cloudBaseM 供复核）；雨雪 sizeScale 由 WeatherSystem 缺省给（雨 16 / 雪 12）。
+    const CLOUD_BASE_M = 3900;
+    const CLOUD_CLEARANCE_M = 600;
+    // 天气 W2：体积云云层厚度（米）——云底 CLOUD_BASE_M、云顶 CLOUD_BASE_M + CLOUD_TOP_M = 9100 m 椭球高；
+    // 5200 m 的厚度让雷暴（cumulonimbus）能长出贯穿云层的高云塔（旧 CloudLayer 单球壳没有厚度，不用它）。
+    const CLOUD_TOP_M = 5200;
+    // W1-R2：高度雾层的参考海拔（米）= 合成 DEM 在 ±4 km 网格上的最低高程（terrainHeight 最低 33.2 m，位于 (−800, −200)）：
+    // 雾/雪/雷暴的雾层密度 σ(h)=σ·exp(−max(h−floor,0)/H) 从谷底往上衰减 → 远眺谷底成雾海、山脊逐层露出。
+    const FOG_FLOOR_ALT_M = 33;
+    const TRANSITION_SEC = 8;
+    const PRESET_ORDER = ['clear', 'partlyCloudy', 'overcast', 'drizzle', 'rain', 'heavyRain', 'thunderstorm', 'snow', 'blizzard', 'fog'];
+    const PRESET_LABEL = { clear: '晴', partlyCloudy: '多云', overcast: '阴', drizzle: '毛毛雨', rain: '中雨', heavyRain: '暴雨', thunderstorm: '雷暴', snow: '雪', blizzard: '暴雪', fog: '雾' };
+
+    // ── 合成地形（解析函数；米；e / n = 相对锚点的东 / 北米数）：盆地 + 环抱山脊 + 蜿蜒谷地 ──
+    // 山脊半径 4.8 km、宽 1.3 km、高约 360 m（脊线随方位起伏）；盆地内缓丘（三档起伏）+ 一条从西向东的谷地；
+    // 各项取 ≥ 0 形式（谷底也不低于椭球面）。
+    const RIDGE_R0 = 4800, RIDGE_W = 1300, RIDGE_H = 360;
+    function terrainHeight(e, n) {
+      const r = Math.hypot(e, n), th = Math.atan2(n, e);
+      const crest = 1 + 0.22 * Math.sin(th * 3 + 0.5) + 0.1 * Math.sin(th * 6 + 1.9);
+      const x = (r - RIDGE_R0) / RIDGE_W;
+      const ridge = RIDGE_H * crest * Math.exp(-(x * x));
+      const hills = 46 * (0.5 + 0.5 * Math.sin(e / 410 + 0.7)) * (0.5 + 0.5 * Math.cos(n / 360 - 0.4));
+      const mid = 22 * (0.5 + 0.5 * Math.sin((0.6 * e + n) / 230 + 1.1));
+      const fine = 6 * (0.5 + 0.5 * Math.cos((n - 0.3 * e) / 120));
+      const vdn = (n - 250 * Math.sin(e / 900)) / 300;          // 谷地中心线
+      const valley = 34 * Math.exp(-(vdn * vdn));
+      return 60 + hills + mid + fine + ridge - valley;
+    }
+    const toEN = (lon, lat) => [(lon - ANCHOR.lon) * M_PER_DEG_LON, (lat - ANCHOR.lat) * M_PER_DEG_LAT];
+    const demFn = (lon, lat) => terrainHeight(...toEN(lon, lat));
+
+    // ── W2-F8 纯函数：近地机位选点——「站在山脊 / 坡顶，朝向下坡山谷」──────────────
+    // 输入 demFn(lon, lat) → 高程（米）、anchor { lon, lat }；输出机位视参 { e, n, agl, heading, pitch, near, groundM, dropM }。
+    // 候选点 = 锚点周围 0–6.2 km 的极坐标网格（半径 150 m × 方位 15°）；每个候选扫 72 个朝向（5° 步长），
+    // 取「前方 150 m 与 400 m 平均高程比站位低 ≥ 60 m」且 30–500 m 整体下坡的方向；
+    // 可行解里选「前方落差 + 0.8×山脊突出度 − 0.02×半径」最大者。确定性（无随机数）、不依赖地形缓存，可单测。
+    function pickGroundView(demFn, anchor) {
+      const mLat = 111132.95;
+      const mLon = 111319.49 * Math.cos(anchor.lat * DEG);
+      const heightAt = (e, n) => demFn(anchor.lon + e / mLon, anchor.lat + n / mLat);
+      const MIN_DROP_M = 60;
+      let best = null;
+      for (let r = 0; r <= 6200; r += 150) {
+        const nAz = r === 0 ? 1 : 24;
+        for (let ai = 0; ai < nAz; ai++) {
+          const az = (ai / nAz) * Math.PI * 2 + (r / 150) * 0.13; // 相邻半径错开方位，覆盖更密
+          const e = r * Math.sin(az), n = r * Math.cos(az);
+          const h0 = heightAt(e, n);
+          // 山脊 / 坡顶突出度：站位比周围 500 m 环平均高出多少
+          let ring = 0;
+          for (let k = 0; k < 8; k++) {
+            const a = k * Math.PI / 4;
+            ring += heightAt(e + 500 * Math.sin(a), n + 500 * Math.cos(a));
+          }
+          const prominence = h0 - ring / 8;
+          for (let hi = 0; hi < 72; hi++) {
+            const heading = hi * 5;                       // 度：0 = 北、顺时针
+            const hr = heading * DEG;
+            const dE = Math.sin(hr), dN = Math.cos(hr);
+            const h150 = heightAt(e + dE * 150, n + dN * 150);
+            const h400 = heightAt(e + dE * 400, n + dN * 400);
+            const drop = h0 - (h150 + h400) / 2;
+            if (drop < MIN_DROP_M) continue;
+            const h30 = heightAt(e + dE * 30, n + dN * 30);
+            const h500 = heightAt(e + dE * 500, n + dN * 500);
+            if (h30 > h0 - 1 || h500 > h150 + 15) continue; // 30–500 m 须整体下坡
+            const score = drop + 0.8 * prominence - 0.02 * r;
+            if (!best || score > best.score) best = { score, e, n, heading, drop, groundM: h0, prominence };
+          }
+        }
+      }
+      if (!best) {
+        // 兜底（DEM 极平坦）：锚点、朝北、+3° 仰角——仍返回合法机位。
+        return { e: 0, n: 0, agl: GROUND_EYE_M, heading: 0, pitch: 3, near: 1.0, groundM: heightAt(0, 0), dropM: 0, prominence: 0 };
+      }
+      // 取整后的站位重算高程 / 落差（dropM 与真实机位同点，便于单测逐位对账）。
+      const e = Math.round(best.e), n = Math.round(best.n);
+      const h0 = heightAt(e, n);
+      const hr = best.heading * DEG, dE = Math.sin(hr), dN = Math.cos(hr);
+      const drop = h0 - (heightAt(e + dE * 150, n + dN * 150) + heightAt(e + dE * 400, n + dN * 400)) / 2;
+      return {
+        e, n, agl: GROUND_EYE_M, heading: best.heading, pitch: 3, near: 1.0,
+        groundM: h0, dropM: drop, prominence: best.prominence,
+      };
+    }
+
+    // ── 机位（相对锚点的东 / 北米数 + 离地高度 + 朝向 / 俯仰；near = 近平面覆写，米）──
+    // 近地机位由 pickGroundView 从 DEM 选出（站山脊 / 坡顶朝向下坡山谷；+3° 仰角、离地 1.7 m、near 1 m）。
+    const VIEWS = {
+      far:    { e: -500, n: -1500, agl: 2500, heading: 8,  pitch: -10, near: 30 },
+      mid:    { e: -300, n: -650,  agl: 500,  heading: 12, pitch: -14, near: 8 },
+      ground: pickGroundView(demFn, ANCHOR),
+    };
+
+    async function demo(viewer) {
+      const $ = (id) => document.getElementById(id);
+      const scene = viewer.scene;
+      const context = viewer.context;
+
+      // ── W2-F8 面板可折叠：≤ 280 px（CSS）；收起后只剩「面板 ▸」小把手；window.__weather.setPanelVisible(bool) ──
+      let panelVisible = true;
+      function setPanelVisible(v) {
+        panelVisible = !!v;
+        $('panel').classList.toggle('collapsed', !panelVisible);
+        $('panelToggle').textContent = panelVisible ? '收起 ◂' : '面板 ▸';
+        $('panelToggle').setAttribute('aria-expanded', panelVisible ? 'true' : 'false');
+        return panelVisible;
+      }
+      $('panelToggle').onclick = () => setPanelVisible(!panelVisible);
+
+      // ── 0. 天空底色 + TAA + 后处理（ACES + 曝光：天气的曝光倍率要可见，必须有后处理链）──
+      scene.backgroundColor = new engine.Color(0.53, 0.66, 0.82, 1);
+      scene.taa.enabled = true;
+      const pp = scene.postProcess;
+      pp.enabled = true;
+      pp.toneMapping = 'aces';
+      pp.exposure = EXPOSURE_BASE;
+      pp.bloom.enabled = true;
+      pp.bloom.threshold = 0.9;
+      pp.bloom.intensity = 0.12;
+      pp.bloom.knee = 0.5;
+      pp.lensFlare.enabled = false;
+      pp.godRays.enabled = false;
+      viewer.globe.enableLighting = true; // 天气要能压暗地表：地形走光照
+
+      // ── 1. 合成地形（解析函数 + 预载，与 143 / 121 同款离线地形源）──
+      viewer.globe.setTerrainProvider(new engine.SyntheticTerrainProvider({ heightFunction: demFn, maximumLevel: TERRAIN_LEVEL }));
+      const terrain = viewer.globe.terrainLayer;
+      const margin = 6500; // 米（盖过环抱山脊 4.8 km + 1.3 km 宽）
+      const terrainReady = terrain.ensureRegion({
+        west: ANCHOR.lon - margin / M_PER_DEG_LON, east: ANCHOR.lon + margin / M_PER_DEG_LON,
+        south: ANCHOR.lat - margin / M_PER_DEG_LAT, north: ANCHOR.lat + margin / M_PER_DEG_LAT,
+      }, TERRAIN_LEVEL).catch((err) => console.warn('[144] 地形预载部分失败（合成源应即时返回）', err));
+      /** 地面高程（米）：已载瓦片的插值高程与解析 DEM 取大（近地机位不陷进粗网格）。 */
+      function groundHeightAt(lon, lat) {
+        const h = terrain.sampleHeight(lon, lat);
+        return Math.max(h > 0 ? h : 0, demFn(lon, lat));
+      }
+
+      // ── 2. 太阳：天空 / 云 / 场景首盏平行光用同一个方向（仰角 32°、方位西南）──
+      const cl = Math.cos(ANCHOR.lat * DEG), sl = Math.sin(ANCHOR.lat * DEG);
+      const co = Math.cos(ANCHOR.lon * DEG), so = Math.sin(ANCHOR.lon * DEG);
+      const enu = { east: [-so, co, 0], north: [-sl * co, -sl * so, cl], up: [cl * co, cl * so, sl] };
+      const az = SUN_AZIMUTH_DEG * DEG, el = SUN_ELEVATION_DEG * DEG;
+      const dE = Math.cos(el) * Math.sin(az), dN = Math.cos(el) * Math.cos(az), dU = Math.sin(el);
+      const sunDir = [0, 1, 2].map((k) => enu.east[k] * dE + enu.north[k] * dN + enu.up[k] * dU); // 指向太阳（ECEF）
+      // DirectionalLight.direction = 光传播方向（指向场景）= −指向太阳
+      scene.lights[0] = new engine.DirectionalLight({
+        direction: [-sunDir[0], -sunDir[1], -sunDir[2]], color: [1.0, 0.97, 0.92],
+        intensity: SUN_INTENSITY, ambientIntensity: AMBIENT_INTENSITY,
+      });
+
+      // ── 3. 物理大气天空（HDR 链：输出线性辐射，链尾统一 ACES）+ 云层 ──
+      const sky = new engine.AtmosphereSky(context, {
+        sunDirection: sunDir, starIntensity: 0,
+        sunIntensity: SKY_SUN_INTENSITY, sunDiskIntensity: 0.85, mieG: 0.8, mieScale: 0.012,
+        rayleighScale: 1.5, ozoneScale: 3.0, horizonHaze: { tint: [0.15, 0.40, 0.90], weight: 0.6, scale: 0.22 },
+      });
+      sky.setDepthView(() => (scene.gbufferPass ? scene.gbufferPass.getDepthView() : null));
+      sky.toneMapped = false;
+      scene.effects.add(sky);
+      // ── 3b. 云（W2）：工厂 buildClouds(kind) —— 'volumetric'（缺省）= 体积云 VolumetricClouds（3D 噪声 raymarch + 时域累积 + 云影）；
+      //     'layer' = 旧版 CloudLayer（单球壳云场，用于对照）。两者都在 sky 之后挂到 scene.effects，并接同一路云影代理。
+      function buildClouds(kind) {
+        if (kind === 'layer') {
+          const c = new engine.CloudLayer(context, { center: [ANCHOR.lon, ANCHOR.lat], sunDirection: sunDir, cloudHeightM: CLOUD_BASE_M, coverage: 0.45, density: 0.95 });
+          c.setDepthView(() => (scene.gbufferPass ? scene.gbufferPass.getDepthView() : null));
+          return c;
+        }
+        const c = new engine.VolumetricClouds({
+          context, center: [ANCHOR.lon, ANCHOR.lat], sunDirection: sunDir,
+          bottomM: CLOUD_BASE_M, topM: CLOUD_BASE_M + CLOUD_TOP_M, coverage: 0.45, quality: 'high',
+        });
+        c.setDepthView(() => (scene.gbufferPass ? scene.gbufferPass.getDepthView() : null));
+        return c;
+      }
+      let cloudKind = 'volumetric';
+      let clouds = buildClouds(cloudKind);
+      scene.effects.add(clouds);
+      // 云影接线（W2；只给体积云接）：Scene 每帧求值后喂 LightingPass.setCloudShadowSource；返回 null = 无云影。
+      // W2-R5：旧版 CloudLayer 的影贴图方区偏移 + 硬边（雪景远眺出现直边大暗区），切回旧版对照时不接云影 → 回到 W1 R5 观感。
+      scene.cloudShadowSource = () => (cloudKind === 'volumetric' ? clouds.cloudShadowSource : null);
+
+      // ── W6 / W7：效果开关（闪电本体 / 镜头雨滴）与声音（AudioBus + 雷声 + 连续声景；只追加，失败不影响渲染）──
+      // 构造不建 AudioContext；点「声音」按钮（或 setSound(true)）才 bus.resume() → WeatherSoundscape.start()；
+      // 首次 pointerdown / keydown 作为用户手势再保险一次（浏览器自动播放策略要求手势；声音关时不动）。
+      const bus = new AudioBus();
+      const thunder = new ThunderSynth(bus);
+      const sc = new WeatherSoundscape(bus);
+      let boltOn = true, lensOn = false, soundOn = false;
+      // W8 天气质量档（构造期档；切档 = destroy + 重建；?weather= 优先，其次 ?q= 档位映射，缺省 'high'）
+      const WQ_NAMES = ['off', 'low', 'medium', 'high'];
+      const WQ_LABEL = { off: '关', low: '低', medium: '中', high: '高' };
+      // 档名 → 按钮 id 显式映射（medium 的按钮 id 是 wqMid，不能按档名拼 'wq' + capitalized）
+      const WQ_BTN = { off: 'wqOff', low: 'wqLow', medium: 'wqMid', high: 'wqHigh' };
+      const WQ_CLOUD_FROM_TIER = { low: 'low', mid: 'medium', high: 'high' };
+      const WQ_NO_FX_TITLE = '当前质量档不含此效果';
+      const BOLT_TITLE = '闪电几何本体（折线 + 分叉 + 多回击）；关掉只隐藏折线，整屏闪白 / 云内照亮 / 雷声照常';
+      const LENS_TITLE = '镜头雨滴（仰视淋雨时镜头上的水珠与流痕；采样 sceneColorHistory；晴天零开销）';
+      let wqName = engine.weatherQualityFromUrl(location.search) ?? (WQ_CLOUD_FROM_TIER[engine.qualityFromUrl(location.search)] ?? 'high');
+      function startAudio() {
+        try {
+          Promise.resolve(bus.resume()).then(() => sc.start()).catch((err) => {
+            console.error('[144] 声景启动失败（不影响渲染）', err);
+          });
+        } catch (err) {
+          console.error('[144] 声景启动失败（不影响渲染）', err);
+        }
+      }
+      function onAudioGesture() { if (soundOn) startAudio(); }
+      window.addEventListener('pointerdown', onAudioGesture, { once: true });
+      window.addEventListener('keydown', onAudioGesture, { once: true });
+      function updateFxUi() {
+        const set = (id, text, on) => {
+          const b = $(id);
+          if (!b) return;
+          b.textContent = text;
+          b.classList.toggle('on', on);
+          b.setAttribute('aria-pressed', on ? 'true' : 'false');
+        };
+        const qp = engine.WEATHER_QUALITY_PRESETS[wqName];
+        set('boltToggle', `闪电本体：${boltOn ? '开' : '关'}`, qp.lightningBolt && boltOn);
+        set('lensToggle', `镜头雨滴：${lensOn ? '开' : '关'}`, qp.lensDroplets && lensOn);
+        set('soundToggle', `声音：${soundOn ? '开' : '关'}`, soundOn);
+      }
+      /** W8：质量按钮 on / aria + 本体 / 镜头按钮 disabled / title（按 engine.WEATHER_QUALITY_PRESETS[wqName] 能力表）。 */
+      function updateQualityUi() {
+        const qp = engine.WEATHER_QUALITY_PRESETS[wqName];
+        for (const k of WQ_NAMES) {
+          const b = $(WQ_BTN[k]);
+          if (!b) continue;
+          b.classList.toggle('on', k === wqName);
+          b.setAttribute('aria-pressed', k === wqName ? 'true' : 'false');
+        }
+        const bt = $('boltToggle');
+        if (bt) { bt.disabled = !qp.lightningBolt; bt.title = qp.lightningBolt ? BOLT_TITLE : WQ_NO_FX_TITLE; }
+        const lt = $('lensToggle');
+        if (lt) { lt.disabled = !qp.lensDroplets; lt.title = qp.lensDroplets ? LENS_TITLE : WQ_NO_FX_TITLE; }
+      }
+      /**
+       * 把当前闪电本体的雷声回调挂到 (new) weather 上（重建后必须重挂），并按 boltOn 经 WeatherSystem API 应用本体显隐。
+       * W6 R2：不再直接写 bolt.show —— `_apply()` 每帧按 `!_hidden && _boltVisible` 重算 show，直接写会被覆盖；
+       * 走 setLightningBoltVisible 后开关才真正有效（只关几何折线；整屏闪白 / 云内方位照亮 / 雷声照常）。
+       */
+      function hookBoltAudio() {
+        const bolt = weather.lightningBolt;
+        weather.setLightningBoltVisible(boltOn);
+        if (!bolt) return;
+        bolt.onStrike = (ev) => { if (soundOn) thunder.play(ev.strength, ev.distanceM); };
+      }
+      function setBolt(on) {
+        if (!engine.WEATHER_QUALITY_PRESETS[wqName].lightningBolt) return false; // W8：当前档无本体 → 安全 no-op
+        boltOn = !!on;
+        weather.setLightningBoltVisible(boltOn);
+        updateFxUi();
+        return boltOn;
+      }
+      function setLens(on) {
+        const next = !!on;
+        if (next === lensOn) return lensOn;
+        if (next && !engine.WEATHER_QUALITY_PRESETS[wqName].lensDroplets) return false; // W8：非 high 档不建镜头雨滴（不重建）
+        const presetName = weather.target.preset; // 同 setCloudKind：记录目标预设（过渡中即终点预设）
+        weather.destroy();                        // 恢复基准并移除旧的自建特效（含旧 LensDroplets）
+        lensOn = next;
+        weather = new engine.WeatherSystem({ ...weatherOptions(presetName) }); // lens 选项随 weatherOptions 带上
+        hookBoltAudio();
+        updateFxUi();
+        updateHud();
+        return lensOn;
+      }
+      function setSound(on) {
+        soundOn = !!on;
+        if (soundOn) startAudio();
+        else sc.update({ rainIntensity: 0, snowIntensity: 0, windSpeedMs: 0, gustMs: 0 }); // 平滑归零，不 dispose
+        updateFxUi();
+        return soundOn;
+      }
+      /**
+       * W8：切天气质量档（构造期档；同 setCloudKind / setLens 的重建路径）。记录目标预设 → destroy → 新 WeatherSystem
+       * （quality: name；low / medium 的体积云档由构造期应用）→ 体积云非 null 档时再显式 clouds.setQuality（幂等；放在新建之后，
+       * 让新系统的体积云基准记下改档前的原档，destroy 才能恢复）→ hookBoltAudio / UI / HUD。非法名返回 null；同档不重建。
+       */
+      function setQuality(name) {
+        if (!WQ_NAMES.includes(name)) return null;
+        if (name === wqName) return wqName;
+        const presetName = weather.target.preset;
+        weather.destroy();
+        wqName = name;
+        weather = new engine.WeatherSystem({ ...weatherOptions(presetName), quality: name });
+        const qc = engine.WEATHER_QUALITY_PRESETS[name].cloudQuality;
+        if (cloudKind === 'volumetric' && qc && typeof clouds.setQuality === 'function') clouds.setQuality(qc);
+        hookBoltAudio();
+        updateFxUi();
+        updateQualityUi();
+        updateVcUi();
+        updateHud();
+        return wqName;
+      }
+      // ── 4. 统一天气系统：自建雨 / 雪 / 闪电 / 雾并驱动上面的灯 / 天空 / 云 / 曝光 ──
+      // weather 可重建（切换体积云 / 旧版时先 destroy 再按同一份选项新建，初始预设 = 切换前记录的目标预设）；
+      // 下面的 HUD / 预设 / 机位 / 实时天气 / __weather 钩子都经闭包读当前绑定，重建后自动指向新实例。
+      const weatherOptions = (initialPreset) => ({
+        context, scene, camera: viewer.camera, cloud: clouds, sky,
+        // 雨 / 雪 sizeScale（16 / 12）与实例上限（40000 / 16000）用 WeatherSystem 的缺省值（W2-F7）。
+        initialPreset, hazeColor: HAZE_COLOR, fogArtFactor: FOG_ART, fogFloorAltM: FOG_FLOOR_ALT_M,
+        precipArea: { width: 600, height: 420, depth: 600 },
+        // W6 / W7 / D2a：闪电几何本体缺省启用（boltOn 只切本体 show，不重建）；镜头雨滴缺省关（lensOn 切换时重建天气系统）；
+        // GodRays 由天气预设表驱动（太阳同源，太阳不在画面内自动关）。
+        lightningBolt: true, lens: lensOn, godRays: true,
+        quality: wqName, // W8：天气质量档（构造期档；缺省 high；切档由 setQuality 重建）
+      });
+      let weather = new engine.WeatherSystem({ ...weatherOptions('clear') });
+      hookBoltAudio(); // W6：初始天气系统的闪电本体重挂雷声回调（setCloudKind / setLens 重建后同样重挂）
+      updateFxUi();
+      updateQualityUi(); // W8：按初始质量档（?weather= / ?q= / 缺省 high）刷新按钮 on / 禁用态
+      // W2-F2 机位高度自检：三机位椭球高（地面高程 + AGL）须 ≤ 云底 − 600 m；地面点用 DEM 解析高程
+      // （不是 terrain.sampleHeight 缓存）→ 与真实地形一致的最坏估计；stats() 也输出实测 camAltM。
+      const camAltByView = {};
+      for (const name of Object.keys(VIEWS)) {
+        const v = VIEWS[name];
+        const lon = ANCHOR.lon + v.e / M_PER_DEG_LON, lat = ANCHOR.lat + v.n / M_PER_DEG_LAT;
+        camAltByView[name] = demFn(lon, lat) + v.agl;
+      }
+      if (Math.max(...Object.values(camAltByView)) > CLOUD_BASE_M - CLOUD_CLEARANCE_M) {
+        console.warn('[144] 有机位高于 云底 − 600 m，请调 AGL 或 CLOUD_BASE_M', camAltByView);
+      }
+
+      // ── 5. 机位 ──
+      // 【引擎规则】camera.setView 的 Cartesian3 目的地按「米制 ECEF」解释（fromDegrees 直接给米制高）；
+      // 缺省近平面 = 椭球高 × 0.1，远眺 / 中景机位会被抬到几十 ~ 几百米、雨雪近处被裁 → 三个机位都覆写近平面。
+      let currentView = 'far';
+      function applyCamera(lon, lat, agl, headingDeg, pitchDeg, nearM) {
+        viewer.camera.setView({
+          destination: engine.Cartesian3.fromDegrees(lon, lat, groundHeightAt(lon, lat) + agl),
+          orientation: { heading: headingDeg * DEG, pitch: pitchDeg * DEG, roll: 0 },
+        });
+        viewer.camera.setNearOverrideM(nearM);
+        scene.taa.reset();
+        // W2：体积云的时域累积按上一帧相机重投影 —— 切机位（setView / setCamera）后丢弃历史，避免拖影 / 残影。
+        if (cloudKind === 'volumetric' && typeof clouds.resetHistory === 'function') clouds.resetHistory();
+      }
+      function viewLonLat(v) {
+        return [ANCHOR.lon + v.e / M_PER_DEG_LON, ANCHOR.lat + v.n / M_PER_DEG_LAT];
+      }
+      function setView(name) {
+        const v = VIEWS[name];
+        if (!v) return false;
+        currentView = name;
+        applyCamera(...viewLonLat(v), v.agl, v.heading, v.pitch, v.near);
+        for (const b of document.querySelectorAll('[data-view]')) b.classList.toggle('on', b.dataset.view === name);
+        return true;
+      }
+
+      // ── 6. 面板读数与实时天气 ──
+      function fmtVis(m) { return m >= 10000 ? `${(m / 1000).toFixed(0)} km` : `${Math.round(m)} m`; }
+      /** 云种类文案：体积（档位）/ 旧版（HUD 一行 + 面板云开关旁的读数）。 */
+      function cloudLabel() {
+        return cloudKind === 'volumetric' ? `体积（${clouds.quality}）` : '旧版';
+      }
+      function updateHud() {
+        const s = weather.state;
+        $('readout').textContent =
+          `预设 ${PRESET_LABEL[s.preset] || s.preset} · 云量 ${(s.cloudCover * 100).toFixed(0)}% · 云底压暗 ${(s.cloudDarkness * 100).toFixed(0)}%\n` +
+          `雨强 ${s.rainIntensity.toFixed(2)} · 雪强 ${s.snowIntensity.toFixed(2)} · 风 ${s.windDirDeg.toFixed(0)}°（吹向）/ ${s.windSpeedMs.toFixed(1)} m/s · 阵风 ${s.gustMs.toFixed(1)}\n` +
+          `能见度 ${fmtVis(s.visibilityM)} · 闪电 ${s.lightningPerMin.toFixed(1)} 次/分（闪光 ${weather.lightningFlash.toFixed(2)}）\n` +
+          `曝光倍率 ×${s.exposureScale.toFixed(2)}（基准 ×${EXPOSURE_BASE}）· 湿度 ${s.wetness.toFixed(2)} · 积雪 ${s.snowCover.toFixed(2)}\n` +
+          `太阳直射 ×${s.sunScale.toFixed(2)} · 环境光 ×${s.ambientScale.toFixed(2)} · 机位 ${currentView}\n` +
+          `质量：${WQ_LABEL[wqName]}\n` +
+          `云：${cloudLabel()} · 云型 ${s.cloudType}`;
+        $('transBar').value = weather.transition;
+        $('transVal').textContent = `${Math.round(weather.transition * 100)}%`;
+      }
+      function setPresetUi(name) {
+        for (const b of document.querySelectorAll('[data-preset]')) b.classList.toggle('on', b.dataset.preset === name);
+      }
+      function selectPreset(name) {
+        try {
+          weather.setPreset(name, { transitionSec: TRANSITION_SEC });
+        } catch (err) {
+          console.warn('[144] 未知预设', name, err);
+          return false;
+        }
+        setPresetUi(name);
+        return true;
+      }
+
+      // ── W2：体积云 / 旧版 CloudLayer 切换（重建云 + 按同一份构造选项重建天气系统：同预设、同机位）──
+      function updateVcUi() {
+        const on = cloudKind === 'volumetric';
+        const b = $('vcToggle');
+        b.textContent = `体积云：${on ? '开' : '关'}`;
+        b.classList.toggle('on', on);
+        b.setAttribute('aria-pressed', on ? 'true' : 'false');
+        $('vcMode').textContent = cloudLabel();
+      }
+      /** 切换云种类（'volumetric' | 'layer'）；返回当前种类。已是目标种类时直接返回，不重建。 */
+      function setCloudKind(kind) {
+        const next = kind === 'layer' ? 'layer' : 'volumetric';
+        if (next === cloudKind) return cloudKind;
+        const presetName = weather.target.preset; // 记录当前目标预设（过渡中即终点预设）
+        scene.effects.remove(clouds);
+        // 先销毁天气系统（它把灯 / 天空 / 曝光 / 云恢复到构造时基准），再销毁云本身 —— 不对已销毁的云调 setter。
+        weather.destroy();
+        clouds.destroy();
+        cloudKind = next;
+        clouds = buildClouds(cloudKind);
+        scene.effects.add(clouds);
+        weather = new engine.WeatherSystem({ ...weatherOptions(presetName) }); // 全部构造选项不变，初始预设 = 记录的预设
+        scene.cloudShadowSource = () => (cloudKind === 'volumetric' ? clouds.cloudShadowSource : null); // W2-R5：仅体积云接云影
+        scene.taa.reset();
+        if (typeof clouds.resetHistory === 'function') clouds.resetHistory();
+        hookBoltAudio(); // W6：新天气系统的闪电本体重新挂雷声回调并按 boltOn 同步显隐
+        updateVcUi();
+        updateQualityUi(); // W8：新体积云质量档（low / medium 由新 WeatherSystem 构造期 setQuality 应用）→ 刷新禁用态 / vcMode
+        updateHud();
+        return cloudKind;
+      }
+
+      // 实时天气：只有点按钮 / 调 fetchRealtime 时才联网（不自动请求）。
+      const wxCache = new engine.WeatherCache();
+      const PROVIDER_NAME = { 'open-meteo': 'Open-Meteo', 'met-no': 'MET Norway', 'wttr-in': 'wttr.in' };
+      /** 把调试钩子传进来的「模拟观测」（可只给几个字段）补成完整的 WeatherObservation。 */
+      function toObservation(o = {}) {
+        const num = (v) => (v === null || v === undefined || v === '' ? null : (Number.isFinite(Number(v)) ? Number(v) : null));
+        return {
+          provider: o.provider || 'open-meteo', fetchedAt: Date.now(), observedAt: num(o.observedAt),
+          latitude: num(o.latitude) ?? 0, longitude: num(o.longitude) ?? 0,
+          wmoCode: num(o.wmoCode), cloudCover: num(o.cloudCover), precipitationMmH: num(o.precipitationMmH), snowfallCmH: num(o.snowfallCmH),
+          windSpeedMs: num(o.windSpeedMs), windDirDeg: num(o.windDirDeg), visibilityM: num(o.visibilityM), temperatureC: num(o.temperatureC),
+          isDay: typeof o.isDay === 'boolean' ? o.isDay : null, attribution: o.attribution || '',
+        };
+      }
+      function showObservation(obs) {
+        const src = PROVIDER_NAME[obs.provider] || obs.provider;
+        const when = obs.observedAt !== null && Number.isFinite(obs.observedAt)
+          ? `${new Date(obs.observedAt).toISOString().replace('T', ' ').slice(0, 16)} UTC` : '—';
+        const temp = obs.temperatureC !== null ? ` · 气温 ${obs.temperatureC.toFixed(1)}°C` : '';
+        $('wxInfo').textContent = `${src} · 观测时间 ${when} · ${engine.describeWeather(obs.wmoCode)}${temp}\n${obs.attribution || engine.WEATHER_ATTRIBUTION[obs.provider] || ''}`;
+      }
+      async function fetchRealtime(lat, lon) {
+        const latF = Number(lat), lonF = Number(lon);
+        $('fetchBtn').disabled = true;
+        $('wxInfo').textContent = '拉取中…（Open-Meteo → MET Norway → wttr.in）';
+        try {
+          let obs = wxCache.get(latF, lonF);
+          if (!obs) {
+            obs = await engine.fetchRealtimeWeather(latF, lonF);
+            wxCache.put(obs, latF, lonF); // 键用请求坐标（与 get(latF, lonF) 同一把键；响应回传坐标跨 0.05° 网格也能命中）
+          }
+          weather.setState(engine.weatherStateFromObservation(obs), { transitionSec: TRANSITION_SEC });
+          setPresetUi(null);
+          showObservation(obs);
+          return { ok: true, observation: obs };
+        } catch (err) {
+          $('wxInfo').textContent = '离线：使用内置预设（实时天气源不可达，可用左侧预设继续观察）';
+          console.warn('[144] 实时天气拉取失败', err);
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        } finally {
+          $('fetchBtn').disabled = false;
+        }
+      }
+
+      // ── 7. 帧统计 / 每帧推进 / 调试钩子 ──
+      const frameTimes = new Float64Array(60);
+      const renderCounts = new Float64Array(60); // 同一时刻的真实出帧数（Scene.render 计数）
+      let frameIdx = 0, frameSamples = 0, lastFrameAt = 0, renderedFrames = 0, hudAt = 0, soundAt = 0;
+      scene.frameHooks.push(() => { renderedFrames++; });
+      function frameStats() { // 最近 ≤ 60 个 rAF 间隔的中位数；renderFps = 同一窗口里真实出帧数 / 墙钟
+        if (frameSamples === 0) return { frameMs: 0, fps: 0, renderFps: 0 };
+        const full = frameSamples >= 60;
+        const oldest = full ? frameIdx : 0;
+        const newest = (frameIdx + 59) % 60;
+        const arr = Array.from(frameTimes.subarray(0, frameSamples)).sort((a, b) => a - b);
+        const med = arr[arr.length >> 1];
+        let elapsed = 0;
+        for (let k = oldest; k !== newest; k = (k + 1) % 60) elapsed += frameTimes[k];
+        const rendered = renderCounts[newest] - renderCounts[oldest];
+        return { frameMs: med, fps: med > 0 ? 1000 / med : 0, renderFps: elapsed > 0 ? rendered * 1000 / elapsed : 0 };
+      }
+      viewer.preRender = () => {
+        const now = performance.now();
+        const dt = lastFrameAt > 0 ? Math.min(0.1, (now - lastFrameAt) / 1000) : 0; // dt 由 performance.now() 差值算，钳 0.1 s
+        if (lastFrameAt > 0) {
+          frameTimes[frameIdx] = now - lastFrameAt;
+          renderCounts[frameIdx] = renderedFrames;
+          frameIdx = (frameIdx + 1) % 60;
+          frameSamples = Math.min(60, frameSamples + 1);
+        }
+        lastFrameAt = now;
+        weather.update(dt); // 系统内再钳一次 dt ≤ 0.1 s（切后台回来不补跳）
+        if (now - hudAt > 120) { hudAt = now; updateHud(); }
+        // W6：声景节流对齐天气状态（~120 ms；声音关闭时不动 —— setSound(false) 已下发归零目标）
+        if (soundOn && now - soundAt > 120) {
+          soundAt = now;
+          const ws = weather.state;
+          sc.update({ rainIntensity: ws.rainIntensity, snowIntensity: ws.snowIntensity, windSpeedMs: ws.windSpeedMs, gustMs: ws.gustMs });
+        }
+      };
+      setInterval(() => {
+        const f = frameStats();
+        const st = viewer.globe.terrainLayer ? viewer.globe.terrainLayer.stats : null;
+        $('status').textContent =
+          `rAF ≈ ${f.fps.toFixed(0)} Hz（帧间隔中位数 ${f.frameMs.toFixed(1)} ms）· 场景出帧 ≈ ${f.fps.toFixed(0)} fps\n` +
+          `锚点 ${ANCHOR.lon.toFixed(2)}°E ${ANCHOR.lat.toFixed(2)}°N · 太阳仰角 ${SUN_ELEVATION_DEG}° / 西南 · 地形缓存 ${st ? st.cachedMeshes : '—'} 块`;
+      }, 500);
+      window.__weather = {
+        // 切内置预设（缺省 8 s 过渡）；返回目标态，未知预设返回 null
+        setPreset: (name, opts = { transitionSec: TRANSITION_SEC }) => {
+          try { weather.setPreset(name, opts); } catch (err) { console.warn('[144] setPreset 失败', name, err); return null; }
+          setPresetUi(name);
+          return weather.target;
+        },
+        setState: (partial, opts = { transitionSec: TRANSITION_SEC }) => { weather.setState(partial, opts); setPresetUi(null); return weather.target; },
+        state: () => weather.state,
+        target: () => weather.target,
+        stats: () => {
+          // W2-F2：camAltM = 相机椭球高（米，实测：(|p| − 地表半径) × EARTH_SCALE）；cloudBaseM = 云底离地高。
+          const cp = viewer.camera.position;
+          const camAltM = (Math.hypot(cp.x, cp.y, cp.z) - engine.Camera.surfaceRadius(cp)) * engine.Camera.EARTH_SCALE;
+          // W2：cloud = { kind, ...VolumetricClouds.stats() }（旧版 CloudLayer 没有 stats() → 只给 kind）。
+          const cloud = cloudKind === 'volumetric' && typeof clouds.stats === 'function'
+            ? { kind: cloudKind, ...clouds.stats() } : { kind: cloudKind };
+          return {
+            ...frameStats(), preset: weather.preset, transition: weather.transition, lightningFlash: weather.lightningFlash,
+            camAltM, cloudBaseM: CLOUD_BASE_M, cloudClearanceM: CLOUD_BASE_M - camAltM,
+            cloudClearanceOK: camAltM <= CLOUD_BASE_M - CLOUD_CLEARANCE_M, camAltByView: { ...camAltByView },
+            cloudTopM: CLOUD_BASE_M + CLOUD_TOP_M, cloud,
+          };
+        },
+        // W2：体积云（true）/ 旧版 CloudLayer（false）切换；返回切换后是否为体积云（已是目标种类时不重建）
+        setVolumetric: (on = true) => { setCloudKind(on ? 'volumetric' : 'layer'); return cloudKind === 'volumetric'; },
+        cloudKind: () => cloudKind,
+        // W6 / W7：新增钩子（旧键不动）—— 闪电本体 / 镜头雨滴 / 声音 / 手动闪击
+        setBolt: (on = true) => setBolt(on),
+        setLens: (on = false) => setLens(on),
+        setSound: (on = true) => setSound(on),
+        strike: () => { weather.lightning.strike(1); return true; }, // 手动一次闪电：屏上闪白 + 闪电本体 + 云内方位照亮 + 雷声
+        lightningBolt: () => weather.lightningBolt,
+        boltVisible: () => weather.lightningBoltVisible, // W6 R2：本体几何开关标志（setBolt 经 WeatherSystem API 写入；_apply 不再覆盖）
+        lensDroplets: () => weather.lensDroplets,
+        soundOn: () => soundOn,
+        // W8：查看 / 切换天气质量档（'off' | 'low' | 'medium' | 'high'）；setQuality 返回实际档名，非法返回 null
+        quality: () => wqName,
+        setQuality: (name) => setQuality(name),
+        // W2-F8：面板显隐（false = 收起，只留小把手）
+        setPanelVisible: (v) => setPanelVisible(v),
+        // W2-F8：近地机位选点纯函数（demFn, anchor）→ 视参；可直接单测 / 复核
+        pickGroundView: (fn, anchor) => pickGroundView(fn || demFn, anchor || ANCHOR),
+        views: () => ({ ...VIEWS }),
+        // 离线套用一份「模拟观测」（字段可缺：wmoCode / cloudCover / windSpeedMs / windDirDeg(来向) / visibilityM / precipitationMmH / snowfallCmH / temperatureC）
+        applyObservation: (mock = {}, opts = { transitionSec: TRANSITION_SEC }) => {
+          const obs = toObservation(mock);
+          const partial = engine.weatherStateFromObservation(obs);
+          weather.setState(partial, opts);
+          setPresetUi(null);
+          showObservation(obs);
+          return partial;
+        },
+        setView,
+        // 调试机位：lon / lat 缺省 = 锚点；agl = 离地高度（米）；heading = 朝向（0 = 北、顺时针）、pitch = 俯仰（+ 仰 / − 俯）、near = 近平面（米）
+        setCamera: (o = {}) => {
+          const num = (v, fallback) => (Number.isFinite(Number(v)) ? Number(v) : fallback);
+          const agl = num(o.agl, GROUND_EYE_M);
+          currentView = 'custom';
+          applyCamera(num(o.lon, ANCHOR.lon), num(o.lat, ANCHOR.lat), agl, num(o.heading, 0), num(o.pitch, 0), num(o.near, agl < 50 ? 1.0 : 8));
+          for (const b of document.querySelectorAll('[data-view]')) b.classList.remove('on');
+          return true;
+        },
+        // 隐藏 / 恢复天气特效（雨雪 / 闪电 / 云 / 雾）做「无天气」对照；隐藏态返回 true
+        hideAll: (hidden = true) => { weather.setHidden(!!hidden); return weather.hidden; },
+        // 联网拉取实时天气并套用；返回 { ok, observation | error }
+        fetchRealtime: (lat, lon) => fetchRealtime(lat ?? $('latIn').value, lon ?? $('lonIn').value),
+        system: () => weather,
+      };
+      window.pickGroundView = pickGroundView; // W2-F8：纯函数导出（单测 / 复核）
+
+      // ── 8. 控件绑定 → 等地形 → 机位 / URL 参数 → 就绪 ──
+      for (const b of document.querySelectorAll('[data-preset]')) b.onclick = () => selectPreset(b.dataset.preset);
+      for (const b of document.querySelectorAll('[data-view]')) b.onclick = () => setView(b.dataset.view);
+      $('fetchBtn').onclick = () => { fetchRealtime($('latIn').value, $('lonIn').value); };
+      $('vcToggle').onclick = () => { setCloudKind(cloudKind === 'volumetric' ? 'layer' : 'volumetric'); }; // W2：体积云开 / 关
+      $('boltToggle').onclick = () => { setBolt(!boltOn); };    // W6：闪电本体开 / 关（不重建）
+      $('lensToggle').onclick = () => { setLens(!lensOn); };    // W7：镜头雨滴开 / 关（同预设重建天气系统）
+      $('soundToggle').onclick = () => { setSound(!soundOn); }; // W6：声音开 / 关（首次开启即用户手势 → bus.resume → start）
+      for (const k of WQ_NAMES) { // W8：质量档按钮（关 / 低 / 中 / 高；id 用 WQ_BTN 显式映射）
+        const b = $(WQ_BTN[k]);
+        if (b) b.onclick = () => { setQuality(k); };
+      }
+      updateVcUi();
+      updateFxUi();
+      updateQualityUi();
+      await terrainReady;
+      const viewParam = URL_PARAMS.get('view');
+      setView(VIEWS[viewParam] ? viewParam : 'far');
+      const presetParam = URL_PARAMS.get('preset');
+      if (presetParam && PRESET_ORDER.includes(presetParam)) {
+        weather.setPreset(presetParam, { transitionSec: 0 }); // ?preset= 直接给终态（截图脚本不用等过渡）
+        setPresetUi(presetParam);
+      }
+      updateHud();
+      window.__weatherReady = true;
+    }
+
+    // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return）──
+    (async () => {
+      window.__DEMO_OK = false;
+      let viewer;
+      try {
+        ({ viewer } = await DemoUtils.startup({
+          engine,
+          view: [ANCHOR.lon, ANCHOR.lat, 2800],
+          imagery: 'gaode-sat',
+          title: '144 · 统一天气系统 · 全场景联动与实时天气',
+        }));
+      } catch (err) {
+        window.__DEMO_OK = false;
+        return; // 错误面板已由 DemoUtils 显示（无 WebGPU 环境属正常降级）
+      }
+      try {
+        window.viewer = viewer; // debug hook for QA probes
+        await demo(viewer);
+        DemoUtils.showCode(demo, '144 · 统一天气系统 · 核心代码');
+        window.__DEMO_OK = true; // 初始化 + 地形挂载 + 天气系统 + 机位 + UI 绑定全部成功
+      } catch (err) {
+        window.__DEMO_OK = false;
+        DemoUtils.showError('示例逻辑执行失败', err);
+      }
+    })();
+  </script>
+</body>
+</html>

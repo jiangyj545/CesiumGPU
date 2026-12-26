@@ -16,6 +16,13 @@
 
 export type QualityTierName = 'high' | 'mid' | 'low';
 
+/**
+ * W8：天气质量档名（`WeatherSystemOptions.quality` 的同名字面量联合；core 不 import effect、effect 不 import core，
+ * 两侧用结构兼容的同一字面量联合，spec 做双向赋值守卫防漂移）。`off` 只能经 `?weather=off` 或显式 options 指定，
+ * 不由 GPU 档位自动映射（三档映射：high→'high'、mid→'medium'、low→'low'）。
+ */
+export type WeatherQualityName = 'off' | 'low' | 'medium' | 'high';
+
 /** 档位预设(绝对值,基线=96 页现状)。 */
 export interface QualityPreset {
   tier: QualityTierName;
@@ -27,13 +34,15 @@ export interface QualityPreset {
   reflectionRtSize: number;
   /** WindParticles 粒子数。 */
   particleCount: number;
+  /** W8：该 GPU 档位对应的天气质量档（high→'high' / mid→'medium' / low→'low'；'off' 仅显式指定）。 */
+  weather: WeatherQualityName;
 }
 
 /** 三档预设表(只读语义,调用方不得改写)。 */
 export const QUALITY_PRESETS: Readonly<Record<QualityTierName, QualityPreset>> = {
-  high: { tier: 'high', dprCap: 2, oceanSegments: 256, reflectionRtSize: 512, particleCount: 1200 },
-  mid: { tier: 'mid', dprCap: 1.5, oceanSegments: 176, reflectionRtSize: 384, particleCount: 800 },
-  low: { tier: 'low', dprCap: 1, oceanSegments: 96, reflectionRtSize: 256, particleCount: 400 },
+  high: { tier: 'high', dprCap: 2, oceanSegments: 256, reflectionRtSize: 512, particleCount: 1200, weather: 'high' },
+  mid: { tier: 'mid', dprCap: 1.5, oceanSegments: 176, reflectionRtSize: 384, particleCount: 800, weather: 'medium' },
+  low: { tier: 'low', dprCap: 1, oceanSegments: 96, reflectionRtSize: 256, particleCount: 400, weather: 'low' },
 };
 
 /** low 关键词(优先匹配;软件光栅器/核显必降档)。 */
@@ -66,6 +75,18 @@ export function qualityFromUrl(search: string): QualityTierName | null {
   if (typeof URLSearchParams === 'undefined') return null;
   const q = new URLSearchParams(search || '').get('q');
   if (q === 'low' || q === 'mid' || q === 'high') return q;
+  return null;
+}
+
+/**
+ * W8：`?weather=off|low|medium|high` URL 覆盖解析（纯函数）。
+ * @returns 四值之一原样返回；无参数 / 非法值 / 无 URLSearchParams → null（调用方回落到 `?q=` 档位映射或 'high'）。
+ * 与 `qualityFromUrl`（`?q=`）相互独立：`?weather=` 优先由调用方（示例 144）决定；`detectQualityPreset` 逻辑不变。
+ */
+export function weatherQualityFromUrl(search: string): WeatherQualityName | null {
+  if (typeof URLSearchParams === 'undefined') return null;
+  const w = new URLSearchParams(search || '').get('weather');
+  if (w === 'off' || w === 'low' || w === 'medium' || w === 'high') return w;
   return null;
 }
 
