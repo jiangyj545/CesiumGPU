@@ -1,23 +1,31 @@
 import { FULLSCREEN_VS } from './postprocess/Fullscreen';
 
 /**
- * LensDropletsShader – W7 镜头雨滴全屏后处理（线性 HDR、TAA resolve 之后、色调映射之前）。
+ * LensDropletsShader – W7 镜头雨滴全屏后处理（线性 HDR、TAA resolve 之后、色调映射之前）；
+ * 波 F-C R4「同域差值叠加」：纯加色（dst 保留 100%、alpha 输出 0）+ delta 差值图案 + 轻微集光净提亮，
+ * 去「蝌蚪拖尾」，全视角可用。
  *
  * 输入：binding 1 = 场景颜色历史（`scene.sceneColorHistory`，rgba16float、可线性过滤）；
- * 输出：预乘 alpha（one / one-minus-src-alpha）叠加到目标——只有水滴覆盖的像素写色，
- * 其余像素 `discard`（保留目标上已有的雾 / 闪白等 post 层结果）。
+ * 输出：同域差值纯加色（color one/one、alpha zero/one，alpha 输出 0）——目标像素 100% 保留（dst 的雾 / 闪白基线不丢），
+ * 只给水滴覆盖的像素叠加 `deltaRefr + hl`，其余 `discard`。折射源不含雾/雨丝/闪白是已知坑（见 LensDroplets.ts 头注）。
  *
  * 坐标：`p = vec2(uv.x * aspect, uv.y)`（单位 = 屏高，uv.y 向下）。两层程序化水滴：
  *   1. 珠滴层 `lensBeads`：每屏高 12×12 哈希网格，每格至多一颗圆顶水滴（半径 / 格内偏移 / 相位 /
- *      生命周期由格哈希决定；占格概率、尺寸随 intensity 增大）；生命周期内淡入 → 停留 → 受重力下滑 → 淡出；
- *   2. 流痕层 `lensStreaks`：7 列的竖直雨痕，圆滴头部 + 向上渐细蛇形尾巴，整体随时间向下滑过屏幕（周期环绕）。
- * 片元：半球圆顶法线（`LENS_DOME_SLOPE` 曲率）→ 折射 UV 偏移（像素量 = params.w × 屏高/1080，
- * 即 1080p 下最大 ≈ 6.8 px）→ 3 次采样（中心 + 对角两点）做滴内轻模糊 → 滴内边缘压暗 +
- * 左上受光方向的菲涅尔亮边与镜面高光点（线性 HDR 值，交给后续曝光 / 色调映射）。
- *
+ *      生命周期由格哈希决定；占格概率、尺寸随 intensity 增大；半径 0.09–0.30 格、sqrt(h3) 偏中大珠）；
+ *      生命周期内淡入 → 停留 → 受重力下滑 → 淡出；形状始终是圆（滑移只位移不变形 → 不拉尖尾）。
+ *   2. 流痕层 `lensStreaks`：10 列细短水痕，头部一颗小圆珠 + 上方最多 2 颗渐小的短泪珠（椭圆纵径
+ *      = LENS_STREAK_TAIL_ELONG × 横径，按列哈希随机缺席 → 断续珠串，不是连续长尾 / 墨滴）；随时间下移。
+ * 片元（R4「同域差值叠加」）：dst 原样保留（纯加色 one/one、alpha 槽 zero/one、输出 alpha=0），out = dst + deltaRefr + hl：
+ *   - delta = clamp(refr×(LENS_REFR_GAIN 1.55 × grad) − base, ≥ −base×LENS_DARK_CLAMP 0.30) × lensW × cov，
+ *     lensW = smoothstep(0, LENS_CORE_SOFT 0.55, nz)（滴内主体全权重、外缘经 cov AA 归零）；
+ *     refr/base 同属 src 历史域 → dst 的雾亮基线不丢（不再有烟色珠）；grad = GRAD_BASE 1.10 + ny×0.08（下缘亮/上缘收）。
+ *   - 鱼眼缩小采样：`zoomUv = centerUv + rel × LENS_ZOOM_PULL(2.0)` 向滴心外围取材 → 把滴心周围约 2 倍半径的
+ *     一大圈背景压缩进珠内；再叠半球圆顶法线弯曲 `−n_xy × refrPx`（基准 13 px @1080p，钳 ≤ LENS_REFR_MAX_PX 12 px）。
+ *   - 色散：R/B 沿滴径向各偏 ±LENS_DISPERSION_PX（0.35 px @1080p），G 直通 → vec3(R.r, G.g, B.b)。
+ *   - 高光：Fresnel 亮环（pow(1−nz, 2.2) × 0.85，上左受光偏置、环位于外侧约 20%）+ 柔主高光（pow 28 × 0.8，偏上 1/3）
+ *     + 弱二次反射点（pow 42 × 0.32，右下）。
  * 常量与 `src/effect/LensDroplets.ts` 的 TS 镜像（`LENS_DROPLET_*`）逐值对应（规格守卫钉住）。
- * WGSL 约定：uniform 成员只用 vec4<f32>；无三元、无保留字、无导数内建、无递归；
- * `select(f, t, cond)` 参数序为（假值, 真值, 条件）。
+ * WGSL 约定：uniform 成员只用 vec4<f32>；无三元、无保留字、无导数内建、无递归。
  */
 export const LENS_DROPLETS_SHADER = FULLSCREEN_VS + /* wgsl */ `
 struct LensDropletsUniforms {
@@ -32,34 +40,49 @@ struct LensDropletsUniforms {
 @group(0) @binding(2) var srcSmp : sampler;
 
 const LENS_GRID_CELLS : f32 = 12.0;
-const LENS_BEAD_RMIN : f32 = 0.07;
-const LENS_BEAD_RMAX : f32 = 0.22;
-const LENS_BEAD_OFFSET : f32 = 0.14;
+const LENS_BEAD_RMIN : f32 = 0.09;
+const LENS_BEAD_RMAX : f32 = 0.30;
+const LENS_BEAD_OFFSET : f32 = 0.09;
 const LENS_BEAD_WOBBLE : f32 = 0.02;
-const LENS_BEAD_SLIDE : f32 = 0.10;
+const LENS_BEAD_SLIDE : f32 = 0.08;
 const LENS_BEAD_DENS_LO : f32 = 0.20;
-const LENS_BEAD_DENS_HI : f32 = 0.72;
-const LENS_DOME_SLOPE : f32 = 0.85;
-const LENS_STREAK_COLS : f32 = 7.0;
+const LENS_BEAD_DENS_HI : f32 = 0.80;
+const LENS_DOME_SLOPE : f32 = 0.92;
+const LENS_STREAK_COLS : f32 = 10.0;
 const LENS_STREAK_ROWS : f32 = 3.5;
-const LENS_STREAK_DENS_LO : f32 = 0.10;
-const LENS_STREAK_DENS_HI : f32 = 0.70;
-const LENS_STREAK_RMIN : f32 = 0.0065;
-const LENS_STREAK_RMAX : f32 = 0.012;
-const LENS_STREAK_LEN_MIN : f32 = 0.055;
-const LENS_STREAK_LEN_MAX : f32 = 0.13;
+const LENS_STREAK_DENS_LO : f32 = 0.08;
+const LENS_STREAK_DENS_HI : f32 = 0.55;
+const LENS_STREAK_RMIN : f32 = 0.004;
+const LENS_STREAK_RMAX : f32 = 0.0075;
+const LENS_STREAK_TAIL_GAP : f32 = 2.2;
+const LENS_STREAK_TAIL_RX1 : f32 = 0.55;
+const LENS_STREAK_TAIL_RX2 : f32 = 0.38;
+const LENS_STREAK_TAIL_ELONG : f32 = 1.25;
+const LENS_STREAK_TAIL_GATE1 : f32 = 0.35;
+const LENS_STREAK_TAIL_GATE2 : f32 = 0.65;
 const LENS_BLUR_PX : f32 = 2.2;
-const LENS_SHADE_FLOOR : f32 = 0.80;
-const LENS_SPEC_POW : f32 = 20.0;
-const LENS_SPEC_GAIN : f32 = 1.15;
-const LENS_RIM_POW : f32 = 2.0;
-const LENS_FRESNEL_GAIN : f32 = 0.55;
+const LENS_DISPERSION_PX : f32 = 0.35;
+const LENS_REFR_GAIN : f32 = 1.55;
+const LENS_GRAD_BASE : f32 = 1.10;
+const LENS_GRAD_NY : f32 = 0.08;
+const LENS_DARK_CLAMP : f32 = 0.30;
+const LENS_CORE_SOFT : f32 = 0.55;
+const LENS_ZOOM_PULL : f32 = 2.0;
+const LENS_REFR_MAX_PX : f32 = 12.0;
+const LENS_SPEC_POW : f32 = 28.0;
+const LENS_SPEC_GAIN : f32 = 0.8;
+const LENS_SPEC2_POW : f32 = 42.0;
+const LENS_SPEC2_GAIN : f32 = 0.32;
+const LENS_RIM_POW : f32 = 2.2;
+const LENS_FRESNEL_GAIN : f32 = 0.85;
 
 struct LensDome {
   cover : f32,
   nx : f32,
   ny : f32,
   nz : f32,
+  cx : f32,
+  cy : f32,
 }
 
 // 与 TS 镜像 lensHash21 同式（SandstormEffect 同款正弦哈希）。
@@ -73,6 +96,8 @@ fn lensEmptyDome() -> LensDome {
   dome.nx = 0.0;
   dome.ny = 0.0;
   dome.nz = 1.0;
+  dome.cx = 0.0;
+  dome.cy = 0.0;
   return dome;
 }
 
@@ -94,7 +119,7 @@ fn lensBeads(p : vec2<f32>, t : f32, inten : f32) -> LensDome {
   let env = smoothstep(0.0, 0.14, life) * (1.0 - smoothstep(0.80, 1.0, life));
   if (env <= 0.001) { return dome; }
   let size = 0.62 + 0.38 * inten;
-  let rad = mix(LENS_BEAD_RMIN, LENS_BEAD_RMAX, h3 * h3) * size * (0.74 + 0.26 * env);
+  let rad = mix(LENS_BEAD_RMIN, LENS_BEAD_RMAX, sqrt(h3)) * size * (0.74 + 0.26 * env);
   let slide = smoothstep(0.55, 1.0, life) * LENS_BEAD_SLIDE * (0.35 + 0.65 * h4);
   let wob = vec2<f32>(sin(t * 0.7 + h3 * 6.2832), cos(t * 0.53 + h4 * 6.2832)) * LENS_BEAD_WOBBLE;
   let off = vec2<f32>((h1 - 0.5) * 2.0, (h2 - 0.5) * 2.0) * LENS_BEAD_OFFSET + wob + vec2<f32>(0.0, slide);
@@ -104,13 +129,17 @@ fn lensBeads(p : vec2<f32>, t : f32, inten : f32) -> LensDome {
   let cover = shape * env;
   if (cover <= 0.0005) { return dome; }
   dome.cover = cover;
+  // 滴水中心（p 坐标 = 屏高单位）：格心 + 格内偏移 → 供 fs 做放大映射（center + rel×ZOOM）。
+  dome.cx = (id.x + 0.5 + off.x) / LENS_GRID_CELLS;
+  dome.cy = (id.y + 0.5 + off.y) / LENS_GRID_CELLS;
   dome.nx = q.x * LENS_DOME_SLOPE;
   dome.ny = q.y * LENS_DOME_SLOPE;
   dome.nz = sqrt(max(1.0 - (dome.nx * dome.nx + dome.ny * dome.ny), 0.0));
   return dome;
 }
 
-// 流痕层：7 列竖直雨痕（列内横向位置固定），圆滴头部 + 向上变细的蛇形尾巴，随时间向下滑动（周期环绕）。
+// 流痕层：10 列细短水痕（列内横向位置固定）——头部小圆珠 + 上方最多 2 颗渐小的短泪珠（断续、随机缺席），
+// 随时间向下滑动（周期环绕）。尾珠是独立椭圆小珠而非连续尖尾 → 读作挂在镜头上的水珠串，不是墨滴拖尾。
 fn lensStreaks(p : vec2<f32>, t : f32, inten : f32, amount : f32) -> LensDome {
   var dome = lensEmptyDome();
   let colF = p.x * LENS_STREAK_COLS;
@@ -122,9 +151,10 @@ fn lensStreaks(p : vec2<f32>, t : f32, inten : f32, amount : f32) -> LensDome {
   let r1 = lensHash21(vec2<f32>(ix + 17.1, 8.9));
   let r2 = lensHash21(vec2<f32>(ix + 5.3, 27.4));
   let r3 = lensHash21(vec2<f32>(ix + 29.6, 4.2));
+  let r4 = lensHash21(vec2<f32>(ix + 41.7, 11.9));
   let xoff = (r1 - 0.5) * 0.56;
   let xr = (fx - xoff) / LENS_STREAK_COLS;
-  let speed = 0.055 + 0.12 * r2;
+  let speed = 0.07 + 0.09 * r2;
   // 特征随 t 增大向 y 增大方向（屏幕下方）移动。
   let qy = p.y * LENS_STREAK_ROWS - t * speed + r3;
   let fy = fract(qy);
@@ -133,42 +163,40 @@ fn lensStreaks(p : vec2<f32>, t : f32, inten : f32, amount : f32) -> LensDome {
   let dyH = d / LENS_STREAK_ROWS;
   let size = 0.65 + 0.35 * inten;
   let rHead = (LENS_STREAK_RMIN + (LENS_STREAK_RMAX - LENS_STREAK_RMIN) * r2) * size;
-  // 头部：圆滴（d = 0 处）。
+  // 头部：圆滴（d = 0 处），覆盖最大者作为本像素法线来源。
   let qh = vec2<f32>(xr, dyH) / rHead;
   let rh2 = dot(qh, qh);
-  let cHead = 1.0 - smoothstep(0.74, 1.0, rh2);
-  // 尾部：只在头部后方（d < 0）向上拖尾，渐细并蛇形摆动。
-  let lenH = (LENS_STREAK_LEN_MIN + (LENS_STREAK_LEN_MAX - LENS_STREAK_LEN_MIN) * r3) * size;
-  let lRows = lenH * LENS_STREAK_ROWS;
-  var cTail = 0.0;
-  var tx = 0.0;
-  if (d < 0.0) {
-    let sRaw = -d / lRows;
-    if (sRaw < 1.0) {
-      let s = clamp(sRaw, 0.0, 1.0);
-      let hw = rHead * (0.58 - 0.42 * s) * (1.0 - smoothstep(0.70, 1.0, s));
-      let wig = sin(s * 5.5 + r1 * 6.2832) * rHead * 0.45 * s;
-      let xw = xr - wig;
-      if (hw > 1e-6) {
-        tx = clamp(xw / hw, -1.0, 1.0);
-        let across = 1.0 - smoothstep(0.30, 1.0, abs(tx));
-        let fade = smoothstep(0.0, 0.06, s) * (1.0 - smoothstep(0.82, 1.0, s));
-        cTail = across * fade;
-      }
-    }
+  var bestC = 1.0 - smoothstep(0.74, 1.0, rh2);
+  var bestX = clamp(qh.x, -1.0, 1.0);
+  var bestY = clamp(qh.y, -1.0, 1.0);
+  // 滴水中心（p 坐标）：列中心 x + 头珠 y = (qy − d + t·speed − r3)/ROWS；尾珠分支改写成各自中心。
+  var bestCx = (ix + 0.5 + xoff) / LENS_STREAK_COLS;
+  let headPy = (qy - d + t * speed - r3) / LENS_STREAK_ROWS;
+  var bestCy = headPy;
+  // 尾珠 1：d < 0（头部上方）；横径 rHead×RX1、纵径 ×ELONG；r4 门控 → 有的列没有尾珠（随机中断）。
+  if (d < 0.0 && r4 > LENS_STREAK_TAIL_GATE1) {
+    let rx1 = rHead * LENS_STREAK_TAIL_RX1;
+    let ry1 = rx1 * LENS_STREAK_TAIL_ELONG;
+    let q1 = vec2<f32>(xr / rx1, (dyH + rHead * LENS_STREAK_TAIL_GAP) / ry1);
+    let c1 = (1.0 - smoothstep(0.74, 1.0, dot(q1, q1))) * 0.85;
+    if (c1 > bestC) { bestC = c1; bestX = clamp(q1.x, -1.0, 1.0); bestY = clamp(q1.y, -1.0, 1.0); bestCy = headPy - rHead * LENS_STREAK_TAIL_GAP; }
   }
-  let cover = clamp(max(cHead, cTail), 0.0, 1.0) * amount;
+  // 尾珠 2：再向上 1 个间距；更小更淡（RX2、覆盖 ×0.65），仅 r4 更大的列出现。
+  if (d < 0.0 && r4 > LENS_STREAK_TAIL_GATE2) {
+    let rx2 = rHead * LENS_STREAK_TAIL_RX2;
+    let ry2 = rx2 * LENS_STREAK_TAIL_ELONG;
+    let q2 = vec2<f32>(xr / rx2, (dyH + rHead * LENS_STREAK_TAIL_GAP * 2.0) / ry2);
+    let c2 = (1.0 - smoothstep(0.74, 1.0, dot(q2, q2))) * 0.65;
+    if (c2 > bestC) { bestC = c2; bestX = clamp(q2.x, -1.0, 1.0); bestY = clamp(q2.y, -1.0, 1.0); bestCy = headPy - rHead * LENS_STREAK_TAIL_GAP * 2.0; }
+  }
+  let cover = clamp(bestC, 0.0, 1.0) * amount;
   if (cover <= 0.0005) { return dome; }
-  let wsum = cHead + cTail + 1e-5;
-  let hx = clamp(qh.x, -1.0, 1.0) * LENS_DOME_SLOPE;
-  let hy = clamp(qh.y, -1.0, 1.0) * LENS_DOME_SLOPE;
-  let txS = tx * LENS_DOME_SLOPE;
-  let nx = (hx * cHead + txS * cTail) / wsum;
-  let ny = (hy * cHead) / wsum;
   dome.cover = cover;
-  dome.nx = nx;
-  dome.ny = ny;
-  dome.nz = sqrt(max(1.0 - (nx * nx + ny * ny), 0.0));
+  dome.cx = bestCx;
+  dome.cy = bestCy;
+  dome.nx = bestX * LENS_DOME_SLOPE;
+  dome.ny = bestY * LENS_DOME_SLOPE;
+  dome.nz = sqrt(max(1.0 - (dome.nx * dome.nx + dome.ny * dome.ny), 0.0));
   return dome;
 }
 
@@ -191,32 +219,61 @@ fn fs_main(in : VSOut) -> @location(0) vec4<f32> {
   let nx = (bead.nx * wB + streak.nx * wS) / cov;
   let ny = (bead.ny * wB + streak.ny * wS) / cov;
   let nz = sqrt(max(1.0 - (nx * nx + ny * ny), 0.0));
-  // 折射：UV 偏移（像素量随屏高缩放）——法线朝外的一侧采到对侧来的光（凸透镜倒像）。
+  // 滴水中心（uv）与相对滴心位移：鱼眼缩小采样 = 滴内按 rel×LENS_ZOOM_PULL（K≈2.0 > 1）向滴心外围取材，
+  // 把周围一大圈背景压缩进珠内（珠心采滴心处、边缘收进外围环境色；末端 clamp 住 UV）。
+  let centerUv = vec2<f32>(((bead.cx * wB + streak.cx * wS) / cov) / aspect, (bead.cy * wB + streak.cy * wS) / cov);
+  let rel = in.uv - centerUv;
+  let zoomUv = centerUv + rel * LENS_ZOOM_PULL;
+  // 凸透镜法线弯曲：n_xy → UV 偏移（随屏高缩放），并钳到 LENS_REFR_MAX_PX 像素上限。
   let refrPx = u.params.w * resScale * (0.55 + 0.45 * inten);
-  let offUv = vec2<f32>(nx / aspect, ny) * (refrPx / hPx);
-  let refrUv = clamp(in.uv - offUv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
-  // 滴内略模糊：3 次采样（中心 0.5 + 对角两点各 0.25），LOD 恒 0 显式采样（无需导数）。
+  let offRaw = vec2<f32>(nx / aspect, ny) * (refrPx / hPx);
+  let offPx = length(vec2<f32>(offRaw.x * aspect, offRaw.y)) * hPx;
+  let maxOffPx = LENS_REFR_MAX_PX * resScale;
+  let offClamped = select(offRaw, offRaw * (maxOffPx / max(offPx, 1e-5)), offPx > maxOffPx);
+  // 色散：R/B 沿滴径向反向各偏 ±LENS_DISPERSION_PX @1080p（G 直通；珠心径向≈0 → 无色散）。
+  let relP = vec2<f32>(rel.x * aspect, rel.y);
+  let dispDir = relP / max(length(relP), 1e-6);
+  let dispPx = LENS_DISPERSION_PX * resScale;
+  let dispUv = vec2<f32>(dispDir.x / aspect, dispDir.y) * (dispPx / hPx);
+  // 原景基色（滴边回原景用）：3-tap 对角轻模糊。
   let blurPx = LENS_BLUR_PX * resScale;
   let bUv = vec2<f32>(blurPx / (aspect * hPx), blurPx / hPx) * 0.70710678;
-  let col0 = textureSampleLevel(srcTex, srcSmp, refrUv, 0.0).rgb;
-  let col1 = textureSampleLevel(srcTex, srcSmp, clamp(refrUv + bUv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0)), 0.0).rgb;
-  let col2 = textureSampleLevel(srcTex, srcSmp, clamp(refrUv - bUv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0)), 0.0).rgb;
-  let refr = col0 * 0.5 + (col1 + col2) * 0.25;
-  // 滴内边缘略暗（全内反射 / 光程损失），中心保持直通。
-  let shade = LENS_SHADE_FLOOR + (1.0 - LENS_SHADE_FLOOR) * smoothstep(0.0, 1.0, nz);
-  // 边缘菲涅尔亮边（左上受光方向偏置）+ 镜面高光点（半程向量 = 视线 + 屏幕左上光）。
+  let baseC = textureSampleLevel(srcTex, srcSmp, in.uv, 0.0).rgb;
+  let baseD = textureSampleLevel(srcTex, srcSmp, clamp(in.uv + bUv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0)), 0.0).rgb;
+  let baseE = textureSampleLevel(srcTex, srcSmp, clamp(in.uv - bUv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0)), 0.0).rgb;
+  let base = (baseC + baseD + baseE) / 3.0;
+  // 折射 + 色散三通道（显式 LOD 0，各 1 次采样）：G 直通、R/B 沿滴径向 ±dispUv。
+  let refrUvG = clamp(zoomUv - offClamped, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
+  let refrUvR = clamp(refrUvG - dispUv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
+  let refrUvB = clamp(refrUvG + dispUv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
+  let colR = textureSampleLevel(srcTex, srcSmp, refrUvR, 0.0);
+  let colG = textureSampleLevel(srcTex, srcSmp, refrUvG, 0.0);
+  let colB = textureSampleLevel(srcTex, srcSmp, refrUvB, 0.0);
+  let refr = vec3<f32>(colR.r, colG.g, colB.b);
+  // 中心权重 lensW = smoothstep(0, LENS_CORE_SOFT 0.55, nz)：滴内主体全权重（折射差值最强）→ 外缘经 cov 形状 AA 平滑归零。
+  let lensW = smoothstep(0.0, LENS_CORE_SOFT, nz);
+  // R4 同域差值叠加：dst 原样保留（纯加色，alpha 输出 0）；refr 与 base 同属 src 历史域，
+  // delta = refr×(GAIN×grad) − base —— dst 的雾亮基线不丢，珠内显示被压缩弯折后的差值图案。
+  // grad 随 ny：下缘更亮（集光/焦散感）、上缘略收。
   let n3 = vec3<f32>(nx, ny, nz);
-  let viewDir = vec3<f32>(0.0, 0.0, 1.0);
-  let lightDir = normalize(vec3<f32>(-0.35, -0.45, 0.82));
-  let refl = reflect(-viewDir, n3);
-  let spec = pow(max(dot(refl, lightDir), 0.0), LENS_SPEC_POW);
-  let rim = pow(1.0 - nz, LENS_RIM_POW);
+  let lightDir = normalize(vec3<f32>(-0.28, -0.55, 0.80));
+  let lightDir2 = normalize(vec3<f32>(0.42, 0.30, 0.86));
+  let refl = reflect(vec3<f32>(0.0, 0.0, -1.0), n3);
+  let spec = pow(max(dot(refl, lightDir), 0.0), LENS_SPEC_POW) * LENS_SPEC_GAIN;
+  let spec2 = pow(max(dot(refl, lightDir2), 0.0), LENS_SPEC2_POW) * LENS_SPEC2_GAIN;
+  let rimRaw = pow(1.0 - nz, LENS_RIM_POW);
+  let rim = rimRaw * LENS_FRESNEL_GAIN;
   let lit = clamp(0.5 - 0.5 * (nx * 0.61 + ny * 0.79), 0.0, 1.0);
   let hlScale = (0.6 + 0.4 * inten) * cov;
-  let hl = vec3<f32>(1.0, 0.97, 0.93) * ((spec * LENS_SPEC_GAIN + rim * lit * LENS_FRESNEL_GAIN) * hlScale);
-  let alpha = cov * (0.78 + 0.22 * inten);
-  // 预乘 alpha 输出（one / one-minus-src-alpha）：alpha=cov 让滴内由折射色接管，高光项加性叠加。
-  return vec4<f32>(refr * shade * alpha + hl, alpha);
+  let hl = vec3<f32>(1.0, 0.98, 0.94) * ((spec + spec2 + rim * (0.35 + 0.65 * lit)) * hlScale);
+  // 负 delta 每通道钳 ≥ −base×DARK_CLAMP（最暗只扣原像素 src 值的三成 → 绝不整块变黑珠）；
+  // 差值乘 lensW×cov（中心强、形状 AA 边缘平滑淡出），输出 = dst + deltaRefr + hl（alpha=0：不改 dst 的 alpha）。
+  let grad = LENS_GRAD_BASE + ny * LENS_GRAD_NY;
+  let deltaRaw = refr * (LENS_REFR_GAIN * grad) - base;
+  let deltaFloor = -base * LENS_DARK_CLAMP;
+  let deltaClamped = max(deltaRaw, deltaFloor);
+  let deltaRefr = deltaClamped * (lensW * cov);
+  return vec4<f32>(deltaRefr + hl, 0.0);
 }
 `;
 /** UBO 布局：2 个 vec4<f32> = 8 floats = 32 B（全 vec4 → 两种 vec2 对齐规则下布局一致）。 */

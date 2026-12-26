@@ -27,6 +27,7 @@ import {
   GOD_RAYS_INTENSITY_SCALE,
   GOD_RAYS_THRESHOLD_SCALE,
   GOD_RAYS_WEIGHT_SCALE,
+  GOD_RAYS_SOFT_LIMIT,
 } from '../../src/effect/WeatherSystem';
 
 declare const __dirname: string;
@@ -453,8 +454,8 @@ describe('144_weatherSystem 示例页 · 波 D（雾散射 / 闪电本体 / 镜�
     expect(html).toContain('data-testid="sound-toggle"');
     expect(html).toContain('id="soundToggle"');
     expect(html).toContain('>声音：关</button>');
-    // 默认开关状态变量
-    expect(html).toContain('let boltOn = true, lensOn = false, soundOn = false;');
+    // 默认开关状态变量（波 F-E1：vfogOn 缺省 false；?vfog=1 可开，新声明行在 712 行的 it 里另有守卫）
+    expect(html).toContain("let boltOn = true, lensOn = false, vfogOn = URL_PARAMS.get('vfog') === '1', soundOn = false;");
     // 按钮绑定：三个都在
     expect(html).toContain("$('boltToggle').onclick = () => { setBolt(!boltOn); };");
     expect(html).toContain("$('lensToggle').onclick = () => { setLens(!lensOn); };");
@@ -597,18 +598,19 @@ describe('144_weatherSystem 示例页 · 波 D（雾散射 / 闪电本体 / 镜�
     const barrel = readText('src/index.ts');
     const src = readText('src/effect/WeatherSystem.ts');
     // engine barrel：五张表都从 WeatherSystem 导出（读者可直接 engine.GOD_RAYS_* / engine.FOG_*）
-    for (const name of ['FOG_SCATTER_GAIN', 'FOG_FLOW_AMP', 'GOD_RAYS_INTENSITY_SCALE', 'GOD_RAYS_THRESHOLD_SCALE', 'GOD_RAYS_WEIGHT_SCALE']) {
+    for (const name of ['FOG_SCATTER_GAIN', 'FOG_FLOW_AMP', 'GOD_RAYS_INTENSITY_SCALE', 'GOD_RAYS_THRESHOLD_SCALE', 'GOD_RAYS_WEIGHT_SCALE', 'GOD_RAYS_SOFT_LIMIT']) {
       expect(barrel, `barrel 缺少导出 ${name}`).toContain(`  ${name},`);
       expect(src, `WeatherSystem.ts 缺少导出 ${name}`).toContain(`export const ${name}`);
     }
     expect(barrel).toContain("} from './effect/WeatherSystem';");
     // 终值钉值（R2 主会话真机调参终值）
-    expect(FOG_SCATTER_GAIN).toEqual({ clear: 0, partlyCloudy: 0.07, overcast: 0.15, drizzle: 0.24, rain: 0.14, heavyRain: 0.19, thunderstorm: 0.12, snow: 0.15, blizzard: 0.21, fog: 0.30 });
+    expect(FOG_SCATTER_GAIN).toEqual({ clear: 0, partlyCloudy: 0.05, overcast: 0.10, drizzle: 0.16, rain: 0.10, heavyRain: 0.13, thunderstorm: 0.08, snow: 0.10, blizzard: 0.15, fog: 0.22 });
     expect(FOG_FLOW_AMP).toEqual({ clear: 0, partlyCloudy: 0.04, overcast: 0.08, drizzle: 0.12, rain: 0.16, heavyRain: 0.20, thunderstorm: 0.22, snow: 0.12, blizzard: 0.22, fog: 0.25 });
     expect(GOD_RAYS_INTENSITY_SCALE).toEqual({ clear: 0, partlyCloudy: 1.0, overcast: 1.5, drizzle: 1.8, rain: 2.25, heavyRain: 2.25, thunderstorm: 0, snow: 1.0, blizzard: 1.0, fog: 3.4 });
     expect(GOD_RAYS_THRESHOLD_SCALE).toEqual({ clear: 1, partlyCloudy: 0.75, overcast: 0.55, drizzle: 0.25, rain: 0.2, heavyRain: 0.2, thunderstorm: 1, snow: 0.9, blizzard: 0.9, fog: 0.5 });
     expect(GOD_RAYS_WEIGHT_SCALE).toEqual({ clear: 1, partlyCloudy: 1.5, overcast: 2.0, drizzle: 2.4, rain: 3.0, heavyRain: 3.0, thunderstorm: 1, snow: 1.0, blizzard: 1.0, fog: 2.9 });
-    for (const table of [FOG_SCATTER_GAIN, FOG_FLOW_AMP, GOD_RAYS_INTENSITY_SCALE, GOD_RAYS_THRESHOLD_SCALE, GOD_RAYS_WEIGHT_SCALE]) {
+    expect(GOD_RAYS_SOFT_LIMIT).toEqual({ clear: 0, partlyCloudy: 0.5, overcast: 0.8, drizzle: 0.8, rain: 1.0, heavyRain: 1.0, thunderstorm: 0, snow: 0.6, blizzard: 0.8, fog: 1.2 });
+    for (const table of [FOG_SCATTER_GAIN, FOG_FLOW_AMP, GOD_RAYS_INTENSITY_SCALE, GOD_RAYS_THRESHOLD_SCALE, GOD_RAYS_WEIGHT_SCALE, GOD_RAYS_SOFT_LIMIT]) {
       expect(Object.keys(table).sort()).toEqual([...WEATHER_PRESET_NAMES].sort());
       for (const v of Object.values(table)) expect(Number.isFinite(v) && v >= 0).toBe(true);
     }
@@ -617,7 +619,9 @@ describe('144_weatherSystem 示例页 · 波 D（雾散射 / 闪电本体 / 镜�
     expect(src).toContain('gr.intensity = base.intensity * scale;');
     expect(src).toContain('gr.threshold = base.threshold * presetLookup(GOD_RAYS_THRESHOLD_SCALE, s.preset);');
     expect(src).toContain('gr.weight = base.weight * presetLookup(GOD_RAYS_WEIGHT_SCALE, s.preset);');
+    expect(src).toContain("if ('softLimit' in gr) gr.softLimit = presetLookup(GOD_RAYS_SOFT_LIMIT, s.preset);");
     expect(src).toContain('gr.weight = gb.weight;');
+    expect(src).toContain("if ('softLimit' in gr) gr.softLimit = gb.softLimit ?? 0;");
     expect(src).toContain('gr.threshold = gb.threshold;');
     const applyBody = src.slice(src.indexOf('  private _applyGodRays(s: WeatherState): void {'), src.indexOf('  private _applyGodRays(s: WeatherState): void {') + 1200);
     expect(applyBody).not.toContain('gr.decay =');
@@ -696,5 +700,43 @@ describe('144_weatherSystem 示例页 · W8 天气质量档（off / low / medium
     // updateQualityUi 与绑定循环都用显式映射取按钮（恰好两处）
     expect((html.match(/\$\(WQ_BTN\[k\]\)/g) ?? []).length).toBe(2);
     expect(html).not.toContain('charAt(0).toUpperCase()');
+  });
+
+  it('【状态 / 转移 / 后置条件 · 波 F-E1】体积雾开关 vfogToggle（缺省关；?vfog=1 可开）：weatherOptions 带 volumetricFog: vfogOn；setVFog 同 setLens 的重建路径（同值不重建 / 非 high 档请求开不重建返回 false / 记录预设 → destroy → 赋 vfogOn → 新 WeatherSystem → hookBoltAudio / updateFxUi / updateHud）；__weather 新增 setVFog / volumetricFog 读数钩子；按钮 title / on 态 / 非 high 档禁用态', () => {
+    const html = readText(`public/examples/${PAGE}`);
+    // 按钮：id + testid + 初始文案 + title（与 VFOG_TITLE 常量同文）
+    expect(html).toContain('id="vfogToggle" data-testid="vfog-toggle"');
+    expect(html).toContain('>体积雾：关</button>');
+    expect(html).toContain('const VFOG_TITLE = \'froxel 体积雾（可选，缺省关）：按天气预设叠加太阳前向散射辉光 + 高度雾幕 + 流动噪声；仅高质量档可用；纯加色叠加在现有雾之上\';');
+    // 缺省关 + URL 参数 ?vfog=1 可开
+    expect(html).toContain("let boltOn = true, lensOn = false, vfogOn = URL_PARAMS.get('vfog') === '1', soundOn = false;");
+    // weatherOptions 带 volumetricFog（quality 行保持原文）
+    expect(html).toContain('volumetricFog: vfogOn,');
+    expect(html).toContain('lightningBolt: true, lens: lensOn, godRays: true,');
+    // setVFog：与 setLens 同构的重建路径（顺序 + 最终 return vfogOn）
+    const v0 = html.indexOf('function setVFog(on) {');
+    expect(v0).toBeGreaterThan(0);
+    const vBody = html.slice(v0, html.indexOf('\n      }', v0));
+    const vOrder = ['const next = !!on;', 'if (next === vfogOn) return vfogOn;', 'if (next && !engine.WEATHER_QUALITY_PRESETS[wqName].volumetricFog) return false;', 'const presetName = weather.target.preset;', 'weather.destroy();', 'vfogOn = next;', 'new engine.WeatherSystem({ ...weatherOptions(presetName) })', 'hookBoltAudio();', 'updateFxUi();', 'updateHud();'];
+    let vPrev = -1;
+    for (const s of vOrder) { const at = vBody.indexOf(s); expect(at, `setVFog 缺少/顺序错：${s}`).toBeGreaterThan(vPrev); vPrev = at; }
+    const vReturn = vBody.lastIndexOf('return vfogOn;');
+    expect(vReturn, 'setVFog 结尾缺少 return vfogOn').toBeGreaterThan(vPrev);
+    expect(vBody.slice(vReturn)).toMatch(/^return vfogOn;\s*$/);
+    // updateFxUi / updateQualityUi：文案 + on 态 + 非 high 档禁用态（与 lens 同式）
+    expect(html).toContain("set('vfogToggle', `体积雾：${vfogOn ? '开' : '关'}`, qp.volumetricFog && vfogOn);");
+    expect(html).toContain('const vft = $(\'vfogToggle\');');
+    expect(html).toContain('if (vft) { vft.disabled = !qp.volumetricFog; vft.title = qp.volumetricFog ? VFOG_TITLE : WQ_NO_FX_TITLE; }');
+    // 绑定
+    expect(html).toContain("$('vfogToggle').onclick = () => { setVFog(!vfogOn); };");
+    // __weather：setVFog 钩子 + volumetricFog 读数钩子（挂在 __weather 对象内，不在 stats() 里）
+    expect(html).toContain('setVFog: (on = false) => setVFog(on),');
+    expect(html).toContain('volumetricFog: () => {');
+    expect(html.indexOf('volumetricFog: () => {')).toBeGreaterThan(html.indexOf('window.__weather = {'));
+    expect(html).toContain('const vf = weather.volumetricFog;');
+    expect(html).toContain('if (!vf) return null;');
+    expect(html).toContain('show: vf.show, sigmaPerM: vf.sigmaPerM, heightScaleM: fp.heightScaleM, baseAltM: fp.baseAltM, noiseAmp: fp.noiseAmp,');
+    expect(html).toContain('sunGain: vf.sun.gain, sunDir: vf.sun.dir ? Array.from(vf.sun.dir) : null, ambientColor: fp.ambientColor,');
+    expect(html).toContain('wind: vf.wind, marchSteps: vf.marchSteps, extinction: vf.extinction,');
   });
 });

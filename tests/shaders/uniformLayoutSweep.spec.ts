@@ -427,19 +427,19 @@ describe('后处理 Params / OverlayCamera：CPU 导出偏移常量 ↔ 计算�
     },
   );
 
-  it('CompositeParams 新布局钉值：sunUv @16（vec4），ghosts @32 … godRayIntensity @48，pad @52，struct 64 B', () => {
+  it('CompositeParams 新布局钉值：sunUv @16（vec4），ghosts @32 … godRayIntensity @48，godRaySoftLimit @52，struct 64 B', () => {
     expect(COMPOSITE_PARAMS_OFFSETS).toEqual({
       bloomIntensity: 0, flareIntensity: 4, sunUv: 16, ghosts: 32, time: 36,
-      dirtStrength: 40, aspect: 44, godRayIntensity: 48, pad: 52,
+      dirtStrength: 40, aspect: 44, godRayIntensity: 48, godRaySoftLimit: 52,
     });
-    expect(COMPOSITE_PARAMS_UBO_SIZE).toBe(64); // 原 48 B（sunUv 是 vec2 时）
+    expect(COMPOSITE_PARAMS_UBO_SIZE).toBe(64); // 原 48 B（sunUv 是 vec2 时）；@52 原 pad 槽由波 F-B 启用
   });
 
   it('CompositePass：createBuffer 大小 = COMPOSITE_PARAMS_UBO_SIZE，writeBuffer 载荷逐成员落在导出偏移上', () => {
     const h = makeRecordingDevice();
     const p: CompositeFrameParams = {
       bloomIntensity: 0.25, flareIntensity: 0.5, sunUv: [0.75, 0.125], ghosts: 6, time: 1.5,
-      dirtStrength: 0.375, aspect: 2, godRayIntensity: 0.875,
+      dirtStrength: 0.375, aspect: 2, godRayIntensity: 0.875, godRaySoftLimit: 0.55,
     };
     new CompositePass(h.device, 'rgba16float').execute(makeStubEncoder(), {} as GPUBindGroup, {} as GPUTextureView, p);
 
@@ -457,10 +457,10 @@ describe('后处理 Params / OverlayCamera：CPU 导出偏移常量 ↔ 计算�
     expect(data[o.dirtStrength >> 2]).toBe(0.375);
     expect(data[o.aspect >> 2]).toBe(2);
     expect(data[o.godRayIntensity >> 2]).toBe(0.875);
-    // sunUv 的 zw 与 pad 不写（保持 0）
+    expect(data[o.godRaySoftLimit >> 2]).toBe(Math.fround(0.55)); // 波 F-B：@52（原 pad 槽）；f32 舍入后逐位比较
+    // sunUv 的 zw 不写（保持 0）
     expect(data[(o.sunUv >> 2) + 2]).toBe(0);
     expect(data[(o.sunUv >> 2) + 3]).toBe(0);
-    expect(data[o.pad >> 2]).toBe(0);
   });
 
   it('DownsamplePass / UpsamplePass：createBuffer 大小 = 导出常量，texel / blend 落在导出偏移上', () => {

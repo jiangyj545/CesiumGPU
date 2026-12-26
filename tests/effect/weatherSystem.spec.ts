@@ -22,6 +22,8 @@ import { DirectionalLight } from '../../src/scene/DirectionalLight';
 import { FogEffect, LightningEffect } from '../../src/effect/WeatherFx';
 import { LightningBolt, BOLT_DEFAULT_BOTTOM_M } from '../../src/effect/LightningBolt';
 import { LensDroplets, lensDropletIntensity, lensCameraElevationDot } from '../../src/effect/LensDroplets';
+import { VolumetricFog } from '../../src/effect/VolumetricFog';
+import { FROXEL_FOG_NOISE_MAX_AMP } from '../../src/shaders/VolumetricFogShader';
 import { Weather } from '../../src/effect/Weather';
 import { WEATHER_SNOW_FLAKE_M } from '../../src/effect/Weather';
 import {
@@ -55,7 +57,12 @@ import {
   GOD_RAYS_INTENSITY_SCALE,
   GOD_RAYS_THRESHOLD_SCALE,
   GOD_RAYS_WEIGHT_SCALE,
+  GOD_RAYS_SOFT_LIMIT,
   GOD_RAYS_MIN_ELEVATION_SIN,
+  VOLUMETRIC_FOG_SIGMA_GAIN,
+  VOLUMETRIC_FOG_SUN_GAIN,
+  VOLUMETRIC_FOG_AMBIENT_GAIN,
+  VOLUMETRIC_FOG_UNIFORM_HEIGHT_M,
   WEATHER_QUALITY_PRESETS,
   type WeatherQuality,
   type WeatherSystemOptions,
@@ -2838,20 +2845,23 @@ describe('波 D · WeatherSystem 接线（W5-D1 雾散射流动 / W6 闪电本�
 
   it('【状态 / 转移 / 前置条件 / 后置条件】雾散射与流动每帧下发：增益 / 流动幅度按预设表且过渡线性插值；风向风速 / 流时间随状态与 _time；晴 0 = setScatter(null)/setFlow(null)；太阳在地平线下 / 反向 / 无灯 → setScatter(null)；旧雾实现不抛', () => {
     // R2 调优表（钉值，与回报同源）：散射向朝阳辉光倾斜、晴 0 = 不启用；流动表不变
-    expect(FOG_SCATTER_GAIN).toEqual({ clear: 0, partlyCloudy: 0.07, overcast: 0.15, drizzle: 0.24, rain: 0.14, heavyRain: 0.19, thunderstorm: 0.12, snow: 0.15, blizzard: 0.21, fog: 0.30 });
+    expect(FOG_SCATTER_GAIN).toEqual({ clear: 0, partlyCloudy: 0.05, overcast: 0.10, drizzle: 0.16, rain: 0.10, heavyRain: 0.13, thunderstorm: 0.08, snow: 0.10, blizzard: 0.15, fog: 0.22 });
     expect(FOG_FLOW_AMP).toEqual({ clear: 0, partlyCloudy: 0.04, overcast: 0.08, drizzle: 0.12, rain: 0.16, heavyRain: 0.20, thunderstorm: 0.22, snow: 0.12, blizzard: 0.22, fog: 0.25 });
     expect(Object.keys(FOG_SCATTER_GAIN).sort()).toEqual([...WEATHER_PRESET_NAMES].sort());   // 表完整 10 键
     expect(Object.keys(FOG_FLOW_AMP).sort()).toEqual([...WEATHER_PRESET_NAMES].sort());
     for (const name of WEATHER_PRESET_NAMES) {
       expect(FOG_SCATTER_GAIN[name], `${name} gain`).toBeGreaterThanOrEqual(0);
-      expect(FOG_SCATTER_GAIN[name], `${name} gain`).toBeLessThanOrEqual(0.30);
+      expect(FOG_SCATTER_GAIN[name], `${name} gain`).toBeLessThanOrEqual(0.22);
       expect(FOG_FLOW_AMP[name], `${name} amp`).toBeGreaterThanOrEqual(0);
       expect(FOG_FLOW_AMP[name], `${name} amp`).toBeLessThanOrEqual(0.25);
     }
     expect(FOG_SCATTER_GAIN.clear).toBe(0);                    // 晴：不启用太阳内散射（setScatter(null) → 旧输出逐位不变）
     expect(FOG_FLOW_AMP.clear).toBe(0);                        // 晴：无流动噪声（setFlow(null)）
-    expect(FOG_SCATTER_GAIN.rain).toBe(0.14);                  // E-polish：rain 0.17 → 0.14（rain far 过亮）；中雨 / 雾（最高）钉值
-    expect(FOG_SCATTER_GAIN.fog).toBe(0.30);
+    expect(FOG_SCATTER_GAIN.rain).toBe(0.10);                  // 波 F 回拉：rain 0.14 → 0.10（雨 far sky +6.9% → ≤ +5% 目标）
+    expect(FOG_SCATTER_GAIN.thunderstorm).toBe(0.08);          // 波 F 回拉：0.12 → 0.08（雷暴 far sky +12.4% → ≤ +8% 目标）
+    expect(FOG_SCATTER_GAIN.fog).toBe(0.22);                   // 波 F 回拉：0.30 → 0.22（雾 far sky +8.0% → ≤ +5% 目标）
+    expect(FOG_SCATTER_GAIN.drizzle).toBe(0.16);               // 波 F 回拉：0.24 → 0.16（毛毛雨次亮档）
+    expect(FOG_SCATTER_GAIN.heavyRain).toBe(0.13);             // 波 F 回拉：0.19 → 0.13
     const d = mk();
     const fog = fxList(d.scene).find((e) => e instanceof FogEffect) as FogEffect;
     // clear：既不散射也不流动（即使太阳在相机地平线以上：sky.sunDirection = 径向天顶）
@@ -2874,12 +2884,12 @@ describe('波 D · WeatherSystem 接线（W5-D1 雾散射流动 / W6 闪电本�
         expect(fog.flow, `${name} flow off`).toBeNull();
       }
     }
-    // 风随状态：setState 改吹向 / 风速后下一帧透传；散射 sunDir / sunColor 核对（雨 0.14）
+    // 风随状态：setState 改吹向 / 风速后下一帧透传；散射 sunDir / sunColor 核对（雨 0.10）
     d.ws.setState({ preset: 'rain', windDirDeg: 135, windSpeedMs: 8 }, { transitionSec: 0 });
     expect(fog.flow).toEqual({ amplitude: FOG_FLOW_AMP.rain, windDirDeg: 135, windSpeedMs: 8 });
     expect(fog.scatter).not.toBeNull();
     expect(fog.scatter!.gain).toBeCloseTo(FOG_SCATTER_GAIN.rain, 12);
-    expect(fog.scatter!.gain).toBeCloseTo(0.14, 12);
+    expect(fog.scatter!.gain).toBeCloseTo(0.10, 12);
     expect(fog.scatter!.sunDir[0]).toBeCloseTo(SUN_UP[0], 12);
     expect(fog.scatter!.sunDir[1]).toBeCloseTo(SUN_UP[1], 12);
     expect(fog.scatter!.sunDir[2]).toBeCloseTo(SUN_UP[2], 12);
@@ -2980,13 +2990,14 @@ describe('波 D · WeatherSystem 接线（W5-D1 雾散射流动 / W6 闪电本�
     expect(GOD_RAYS_INTENSITY_SCALE).toEqual({ clear: 0, partlyCloudy: 1.0, overcast: 1.5, drizzle: 1.8, rain: 2.25, heavyRain: 2.25, thunderstorm: 0, snow: 1.0, blizzard: 1.0, fog: 3.4 });
     expect(GOD_RAYS_THRESHOLD_SCALE).toEqual({ clear: 1, partlyCloudy: 0.75, overcast: 0.55, drizzle: 0.25, rain: 0.2, heavyRain: 0.2, thunderstorm: 1, snow: 0.9, blizzard: 0.9, fog: 0.5 });
     expect(GOD_RAYS_WEIGHT_SCALE).toEqual({ clear: 1, partlyCloudy: 1.5, overcast: 2.0, drizzle: 2.4, rain: 3.0, heavyRain: 3.0, thunderstorm: 1, snow: 1.0, blizzard: 1.0, fog: 2.9 });
-    for (const table of [GOD_RAYS_INTENSITY_SCALE, GOD_RAYS_THRESHOLD_SCALE, GOD_RAYS_WEIGHT_SCALE]) {
+    expect(GOD_RAYS_SOFT_LIMIT).toEqual({ clear: 0, partlyCloudy: 0.5, overcast: 0.8, drizzle: 0.8, rain: 1.0, heavyRain: 1.0, thunderstorm: 0, snow: 0.6, blizzard: 0.8, fog: 1.2 });
+    for (const table of [GOD_RAYS_INTENSITY_SCALE, GOD_RAYS_THRESHOLD_SCALE, GOD_RAYS_WEIGHT_SCALE, GOD_RAYS_SOFT_LIMIT]) {
       expect(Object.keys(table).sort()).toEqual([...WEATHER_PRESET_NAMES].sort());   // 表完整 10 键
     }
     const identity = { values: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] };
-    const makeHost = (baseThreshold = 1.0, baseWeight = 0.45) => {
+    const makeHost = (baseThreshold = 1.0, baseWeight = 0.45, baseSoftLimit = 0) => {
       const sunCalls: Array<readonly [number, number, number] | null> = [];
-      const godRays = { enabled: true, intensity: 0.6, decay: 0.96, density: 0.92, weight: baseWeight, threshold: baseThreshold, tint: [1.0, 0.93, 0.85] as [number, number, number] };
+      const godRays = { enabled: true, intensity: 0.6, decay: 0.96, density: 0.92, weight: baseWeight, threshold: baseThreshold, softLimit: baseSoftLimit, tint: [1.0, 0.93, 0.85] as [number, number, number] };
       const postProcess = {
         exposure: 0.7, godRays,
         setSunDirection(dir: readonly [number, number, number] | null) { sunCalls.push(dir ? [dir[0], dir[1], dir[2]] : null); },
@@ -3009,6 +3020,8 @@ describe('波 D · WeatherSystem 接线（W5-D1 雾散射流动 / W6 闪电本�
     expect(host.godRays.threshold).toBeCloseTo(0.2, 12);        // 暗太阳下压低源像素门槛
     expect(host.godRays.weight).toBeCloseTo(0.45 * GOD_RAYS_WEIGHT_SCALE.rain, 12);
     expect(host.godRays.weight).toBeCloseTo(1.35, 12);          // R2 定稿：0.45 × 3.0（加大每步 march 贡献）
+    expect('softLimit' in host.godRays).toBe(true);             // 波 F-B：宿主有该可选字段 → 每帧写
+    expect(host.godRays.softLimit).toBeCloseTo(1.0, 12);        // 绝对值 k（rain 1.0；不乘基准 —— 基准缺省 0 乘了会恒 0 失效）
     // 不碰其它字段（decay / density / tint 原值）
     expect([host.godRays.decay, host.godRays.density, host.godRays.tint]).toEqual([0.96, 0.92, [1.0, 0.93, 0.85]]);
     // 全预设表：clear / thunderstorm 关（倍率 0）；其余开（太阳在画面内）；intensity = 0.6 × 表①、threshold = 1.0 × 表②、weight = 0.45 × 表③
@@ -3018,6 +3031,7 @@ describe('波 D · WeatherSystem 接线（W5-D1 雾散射流动 / W6 闪电本�
       expect(host.godRays.intensity, `${name} intensity`).toBeCloseTo(0.6 * scale, 12);
       expect(host.godRays.threshold, `${name} threshold`).toBeCloseTo(1.0 * GOD_RAYS_THRESHOLD_SCALE[name], 12);
       expect(host.godRays.weight, `${name} weight`).toBeCloseTo(0.45 * GOD_RAYS_WEIGHT_SCALE[name], 12);
+      expect(host.godRays.softLimit, `${name} softLimit`).toBeCloseTo(GOD_RAYS_SOFT_LIMIT[name], 12);   // 绝对值 = 表值
       expect(host.godRays.enabled, `${name} enabled`).toBe(scale > 0);
     }
     expect(GOD_RAYS_INTENSITY_SCALE.clear).toBe(0);
@@ -3054,12 +3068,13 @@ describe('波 D · WeatherSystem 接线（W5-D1 雾散射流动 / W6 闪电本�
     expect(host.godRays.enabled).toBe(false);
     // destroy：恢复构造快照（不是当前值）并清空太阳方向覆盖
     sky.sunDirection = [0, 0, 1];
-    host.godRays.tint[0] = 0.11; host.godRays.intensity = 0.01; host.godRays.enabled = false; host.godRays.threshold = 0.5; host.godRays.weight = 9.0;
+    host.godRays.tint[0] = 0.11; host.godRays.intensity = 0.01; host.godRays.enabled = false; host.godRays.threshold = 0.5; host.godRays.weight = 9.0; host.godRays.softLimit = 9.0;
     ws.destroy();
     expect(host.godRays.enabled).toBe(true);
     expect(host.godRays.intensity).toBe(0.6);
     expect(host.godRays.threshold).toBe(1.0);                   // 基准 threshold 逐字段写回
     expect(host.godRays.weight).toBe(0.45);                     // 基准 weight 逐字段写回
+    expect(host.godRays.softLimit).toBe(0);                     // 基准 softLimit 逐字段写回
     expect(host.godRays.decay).toBe(0.96);
     expect(host.godRays.tint).toEqual([1.0, 0.93, 0.85]);
     expect(host.sunCalls[host.sunCalls.length - 1]).toBeNull();
@@ -3092,7 +3107,7 @@ describe('波 D · WeatherSystem 接线（W5-D1 雾散射流动 / W6 闪电本�
     expect(h3.godRays.weight).toBe(0.45);
     expect(h3.sunCalls[h3.sunCalls.length - 1]).toBeNull();
     // 基准 threshold ≠ 1、weight ≠ 0.45（如页面改为 1.2 / 0.5）：三者都按各自基准 × 表值；destroy 回各自基准
-    const h4 = makeHost(1.2, 0.5);
+    const h4 = makeHost(1.2, 0.5, 2);
     const sc4 = makeScene();
     (sc4 as unknown as { postProcess: unknown }).postProcess = h4.postProcess;
     const ws4 = new WeatherSystem({ context: makeContext(), scene: sc4 as unknown as Scene, camera: cam as unknown as Camera, sky: { sunIntensity: 5, sunDirection: [0, 0, 1] } as unknown as AtmosphereSky, initialPreset: 'rain', lightningRng: RNG_HIGH });
@@ -3102,14 +3117,27 @@ describe('波 D · WeatherSystem 接线（W5-D1 雾散射流动 / W6 闪电本�
     expect(h4.godRays.threshold).toBeCloseTo(0.24, 12);
     expect(h4.godRays.weight).toBeCloseTo(0.5 * GOD_RAYS_WEIGHT_SCALE.rain, 12);
     expect(h4.godRays.weight).toBeCloseTo(1.5, 12);
+    expect(h4.godRays.softLimit).toBeCloseTo(GOD_RAYS_SOFT_LIMIT.rain, 12);   // 绝对值：rain 表值 1.0（不乘基准 2）
     ws4.setPreset('fog', { transitionSec: 0 });
     expect(h4.godRays.threshold).toBeCloseTo(1.2 * 0.5, 12);
     expect(h4.godRays.weight).toBeCloseTo(0.5 * 2.9, 12);
+    expect(h4.godRays.softLimit).toBeCloseTo(GOD_RAYS_SOFT_LIMIT.fog, 12);     // 绝对值：fog 表值 1.2（不乘基准 2）
     ws4.destroy();
     expect(h4.godRays.threshold).toBeCloseTo(1.2, 12);
     expect(h4.godRays.weight).toBeCloseTo(0.5, 12);
+    expect(h4.godRays.softLimit).toBeCloseTo(2, 12);
     expect(h4.godRays.enabled).toBe(true);
     expect(h4.godRays.intensity).toBe(0.6);
+    // 旧宿主 / 测试桩没有 softLimit 字段：不写、不抛、逐位不变（'softLimit' in gr 恒 false）
+    const h5 = makeHost();
+    delete (h5.godRays as unknown as { softLimit?: unknown }).softLimit;
+    const sc5 = makeScene();
+    (sc5 as unknown as { postProcess: unknown }).postProcess = h5.postProcess;
+    const ws5 = new WeatherSystem({ context: makeContext(), scene: sc5 as unknown as Scene, camera: cam as unknown as Camera, sky: { sunIntensity: 5, sunDirection: [0, 0, 1] } as unknown as AtmosphereSky, initialPreset: 'rain', lightningRng: RNG_HIGH });
+    ws5.update(0.1);
+    expect('softLimit' in h5.godRays).toBe(false);
+    expect(() => ws5.destroy()).not.toThrow();
+    expect('softLimit' in h5.godRays).toBe(false);
   });
 
   it('【状态 / 不变量】镜头雨滴强度每帧 = lensDropletIntensity({ rainIntensity, snowIntensity, elevationDot })：雨 0 恒 0、雪系数 0、随仰角单调；相机 direction 变化即时生效', () => {
@@ -3173,8 +3201,6 @@ describe('波 E · W8 天气质量档（off / low / medium / high）', () => {
       setWeatherState() { c.weatherCalls++; },
       setLighting() { c.lightCalls++; },
       setLightningFlash(v) { c.flashCalls.push(v); },
-
-      setLightningFlash(v) { c.flashCalls.push(v); },
       setQuality(q) { c.quality = q; c.setQualityCalls.push(q); },
       stats() { return { coverage: 0.5, cloudType: 'stratus', show: c.show, sunIntensity: 5, ambient: [0.5, 0.5, 0.5] }; },
     };
@@ -3194,14 +3220,14 @@ describe('波 E · W8 天气质量档（off / low / medium / high）', () => {
 
   it('【状态】WEATHER_QUALITY_PRESETS 四档键完整、四行钉值；特性偏序 low ⊆ medium ⊆ high；体积云三行 = VOLUMETRIC_CLOUD_QUALITY_PRESET 对账', () => {
     expect(Object.keys(WEATHER_QUALITY_PRESETS).sort()).toEqual(['high', 'low', 'medium', 'off']);
-    expect(WEATHER_QUALITY_PRESETS.off).toEqual({ tier: 'off', effects: false, cloudQuality: null, cloudResolutionDiv: 2, cloudSteps: 64, cloudLightSteps: 6, precipLit: false, precipAnchored: false, wetSurface: false, wetRipples: false, fogScatter: false, fogFlow: false, lightningBolt: false, lensDroplets: false, godRays: false });
-    expect(WEATHER_QUALITY_PRESETS.low).toEqual({ tier: 'low', effects: true, cloudQuality: 'low', cloudResolutionDiv: 4, cloudSteps: 24, cloudLightSteps: 4, precipLit: false, precipAnchored: false, wetSurface: false, wetRipples: false, fogScatter: false, fogFlow: false, lightningBolt: false, lensDroplets: false, godRays: false });
-    expect(WEATHER_QUALITY_PRESETS.medium).toEqual({ tier: 'medium', effects: true, cloudQuality: 'medium', cloudResolutionDiv: 2, cloudSteps: 32, cloudLightSteps: 6, precipLit: true, precipAnchored: true, wetSurface: true, wetRipples: false, fogScatter: true, fogFlow: false, lightningBolt: true, lensDroplets: false, godRays: true });
-    expect(WEATHER_QUALITY_PRESETS.high).toEqual({ tier: 'high', effects: true, cloudQuality: null, cloudResolutionDiv: 2, cloudSteps: 64, cloudLightSteps: 6, precipLit: true, precipAnchored: true, wetSurface: true, wetRipples: true, fogScatter: true, fogFlow: true, lightningBolt: true, lensDroplets: true, godRays: true });
+    expect(WEATHER_QUALITY_PRESETS.off).toEqual({ tier: 'off', effects: false, cloudQuality: null, cloudResolutionDiv: 2, cloudSteps: 64, cloudLightSteps: 6, precipLit: false, precipAnchored: false, wetSurface: false, wetRipples: false, fogScatter: false, fogFlow: false, lightningBolt: false, lensDroplets: false, godRays: false, volumetricFog: false });
+    expect(WEATHER_QUALITY_PRESETS.low).toEqual({ tier: 'low', effects: true, cloudQuality: 'low', cloudResolutionDiv: 4, cloudSteps: 24, cloudLightSteps: 4, precipLit: false, precipAnchored: false, wetSurface: false, wetRipples: false, fogScatter: false, fogFlow: false, lightningBolt: false, lensDroplets: false, godRays: false, volumetricFog: false });
+    expect(WEATHER_QUALITY_PRESETS.medium).toEqual({ tier: 'medium', effects: true, cloudQuality: 'medium', cloudResolutionDiv: 2, cloudSteps: 32, cloudLightSteps: 6, precipLit: true, precipAnchored: true, wetSurface: true, wetRipples: false, fogScatter: true, fogFlow: false, lightningBolt: true, lensDroplets: false, godRays: true, volumetricFog: false });
+    expect(WEATHER_QUALITY_PRESETS.high).toEqual({ tier: 'high', effects: true, cloudQuality: null, cloudResolutionDiv: 2, cloudSteps: 64, cloudLightSteps: 6, precipLit: true, precipAnchored: true, wetSurface: true, wetRipples: true, fogScatter: true, fogFlow: true, lightningBolt: true, lensDroplets: true, godRays: true, volumetricFog: true });
   });
 
   it('【不变量】特性偏序 low ⊆ medium ⊆ high（布尔特性逐项）；云 Quality 行与 VOLUMETRIC_CLOUD_QUALITY_PRESET 对账（off 说明值 = high 行）', () => {
-    const keys = ['effects', 'precipLit', 'precipAnchored', 'wetSurface', 'wetRipples', 'fogScatter', 'fogFlow', 'lightningBolt', 'lensDroplets', 'godRays'] as const;
+    const keys = ['effects', 'precipLit', 'precipAnchored', 'wetSurface', 'wetRipples', 'fogScatter', 'fogFlow', 'lightningBolt', 'lensDroplets', 'godRays', 'volumetricFog'] as const;
     for (const k of keys) {
       const lo = WEATHER_QUALITY_PRESETS.low[k], mid = WEATHER_QUALITY_PRESETS.medium[k], hi = WEATHER_QUALITY_PRESETS.high[k];
       if (lo) expect(mid, `low.${k} → medium`).toBe(true);
@@ -3417,5 +3443,196 @@ describe('波 E · W8 天气质量档（off / low / medium / high）', () => {
     expect(gr2.enabled).toBe(true); expect(gr2.intensity).toBe(0.6); expect(gr2.weight).toBe(0.45);
     hi.ws.destroy();
     expect(sunCalls2).toHaveLength(0);
+  });
+});
+
+/**
+ * 波 F-E1 froxel 体积雾接线（VolumetricFog 作为可选 IPass 由 WeatherSystem 驱动）。
+ * 六属性落点：
+ *  - 状态：high + volumetricFog:true → 实例挂入 effects（fog 之后）；首帧读数 = σ × 表（rain ×8、fog ×1）/ 标高 /
+ *    参考海拔 33 / 噪声 min(0.25, flowAmp) / 太阳增益 σ_vf×表 / 环境项 tint×σ_vf×表 / 单位太阳方向 / 状态风；
+ *  - 转移：setPreset 后读数立即随预设变化；clear→fog 过渡中段 σ 增益为端点线性插值（中点不硬切）；
+ *  - 前置条件：仅 high 档且 options.volumetricFog === true 才建；缺省 / medium / low / off → getter null、不进 effects；
+ *  - 后置条件：destroy 移除并销毁（getter null、effects 不含实例）；再次 destroy 幂等；重建可再建；
+ *  - 不变量：缺省路径 effects 列表与未加该选项时逐项一致（零命令回归）；隐藏态 show=false、恢复 true；
+ *  - 活性：过渡照常推进到 fog 终点读数。
+ */
+describe('波 F-E1 · froxel 体积雾接线（VolumetricFog 可选 IPass）', () => {
+  type SceneT = ReturnType<typeof makeScene>;
+  const mkVf = (opts: { extra?: Partial<WeatherSystemOptions>; sky?: unknown; camera?: unknown; scene?: SceneT } = {}) => {
+    const context = makeContext();
+    const scene = opts.scene ?? makeScene();
+    const camera = (opts.camera ?? fxCamera()) as unknown as Camera;
+    const cloud = makeCloud();
+    const sky = opts.sky !== undefined ? opts.sky : { sunIntensity: 5, sunDirection: [...SUN_UP] };
+    const ws = new WeatherSystem({
+      context, scene: scene as unknown as Scene, camera, cloud: cloud as unknown as CloudLayer, sky: sky as unknown as AtmosphereSky,
+      initialPreset: 'clear', lightningRng: RNG_HIGH, ...(opts.extra ?? {}),
+    });
+    return { ws, scene, camera, cloud, sky };
+  };
+  const vfList = (scene: SceneT): unknown[] => scene.effects.list as unknown[];
+  const kindOf = (e: unknown): string => (e instanceof Weather ? `weather:${e.type}` : e instanceof LightningEffect ? 'lightning'
+    : e instanceof LightningBolt ? 'bolt' : e instanceof FogEffect ? 'fog' : e instanceof VolumetricFog ? 'vfog' : e instanceof LensDroplets ? 'lens' : 'other');
+  /** 与 144 页同口径的显式选项：艺术系数 0.13 / 晴空雾色 / 谷底参考海拔 33 m（真机标定同一组）。 */
+  const PAGE_LIKE: Partial<WeatherSystemOptions> = { hazeColor: [0.52, 0.62, 0.78], fogArtFactor: 0.13, fogFloorAltM: 33, volumetricFog: true };
+  const fogOf = (scene: SceneT): FogEffect => vfList(scene).find((e) => e instanceof FogEffect) as FogEffect;
+  it('【状态】三张体积雾表 10 预设齐全逐值钉终值、clear 三项全 0；等效标高 1200；噪声上限常量 0.25', () => {
+    expect(VOLUMETRIC_FOG_SIGMA_GAIN).toEqual({ clear: 0, partlyCloudy: 3, overcast: 5, drizzle: 7, rain: 8, heavyRain: 9, thunderstorm: 8, snow: 4, blizzard: 1, fog: 1 });
+    expect(VOLUMETRIC_FOG_SUN_GAIN).toEqual({ clear: 0, partlyCloudy: 0.12, overcast: 0.15, drizzle: 0.16, rain: 0.18, heavyRain: 0.20, thunderstorm: 0.22, snow: 0.20, blizzard: 0.20, fog: 0.25 });
+    expect(VOLUMETRIC_FOG_AMBIENT_GAIN).toEqual({ clear: 0, partlyCloudy: 0.04, overcast: 0.05, drizzle: 0.05, rain: 0.05, heavyRain: 0.055, thunderstorm: 0.06, snow: 0.06, blizzard: 0.08, fog: 0.13 });
+    expect(VOLUMETRIC_FOG_UNIFORM_HEIGHT_M).toBe(1200);
+    expect(FROXEL_FOG_NOISE_MAX_AMP).toBe(0.25);
+    for (const tbl of [VOLUMETRIC_FOG_SIGMA_GAIN, VOLUMETRIC_FOG_SUN_GAIN, VOLUMETRIC_FOG_AMBIENT_GAIN]) {
+      expect(Object.keys(tbl)).toHaveLength(10);
+      for (const name of WEATHER_PRESET_NAMES) expect(typeof tbl[name], name).toBe('number');
+    }
+    expect([VOLUMETRIC_FOG_SIGMA_GAIN.clear, VOLUMETRIC_FOG_SUN_GAIN.clear, VOLUMETRIC_FOG_AMBIENT_GAIN.clear]).toEqual([0, 0, 0]);
+  });
+  it('【前置条件】WEATHER_QUALITY_PRESETS.volumetricFog：off / low / medium false、high true', () => {
+    expect([WEATHER_QUALITY_PRESETS.off.volumetricFog, WEATHER_QUALITY_PRESETS.low.volumetricFog, WEATHER_QUALITY_PRESETS.medium.volumetricFog, WEATHER_QUALITY_PRESETS.high.volumetricFog]).toEqual([false, false, false, true]);
+  });
+  it('【不变量】缺省（不传 volumetricFog）：getter === null、不加入 effects —— 列表与旧行为逐项一致；显式 false 同；全程不抛', () => {
+    const base = mkVf();
+    expect(base.ws.volumetricFog).toBeNull();
+    expect(vfList(base.scene).map(kindOf)).toEqual(['weather:rain', 'weather:snow', 'lightning', 'bolt', 'fog']);
+    expect(() => {
+      base.ws.setPreset('fog', { transitionSec: 0 }); base.ws.update(0.1);
+      base.ws.setHidden(true); base.ws.setHidden(false); base.ws.destroy();
+    }).not.toThrow();
+    expect(base.ws.volumetricFog).toBeNull();
+    expect(vfList(base.scene)).toHaveLength(0);
+    const off = mkVf({ extra: { volumetricFog: false, lens: true } });
+    expect(off.ws.volumetricFog).toBeNull();
+    expect(vfList(off.scene).map(kindOf)).toEqual(['weather:rain', 'weather:snow', 'lightning', 'bolt', 'fog', 'lens']);
+    off.ws.destroy();
+  });
+  it('【前置条件】medium / low / off + volumetricFog:true → getter null、不加入 effects（档表门控；雨雾 / 其它特效照常）', () => {
+    const med = mkVf({ extra: { quality: 'medium', volumetricFog: true, lens: true } });
+    expect(med.ws.quality).toBe('medium');
+    expect(med.ws.volumetricFog).toBeNull();
+    expect(vfList(med.scene).map(kindOf)).toEqual(['weather:rain', 'weather:snow', 'lightning', 'bolt', 'fog']);
+    expect(() => med.ws.destroy()).not.toThrow();
+    const lo = mkVf({ extra: { quality: 'low', volumetricFog: true, initialPreset: 'fog' } });
+    expect(lo.ws.quality).toBe('low');
+    expect(lo.ws.volumetricFog).toBeNull();
+    expect(vfList(lo.scene).map(kindOf)).toEqual(['weather:rain', 'weather:snow', 'lightning', 'fog']);
+    expect(() => { lo.ws.update(0.1); lo.ws.destroy(); }).not.toThrow();
+    const off = mkVf({ extra: { quality: 'off', volumetricFog: true } });
+    expect(off.ws.quality).toBe('off');
+    expect(off.ws.volumetricFog).toBeNull();
+    expect(vfList(off.scene)).toHaveLength(0);
+    expect(() => { off.ws.update(0.1); off.ws.destroy(); }).not.toThrow();
+  });
+  it('【状态】high + volumetricFog:true（rain，显式 hazeColor / fogArtFactor 0.13 / fogFloorAltM 33）：实例挂入 effects 且在 fog 之后；首帧读数 = σ×8 / 1200 / 33 / 0.16 / σ_vf×0.18 / tint×σ_vf×0.05 / 单位太阳方向 / 灯色×灯强 / 状态风', () => {
+    const { ws, scene } = mkVf({ extra: { ...PAGE_LIKE, initialPreset: 'rain' } });
+    const vf = ws.volumetricFog;
+    expect(vf).toBeInstanceOf(VolumetricFog);
+    const list = vfList(scene);
+    expect(list.map(kindOf)).toEqual(['weather:rain', 'weather:snow', 'lightning', 'bolt', 'fog', 'vfog']);
+    expect(list.indexOf(vf)).toBeGreaterThan(list.findIndex((e) => e instanceof FogEffect));
+    // σ_vf = 天空雾消光（与 FogEffect 同一 weatherFogSigma 派生量）× VOLUMETRIC_FOG_SIGMA_GAIN.rain(8)
+    const sigmaBase = weatherFogSigma(WEATHER_PRESETS.rain.visibilityM, 0.13);
+    expect(sigmaBase).toBeCloseTo(0.000029209101770864608, 15);
+    expect(vf!.sigmaPerM).toBe(sigmaBase * 8);
+    expect(vf!.sigmaPerM).toBe(sigmaBase * VOLUMETRIC_FOG_SIGMA_GAIN.rain);
+    // rain 的雾层高为 0（无高度分层）→ 等效标高 1200；参考海拔 = fogFloorAltM 33
+    const fog = fogOf(scene);
+    expect(fog.heightScaleM).toBe(0);
+    expect(vf!.fogParams.heightScaleM).toBe(1200);
+    expect(vf!.fogParams.baseAltM).toBe(33);
+    // 噪声幅度 = min(0.25, flowAmp 0.16)
+    expect(vf!.fogParams.noiseAmp).toBe(0.16);
+    expect(vf!.fogParams.noiseAmp).toBe(Math.min(FROXEL_FOG_NOISE_MAX_AMP, FOG_FLOW_AMP.rain));
+    // 太阳项：gain = σ_vf × 0.18；color = 灯色 × 灯强（rain 稳态灯强 = 1.25 × sunScale）；dir = 指向太阳单位向量
+    expect(vf!.sun.gain).toBe(vf!.sigmaPerM * VOLUMETRIC_FOG_SUN_GAIN.rain);
+    expect(vf!.sun.gain).toBeCloseTo(sigmaBase * 8 * 0.18, 15);
+    const li = scene.lights[0].intensity;
+    expect(li).toBeCloseTo(1.25 * WEATHER_PRESETS.rain.sunScale, 12);
+    expect(vf!.sun.color[0]).toBe(1.0 * li);
+    expect(vf!.sun.color[1]).toBeCloseTo(0.97 * li, 12);
+    expect(vf!.sun.color[2]).toBeCloseTo(0.9 * li, 12);
+    expect(vf!.sun.dir).not.toBeNull();
+    expect(vf!.sun.dir![0]).toBeCloseTo(SUN_UP[0], 12);
+    expect(vf!.sun.dir![1]).toBeCloseTo(SUN_UP[1], 12);
+    expect(vf!.sun.dir![2]).toBeCloseTo(SUN_UP[2], 12);
+    expect(Math.hypot(vf!.sun.dir![0], vf!.sun.dir![1], vf!.sun.dir![2])).toBeCloseTo(1, 12);
+    // 环境项 = 雾色 tint × σ_vf × 0.05（tint 取同一帧 FogEffect 收到的线性雾色）
+    const tint = fog.params.tintColor;
+    const amb = vf!.fogParams.ambientColor!;
+    for (let i = 0; i < 3; i++) expect(amb[i]).toBe(tint[i] * vf!.sigmaPerM * VOLUMETRIC_FOG_AMBIENT_GAIN.rain);
+    // 风 = 状态风；其余缺省（20 步 / 加色模式）
+    expect(vf!.wind).toEqual({ windDirDeg: WEATHER_PRESETS.rain.windDirDeg, windSpeedMs: WEATHER_PRESETS.rain.windSpeedMs });
+    expect(vf!.show).toBe(true);
+    expect(vf!.marchSteps).toBe(20);
+    expect(vf!.extinction).toBe('off');
+    ws.destroy();
+  });
+  it('【转移 / 不变量】setPreset(fog) 后读数立即随预设变化（σ×1 / 标高 100 / 噪声 0.25 / sunGain σ_vf×0.25 / 环境项 tint×σ_vf×0.13 / 状态风）；hidden → show false、恢复 true', () => {
+    const { ws, scene } = mkVf({ extra: { ...PAGE_LIKE, initialPreset: 'rain' } });
+    const vf = ws.volumetricFog!;
+    ws.setPreset('fog', { transitionSec: 0 });
+    ws.update(0.01);
+    const sigmaFog = weatherFogSigma(WEATHER_PRESETS.fog.visibilityM, 0.13);
+    expect(vf.sigmaPerM).toBe(sigmaFog * VOLUMETRIC_FOG_SIGMA_GAIN.fog);
+    expect(vf.sigmaPerM).toBe(sigmaFog);
+    expect(vf.fogParams.heightScaleM).toBeCloseTo(100, 9);
+    expect(vf.fogParams.baseAltM).toBe(33);
+    expect(vf.fogParams.noiseAmp).toBe(0.25);
+    expect(vf.sun.gain).toBe(vf.sigmaPerM * VOLUMETRIC_FOG_SUN_GAIN.fog);
+    expect(vf.sun.gain).toBeCloseTo(sigmaFog * 0.25, 15);
+    const tint = fogOf(scene).params.tintColor;
+    const amb = vf.fogParams.ambientColor!;
+    for (let i = 0; i < 3; i++) expect(amb[i]).toBeCloseTo(tint[i] * vf.sigmaPerM * VOLUMETRIC_FOG_AMBIENT_GAIN.fog, 12);
+    expect(vf.wind).toEqual({ windDirDeg: WEATHER_PRESETS.fog.windDirDeg, windSpeedMs: WEATHER_PRESETS.fog.windSpeedMs });
+    expect(vf.show).toBe(true);
+    ws.setHidden(true);
+    expect(vf.show).toBe(false);
+    ws.setHidden(false);
+    expect(vf.show).toBe(true);
+    ws.destroy();
+  });
+  it('【后置条件】destroy → effects 移除、getter null、再次 destroy 幂等；重建新实例正常挂载（新对象、读数一致）', () => {
+    const d1 = mkVf({ extra: { ...PAGE_LIKE, initialPreset: 'rain', lens: true } });
+    const first = d1.ws.volumetricFog!;
+    expect(vfList(d1.scene).map(kindOf)).toEqual(['weather:rain', 'weather:snow', 'lightning', 'bolt', 'fog', 'vfog', 'lens']);
+    const sigma1 = first.sigmaPerM;
+    d1.ws.destroy();
+    expect(d1.ws.volumetricFog).toBeNull();
+    expect(vfList(d1.scene)).toHaveLength(0);
+    expect(() => d1.ws.destroy()).not.toThrow();
+    expect(() => first.destroy()).not.toThrow();
+    const d2 = mkVf({ extra: { ...PAGE_LIKE, initialPreset: 'rain' } });
+    const second = d2.ws.volumetricFog;
+    expect(second).toBeInstanceOf(VolumetricFog);
+    expect(second).not.toBe(first);
+    expect(second!.sigmaPerM).toBe(sigma1);
+    expect(vfList(d2.scene).map(kindOf)).toEqual(['weather:rain', 'weather:snow', 'lightning', 'bolt', 'fog', 'vfog']);
+    d2.ws.destroy();
+    expect(vfList(d2.scene)).toHaveLength(0);
+  });
+  it('【转移 / 活性】clear→fog（transitionSec 2）中段 σ 增益为端点线性插值（0→1 中点 0.5），σ / sunGain / 噪声随之插值、不硬切；终点到达 fog 读数', () => {
+    const { ws } = mkVf({ extra: { ...PAGE_LIKE, initialPreset: 'clear' } });
+    const vf = ws.volumetricFog!;
+    expect(vf.sigmaPerM).toBe(0);                 // clear：σ_vf = σ × 0 = 0（模块 execute 零编码早退）
+    expect(vf.sun.gain).toBe(0);
+    ws.setPreset('fog', { transitionSec: 2 });
+    for (let i = 0; i < 10; i++) ws.update(0.1);  // 进度 0.5
+    expect(ws.transition).toBeCloseTo(0.5, 6);
+    const mid = (a: number, b: number): number => a + (b - a) * 0.5;
+    const sigC = weatherFogSigma(WEATHER_PRESETS.clear.visibilityM, 0.13);
+    const sigF = weatherFogSigma(WEATHER_PRESETS.fog.visibilityM, 0.13);
+    expect(mid(VOLUMETRIC_FOG_SIGMA_GAIN.clear, VOLUMETRIC_FOG_SIGMA_GAIN.fog)).toBe(0.5);
+    expect(vf.sigmaPerM).toBeGreaterThan(0);
+    expect(vf.sigmaPerM).toBeLessThan(sigF);
+    expect(vf.sigmaPerM).toBeCloseTo(mid(sigC, sigF) * 0.5, 15);
+    expect(vf.sun.gain).toBeCloseTo(mid(sigC, sigF) * 0.5 * mid(VOLUMETRIC_FOG_SUN_GAIN.clear, VOLUMETRIC_FOG_SUN_GAIN.fog), 15);
+    expect(vf.fogParams.noiseAmp).toBeCloseTo(0.125, 12);
+    for (let i = 0; i < 10; i++) ws.update(0.1);
+    expect(ws.transition).toBe(1);
+    expect(vf.sigmaPerM).toBe(sigF * VOLUMETRIC_FOG_SIGMA_GAIN.fog);
+    expect(vf.fogParams.noiseAmp).toBe(0.25);
+    expect(vf.fogParams.heightScaleM).toBeCloseTo(100, 9);
+    ws.destroy();
   });
 });

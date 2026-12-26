@@ -16,8 +16,9 @@ import {
   sanitizeGodRaysParams,
   validatePostProcessConfig,
 } from '../../src/postprocessing/PostProcessConfig';
+import type { GodRaysParams, PostProcessConfig } from '../../src/postprocessing/PostProcessConfig';
 import { GOD_RAYS_SHADER } from '../../src/shaders/postprocess/GodRaysShader';
-import { COMPOSITE_SHADER } from '../../src/shaders/postprocess/CompositeShader';
+import { COMPOSITE_SHADER, COMPOSITE_PARAMS_OFFSETS, COMPOSITE_PARAMS_UBO_SIZE } from '../../src/shaders/postprocess/CompositeShader';
 import { UNDERWATER_FOG_SHADER } from '../../src/shaders/UnderwaterFogShader';
 import { UnderwaterFog } from '../../src/effect/UnderwaterFog';
 import type { Context } from '../../src/renderer/Context';
@@ -84,6 +85,7 @@ describe('PostProcessConfig godRays 夹取与默认值', () => {
     expect(cfg.godRays.enabled).toBe(false);
     expect(cfg.godRays.intensity).toBeCloseTo(0.6);
     expect(cfg.godRays.tint).toEqual([1.0, 0.93, 0.85]);
+    expect(cfg.godRays.softLimit).toBe(0); // 波 F-B：缺省 0 = 关闭软限幅（旧直加逐位不变）
     expect(validatePostProcessConfig(cfg)).toEqual([]);
   });
 
@@ -100,13 +102,17 @@ describe('PostProcessConfig godRays 夹取与默认值', () => {
     expect(mk({ weight: 5 }).weight).toBe(2);
     expect(mk({ threshold: -1 }).threshold).toBe(0);
     expect(mk({ threshold: 9 }).threshold).toBe(4);
+    // 波 F-B：softLimit 合法域 [0, 8]，域内正常值原样保留
+    expect(mk({ softLimit: -1 }).softLimit).toBe(0);
+    expect(mk({ softLimit: 99 }).softLimit).toBe(8);
+    expect(mk({ softLimit: 2.5 }).softLimit).toBe(2.5);
   });
 
   it('sanitizeGodRaysParams：NaN 归到域下界（不抛异常打崩渲染循环）', () => {
     const gr = sanitizeGodRaysParams({
       ...defaultPostProcessConfig().godRays,
       intensity: NaN, decay: NaN, density: NaN, weight: NaN, threshold: NaN,
-      tint: [NaN, 99, -1],
+      tint: [NaN, 99, -1], softLimit: NaN,
     });
     expect(gr.intensity).toBe(0);
     expect(gr.decay).toBe(0.5);
@@ -114,6 +120,10 @@ describe('PostProcessConfig godRays 夹取与默认值', () => {
     expect(gr.weight).toBe(0);
     expect(gr.threshold).toBe(0);
     expect(gr.tint).toEqual([0, 4, 0]);
+    expect(gr.softLimit).toBe(0); // NaN → 0（关闭，不穿透进 UBO）
+    // 非有限 ±Inf 同样归 0（Number.isFinite 门：非有限即关闭，不给 shader 送 Inf/NaN）
+    expect(sanitizeGodRaysParams({ ...defaultPostProcessConfig().godRays, softLimit: Infinity }).softLimit).toBe(0);
+    expect(sanitizeGodRaysParams({ ...defaultPostProcessConfig().godRays, softLimit: -Infinity }).softLimit).toBe(0);
   });
 });
 
@@ -651,5 +661,164 @@ describe('setSunDirection：不影响 bloom / toneMapping / fxaa / 其它 pass �
     const behind = captureComposite(m2, makeDirCamera(1.5));
     expect(behind.flareIntensity).toBe(0);
     expect(behind.godRayIntensity).toBe(0);
+  });
+});
+
+describe('godRays.softLimit 高光软限幅（波 F-B；缺省 0 = 旧直加逐位不变）', () => {
+  /** 取 CompositePass 本帧收到的合成参数（桩 device + identity 桩相机；mock 太阳可见）。 */
+  function captureCompositeSoft(manager: PostProcessManager) {
+    const spy = vi.spyOn(CompositePass.prototype, 'execute');
+    const { encoder } = makeStubEncoder();
+    try {
+      manager.execute(encoder, {} as GPUTextureView, {} as GPUTextureView, 0, makeStubCamera());
+      return spy.mock.calls[0][3] as unknown as CompositeFrameParams;
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
+  it('UBO 不扩张：Composite UBO 仍 64 B（16 floats），k 写在 @52（float[13]）；缺省/godRays 关时为 0', () => {
+    // identity 相机 + mock 太阳 ndc (0,−0.5) → 可见、fade=1 → godRayIntensity = 0.6
+    const on = runFrame(true, (m) => { m.godRays.softLimit = 2.0; });
+    const comp = on.writes.filter((w) => w.label.includes('Composite'));
+    expect(comp.length).toBe(1);
+    expect(comp[0].data.length).toBe(16); // 64 B / 4，未扩张到 80 B
+    expect(comp[0].data[48 >> 2]).toBeCloseTo(Math.fround(0.6), 12); // godRayIntensity @48（f32 舍入值，旧槽位不变）
+    expect(comp[0].data[52 >> 2]).toBe(2.0);            // godRaySoftLimit @52（原 pad 槽）
+    // 缺省 softLimit = 0 → 槽位 0（= select 恒等 → 旧直加）
+    const dflt = runFrame(true).writes.filter((w) => w.label.includes('Composite'));
+    expect(dflt[0].data.length).toBe(16);
+    expect(dflt[0].data[52 >> 2]).toBe(0);
+    // godRays 关闭：即使 softLimit 非 0，Composite 也收 0
+    const off = runFrame(false, (m) => { m.godRays.softLimit = 2.0; }).writes.filter((w) => w.label.includes('Composite'));
+    expect(off[0].data.length).toBe(16);
+    expect(off[0].data[48 >> 2]).toBe(0);
+    expect(off[0].data[52 >> 2]).toBe(0);
+  });
+
+  it('透传：Composite 收到 sanitize 后的 softLimit（域内原样/越界夹取/NaN→0）；关闭或太阳屏外时 0', () => {
+    const { device } = makeStubDevice();
+    const manager = new PostProcessManager(device, 'bgra8unorm');
+    manager.enabled = true;
+    manager.godRays.enabled = true;
+    manager.godRays.softLimit = 1.5;
+    expect(captureCompositeSoft(manager).godRaySoftLimit).toBe(1.5);
+    expect(manager.godRays.softLimit).toBe(1.5); // 域内值不被改写
+    manager.godRays.softLimit = 99; // 越界 → 8
+    expect(captureCompositeSoft(manager).godRaySoftLimit).toBe(8);
+    manager.godRays.softLimit = -3; // 负 → 0
+    expect(captureCompositeSoft(manager).godRaySoftLimit).toBe(0);
+    manager.godRays.softLimit = NaN; // NaN → 0（不穿透进 UBO）
+    expect(captureCompositeSoft(manager).godRaySoftLimit).toBe(0);
+    manager.godRays.softLimit = 3.25;
+    manager.godRays.enabled = false; // 关闭 → 0
+    expect(captureCompositeSoft(manager).godRaySoftLimit).toBe(0);
+    // 开启但太阳不在画面（透视桩相机 + 覆盖指向背后 → sun=null）→ 0
+    manager.godRays.enabled = true;
+    manager.setSunDirection([0, 0.6, 0.8]);
+    const spy = vi.spyOn(CompositePass.prototype, 'execute');
+    const { encoder } = makeStubEncoder();
+    try {
+      manager.execute(encoder, {} as GPUTextureView, {} as GPUTextureView, 0, makeDirCamera(1.5));
+      const p = spy.mock.calls[0][3] as unknown as CompositeFrameParams;
+      expect(p.godRayIntensity).toBe(0);
+      expect(p.godRaySoftLimit).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('WGSL 守卫：@52 成员、软限幅式、select 门控 k>0；旧直加回退与 pad 已移除', () => {
+    expect(COMPOSITE_SHADER).toContain('godRaySoftLimit: f32,');
+    expect(COMPOSITE_SHADER).toContain('// @52');
+    // 偏移常量是 TS 导出侧（不在 WGSL 文本里）：直接钉导出值
+    expect(COMPOSITE_PARAMS_OFFSETS.godRaySoftLimit).toBe(52);
+    expect(COMPOSITE_PARAMS_UBO_SIZE).toBe(64);
+    expect(COMPOSITE_SHADER).toContain('let godAdd = godRays * params.godRayIntensity;');
+    expect(COMPOSITE_SHADER).toContain('let gl = dot(godAdd, vec3<f32>(0.2126, 0.7152, 0.0722));');
+    expect(COMPOSITE_SHADER).toContain(
+      'select(godAdd, godAdd / (1.0 + params.godRaySoftLimit * max(gl, 0.0)), params.godRaySoftLimit > 0.0)');
+    expect(COMPOSITE_SHADER).toContain('+ flareMasked + godAddLim;');
+    expect(COMPOSITE_SHADER).not.toContain('+ godRays * params.godRayIntensity'); // 旧直加不得残留（会绕过 k>0）
+    expect(COMPOSITE_SHADER).not.toContain('pad            : f32');
+  });
+
+  it('零回归（数值对照）：k=0 时 select 取原 godAdd（逐位同一）；k>0 亮部被压、色相/相对层次保留', () => {
+    // 与 WGSL 同式的 JS 参考（select(godAdd, godAdd/(1+k·max(gl,0)), k>0)）
+    const soft = (g: number[], k: number): number[] => {
+      const gl = g[0] * 0.2126 + g[1] * 0.7152 + g[2] * 0.0722;
+      if (!(k > 0)) return g; // select false → godAdd 原值（不参与任何算术）
+      return g.map((c) => c / (1 + k * Math.max(gl, 0)));
+    };
+    const g = [1.2, 0.9, 0.6];
+    expect(soft(g, 0)).toBe(g);   // k=0 原样返回 → 与旧式（直加 g）逐位一致
+    expect(soft(g, 0.0)).toEqual(g);
+    const k = 2.0;
+    // 白/中性灰：单通道上界 ≈ 1/k（g/(1+k·g) < 1/k）
+    for (const c of soft([5, 5, 5], k)) expect(c).toBeLessThanOrEqual(1 / k + 1e-12);
+    // 彩色：同乘同一正标量 → 通道比例（色相）与暗部相对层次保留；越亮压得越狠
+    const hi = [10, 5, 2.5], lo = [1, 0.5, 0.25];
+    const hiL = soft(hi, k), loL = soft(lo, k);
+    for (let i = 0; i < 3; i++) {
+      expect(hiL[i]).toBeLessThan(hi[i]);
+      expect(loL[i]).toBeLessThanOrEqual(lo[i]);
+    }
+    expect(hiL[0] / hiL[1]).toBeCloseTo(hi[0] / hi[1], 12);
+    expect(loL[0] / lo[0]).toBeGreaterThan(hiL[0] / hi[0]);
+  });
+
+  it('向后兼容：不带 softLimit 的旧 GodRaysParams / PostProcessConfig 字面量可编译；validate 不报、sanitize 归 0、manager 透传 0', () => {
+    // 旧式字面量（无 softLimit 键）：softLimit?: number 可选 → 既有调用方无需补字段（tsc 层兼容）
+    const legacyGodRays: GodRaysParams = {
+      enabled: true, intensity: 0.6, decay: 0.96, density: 0.92, weight: 0.45, threshold: 1.0,
+      tint: [1.0, 0.93, 0.85],
+    };
+    expect('softLimit' in legacyGodRays).toBe(false);
+    const legacyConfig: PostProcessConfig = {
+      enabled: true,
+      bloom: { ...defaultPostProcessConfig().bloom },
+      lensFlare: { ...defaultPostProcessConfig().lensFlare },
+      godRays: legacyGodRays,
+      toneMapping: 'aces',
+    };
+    const problems = validatePostProcessConfig(legacyConfig);
+    expect(problems.filter((p) => p.includes('softLimit'))).toEqual([]); // undefined 视为合法（缺省 0）
+    expect(problems).toEqual([]); // 其余字段全在合法域
+    // sanitize：undefined → 数值 0（返回对象带 softLimit 数值）
+    expect(sanitizeGodRaysParams({ ...legacyGodRays }).softLimit).toBe(0);
+    // manager：旧字面量经 config 注入后缺省仍 0（Object.assign 只拷存在的键，不会抹成 undefined），透传 Composite = 0
+    const { device } = makeStubDevice();
+    const manager = new PostProcessManager(device, 'bgra8unorm', 1, 1, { enabled: true, godRays: { ...legacyGodRays } });
+    expect(manager.godRays.softLimit).toBe(0);
+    expect(captureCompositeSoft(manager).godRaySoftLimit).toBe(0);
+  });
+
+  it('显式 softLimit: undefined 同样按 0（validate 合法、sanitize → 0、manager 透传 0）', () => {
+    const g: GodRaysParams = { ...defaultPostProcessConfig().godRays, enabled: true, softLimit: undefined };
+    expect(validatePostProcessConfig({ ...defaultPostProcessConfig(), godRays: g })).toEqual([]);
+    expect(sanitizeGodRaysParams({ ...g }).softLimit).toBe(0);
+    const { device } = makeStubDevice();
+    const manager = new PostProcessManager(device, 'bgra8unorm');
+    manager.enabled = true;
+    manager.godRays.enabled = true;
+    manager.godRays.softLimit = undefined;
+    expect(captureCompositeSoft(manager).godRaySoftLimit).toBe(0);
+  });
+
+  it('validate：越界/非有限 softLimit（-1、9、NaN、±Infinity）被告警；undefined 与域内值不告警', () => {
+    for (const v of [-1, 9, NaN, Infinity, -Infinity]) {
+      const problems = validatePostProcessConfig({
+        ...defaultPostProcessConfig(),
+        godRays: { ...defaultPostProcessConfig().godRays, softLimit: v },
+      });
+      expect(problems.some((p) => p.includes('godRays.softLimit')), `softLimit=${String(v)}`).toBe(true);
+    }
+    for (const v of [undefined, 0, 0.5, 8]) {
+      const problems = validatePostProcessConfig({
+        ...defaultPostProcessConfig(),
+        godRays: { ...defaultPostProcessConfig().godRays, softLimit: v },
+      });
+      expect(problems, `softLimit=${String(v)}`).toEqual([]);
+    }
   });
 });

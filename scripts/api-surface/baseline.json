@@ -2,8 +2,8 @@
   "schemaVersion": 1,
   "entry": "src/index.ts",
   "tsVersion": "5.9.3",
-  "generatedAt": "2026-12-25T22:04:59.786Z",
-  "exportCount": 1947,
+  "generatedAt": "2026-12-26T09:26:19.420Z",
+  "exportCount": 1961,
   "exports": [
     {
       "name": "ALL_PLOT_TYPES",
@@ -443,14 +443,14 @@
       "name": "BLOOM_LEVELS_MAX",
       "kind": "const",
       "file": "src/postprocessing/PostProcessConfig.ts",
-      "line": 84,
+      "line": 92,
       "fingerprint": "15506c1cbbb0d736"
     },
     {
       "name": "BLOOM_LEVELS_MIN",
       "kind": "const",
       "file": "src/postprocessing/PostProcessConfig.ts",
-      "line": 83,
+      "line": 91,
       "fingerprint": "226480d5def1d9b8"
     },
     {
@@ -668,7 +668,7 @@
       "kind": "class",
       "file": "src/effect/BowSpray.ts",
       "line": 133,
-      "fingerprint": "916212940169ec2f"
+      "fingerprint": "ff18fdbd19263878"
     },
     {
       "name": "BowSprayBoatState",
@@ -682,7 +682,7 @@
       "kind": "interface",
       "file": "src/effect/BowSpray.ts",
       "line": 49,
-      "fingerprint": "34c9876f35c15bf7"
+      "fingerprint": "4d6a1da8475e4861"
     },
     {
       "name": "BoxGeometry",
@@ -731,7 +731,7 @@
       "kind": "class",
       "file": "src/effect/BreakSpray.ts",
       "line": 110,
-      "fingerprint": "4638ee5585b79e80"
+      "fingerprint": "ebf88a17966d4f0d"
     },
     {
       "name": "BreakSprayBand",
@@ -745,7 +745,7 @@
       "kind": "interface",
       "file": "src/effect/BreakSpray.ts",
       "line": 51,
-      "fingerprint": "0a318cb712b319b8"
+      "fingerprint": "1810d45335832e26"
     },
     {
       "name": "BridgeLoadOptions",
@@ -1570,7 +1570,7 @@
       "name": "DEFAULT_EXPOSURE",
       "kind": "const",
       "file": "src/postprocessing/PostProcessConfig.ts",
-      "line": 97,
+      "line": 105,
       "fingerprint": "8b0287227806dcae"
     },
     {
@@ -1816,7 +1816,7 @@
       "kind": "class",
       "file": "src/handler/DrawHandler.ts",
       "line": 75,
-      "fingerprint": "278fa11a44fc4928"
+      "fingerprint": "5b36d959ab2acd85"
     },
     {
       "name": "DrawType",
@@ -1941,14 +1941,14 @@
       "name": "EXPOSURE_MAX",
       "kind": "const",
       "file": "src/postprocessing/PostProcessConfig.ts",
-      "line": 101,
+      "line": 109,
       "fingerprint": "b52728aeab5fa057"
     },
     {
       "name": "EXPOSURE_MIN",
       "kind": "const",
       "file": "src/postprocessing/PostProcessConfig.ts",
-      "line": 100,
+      "line": 108,
       "fingerprint": "e49483e74fc9a083"
     },
     {
@@ -2263,7 +2263,7 @@
       "name": "FOG_FLOW_AMP",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 267,
+      "line": 271,
       "fingerprint": "f3c9000b31d9ce04"
     },
     {
@@ -2333,7 +2333,7 @@
       "name": "FOG_SCATTER_GAIN",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 259,
+      "line": 263,
       "fingerprint": "f3c9000b31d9ce04"
     },
     {
@@ -2361,7 +2361,7 @@
       "name": "FXAA_DEFAULTS",
       "kind": "const",
       "file": "src/postprocessing/PostProcessConfig.ts",
-      "line": 177,
+      "line": 191,
       "fingerprint": "01557d95ca22d44a"
     },
     {
@@ -2683,7 +2683,7 @@
       "name": "FxaaParams",
       "kind": "interface",
       "file": "src/postprocessing/PostProcessConfig.ts",
-      "line": 53,
+      "line": 61,
       "fingerprint": "663748e3eda93472"
     },
     {
@@ -2760,28 +2760,35 @@
       "name": "GOD_RAYS_INTENSITY_SCALE",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 278,
+      "line": 313,
       "fingerprint": "f3c9000b31d9ce04"
     },
     {
       "name": "GOD_RAYS_MIN_ELEVATION_SIN",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 302,
+      "line": 349,
       "fingerprint": "f93c0df6dd73c1df"
+    },
+    {
+      "name": "GOD_RAYS_SOFT_LIMIT",
+      "kind": "const",
+      "file": "src/effect/WeatherSystem.ts",
+      "line": 344,
+      "fingerprint": "f3c9000b31d9ce04"
     },
     {
       "name": "GOD_RAYS_THRESHOLD_SCALE",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 288,
+      "line": 323,
       "fingerprint": "f3c9000b31d9ce04"
     },
     {
       "name": "GOD_RAYS_WEIGHT_SCALE",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 297,
+      "line": 332,
       "fingerprint": "f3c9000b31d9ce04"
     },
     {
@@ -3062,14 +3069,14 @@
       "kind": "interface",
       "file": "src/postprocessing/PostProcessConfig.ts",
       "line": 35,
-      "fingerprint": "a78bf26ce697b5bc"
+      "fingerprint": "56a9ee9525b48339"
     },
     {
       "name": "GoogleTiles3D",
       "kind": "class",
       "file": "src/tileset/GoogleTilesProvider.ts",
       "line": 48,
-      "fingerprint": "23ac3e56c8f1839f"
+      "fingerprint": "ee5b70b3db7b94a5"
     },
     {
       "name": "GoogleTiles3DOptions",
@@ -3635,7 +3642,7 @@
       "name": "LIGHTNING_INTENSITY_VOLUME_CLOUD",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 175,
+      "line": 177,
       "fingerprint": "0d1f136744490f32"
     },
     {
@@ -3740,35 +3747,35 @@
       "name": "LensDropletInput",
       "kind": "interface",
       "file": "src/effect/LensDroplets.ts",
-      "line": 52,
+      "line": 59,
       "fingerprint": "87c95dbe3c9d9959"
     },
     {
       "name": "LensDroplets",
       "kind": "class",
       "file": "src/effect/LensDroplets.ts",
-      "line": 250,
+      "line": 304,
       "fingerprint": "61ca7cce98dfca33"
     },
     {
       "name": "LensDropletsCameraLike",
       "kind": "interface",
       "file": "src/effect/LensDroplets.ts",
-      "line": 106,
+      "line": 115,
       "fingerprint": "f60f23be3634882c"
     },
     {
       "name": "LensDropletsOptions",
       "kind": "interface",
       "file": "src/effect/LensDroplets.ts",
-      "line": 238,
+      "line": 292,
       "fingerprint": "d067cae94def1717"
     },
     {
       "name": "LensDropletsVec3",
       "kind": "interface",
       "file": "src/effect/LensDroplets.ts",
-      "line": 99,
+      "line": 108,
       "fingerprint": "d38cc7e447a26125"
     },
     {
@@ -4308,7 +4315,7 @@
       "kind": "class",
       "file": "src/scene/Model.ts",
       "line": 133,
-      "fingerprint": "34fa8b89aef8094c"
+      "fingerprint": "9222f26f30a4028c"
     },
     {
       "name": "ModelAnimationInfo",
@@ -4322,7 +4329,7 @@
       "kind": "interface",
       "file": "src/scene/Model.ts",
       "line": 52,
-      "fingerprint": "ec4a2d2f7fbe7b1f"
+      "fingerprint": "b8a7f060fffd83d5"
     },
     {
       "name": "ModelPlayAnimationOptions",
@@ -4735,14 +4742,14 @@
       "kind": "class",
       "file": "src/loader/OsgbTilesetProvider.ts",
       "line": 252,
-      "fingerprint": "c6b40a8a16ae41d1"
+      "fingerprint": "f4a2867d1e0906ba"
     },
     {
       "name": "OsgbTilesetOptions",
       "kind": "interface",
       "file": "src/loader/OsgbTilesetProvider.ts",
       "line": 79,
-      "fingerprint": "8729e46a0cab6df9"
+      "fingerprint": "2b7575f43a53f296"
     },
     {
       "name": "OsgbTilesetStats",
@@ -5029,7 +5036,7 @@
       "kind": "interface",
       "file": "src/effect/ParticleSystem.ts",
       "line": 56,
-      "fingerprint": "9eca2c624541962f"
+      "fingerprint": "9c3ed163861461e5"
     },
     {
       "name": "ParticleOrigin",
@@ -5050,7 +5057,7 @@
       "kind": "class",
       "file": "src/effect/ParticleSystem.ts",
       "line": 104,
-      "fingerprint": "944dbcaabd4b2445"
+      "fingerprint": "e654ab44b32d0b91"
     },
     {
       "name": "PartitionedWaylineOptions",
@@ -5343,15 +5350,15 @@
       "name": "PostProcessConfig",
       "kind": "interface",
       "file": "src/postprocessing/PostProcessConfig.ts",
-      "line": 64,
-      "fingerprint": "010eb69c0674c40d"
+      "line": 72,
+      "fingerprint": "22d160acdc077b66"
     },
     {
       "name": "PostProcessManager",
       "kind": "class",
       "file": "src/postprocessing/PostProcessManager.ts",
       "line": 78,
-      "fingerprint": "e52dbbf01d5a7e43"
+      "fingerprint": "53376c4a3ddf94bb"
     },
     {
       "name": "PreFrameUpdater",
@@ -6212,7 +6219,7 @@
       "kind": "class",
       "file": "src/scene/Scene.ts",
       "line": 192,
-      "fingerprint": "6233faadcaa436b8"
+      "fingerprint": "ad7e89fcc49c8ca2"
     },
     {
       "name": "SceneDiagnostics",
@@ -6380,7 +6387,7 @@
       "kind": "class",
       "file": "src/sensors/SensorCam.ts",
       "line": 602,
-      "fingerprint": "5f90e9e8ba89150c"
+      "fingerprint": "e5144bb2941ec986"
     },
     {
       "name": "SensorCamOptions",
@@ -6443,7 +6450,7 @@
       "kind": "class",
       "file": "src/sensors/SensorCam.ts",
       "line": 1761,
-      "fingerprint": "89c1620c21cbc83a"
+      "fingerprint": "c8e7758fcd0c73ec"
     },
     {
       "name": "SensorRecorderOptions",
@@ -7493,14 +7500,14 @@
       "kind": "class",
       "file": "src/tileset/Tileset3D.ts",
       "line": 198,
-      "fingerprint": "a556ffbcae9411ba"
+      "fingerprint": "b5b337c8a98faffa"
     },
     {
       "name": "Tileset3DOptions",
       "kind": "interface",
       "file": "src/tileset/Tileset3D.ts",
       "line": 99,
-      "fingerprint": "0f3b17e24065f492"
+      "fingerprint": "7436d30c290f1826"
     },
     {
       "name": "Tileset3DStats",
@@ -7521,7 +7528,7 @@
       "kind": "class",
       "file": "src/tileset/TilesetModifier.ts",
       "line": 470,
-      "fingerprint": "df0f789fd07e52f0"
+      "fingerprint": "c7af1c6080bc5d86"
     },
     {
       "name": "TilesetFlattenModifier",
@@ -7825,6 +7832,34 @@
       "fingerprint": "668e5a80ca2de947"
     },
     {
+      "name": "VOLUMETRIC_FOG_AMBIENT_GAIN",
+      "kind": "const",
+      "file": "src/effect/WeatherSystem.ts",
+      "line": 297,
+      "fingerprint": "f3c9000b31d9ce04"
+    },
+    {
+      "name": "VOLUMETRIC_FOG_SIGMA_GAIN",
+      "kind": "const",
+      "file": "src/effect/WeatherSystem.ts",
+      "line": 281,
+      "fingerprint": "f3c9000b31d9ce04"
+    },
+    {
+      "name": "VOLUMETRIC_FOG_SUN_GAIN",
+      "kind": "const",
+      "file": "src/effect/WeatherSystem.ts",
+      "line": 289,
+      "fingerprint": "f3c9000b31d9ce04"
+    },
+    {
+      "name": "VOLUMETRIC_FOG_UNIFORM_HEIGHT_M",
+      "kind": "const",
+      "file": "src/effect/WeatherSystem.ts",
+      "line": 305,
+      "fingerprint": "2894475d3a56b376"
+    },
+    {
       "name": "VOLUME_SHADER",
       "kind": "const",
       "file": "src/shaders/VolumeShader.ts",
@@ -8039,7 +8074,7 @@
       "kind": "class",
       "file": "src/core/Viewer.ts",
       "line": 171,
-      "fingerprint": "7d5df1860af14698"
+      "fingerprint": "babf592563645c07"
     },
     {
       "name": "ViewerDiagnosticsSnapshot",
@@ -8182,6 +8217,48 @@
       "fingerprint": "0e5bd42cebecbabd"
     },
     {
+      "name": "VolumetricFog",
+      "kind": "class",
+      "file": "src/effect/VolumetricFog.ts",
+      "line": 121,
+      "fingerprint": "12b2a96173e17cc7"
+    },
+    {
+      "name": "VolumetricFogCamera",
+      "kind": "interface",
+      "file": "src/effect/VolumetricFog.ts",
+      "line": 52,
+      "fingerprint": "1f018328c0cbc701"
+    },
+    {
+      "name": "VolumetricFogFogParams",
+      "kind": "interface",
+      "file": "src/effect/VolumetricFog.ts",
+      "line": 60,
+      "fingerprint": "1abda4cafbd12ee8"
+    },
+    {
+      "name": "VolumetricFogPhase",
+      "kind": "interface",
+      "file": "src/effect/VolumetricFog.ts",
+      "line": 76,
+      "fingerprint": "4622ad8da883c264"
+    },
+    {
+      "name": "VolumetricFogSun",
+      "kind": "interface",
+      "file": "src/effect/VolumetricFog.ts",
+      "line": 69,
+      "fingerprint": "844f1156cf769a98"
+    },
+    {
+      "name": "VolumetricFogWind",
+      "kind": "interface",
+      "file": "src/effect/VolumetricFog.ts",
+      "line": 79,
+      "fingerprint": "b0a23382124ac815"
+    },
+    {
       "name": "VoronoiCell",
       "kind": "interface",
       "file": "src/analysis/SpatialDataViz.ts",
@@ -8220,7 +8297,7 @@
       "name": "WEATHER_DEFAULT_TRANSITION_SEC",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 97,
+      "line": 99,
       "fingerprint": "bd303244f5e58695"
     },
     {
@@ -8283,7 +8360,7 @@
       "name": "WEATHER_MAX_DT_SEC",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 95,
+      "line": 97,
       "fingerprint": "77cfb5fd5487bfea"
     },
     {
@@ -8311,14 +8388,14 @@
       "name": "WEATHER_QUALITY_PRESETS",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 349,
-      "fingerprint": "6ee6caedc9d812b2"
+      "line": 398,
+      "fingerprint": "18b6d58120792d3a"
     },
     {
       "name": "WEATHER_VOLUME_CLOUD_FOG_SKY_E0_RAD",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 145,
+      "line": 147,
       "fingerprint": "f3b45a07d492f428"
     },
     {
@@ -8438,7 +8515,7 @@
       "kind": "class",
       "file": "src/effect/Weather.ts",
       "line": 440,
-      "fingerprint": "913982f02beefacd"
+      "fingerprint": "c5c18524f8b87a82"
     },
     {
       "name": "WeatherArea",
@@ -8487,7 +8564,7 @@
       "kind": "interface",
       "file": "src/effect/Weather.ts",
       "line": 74,
-      "fingerprint": "a52a7ef792975fa7"
+      "fingerprint": "25535231c338db73"
     },
     {
       "name": "WeatherPresetName",
@@ -8507,7 +8584,7 @@
       "name": "WeatherQuality",
       "kind": "type",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 310,
+      "line": 357,
       "fingerprint": "7a3013632b237e9c"
     },
     {
@@ -8521,8 +8598,8 @@
       "name": "WeatherQualityPreset",
       "kind": "interface",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 313,
-      "fingerprint": "4cbb3389871f13ba"
+      "line": 360,
+      "fingerprint": "138b2d1d3118bb52"
     },
     {
       "name": "WeatherState",
@@ -8535,15 +8612,15 @@
       "name": "WeatherSystem",
       "kind": "class",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 749,
-      "fingerprint": "cd0ae2431b236148"
+      "line": 817,
+      "fingerprint": "3fe6fb87f8ca457c"
     },
     {
       "name": "WeatherSystemOptions",
       "kind": "interface",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 378,
-      "fingerprint": "a26164379589a77c"
+      "line": 427,
+      "fingerprint": "e105de610f47d186"
     },
     {
       "name": "WeatherType",
@@ -10523,8 +10600,8 @@
       "name": "defaultPostProcessConfig",
       "kind": "function",
       "file": "src/postprocessing/PostProcessConfig.ts",
-      "line": 104,
-      "fingerprint": "6f4b1247b9345b50"
+      "line": 112,
+      "fingerprint": "0027f001d0195da5"
     },
     {
       "name": "depthTestDisabled",
@@ -11115,6 +11192,20 @@
       "fingerprint": "b91d22a2206aefb8"
     },
     {
+      "name": "froxDistM",
+      "kind": "function",
+      "file": "src/effect/VolumetricFog.ts",
+      "line": 99,
+      "fingerprint": "8414446694968e11"
+    },
+    {
+      "name": "froxDsM",
+      "kind": "function",
+      "file": "src/effect/VolumetricFog.ts",
+      "line": 107,
+      "fingerprint": "4fba0f714286b8b7"
+    },
+    {
       "name": "frustumFootprintRays",
       "kind": "function",
       "file": "src/analysis/CameraCoverage.ts",
@@ -11678,21 +11769,21 @@
       "name": "lensCameraElevationDot",
       "kind": "function",
       "file": "src/effect/LensDroplets.ts",
-      "line": 115,
+      "line": 124,
       "fingerprint": "8be624b92095b513"
     },
     {
       "name": "lensDropletIntensity",
       "kind": "function",
       "file": "src/effect/LensDroplets.ts",
-      "line": 88,
+      "line": 97,
       "fingerprint": "acd085948aab4356"
     },
     {
       "name": "lensSmoothstep",
       "kind": "function",
       "file": "src/effect/LensDroplets.ts",
-      "line": 74,
+      "line": 81,
       "fingerprint": "80803acb8ac0c7bf"
     },
     {
@@ -12847,14 +12938,14 @@
       "name": "sanitizeBloomParams",
       "kind": "function",
       "file": "src/postprocessing/PostProcessConfig.ts",
-      "line": 139,
+      "line": 148,
       "fingerprint": "22f4dc057ae382da"
     },
     {
       "name": "sanitizeExposure",
       "kind": "function",
       "file": "src/postprocessing/PostProcessConfig.ts",
-      "line": 130,
+      "line": 139,
       "fingerprint": "4c9d64ca690858a8"
     },
     {
@@ -12868,15 +12959,15 @@
       "name": "sanitizeFxaaParams",
       "kind": "function",
       "file": "src/postprocessing/PostProcessConfig.ts",
-      "line": 185,
+      "line": 199,
       "fingerprint": "90883cd9b0d96edb"
     },
     {
       "name": "sanitizeGodRaysParams",
       "kind": "function",
       "file": "src/postprocessing/PostProcessConfig.ts",
-      "line": 164,
-      "fingerprint": "d8eaad4c3ac61e46"
+      "line": 173,
+      "fingerprint": "2841b8fa5cc0431f"
     },
     {
       "name": "sanitizeLightningParams",
@@ -13456,8 +13547,8 @@
       "name": "validatePostProcessConfig",
       "kind": "function",
       "file": "src/postprocessing/PostProcessConfig.ts",
-      "line": 198,
-      "fingerprint": "3d09c5ec31460e2a"
+      "line": 212,
+      "fingerprint": "d5fd03ec69681129"
     },
     {
       "name": "validateSource",
@@ -13530,10 +13621,17 @@
       "fingerprint": "651eaeb8c51579f2"
     },
     {
+      "name": "volumetricFogPhase",
+      "kind": "function",
+      "file": "src/effect/VolumetricFog.ts",
+      "line": 113,
+      "fingerprint": "de68d102b0d67b3e"
+    },
+    {
       "name": "weatherGust",
       "kind": "function",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 740,
+      "line": 808,
       "fingerprint": "0ed07c33c3b6728d"
     },
     {

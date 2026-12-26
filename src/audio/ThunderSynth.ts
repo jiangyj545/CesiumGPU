@@ -23,8 +23,8 @@ export const THUNDER_SPEED_OF_SOUND_MPS = 343;
 export const THUNDER_MIN_DURATION_SEC = 2;
 /** 包络最长时长（秒）：最远只拖 6 s。 */
 export const THUNDER_MAX_DURATION_SEC = 6;
-/** 强度 1、零距离时的输出峰值增益（0–1，送进 AudioBus 主增益之前）。 */
-export const THUNDER_PEAK_GAIN = 0.85;
+/** 强度 1、零距离时的输出峰值增益（线性，2.0 = 直击/贴脸档；超过 1 的部分由总线压缩器限幅，越远按 gainForDistance 衰减）。 */
+export const THUNDER_PEAK_GAIN = 2.0;
 /** 球面扩散参考距离（米）：gain = 1 / (1 + d / REF)。 */
 export const THUNDER_DISTANCE_REF_M = 800;
 /** 大气吸收特征距离（米）：gain 再乘 1 / (1 + d / ABS)，越远掉得越快。 */
@@ -46,7 +46,7 @@ export const THUNDER_ENVELOPE_CURVE_HZ = 200;
 export const THUNDER_NOISE_BUFFER_SEC = 6.1;
 /** 多声雷同时存活上限（含延迟中的；超出丢弃新请求，避免无限堆节点）。 */
 export const THUNDER_MAX_CONCURRENT = 8;
-/** 低于该峰值的雷（约 300 km 以外）视为听不见，不排程。 */
+/** 低于该峰值的雷（约 430 km 以外；峰值增益 2.0 下独立现算阈界 ≈ 431.8 km）视为听不见，不排程。 */
 export const THUNDER_AUDIBLE_GAIN_FLOOR = 1e-4;
 /** 缺省噪声种子（mulberry32）。 */
 export const THUNDER_DEFAULT_SEED = 0x7a3d1c5f;

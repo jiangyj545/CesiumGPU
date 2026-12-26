@@ -537,7 +537,13 @@ export {
   GOD_RAYS_INTENSITY_SCALE,
   GOD_RAYS_THRESHOLD_SCALE,
   GOD_RAYS_WEIGHT_SCALE,
+  GOD_RAYS_SOFT_LIMIT,
   GOD_RAYS_MIN_ELEVATION_SIN,
+  // 波 F-E1：froxel 体积雾驱动表（消光增益 / 太阳前向散射系数 / 环境项系数 + 无分层天气的等效标高）
+  VOLUMETRIC_FOG_SIGMA_GAIN,
+  VOLUMETRIC_FOG_SUN_GAIN,
+  VOLUMETRIC_FOG_AMBIENT_GAIN,
+  VOLUMETRIC_FOG_UNIFORM_HEIGHT_M,
   // W8：天气质量四档预设表（off / low / medium / high；构造期档，详见 WeatherSystemOptions.quality）
   WEATHER_QUALITY_PRESETS,
 } from './effect/WeatherSystem';
@@ -584,6 +590,9 @@ export type {
   LensDropletsVec3,
   LensDropletsCameraLike,
 } from './effect/LensDroplets';
+// 波 F-E1：froxel 体积雾（160×90×32 视锥体素；太阳单散射 + Chapman 透过率 + 3D 噪声调密度；独立可选 IPass，缺省不挂载；纯加色或预乘消光两模式）
+export { VolumetricFog, froxDistM, froxDsM, volumetricFogPhase } from './effect/VolumetricFog';
+export type { VolumetricFogCamera, VolumetricFogFogParams, VolumetricFogSun, VolumetricFogPhase, VolumetricFogWind } from './effect/VolumetricFog';
 
 // Gimbal video overlay（云台视频流贴地投影，device_osd 遥测驱动）
 export { VideoOverlay } from './media/VideoOverlay';

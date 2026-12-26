@@ -14,6 +14,9 @@ import { FULLSCREEN_VS } from './Fullscreen';
  *
  * godRays：godTex 由 GodRaysPass 预生成（已含 tint），此处仅乘
  * godRayIntensity 叠加；未启用时纹理绑定 1×1 黑 + 强度 0 → 零影响。
+ * 波 F-B：`godRaySoftLimit = k > 0` 时对叠加项做高光软限幅
+ * `g' = g / (1 + k·luma(g))`——色相与相对层次保留，亮部（白/中性灰）单通道上界 ≈ 1/k，
+ * 饱和单色上界 1/(w_c·k)（w_c = Rec.709 亮度权重）；k = 0（缺省）select 取原 g，与旧直加逐位一致（零回归）。
  */
 export const COMPOSITE_SHADER = FULLSCREEN_VS + /* wgsl */`
 // sunUv 用 vec4 而不是 vec2：uniform 里 vec2 的对齐随浏览器版本漂移（本机 Chrome
@@ -29,7 +32,7 @@ struct CompositeParams {
   dirtStrength   : f32,       // @40 DirtMask 强度
   aspect         : f32,       // @44 宽高比（ghost 圆形化修正）
   godRayIntensity: f32,       // @48 god rays 叠加强度（未启用 = 0）
-  pad            : f32,       // @52
+  godRaySoftLimit: f32,       // @52 god rays 高光软限幅 k（0 = 关闭 = 旧直加；>0 压亮部，白 ≈ 1/k）
 }
 
 @group(0) @binding(0) var sceneTex  : texture_2d<f32>;
@@ -89,11 +92,15 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   let dirt = textureSample(dirtTex, samp, in.uv).rgb;
   let flareMasked = flare * dirt * params.dirtStrength * params.flareIntensity;
 
-  // god rays 光束叠加（GodRaysPass 输出已含 tint；未启用 = 0 → 零影响）
+  // god rays 光束叠加（GodRaysPass 输出已含 tint；未启用 = 0 → 零影响）。
+  // 高光软限幅（波 F-B）：k > 0 时 g' = g/(1 + k·luma(g))——色相与相对层次保留，亮部（白/中性灰）
+  // 单通道上界 ≈ 1/k（饱和单色 1/(w_c·k)）；k = 0（缺省）select 取原 g → 与旧直加『+ godRays * godRayIntensity』逐位一致（零回归）。
   let godRays = textureSample(godTex, samp, in.uv).rgb;
+  let godAdd = godRays * params.godRayIntensity;
+  let gl = dot(godAdd, vec3<f32>(0.2126, 0.7152, 0.0722));
+  let godAddLim = select(godAdd, godAdd / (1.0 + params.godRaySoftLimit * max(gl, 0.0)), params.godRaySoftLimit > 0.0);
 
-  let color = scene + bloom * params.bloomIntensity + flareMasked
-            + godRays * params.godRayIntensity;
+  let color = scene + bloom * params.bloomIntensity + flareMasked + godAddLim;
 
   return vec4<f32>(color, 1.0);
 }
@@ -109,7 +116,8 @@ export const COMPOSITE_PARAMS_OFFSETS = {
   dirtStrength: 40,
   aspect: 44,
   godRayIntensity: 48,
-  pad: 52,
+  // @52 原是 pad 槽；波 F-B 启用为 godRaySoftLimit（UBO 仍 64 B）
+  godRaySoftLimit: 52,
 } as const;
 
 /** CompositeParams 的 uniform struct 大小（末成员 @52 + 4 → 按 16 对齐取整）；= 参数 UBO 的 createBuffer 大小。 */

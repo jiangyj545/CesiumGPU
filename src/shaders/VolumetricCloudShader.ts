@@ -77,18 +77,52 @@ export const VC_PARAMS_OFFSETS = {
  * 三维距离 distance(p, bolt.xyz) 恒 ≥ ~3600 m → 旧常数下云底正上方 atten 只有 0.32+1.9·e^-3.24 ≈ 0.395、远侧 ≈ 0.32，近 / 远仅差 1.2×
  * 且整体比旧整层（1.0）暗 3 倍，「落点正上方 2.22」永远取不到。水平距离 = 云塔到雷击通道轴的距离：落点正上方整根云塔（云底到云顶）
  * 被同强度照亮，水平离开落点列按高斯衰减（与高度无关，垂直方向不再拉远）。
- *  - VC_BOLT_RADIUS_M 1600：dH = 1600 m 处高斯项 e^-1 ≈ 0.368 → atten = 0.10 + 2.40·e^-1 ≈ 0.983；2R(3200 m) 处 ≈ 0.144；≥3R(4800 m) 处 ≈ 0.100（底光）；
+ *  - VC_BOLT_RADIUS_M 1600：dH = 1600 m 处高斯项 e^-1 ≈ 0.368 → atten = 0.10 + 1.55·e^-1 ≈ 0.670；2R(3200 m) 处 ≈ 0.128；≥3R(4800 m) 处 ≈ 0.100（底光）；
  *    （R2 最后定值 2600 → 1600：抬头机位下 2600 m 的亮区会铺满几乎整个云盖，缩小半径让亮区局部化到落点列 ±~1600 m 的云塔 / 云块，两侧大片回落底光）
  *  - VC_BOLT_BASE 0.10：远离落点列只留一层微弱底光（R2 定值：底光过大在 ACES / 软上限压缩下会把远侧也推到高亮，抹平近 / 远空间对比）；
- *  - VC_BOLT_GAIN 2.40：通道正上方 atten = 0.10 + 2.40 = 2.50（> flash 软上限 1.8，饱和但不纯白）；
- *    近 / 远 atten 比 ≈ 25×（2.5 / 0.1003；directional = 0.8 时为 mix 后 ≈ 7.9×）—— 真机上落点列显著更亮、水平远侧近似不变。
+ *  - VC_BOLT_GAIN 1.55（E2-R2 从 2.40 下调）：2.40 时通道列云体在 ACES 肩部被推成成片近白（真机 p99 ≈ 217），
+ *    细丝再亮也显不出来 → 留出对比度余量后近 / 远 atten 比 ≈ 16.5×（1.65 / 0.1002）仍足够；通道正上方 atten = 0.10 + 1.55 = 1.65。
  * 只乘在 flash0 上（不改 gain 18 / cbFlashMul 2.1 / cap 1.8 / flashMask / dFlash）；vc.bolt.w == 0 时权重恒为 1.0（逐位等于旧式）。
  * 驱动源（R2 根因二）：boltDrive = max(vc.misc.x, directional) —— 直接 bolt.strike()（legacy 整层闪 = 0）时云仍按方位项独立发光；
  * directional == 0 时 boltDrive ≡ vc.misc.x、权重恒 1.0 → 与旧式逐位同式（整层旧行为不变）。
  */
 export const VC_BOLT_RADIUS_M = 1600;
 export const VC_BOLT_BASE = 0.10;
-export const VC_BOLT_GAIN = 2.40;
+export const VC_BOLT_GAIN = 1.55;
+
+/**
+ * E2（波 F）云内放电通道（filamentary intra-cloud discharge）常数（WGSL 同名 const 与此逐值一致，spec 对账）：
+ * 以落点列 (bolt.x, bolt.y) 为轴、在高度带 [mix(shell.x,shell.y,START_H), mix(shell.x,shell.y,END_H)] 内放
+ * {@link VC_DISCHARGE_BRANCHES} 条锯齿分叉发光通道（主通道近竖直略斜 + 3 条向固定方位张开的分叉；端点固定、骨架连续）。
+ * 仅 `directional > 0`（`vc.bolt.w > 0`）时计算；静止帧零开销；`bolt.w == 0` 时逐位同旧（不进分支、不进发光式）。
+ * R2（解析求交版）：R1 的「步进点 × 高斯」被 80–200 m 主步长欠采样抹成宽斑（真机脊线占比反降 2.6% → 0.08%），
+ * 现改为每像素一次「光线–折线最近距离」：每条分支中心线按 {@link VC_DISCHARGE_SEGMENTS} 段折线近似，逐段解析求最近点
+ * （钳 t ∈ [t0, endT]），全局取最近段 → chan = wgt·exp(−(d/CORE)²)、halo = wgt·exp(−(d/HALO)²)、tHit（命中深度）；
+ * 发光并入射线积分：跨过 tHit 的那一步加 Tdis·E'·wStep（不乘 1−exp(−σds)，云隙也发光），
+ * 透射 Tdis = exp(−tau·{@link VC_DISCHARGE_PIERCE})（穿云衰减：前方云仍压制但不归零，多次散射 / 次表面透出）。
+ * R3（真机 R2 只剩云底亮点 → 通道全长可见）：主循环在 tau > VC_TAU_EXIT 处提前 break，深部 tHit 永远走不到 →
+ * 循环结束后若 hasHit && !hitDone，用退出时累积的 tauExit 作 τ(tHit) 的上界估计（最亮估计）补一次发光，
+ * 通道沿全长都亮、遮挡只经 Tdis 衰减；PIERCE 0.24 → 0.08（τ=10 → Tdis ≈ 0.449、τ=20 → ≈ 0.202）让上段仍可辨、比云底自然渐弱；
+ * 细丝过软上限 CAP 3.6（峰值 E' ≈ 2.08–2.33 radiance，抬峰到 235–248 显示域），云底处最亮、向上渐暗。
+ *  - CORE 70 m：蓝白细丝核心（高斯），HALO 420 m：电离晕；CORE_GAIN 6.0 / HALO_GAIN 0.6 蓝白配色 (0.78,0.86,1.0)/(0.45,0.60,1.0)；
+ *  - ION_GAIN 0.6（R2 从 1.4 下调）：电离晕加成到 flashAtten 的幅度——宽域光晕不把细丝周围洗白；HALO_GAIN 0.6 保留（晕乘同一 Tdis）；
+ *  - CAP 3.6（R3 从 2.4 上调）：放电通道发光软限幅（亮而不纯白；峰值 E' = d0/(1+d0/3.6)，d0.b = 6.6 → ≈ 2.33）；
+ *  - SEGMENTS 10：每条分支折线段数（4 × 10 = 40 段最近点 / 像素，仅 directional > 0 帧）；
+ *  - PIERCE 0.08（R3 从 0.24 下调，建议区间 0.07–0.10）：穿云衰减系数（τ=10 → e^−0.8 ≈ 0.449；τ=20 → e^−1.6 ≈ 0.202）；
+ *  - AMP_M 1300：分叉水平摆幅上限（主通道 amp 0.25 → ≤325 m，分叉 amp 0.8–1.0 → ≤1300 m）。
+ */
+export const VC_DISCHARGE_BRANCHES = 4;
+export const VC_DISCHARGE_START_H = 0.04;
+export const VC_DISCHARGE_END_H = 0.85;
+export const VC_DISCHARGE_AMP_M = 1300;
+export const VC_DISCHARGE_CORE_RADIUS_M = 70;
+export const VC_DISCHARGE_HALO_RADIUS_M = 420;
+export const VC_DISCHARGE_CORE_GAIN = 6.0;
+export const VC_DISCHARGE_HALO_GAIN = 0.6;
+export const VC_DISCHARGE_ION_GAIN = 0.6;
+export const VC_DISCHARGE_CAP = 3.6;
+export const VC_DISCHARGE_SEGMENTS = 10;
+export const VC_DISCHARGE_PIERCE = 0.08;
 
 const VC_PARAMS_STRUCT_WGSL = /* wgsl */`
 struct VcParams {
@@ -551,10 +585,24 @@ const VC_FLASH_CORE: f32 = 0.6;
 // W6（波 D 轨 B）云内闪电方位照亮（= VolumetricCloudShader.ts 导出的 VC_BOLT_RADIUS_M / VC_BOLT_BASE / VC_BOLT_GAIN，spec 对账）：
 // 方位项 = VC_BOLT_BASE + VC_BOLT_GAIN · exp(−(dH / VC_BOLT_RADIUS_M)²)，dH = 采样点 p 到落点 vc.bolt.xyz 的**水平**距离 |p.xy − bolt.xy|（米）。
 // 不用三维 distance：落点在地面、云底在 3900 m → 三维距离恒 ≥ ~3.6 km，会把整层压成 ≈0.4 的近均匀微亮（R2 真机隔离实测）。
-// R2 定值：BASE 0.10（底光过大在 ACES 下抹平空间对比）、GAIN 2.40（通道正上方 2.5 不变）、RADIUS 1600（亮区局部化到落点列附近、不铺满云盖）。
+// R2 定值：BASE 0.10（底光过大在 ACES 下抹平空间对比）、RADIUS 1600（亮区局部化到落点列附近、不铺满云盖）；
+// GAIN 1.55（E2-R2：2.40 把通道列云体推成成片近白、细丝没对比度 → 下调留余量；通道正上方 atten = 1.65，近 / 远比 ≈ 16.5×）。
 const VC_BOLT_RADIUS_M: f32 = 1600.0;
 const VC_BOLT_BASE: f32 = 0.10;
-const VC_BOLT_GAIN: f32 = 2.40;
+const VC_BOLT_GAIN: f32 = 1.55;
+// E2-R2 云内放电通道（= VolumetricCloudShader.ts 导出的 VC_DISCHARGE_*，spec 对账；解析求交版）
+const VC_DISCHARGE_BRANCHES: f32 = 4.0;
+const VC_DISCHARGE_START_H: f32 = 0.04;
+const VC_DISCHARGE_END_H: f32 = 0.85;
+const VC_DISCHARGE_AMP_M: f32 = 1300.0;
+const VC_DISCHARGE_CORE_RADIUS_M: f32 = 70.0;
+const VC_DISCHARGE_HALO_RADIUS_M: f32 = 420.0;
+const VC_DISCHARGE_CORE_GAIN: f32 = 6.0;
+const VC_DISCHARGE_HALO_GAIN: f32 = 0.6;
+const VC_DISCHARGE_ION_GAIN: f32 = 0.6;
+const VC_DISCHARGE_CAP: f32 = 3.6;
+const VC_DISCHARGE_SEGMENTS: f32 = 10.0;
+const VC_DISCHARGE_PIERCE: f32 = 0.08;
 // 视线光学厚度超过它即停止步进（透射率 < 0.03%，后方的云不可见）。
 const VC_TAU_EXIT: f32 = 8.0;
 // 光程窗口内远场渐隐起点（占 maxDist 的比例）：最后 14% 的云，散射颜色收敛到 hazeColor（消光不渐隐）。
@@ -577,6 +625,37 @@ struct VcMarch {
 // interleaved gradient noise（Jimenez et al. 2014）：起点抖动；逐帧再偏移黄金比例。
 fn vcIgn(px: vec2<f32>) -> f32 {
   return fract(52.9829189 * fract(0.06711056 * px.x + 0.00583715 * px.y));
+}
+
+/**
+ * E2-R2：光线–线段最近距离（解析）。光线 ro + t·rd（t 钳 [tLo, tHi]）与线段 pa–pb（s ∈ [0,1]）的最近点对，
+ * 返回 (tHit, distM)：最近处光线参数与最近距离（米）。先解无约束最近点，再按「钳 s → 按钳后 s 重投影 t（钳 [tLo, tHi]）→ 重投影回 s」两轮收紧。
+ * 约定 rd 为单位向量（局部 ENU 方向，a = dot(rd, rd) = 1 → t 即米）。
+ */
+fn vcRaySegDist(ro: vec3<f32>, rd: vec3<f32>, pa: vec3<f32>, pb: vec3<f32>, tLo: f32, tHi: f32) -> vec2<f32> {
+  let D = pb - pa;
+  let w0 = ro - pa;
+  let a = dot(rd, rd);
+  let b = dot(rd, D);
+  let cS = max(dot(D, D), 1e-8);
+  let e = dot(w0, rd);
+  let g = dot(w0, D);
+  let denom = a * cS - b * b;
+  var t: f32;
+  var s: f32;
+  if (denom > 1e-8) {
+    t = (b * g - e * cS) / denom;
+    s = (g - b * e) / denom;
+  } else {
+    // 近平行：先把 w0 投影到线段方向取 s，再把该点投影到光线取 t
+    s = clamp(g / cS, 0.0, 1.0);
+    t = (s * b - e) / a;
+  }
+  s = clamp(s, 0.0, 1.0);
+  t = clamp((s * b - e) / a, tLo, tHi);
+  s = clamp(dot(w0 + t * rd, D) / cS, 0.0, 1.0);
+  let diff = w0 + t * rd - s * D;
+  return vec2<f32>(t, length(diff));
 }
 
 /**
@@ -623,6 +702,66 @@ fn vcRaymarch(rd: vec3<f32>, px: vec2<f32>) -> VcMarch {
   // 最远绘制距离随云盖权重连续外推：deckW = 0 → renderMaxM（零散云在霾色里停步），deckW = 1 → 1e9（云盖铺到地平线）。
   // 按指数插值、且指数用 deckW²（过渡带起点处只挪几 km，没有「55 km → 百 km」的单帧台阶）：deckW 0.06 → 57 km、0.33 → 160 km、1 → 1e9。
   let renderMax = VC_RENDER_MAX_M * pow(1.0e9 / VC_RENDER_MAX_M, deckW * deckW);
+  // ── E2-R2 云内放电通道：光线–折线解析最近距离（每像素一次，不随步进欠采样；仅 directional > 0 计算）──
+  // R1 按步进点高斯（chanSum / haloSum）被 80–200 m 主步长抹成宽斑 → R2 改为：4 条分支中心线各取 SEGMENTS 段折线，
+  // 逐段做光线–线段最近点（钳 [t0, endT]），全局取最近段 → chan / halo / tHit 均为每像素常量（帧间稳定，无欠采样闪烁）。
+  // directional == 0（bolt.w == 0 / null / 强度 0）→ 不进本块 → chanA = haloA = 0、hasHit = false → 循环内不发光（逐位同旧）。
+  let directional = clamp(vc.bolt.w, 0.0, 1.0);
+  var chanA = 0.0;
+  var haloA = 0.0;
+  var tHit = 0.0;
+  var hasHit = false;
+  var hitDone = false;
+  // 驱动源（R2 根因二）：boltDrive = max(vc.misc.x, directional)（语义同前，提到循环外每像素只算一次）。
+  let boltDrive = max(vc.misc.x, directional);
+  if (directional > 0.0) {
+    let bandLo = mix(vc.shell.x, vc.shell.y, VC_DISCHARGE_START_H);
+    let bandHi = mix(vc.shell.x, vc.shell.y, VC_DISCHARGE_END_H);
+    let spanZ = max(bandHi - bandLo, 1.0);
+    let seedH = fract(sin(dot(vc.bolt.xyz.xy, vec2<f32>(12.9898, 78.233))) * 43758.5453);
+    let invNSeg = 1.0 / VC_DISCHARGE_SEGMENTS;
+    var bestD = 1.0e9;
+    var bestW = 0.0;
+    var bestT = 0.0;
+    for (var k: i32 = 0; k < i32(VC_DISCHARGE_BRANCHES); k = k + 1) {
+      var az: f32 = 0.6;
+      var amp: f32 = 0.25;
+      var wgt: f32 = 1.0;
+      if (k == 1) { az = 2.5; amp = 0.8; wgt = 0.75; } else if (k == 2) { az = 4.1; amp = 0.9; wgt = 0.65; } else if (k == 3) { az = 5.4; amp = 1.0; wgt = 0.55; }
+      az = az + (fract(seedH + f32(k) * 0.618) - 0.5) * 0.5;
+      let ph1 = fract(seedH * 7.31 + f32(k) * 1.37) * 6.2831853;
+      let ph2 = fract(seedH * 3.71 + f32(k) * 2.53) * 6.2831853;
+      let f1 = 5.3 + fract(seedH + f32(k) * 0.317) * 1.1;
+      let f2 = 11.7 + fract(seedH * 1.91 + f32(k) * 0.419) * 3.1;
+      // 折线顶点：u0 = 0 时 zigS(0) = 0 → 底端钉在 (bolt.x, bolt.y, bandLo)；段端点共享（上一段终点 = 本段起点）。
+      var pPrev = vec3<f32>(vc.bolt.xyz.x, vc.bolt.xyz.y, bandLo);
+      for (var j: i32 = 0; j < i32(VC_DISCHARGE_SEGMENTS); j = j + 1) {
+        let u1 = (f32(j) + 1.0) * invNSeg;
+        let zigS = smoothstep(0.0, 0.18, u1) * (1.0 - 0.85 * smoothstep(0.8, 1.0, u1));
+        let z1 = zigS * (sin(u1 * f1 + ph1) * 0.65 + sin(u1 * f2 + ph2) * 0.35);
+        let p1 = vec3<f32>(vc.bolt.xyz.x + cos(az) * VC_DISCHARGE_AMP_M * amp * z1,
+                           vc.bolt.xyz.y + sin(az) * VC_DISCHARGE_AMP_M * amp * z1,
+                           bandLo + u1 * spanZ);
+        let hit = vcRaySegDist(vc.camPosL.xyz, rd, pPrev, p1, t0, endT);
+        if (hit.y < bestD) {
+          bestD = hit.y;
+          bestW = wgt;
+          bestT = hit.x;
+        }
+        pPrev = p1;
+      }
+    }
+    let crA = bestD / VC_DISCHARGE_CORE_RADIUS_M;
+    chanA = bestW * exp(-(crA * crA));
+    let hrA = bestD / VC_DISCHARGE_HALO_RADIUS_M;
+    haloA = bestW * exp(-(hrA * hrA));
+    tHit = bestT;
+    hasHit = true;
+  }
+  // 通道发光 E（每像素常量：蓝白细丝核心 + 电离晕，乘驱动 boltDrive，过软上限 CAP 亮而不纯白）：
+  // directional == 0 → chanA = haloA = 0 → discharge0 ≡ vec3(0) → dischargeE ≡ vec3(0)，且 hasHit = false → 从不计入。
+  let discharge0 = (vec3<f32>(0.78, 0.86, 1.0) * chanA * VC_DISCHARGE_CORE_GAIN + vec3<f32>(0.45, 0.60, 1.0) * haloA * VC_DISCHARGE_HALO_GAIN) * boltDrive;
+  let dischargeE = discharge0 / (1.0 + discharge0 / VC_DISCHARGE_CAP);
   var tau = 0.0;
   var scatterW = 0.0;
   var distW = 0.0;
@@ -630,6 +769,16 @@ fn vcRaymarch(rd: vec3<f32>, px: vec2<f32>) -> VcMarch {
     if (tau > VC_TAU_EXIT) { break; }
     let t = t0 + (f32(k) + jitter) * ds;
     if (t >= endT || t > renderMax) { break; }
+    // E2-R2 通道发光并入射线积分：本步 [t, t+ds] 跨过解析命中深度 tHit 时按覆盖比例 wStep 计入（跨步合计恰为 1）。
+    // 不乘 (1−exp(−σds)) —— 通道在云隙 / 薄处照样发光；透射用穿云衰减 Tdis = exp(−tau·PIERCE)：通道前方云的
+    // 光学厚度仍压制它，但不归零（多次散射 / 次表面透出）。tau = 进入本步前已累积的光学厚度（≈ tHit 处）。
+    // R3：PIERCE 0.24 → 0.08（τ=10 → Tdis 0.449、τ=20 → 0.202）——R2 真机深部 tHit 走不到主循环、0.24 又太暗 → 只剩云底亮点。
+    if (hasHit && t <= tHit && tHit < t + ds) {
+      let wStep = clamp((t + ds - tHit) / ds, 0.0, 1.0) + clamp((tHit - t) / ds, 0.0, 1.0);
+      let Tdis = exp(-tau * VC_DISCHARGE_PIERCE);
+      res.radiance = res.radiance + Tdis * dischargeE * wStep;
+      hitDone = true;
+    }
     // 远场渐隐 fade 只作用于散射颜色（越接近窗口末端越收敛到 hazeColor）；消光不乘 fade ——
     // 旧写法 σ·fade 把远场消光也淡掉了，云盖边缘因此变透明漏出蓝天碎点（R2 主会话回读）。
     let fade = 1.0 - smoothstep(mix(VC_FADE_START, VC_CB_FADE_TOP, tower * above), 1.0, (t - t0) / vc.shell.z);
@@ -697,15 +846,16 @@ fn vcRaymarch(rd: vec3<f32>, px: vec2<f32>) -> VcMarch {
     let boltDhM = length(p.xy - vc.bolt.xyz.xy);
     let boltRel = boltDhM / VC_BOLT_RADIUS_M;
     let boltAtten = VC_BOLT_BASE + VC_BOLT_GAIN * exp(-(boltRel * boltRel));
-    let directional = clamp(vc.bolt.w, 0.0, 1.0);
-    let flashAtten = select(1.0, mix(1.0, boltAtten, directional), directional > 0.0);
+    // E2-R2：放电通道的解析求交（chanA / haloA / tHit）已在循环外每像素算好（见 vcRaymarch 顶部 E2-R2 块）；
+    // per-step 高斯求和（chanSum / haloSum）已删除 —— 解析版取代，不两套叠加。电离晕加成改用解析 haloA（每像素常量）：
+    // flashAtten = R2 权重 + haloA·ION_GAIN·directional；directional == 0 → haloA = 0 且 select 取 1.0 → 与引入前逐位一致。
+    let flashAtten = select(1.0, mix(1.0, boltAtten, directional) + haloA * VC_DISCHARGE_ION_GAIN * directional, directional > 0.0);
     // R2 根因二（真机 UBO / 像素实证）：驱动源不能只取 vc.misc.x（整层 setLightningFlash）——直接 bolt.strike() 或隔离时它恒 0 →
-    // flashBase = 0 × flashAtten = 0，方位项再大也不发光。boltDrive = max(vc.misc.x, directional)：
+    // flashBase = 0 × flashAtten = 0，方位项再大也不发光。boltDrive = max(vc.misc.x, directional)（已在循环外定义）：
     //  · directional == 0（未调用 setLightningBolt / null / 强度 0）→ max(vc.misc.x, 0) = vc.misc.x（CPU 钳在 0..1）→ boltDrive 与 vc.misc.x 逐位相同，
     //    flashAtten 经 select 取 1.0 → flashBase / flash0 / flash 与引入前逐位同式（整层旧行为不变）；
-    //  · 自然雷击 / __weather.strike()：legacy flash 与 bolt.w 同源同量级 → max ≈ legacy，方位项只做空间再分配（近落点列 ×2.5 封顶、远侧 ×0.3 底光）；
-    //  · 直接 bolt.strike()（legacy 整层 = 0）→ boltDrive = directional → 云只按方位项发光（通道上方 2.5、水平远侧 0.3 底光）。
-    let boltDrive = max(vc.misc.x, directional);
+    //  · 自然雷击 / __weather.strike()：legacy flash 与 bolt.w 同源同量级 → max ≈ legacy，方位项只做空间再分配（近落点列更亮、远侧底光）；
+    //  · 直接 bolt.strike()（legacy 整层 = 0）→ boltDrive = directional → 云只按方位项发光（通道上方 atten ≈ 1.65、水平远侧 ≈ 0.10 底光）。
     let flashBase = boltDrive * VC_FLASH_GAIN * flashMask * dFlash * mix(1.0, VC_CB_FLASH_MUL, tower);
     let flash0 = flashBase * flashAtten;
     let flash = flash0 / (1.0 + flash0 / VC_FLASH_CAP);
@@ -721,6 +871,8 @@ fn vcRaymarch(rd: vec3<f32>, px: vec2<f32>) -> VcMarch {
       let sunSide = clamp((strS - sAhead) / VC_CB_RIM_SIDE, 0.0, 1.0);
       rim = tower * deckW * VC_CB_RIM_GAIN * pow(max(cosT, 0.0), VC_CB_RIM_POW) * exp(-tauL * VC_CB_RIM_K) * (4.0 * towerM * (1.0 - towerM)) * sunSide;
     }
+    // E2-R2：放电通道发光（dischargeE，软限幅后）不再加进散射源 S —— 改为在步进循环顶部按 tHit 跨步直接并入 res.radiance
+    // （见循环内 wStep 块）。directional == 0 → S 与引入前逐位同式（旧式的「+ discharge」已删，避免两套叠加）。
     let S = (vc.sunColor.rgb * (lit + rim) + ambient) * tone + vec3<f32>(0.8, 0.85, 1.0) * flash;
     // 远场大气透视 + 窗口末端渐隐：两者都只是「散射源向 hazeColor 收敛」的权重（hazeW = 1 − (1 − aerial)·fade）；
     // 云盖的远场雾色混合权重 × mix(1, VC_DECK_AERIAL_SCALE, deckW)（近 / 中距离云底保留自身灰度与团块结构，不被雾色洗成一片）
@@ -731,6 +883,13 @@ fn vcRaymarch(rd: vec3<f32>, px: vec2<f32>) -> VcMarch {
     scatterW = scatterW + T * scat;
     distW = distW + T * scat * t;
     tau = tau + sigma * ds * endFade;
+  }
+  // E2-R3 通道余量（通道发光不得依赖主循环走到 tHit）：循环提前 break（tau > VC_TAU_EXIT 不透明停步 / renderMax /
+  // 走完 endT）而未跨过 tHit 时，以退出时累积的 tau（tauExit，≥ τ(tHit) → 透射上界 = 最亮估计）补一次发光：
+  // res.radiance += exp(−tauExit·PIERCE)·E'。R2 真机根因：深部 tHit 落在 tau 截断之后 → 这些像素完全不发光（只剩云底亮点）；
+  // 通道沿全长都亮、前方云的遮挡只通过 Tdis 衰减；跨过时已在循环内计入（hitDone = true），不重复。
+  if (hasHit && !hitDone) {
+    res.radiance = res.radiance + exp(-tau * VC_DISCHARGE_PIERCE) * dischargeE;
   }
   res.transmittance = exp(-tau);
   // select(falseValue, trueValue, cond)：有散射权重时取加权平均距离，否则回 0（无云）。

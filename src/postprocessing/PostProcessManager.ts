@@ -345,6 +345,8 @@ export class PostProcessManager {
 
     // ── 1.5 GodRays：亮度 mask 径向 march（bloom 后、Composite 前）─────────
     let godRayIntensity = 0;
+    // 波 F-B：软限幅 k 只在 godRays 真正出光束时透传（关闭 / 屏外 = 0 → Composite 旧直加）
+    let godRaySoftLimit = 0;
     if (this.godRays.enabled && sun) {
       const gr = sanitizeGodRaysParams(this.godRays);
       // 屏外余晖：|ndc| ≤ 1 全强，1 → 2.0 线性衰减到 0
@@ -362,6 +364,7 @@ export class PostProcessManager {
         tint: gr.tint,
       });
       godRayIntensity = gr.intensity * fade;
+      godRaySoftLimit = gr.softLimit ?? 0; // sanitize 后必为数值（[0, 8]；undefined/NaN 均已归 0），?? 兜底类型
     }
 
     // ── 2. Composite：scene + bloom + lensFlare + godRays ─────────────────
@@ -377,6 +380,7 @@ export class PostProcessManager {
       dirtStrength: 1.0,
       aspect: this._width / Math.max(this._height, 1),
       godRayIntensity,
+      godRaySoftLimit,
     };
     composite.execute(encoder, this._bgComposite!, this._compositeRT!.view!, p);
 

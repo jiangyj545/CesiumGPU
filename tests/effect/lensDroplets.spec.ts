@@ -16,6 +16,33 @@ import {
   LENS_DROPLET_GRID_CELLS,
   LENS_DROPLET_REFRACTION_PX,
   LENS_DROPLET_SNOW_COEFFICIENT,
+  LENS_DROPLET_SPEC_GAIN,
+  LENS_DROPLET_SPEC_POW,
+  LENS_DROPLET_STREAK_COLS,
+  LENS_DROPLET_STREAK_DENSITY_MAX,
+  LENS_DROPLET_STREAK_DENSITY_MIN,
+  LENS_DROPLET_STREAK_RADIUS_MAX,
+  LENS_DROPLET_STREAK_RADIUS_MIN,
+  LENS_DROPLET_STREAK_ROWS,
+  LENS_DROPLET_STREAK_TAIL_ELONG,
+  LENS_DROPLET_STREAK_TAIL_GATE1,
+  LENS_DROPLET_STREAK_TAIL_GATE2,
+  LENS_DROPLET_STREAK_TAIL_GAP,
+  LENS_DROPLET_STREAK_TAIL_RX1,
+  LENS_DROPLET_STREAK_TAIL_RX2,
+  LENS_DROPLET_DISPERSION_PX,
+  LENS_DROPLET_REFR_GAIN,
+  LENS_DROPLET_GRAD_BASE,
+  LENS_DROPLET_GRAD_NY,
+  LENS_DROPLET_DARK_CLAMP,
+  LENS_DROPLET_CORE_SOFT,
+  LENS_DROPLET_BLUR_PX,
+  LENS_DROPLET_RIM_POW,
+  LENS_DROPLET_FRESNEL_GAIN,
+  LENS_DROPLET_ZOOM_PULL,
+  LENS_DROPLET_REFR_MAX_PX,
+  LENS_DROPLET_SPEC2_POW,
+  LENS_DROPLET_SPEC2_GAIN,
   LensDroplets,
   lensCameraElevationDot,
   lensDomeNormal,
@@ -50,9 +77,9 @@ import type { Context } from '../../src/renderer/Context';
 const STAGE_FRAGMENT = 2;
 const BUF_COPY_DST = 0x08;
 const BUF_UNIFORM = 0x40;
-const ALPHA_PREMUL = {
-  color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-  alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+const ADDITIVE_BLEND = {
+  color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+  alpha: { srcFactor: 'zero', dstFactor: 'one', operation: 'add' },
 };
 
 interface BufRec {
@@ -259,7 +286,7 @@ describe('lensDropletIntensity：镜头雨滴强度纯函数（状态=雨强、�
     }
   });
 
-  it('对 elevationDot 单调不减：仰视淋得多、平视很弱、俯视关闭', () => {
+  it('对 elevationDot 单调不减 + 波 F-C 全视角区间（far/地平线/轻俯视结珠、强俯视趋 0）', () => {
     let prev = -1;
     for (let i = 0; i <= 100; i++) {
       const dot = -1 + (2 * i) / 100;
@@ -268,16 +295,18 @@ describe('lensDropletIntensity：镜头雨滴强度纯函数（状态=雨强、�
       prev = v;
     }
     const down = lensDropletIntensity({ rainIntensity: 1, elevationDot: -1 });
-    const down45 = lensDropletIntensity({ rainIntensity: 1, elevationDot: -0.5 });
+    const farView = lensDropletIntensity({ rainIntensity: 1, elevationDot: -0.17 });
+    const strongDown = lensDropletIntensity({ rainIntensity: 1, elevationDot: -0.707 });
     const horizon = lensDropletIntensity({ rainIntensity: 1, elevationDot: 0 });
     const up30 = lensDropletIntensity({ rainIntensity: 1, elevationDot: 0.5 });
     const up90 = lensDropletIntensity({ rainIntensity: 1, elevationDot: 1 });
     expect(down).toBe(0);
-    expect(down45).toBe(0);
+    expect(farView).toBeCloseTo(0.4837, 3); // far 机位 pitch −10° ≈ dot −0.17 → ~0.48·rain
+    expect(strongDown).toBeLessThan(0.05); // 强俯视 −45°（dot −0.707）趋 0
     expect(horizon).toBeGreaterThan(0);
-    expect(horizon).toBeLessThan(0.15); // 远眺地平线：弱
+    expect(horizon).toBeCloseTo(0.7503, 3); // 波 F-C：地平线也结珠
     expect(up30).toBeGreaterThan(horizon);
-    expect(up30).toBeCloseTo(1, 2); // 仰角 30° 已接近淋满
+    expect(up30).toBe(1); // dot 0.5 > MAX 0.30 → 淋满
     expect(up90).toBe(1);
     expect(lensDropletIntensity({ rainIntensity: 1, elevationDot: 0.6 }))
       .toBeGreaterThan(lensDropletIntensity({ rainIntensity: 1, elevationDot: 0.1 }));
@@ -297,6 +326,42 @@ describe('lensDropletIntensity：镜头雨滴强度纯函数（状态=雨强、�
     expect(lensSmoothstep(0, 1, 0.5)).toBeCloseTo(0.5, 12);
     expect(lensSmoothstep(0, 1, 1)).toBe(1);
     expect(lensSmoothstep(0, 1, 2)).toBe(1);
+  });
+});
+
+// ── 1b. 波 F-C 全视角强度映射（rain 预设各机位期望）──────────────────────────
+
+describe('波 F-C：全视角 exposure 区间 (−0.62, 0.30) 的机位期望强度（rain×exposure）', () => {
+  it('far −0.17 / 轻俯视 −0.3 / −0.5 / 仰视 +0.24 的期望值 + rain 线性缩放', () => {
+    const at = (dot: number, rain = 1): number => lensDropletIntensity({ rainIntensity: rain, elevationDot: dot });
+    expect(LENS_DROPLET_ELEVATION_MIN).toBe(-0.62);
+    expect(LENS_DROPLET_ELEVATION_MAX).toBe(0.30);
+    expect(at(-0.17)).toBeCloseTo(0.4837, 3); // far 机位 pitch −10° ≈ dot −0.17
+    expect(at(-0.3)).toBeCloseTo(0.2788, 3); // 轻俯视
+    expect(at(-0.5)).toBeCloseTo(0.0466, 3); // 较深俯视：趋弱
+    expect(at(0.24)).toBeCloseTo(0.9878, 3); // 仰视（约 +14°）接近淋满
+    expect(at(-0.17, 0.5)).toBeCloseTo(0.4837 * 0.5, 3);
+    expect(at(-0.3, 0.25)).toBeCloseTo(0.2788 * 0.25, 4);
+    expect(at(0.24, 0.8)).toBeCloseTo(0.9878 * 0.8, 3);
+    expect(lensDropletIntensity({ rainIntensity: 0.5, elevationDot: -0.17, snowIntensity: 1 })).toBe(at(-0.17, 0.5));
+  });
+
+  it('阈值端点：≤ −0.62 → 0、≥ 0.30 → 1；强俯视 −45°（−0.707）< 0.05；区间内严格递增', () => {
+    expect(lensDropletIntensity({ rainIntensity: 1, elevationDot: -0.62 })).toBe(0);
+    expect(lensDropletIntensity({ rainIntensity: 1, elevationDot: -0.63 })).toBe(0);
+    expect(lensDropletIntensity({ rainIntensity: 1, elevationDot: -0.707 })).toBeLessThan(0.05);
+    expect(lensDropletIntensity({ rainIntensity: 1, elevationDot: 0.299 })).toBeLessThan(1);
+    expect(lensDropletIntensity({ rainIntensity: 1, elevationDot: 0.30 })).toBe(1);
+    expect(lensDropletIntensity({ rainIntensity: 1, elevationDot: 0.9 })).toBe(1);
+    let prev = -1;
+    for (let i = 0; i <= 60; i++) {
+      const dot = -0.62 + (0.92 * i) / 60;
+      const v = lensDropletIntensity({ rainIntensity: 1, elevationDot: dot });
+      expect(v).toBeGreaterThanOrEqual(prev);
+      if (i > 0 && i < 60) expect(v).toBeGreaterThan(prev); // 区间内部严格递增
+      prev = v;
+    }
+    expect(prev).toBeCloseTo(1, 12);
   });
 });
 
@@ -564,7 +629,7 @@ describe('LensDropletsShader WGSL 文本守卫', () => {
     expect(scanUnresolvedCalls('fn a() { return nope(1.0); }')).toEqual(['nope']);
     expect(clean).not.toMatch(/\b(?:dpdx|dpdy|fwidth|dpdxCoarse|dpdyCoarse)\s*\(/);
     expect(clean).not.toMatch(/textureSample\s*\(/); // 必须 textureSampleLevel(..., 0.0)
-    expect((clean.match(/textureSampleLevel\(srcTex, srcSmp, /g) ?? []).length).toBe(3);
+    expect((clean.match(/textureSampleLevel\(srcTex, srcSmp, /g) ?? []).length).toBe(6); // base 3 + 色散 R/G/B 3
     expect(clean).not.toMatch(/textureSampleGrad|textureSampleBias/);
     expect((clean.match(/\bdiscard;/g) ?? []).length).toBe(2); // intensity 早退 + 无滴早退
   });
@@ -572,34 +637,165 @@ describe('LensDropletsShader WGSL 文本守卫', () => {
   it('TS 镜像常量与 WGSL const 字面值一致（改一边必须同步另一边）', () => {
     const table: ReadonlyArray<readonly [string, number, string]> = [
       ['LENS_GRID_CELLS', LENS_DROPLET_GRID_CELLS, '12.0'],
-      ['LENS_BEAD_RMIN', LENS_DROPLET_BEAD_RADIUS_MIN, '0.07'],
-      ['LENS_BEAD_RMAX', LENS_DROPLET_BEAD_RADIUS_MAX, '0.22'],
-      ['LENS_BEAD_OFFSET', LENS_DROPLET_BEAD_OFFSET_MAX, '0.14'],
+      ['LENS_BEAD_RMIN', LENS_DROPLET_BEAD_RADIUS_MIN, '0.09'],
+      ['LENS_BEAD_RMAX', LENS_DROPLET_BEAD_RADIUS_MAX, '0.30'],
+      ['LENS_BEAD_OFFSET', LENS_DROPLET_BEAD_OFFSET_MAX, '0.09'],
       ['LENS_BEAD_WOBBLE', LENS_DROPLET_BEAD_WOBBLE, '0.02'],
-      ['LENS_BEAD_SLIDE', LENS_DROPLET_BEAD_SLIDE_MAX, '0.10'],
+      ['LENS_BEAD_SLIDE', LENS_DROPLET_BEAD_SLIDE_MAX, '0.08'],
       ['LENS_BEAD_DENS_LO', LENS_DROPLET_BEAD_DENSITY_MIN, '0.20'],
-      ['LENS_BEAD_DENS_HI', LENS_DROPLET_BEAD_DENSITY_MAX, '0.72'],
-      ['LENS_DOME_SLOPE', LENS_DROPLET_DOME_SLOPE, '0.85'],
+      ['LENS_BEAD_DENS_HI', LENS_DROPLET_BEAD_DENSITY_MAX, '0.80'],
+      ['LENS_BLUR_PX', LENS_DROPLET_BLUR_PX, '2.2'],
+      ['LENS_DISPERSION_PX', LENS_DROPLET_DISPERSION_PX, '0.35'],
+      ['LENS_REFR_GAIN', LENS_DROPLET_REFR_GAIN, '1.55'],
+      ['LENS_GRAD_BASE', LENS_DROPLET_GRAD_BASE, '1.10'],
+      ['LENS_GRAD_NY', LENS_DROPLET_GRAD_NY, '0.08'],
+      ['LENS_DARK_CLAMP', LENS_DROPLET_DARK_CLAMP, '0.30'],
+      ['LENS_CORE_SOFT', LENS_DROPLET_CORE_SOFT, '0.55'],
+      ['LENS_SPEC_POW', LENS_DROPLET_SPEC_POW, '28.0'],
+      ['LENS_SPEC_GAIN', LENS_DROPLET_SPEC_GAIN, '0.8'],
+      ['LENS_SPEC2_POW', LENS_DROPLET_SPEC2_POW, '42.0'],
+      ['LENS_SPEC2_GAIN', LENS_DROPLET_SPEC2_GAIN, '0.32'],
+      ['LENS_RIM_POW', LENS_DROPLET_RIM_POW, '2.2'],
+      ['LENS_FRESNEL_GAIN', LENS_DROPLET_FRESNEL_GAIN, '0.85'],
+      ['LENS_ZOOM_PULL', LENS_DROPLET_ZOOM_PULL, '2.0'],
+      ['LENS_REFR_MAX_PX', LENS_DROPLET_REFR_MAX_PX, '12.0'],
+      ['LENS_STREAK_COLS', LENS_DROPLET_STREAK_COLS, '10.0'],
+      ['LENS_STREAK_ROWS', LENS_DROPLET_STREAK_ROWS, '3.5'],
+      ['LENS_STREAK_RMIN', LENS_DROPLET_STREAK_RADIUS_MIN, '0.004'],
+      ['LENS_STREAK_RMAX', LENS_DROPLET_STREAK_RADIUS_MAX, '0.0075'],
+      ['LENS_STREAK_DENS_LO', LENS_DROPLET_STREAK_DENSITY_MIN, '0.08'],
+      ['LENS_STREAK_DENS_HI', LENS_DROPLET_STREAK_DENSITY_MAX, '0.55'],
+      ['LENS_STREAK_TAIL_GAP', LENS_DROPLET_STREAK_TAIL_GAP, '2.2'],
+      ['LENS_STREAK_TAIL_RX1', LENS_DROPLET_STREAK_TAIL_RX1, '0.55'],
+      ['LENS_STREAK_TAIL_RX2', LENS_DROPLET_STREAK_TAIL_RX2, '0.38'],
+      ['LENS_STREAK_TAIL_ELONG', LENS_DROPLET_STREAK_TAIL_ELONG, '1.25'],
+      ['LENS_STREAK_TAIL_GATE1', LENS_DROPLET_STREAK_TAIL_GATE1, '0.35'],
+      ['LENS_STREAK_TAIL_GATE2', LENS_DROPLET_STREAK_TAIL_GATE2, '0.65'],
+      ['LENS_DOME_SLOPE', LENS_DROPLET_DOME_SLOPE, '0.92'],
     ];
     for (const [name, tsValue, literal] of table) {
       expect(Number(literal)).toBe(tsValue);
       expect(clean).toContain(`const ${name} : f32 = ${literal};`);
     }
-    expect(LENS_DROPLET_REFRACTION_PX).toBe(8);
+    expect(LENS_DROPLET_REFRACTION_PX).toBe(13);
     // 珠滴法线与 TS 镜像同式：q = (f - off) / rad; nx = q.x * slope; nz = sqrt(1 - nx² - ny²)
     expect(clean).toContain('dome.nx = q.x * LENS_DOME_SLOPE;');
     expect(clean).toContain('dome.ny = q.y * LENS_DOME_SLOPE;');
     expect(clean).toContain('dome.nz = sqrt(max(1.0 - (dome.nx * dome.nx + dome.ny * dome.ny), 0.0));');
   });
 
-  it('渲染语义守卫：凸透镜反向折射（uv − offset）、预乘 alpha、珠滴 + 流痕双层、流痕随时间下移', () => {
-    expect(clean).toContain('let refrUv = clamp(in.uv - offUv,');
-    expect(clean).toContain('return vec4<f32>(refr * shade * alpha + hl, alpha);');
+  it('渲染语义守卫：凸透镜反向折射（zoom/offset）、纯加色 delta 输出（alpha=0）、珠滴 + 流痕双层、流痕随时间下移', () => {
+    expect(clean).toContain('let refrUvG = clamp(zoomUv - offClamped,');
+    expect(clean).toContain('return vec4<f32>(deltaRefr + hl, 0.0);');
     expect(clean).toContain('let bead = lensBeads(p, t, inten);');
     expect(clean).toContain('let streak = lensStreaks(p, t, inten, clamp(u.viewport.z, 0.0, 1.0));');
     // 流痕向下移动：qy 里 t 的系数为负（−t × speed）→ 特征 y 随 t 增大而增大（屏幕向下）。
     expect(clean).toContain('let qy = p.y * LENS_STREAK_ROWS - t * speed + r3;');
     expect(clean).toContain('var d = fy - 0.86;');
+  });
+
+  it('波 F-C 观感守卫：色散三通道、同域差值 deltaRefr、rim/spec、尾珠串（去蝌蚪拖尾）', () => {
+    // 色散：R/B 沿折射方向反向偏移，G 直通 → vec3(colR.r, colG.g, colB.b)
+    expect(clean).toContain('let dispPx = LENS_DISPERSION_PX * resScale;');
+    expect(clean).toContain('let refrUvR = clamp(refrUvG - dispUv,');
+    expect(clean).toContain('let refrUvG = clamp(zoomUv - offClamped,');
+    expect(clean).toContain('let refrUvB = clamp(refrUvG + dispUv,');
+    expect(clean).toContain('let refr = vec3<f32>(colR.r, colG.g, colB.b);');
+    expect(clean).toContain('let deltaRaw = refr * (LENS_REFR_GAIN * grad) - base;');
+    // 通透（R4 同域差值叠加）：不再滴内压暗、不再整块替换；delta 乘 lensW×cov 纯加色叠在 dst 上
+    expect(clean).not.toContain('shade');
+    expect(clean).toContain('let lensW = smoothstep(0.0, LENS_CORE_SOFT, nz);');
+    expect(clean).toContain('let deltaRefr = deltaClamped * (lensW * cov);');
+    // 边缘 Fresnel 亮环 + 偏上小高光点
+    expect(clean).toContain('let spec = pow(max(dot(refl, lightDir), 0.0), LENS_SPEC_POW) * LENS_SPEC_GAIN;');
+    expect(clean).toContain('let spec2 = pow(max(dot(refl, lightDir2), 0.0), LENS_SPEC2_POW) * LENS_SPEC2_GAIN;');
+    expect(clean).toContain('let rimRaw = pow(1.0 - nz, LENS_RIM_POW);');
+    expect(clean).toContain('let rim = rimRaw * LENS_FRESNEL_GAIN;');
+    expect(clean).toContain('reflect(vec3<f32>(0.0, 0.0, -1.0), n3)');
+    // 去蝌蚪拖尾：旧连续长尾常量 / 蛇形摆动移除，改为 ≤2 颗椭圆短泪珠（纵径 = ELONG × 横径）+ 按列哈希随机缺席
+    expect(clean).not.toContain('LENS_STREAK_LEN_MIN');
+    expect(clean).not.toContain('LENS_STREAK_LEN_MAX');
+    expect(clean).not.toContain('let wig = sin(s * 5.5');
+    expect(clean).toContain('let ry1 = rx1 * LENS_STREAK_TAIL_ELONG;');
+    expect(clean).toContain('let ry2 = rx2 * LENS_STREAK_TAIL_ELONG;');
+    expect(clean).toContain('if (d < 0.0 && r4 > LENS_STREAK_TAIL_GATE1) {');
+    expect(clean).toContain('if (d < 0.0 && r4 > LENS_STREAK_TAIL_GATE2) {');
+    // 尾珠串总长上限：头半径 + 2×间距 + 第 2 颗尾珠纵半轴 = rHead×(1 + 2×GAP + RX2×ELONG) ≈ 5.875×rHead
+    const tailSpan = 1 + 2 * LENS_DROPLET_STREAK_TAIL_GAP + LENS_DROPLET_STREAK_TAIL_RX2 * LENS_DROPLET_STREAK_TAIL_ELONG;
+    expect(tailSpan).toBeCloseTo(5.875, 6);
+    expect(LENS_DROPLET_STREAK_RADIUS_MAX * tailSpan).toBeLessThan(0.05); // < 0.05 屏高（旧连续长尾上限 0.13）
+    // 色散 ±0.25–0.4 px @1080p（R2 收窄，避免彩色毛边）；亮度补偿 > 1
+    expect(LENS_DROPLET_DISPERSION_PX).toBeGreaterThanOrEqual(0.25);
+    expect(LENS_DROPLET_DISPERSION_PX).toBeLessThanOrEqual(0.4);
+    expect(LENS_DROPLET_REFR_GAIN).toBeGreaterThan(1);
+  });
+
+  it('波 F-C R4 同域差值守卫：纯加色 delta + DARK_CLAMP 钳位 + 净提亮 GAIN>1 + 鱼眼缩小采样 K>1 + 折射偏移上限 + 亮环/高光', () => {
+    // 纯加色（dst 保底）：alpha 输出 0、无替换项（旧 lifted/col×alpha/addRefr 全移除）
+    expect(clean).toContain('return vec4<f32>(deltaRefr + hl, 0.0);');
+    expect(clean).not.toContain('lifted');
+    expect(clean).not.toContain('LENS_CORE_ALPHA');
+    expect(clean).not.toContain('LENS_CENTER_GAIN');
+    expect(clean).not.toContain('LENS_ENV_REL');
+    expect(clean).not.toContain('LENS_ENV_LIFT');
+    expect(clean).not.toContain('addRefr');
+    expect(clean).not.toContain('LENS_REFR_ADD');
+    expect(clean).not.toContain('LENS_CHROMA_GAIN');
+    // 同域差值：delta = refr×(REFR_GAIN×grad) − base，每通道钳 ≥ −base×DARK_CLAMP，再乘 lensW×cov
+    expect(clean).toContain('let grad = LENS_GRAD_BASE + ny * LENS_GRAD_NY;');
+    expect(clean).toContain('let deltaRaw = refr * (LENS_REFR_GAIN * grad) - base;');
+    expect(clean).toContain('let deltaFloor = -base * LENS_DARK_CLAMP;');
+    expect(clean).toContain('let deltaClamped = max(deltaRaw, deltaFloor);');
+    expect(clean).toContain('let deltaRefr = deltaClamped * (lensW * cov);');
+    // 中心权重软边：lensW = smoothstep(0, LENS_CORE_SOFT 0.55, nz)（滴内主体全权重 → 存在感够；外缘靠 cov AA 归零）
+    expect(clean).toContain('let lensW = smoothstep(0.0, LENS_CORE_SOFT, nz);');
+    expect(clean).not.toContain('nz * nz');
+    expect(LENS_DROPLET_CORE_SOFT).toBeGreaterThan(0.4);
+    expect(LENS_DROPLET_CORE_SOFT).toBeLessThan(0.7);
+    // 净提亮：REFR_GAIN > 1（推演：src 约 dst 的 0.6、需 +8 灰阶 → (GAIN×grad−1)≈0.45–0.62 → GAIN 1.4–1.6）
+    expect(LENS_DROPLET_REFR_GAIN).toBeGreaterThan(1);
+    expect(LENS_DROPLET_REFR_GAIN).toBeGreaterThanOrEqual(1.35);
+    expect(LENS_DROPLET_REFR_GAIN).toBeLessThanOrEqual(1.65);
+    // 内部梯度：下缘更亮（ny>0）/上缘略收；基准 ≥1 保证上缘也净提亮
+    expect(LENS_DROPLET_GRAD_BASE).toBeGreaterThanOrEqual(1.0);
+    expect(LENS_DROPLET_GRAD_NY).toBeGreaterThan(0);
+    expect(LENS_DROPLET_GRAD_BASE - LENS_DROPLET_GRAD_NY * LENS_DROPLET_DOME_SLOPE).toBeGreaterThan(0.9);
+    expect(LENS_DROPLET_GRAD_BASE + LENS_DROPLET_GRAD_NY * LENS_DROPLET_DOME_SLOPE).toBeGreaterThan(LENS_DROPLET_GRAD_BASE);
+    // 负 delta 钳位（防暗斑）：0 < DARK_CLAMP ≤ 0.40（最大扣减 ≤ 40% src 值，且叠在 dst 之上而非替换）
+    expect(LENS_DROPLET_DARK_CLAMP).toBeGreaterThan(0);
+    expect(LENS_DROPLET_DARK_CLAMP).toBeLessThanOrEqual(0.4);
+    // 鱼眼缩小采样 K>1（R3）：zoomUv = centerUv + rel×K，把周围一大圈背景压缩进珠内（K ∈ [1.8, 2.4]）
+    expect(clean).toContain('let zoomUv = centerUv + rel * LENS_ZOOM_PULL;');
+    expect(LENS_DROPLET_ZOOM_PULL).toBeGreaterThanOrEqual(1.8);
+    expect(LENS_DROPLET_ZOOM_PULL).toBeLessThanOrEqual(2.4);
+    expect(LENS_DROPLET_REFRACTION_PX * LENS_DROPLET_DOME_SLOPE).toBeLessThanOrEqual(LENS_DROPLET_REFR_MAX_PX);
+    expect(clean).toContain('let offClamped = select(offRaw, offRaw * (maxOffPx / max(offPx, 1e-5)), offPx > maxOffPx);');
+    // 高光柔化：主光 pow ≤ 32、增益 ≤ 1；二次反射点更弱更小（右下）
+    expect(LENS_DROPLET_SPEC_POW).toBeLessThanOrEqual(32);
+    expect(LENS_DROPLET_SPEC_GAIN).toBeLessThanOrEqual(1);
+    expect(LENS_DROPLET_SPEC2_POW).toBeGreaterThan(LENS_DROPLET_SPEC_POW);
+    expect(LENS_DROPLET_SPEC2_GAIN).toBeLessThan(LENS_DROPLET_SPEC_GAIN);
+    expect(clean).toContain('let lightDir = normalize(vec3<f32>(-0.28, -0.55, 0.80));');
+    expect(clean).toContain('let lightDir2 = normalize(vec3<f32>(0.42, 0.30, 0.86));');
+    // 珠滴 / 流痕滴水中心（供放大映射的 centerUv）
+    expect(clean).toContain('dome.cx = (id.x + 0.5 + off.x) / LENS_GRID_CELLS;');
+    expect(clean).toContain('dome.cy = (id.y + 0.5 + off.y) / LENS_GRID_CELLS;');
+    expect(clean).toContain('var bestCx = (ix + 0.5 + xoff) / LENS_STREAK_COLS;');
+    expect(clean).toContain('let headPy = (qy - d + t * speed - r3) / LENS_STREAK_ROWS;');
+    expect(clean).toContain('dome.cx = bestCx;');
+    expect(clean).toContain('dome.cy = bestCy;');
+    // 亮环稍粗更亮（R3）：pow 2.2 × 0.85，环位于珠半径外侧约 20%
+    expect(LENS_DROPLET_RIM_POW).toBeLessThanOrEqual(2.2);
+    expect(LENS_DROPLET_FRESNEL_GAIN).toBeGreaterThanOrEqual(0.8);
+    expect(clean).toContain('let rimRaw = pow(1.0 - nz, LENS_RIM_POW);');
+    expect(clean).toContain('let rim = rimRaw * LENS_FRESNEL_GAIN;');
+    // 尺寸 / 密度（R3）：半径 0.09–0.30 格、sqrt(h3) 偏中大珠、密度上限 0.80、偏移+抖动+下滑+半径仍 < 0.5 格（不跨格）
+    expect(LENS_DROPLET_BEAD_RADIUS_MIN).toBe(0.09);
+    expect(LENS_DROPLET_BEAD_RADIUS_MAX).toBe(0.3);
+    expect(LENS_DROPLET_BEAD_DENSITY_MAX).toBe(0.8);
+    expect(clean).toContain('let rad = mix(LENS_BEAD_RMIN, LENS_BEAD_RMAX, sqrt(h3)) * size * (0.74 + 0.26 * env);');
+    expect(LENS_DROPLET_BEAD_OFFSET_MAX + LENS_DROPLET_BEAD_WOBBLE + LENS_DROPLET_BEAD_SLIDE_MAX + LENS_DROPLET_BEAD_RADIUS_MAX)
+      .toBeLessThan(0.5);
   });
 });
 
@@ -641,7 +837,7 @@ describe('LensDroplets：接口形状 / 缺省值（无 GPU 环境构造不抛�
     fx.setIntensity(0.37); expect(fx.intensity).toBe(0.37);
     expect(new LensDroplets(null, { intensity: 9 }).intensity).toBe(1);
     expect(new LensDroplets(null, { intensity: NaN }).intensity).toBe(0);
-    expect(LENS_DROPLET_REFRACTION_PX).toBe(8);
+    expect(LENS_DROPLET_REFRACTION_PX).toBe(13);
   });
 });
 
@@ -772,7 +968,7 @@ describe('LensDroplets 绘制：资源规格 / 管线状态 / render pass（记�
     expect(frag.entryPoint).toBe('fs_main');
     expect(frag.targets).toHaveLength(1);
     expect(frag.targets[0]!.format).toBe('bgra8unorm'); // 构造缺省 = context.preferredFormat
-    expect(frag.targets[0]!.blend).toEqual(ALPHA_PREMUL);
+    expect(frag.targets[0]!.blend).toEqual(ADDITIVE_BLEND);
     expect(h.modules).toEqual([LENS_DROPLETS_SHADER]);
 
     // render pass
@@ -802,7 +998,7 @@ describe('LensDroplets 绘制：资源规格 / 管线状态 / render pass（记�
     expect(u[0]).toBeCloseTo(0.6, 6);
     expect(u[1]).toBe(3.5);
     expect(u[2]).toBeCloseTo(1280 / 720, 5);
-    expect(u[3]).toBe(8);
+    expect(u[3]).toBe(13);
     expect(u[4]).toBe(1280);
     expect(u[5]).toBe(720);
     expect(u[6]).toBe(1);
@@ -936,12 +1132,12 @@ describe('LensDroplets：updateCamera + setWeatherInfluence（每帧喂强度）
     expect(fx.cameraElevationDot).toBeCloseTo(-1, 12);
     expect(fx.intensity).toBeCloseTo(0.6, 12);
     expect(fx.setWeatherInfluence({ rainIntensity: 0.6 })).toBe(0);
-    // 水平远眺：很弱（~0.087）
+    // 水平远眺（波 F-C：地平线也结珠，dot 0 → ~0.75·rain）
     fx.updateCamera({ position: { x: 1, y: 2, z: 3 }, direction: { x: -2, y: 1, z: 0 } });
     expect(fx.cameraElevationDot).toBeCloseTo(0, 12);
     const horizon = fx.setWeatherInfluence({ rainIntensity: 1 });
     expect(horizon).toBeCloseTo(lensDropletIntensity({ rainIntensity: 1, elevationDot: 0 }), 12);
-    expect(horizon).toBeLessThan(0.15);
+    expect(horizon).toBeCloseTo(0.7503, 3);
     // 显式 elevationDot 优先于相机
     fx.updateCamera({ position: { x: 0, y: 0, z: 1 }, direction: { x: 0, y: 0, z: -1 } });
     expect(fx.setWeatherInfluence({ rainIntensity: 0.5, elevationDot: 0.8 }))

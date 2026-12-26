@@ -14,6 +14,11 @@ export interface CompositeFrameParams {
   dirtStrength: number;
   aspect: number;
   godRayIntensity: number;  // god rays 叠加强度（未启用 = 0，零回归）
+  /**
+   * god rays 高光软限幅系数 k（波 F-B）：0 = 关闭（旧直加，逐位不变）；>0 时
+   * Composite 把叠加项按 g' = g/(1 + k·luma(g)) 压缩（亮部单通道上界 ≈ 1/k）。未传按 0。
+   */
+  godRaySoftLimit?: number;
 }
 
 /**
@@ -104,6 +109,9 @@ export class CompositePass {
     data[o.dirtStrength >> 2]    = p.dirtStrength;
     data[o.aspect >> 2]          = p.aspect;
     data[o.godRayIntensity >> 2] = p.godRayIntensity;
+    // 波 F-B：@52 原 pad 槽写入软限幅 k；未传（undefined）/非有限按 0（关闭 = 旧直加）
+    const softLimit = p.godRaySoftLimit;
+    data[o.godRaySoftLimit >> 2] = typeof softLimit === 'number' && Number.isFinite(softLimit) ? softLimit : 0;
     this._device.queue.writeBuffer(this._ubo, 0, data);
 
     const pass = encoder.beginRenderPass({

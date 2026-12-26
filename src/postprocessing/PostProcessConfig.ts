@@ -47,6 +47,14 @@ export interface GodRaysParams {
   threshold: number;
   /** 光柱染色（线性 RGB，暖色默认）。 */
   tint: [number, number, number];
+  /**
+   * 高光软限幅系数 k（波 F-B，**可选**——缺省 / `undefined` = 0 = 关闭软限幅 = 旧直加
+   * 逐位零回归；旧 `GodRaysParams` / `PostProcessConfig` 字面量不带本字段仍类型兼容）。
+   * >0 时 Composite 把光束叠加项按 `g' = g / (1 + k·luma(g))` 压缩——色相与相对层次保留，
+   * 亮部（白/中性灰）单通道上界 ≈ 1/k，饱和单色上界 1/(w_c·k)（w_c = Rec.709 亮度权重）。
+   * 合法域 [0, 8]（sanitize 夹取；NaN / 非有限 → 0）。
+   */
+  softLimit?: number;
 }
 
 /** FXAA 屏幕空间抗锯齿参数（2026-12-06 接入 PostProcessManager：ToneMapping → 中间 RT → FxaaPass → swapChain）。 */
@@ -110,7 +118,8 @@ export function defaultPostProcessConfig(): PostProcessConfig {
     lensFlare: { enabled: true, intensity: 0.8, ghosts: 5, dirtTexture: null },
     // Track G：god rays 默认关闭（enabled=false 时不执行 GodRaysPass，Composite
     // 强度传 0 —— 90 页零回归）。threshold 1.0 同 bloom：只取 HDR 超亮光源。
-    godRays: { enabled: false, intensity: 0.6, decay: 0.96, density: 0.92, weight: 0.45, threshold: 1.0, tint: [1.0, 0.93, 0.85] },
+    // 波 F-B：softLimit 缺省 0 = 不做软限幅（旧直加逐位零回归）。
+    godRays: { enabled: false, intensity: 0.6, decay: 0.96, density: 0.92, weight: 0.45, threshold: 1.0, tint: [1.0, 0.93, 0.85], softLimit: 0 },
     toneMapping: 'aces',
     exposure: DEFAULT_EXPOSURE,
     // FXAA 默认关闭：ToneMapping 直接写 swapChain（旧路径逐 pass 不变）。数值与 FxaaPass 缺省一致。
@@ -167,6 +176,11 @@ export function sanitizeGodRaysParams(gr: GodRaysParams): GodRaysParams {
   gr.density = Number.isFinite(gr.density) ? clampNum(gr.density, 0.1, 3) : 0.1;
   gr.weight = Number.isFinite(gr.weight) ? clampNum(gr.weight, 0, 2) : 0;
   gr.threshold = Number.isFinite(gr.threshold) ? clampNum(gr.threshold, 0, 4) : 0;
+  // 波 F-B：softLimit 可选——undefined / NaN / 非有限归 0（= 关闭，不给 shader 送坏值），
+  // 负值夹到 0、>8 夹到 8（合法域 [0, 8]）。
+  gr.softLimit = typeof gr.softLimit === 'number' && Number.isFinite(gr.softLimit)
+    ? clampNum(gr.softLimit, 0, 8)
+    : 0;
   for (let i = 0; i < 3; i++) {
     gr.tint[i] = Number.isFinite(gr.tint[i]) ? clampNum(gr.tint[i], 0, 4) : 0;
   }
@@ -234,6 +248,12 @@ export function validatePostProcessConfig(cfg: PostProcessConfig): string[] {
   }
   if (!Number.isFinite(cfg.godRays.threshold) || cfg.godRays.threshold < 0) {
     problems.push(`godRays.threshold 非法: ${cfg.godRays.threshold}`);
+  }
+  // 波 F-B：softLimit 可选——undefined 视为合法（缺省 0 = 关闭）；写了才查有限性与 [0, 8]
+  //（同 exposure / fxaa 的「可选字段写了才查」口径，旧字面量 validate 不再多报）。
+  const softLimit = cfg.godRays.softLimit;
+  if (softLimit !== undefined && (!Number.isFinite(softLimit) || softLimit < 0 || softLimit > 8)) {
+    problems.push(`godRays.softLimit 越界: ${softLimit}（合法域 [0, 8]）`);
   }
   if (cfg.toneMapping !== 'none' && cfg.toneMapping !== 'reinhard' && cfg.toneMapping !== 'aces') {
     problems.push(`toneMapping 未知: ${String(cfg.toneMapping)}`);

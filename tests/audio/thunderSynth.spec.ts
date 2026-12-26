@@ -331,9 +331,11 @@ describe('ThunderSynth 纯函数（不变量 / 后置条件）', () => {
       expect(cur).toBeGreaterThanOrEqual(0);
       prev = cur;
     }
-    // 约 300 km 以外的雷低于可听下限（play 不排程）
+    // 可听下限按「输出峰值增益」(= THUNDER_PEAK_GAIN × gainForDistance) 比较：
+    // THUNDER_PEAK_GAIN = 2.0 时阈界外推到约 440 km（400 km 仍可听，500 km 才低于 THUNDER_AUDIBLE_GAIN_FLOOR，play 不排程）
     expect(thunderPeakGain(1, 5000)).toBeGreaterThan(THUNDER_AUDIBLE_GAIN_FLOOR);
-    expect(thunderPeakGain(1, 400000)).toBeLessThan(THUNDER_AUDIBLE_GAIN_FLOOR);
+    expect(thunderPeakGain(1, 400000)).toBeGreaterThan(THUNDER_AUDIBLE_GAIN_FLOOR);
+    expect(thunderPeakGain(1, 500000)).toBeLessThan(THUNDER_AUDIBLE_GAIN_FLOOR);
     expect(sanitizeStrength(0.5)).toBe(0.5);
     expect(sanitizeStrength(-1)).toBe(0);
     expect(sanitizeStrength(2)).toBe(1);
@@ -619,7 +621,7 @@ describe('ThunderSynth 节点图（假 AudioContext · 状态 / 转移 / 前置�
     // strength=0 / 远到低于可听下限：不建节点
     const mark3 = h.created.length;
     th.play(0, 0);
-    th.play(1, 400000);
+    th.play(1, 500000);
     expect(h.created.length).toBe(mark3);
     th.dispose();
     expect(th.activeCount).toBe(0);

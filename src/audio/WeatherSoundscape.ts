@@ -31,10 +31,10 @@ export interface WeatherSoundscapeState {
   gustMs?: number;
 }
 
-/** 各层最大增益（线性，送进 AudioBus 主增益前的上限）。 */
-export const RAIN_MAX_GAIN = 0.5;
+/** 各层最大增益（线性，波 F-A 电平审计定档：雨床给雷/风让峰）。 */
+export const RAIN_MAX_GAIN = 0.25;
 export const SNOW_MAX_GAIN = 0.14;
-export const WIND_MAX_GAIN = 0.4;
+export const WIND_MAX_GAIN = 0.3;
 /** 雨强→增益指数（小雨更轻、大雨更满）。 */
 export const RAIN_GAIN_EXPONENT = 1.3;
 /** 雪强→增益指数。 */

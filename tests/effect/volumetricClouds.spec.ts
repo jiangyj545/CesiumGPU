@@ -19,6 +19,18 @@ import {
   VC_BOLT_BASE,
   VC_BOLT_GAIN,
   VC_BOLT_RADIUS_M,
+  VC_DISCHARGE_AMP_M,
+  VC_DISCHARGE_BRANCHES,
+  VC_DISCHARGE_CAP,
+  VC_DISCHARGE_CORE_GAIN,
+  VC_DISCHARGE_CORE_RADIUS_M,
+  VC_DISCHARGE_END_H,
+  VC_DISCHARGE_HALO_GAIN,
+  VC_DISCHARGE_HALO_RADIUS_M,
+  VC_DISCHARGE_ION_GAIN,
+  VC_DISCHARGE_PIERCE,
+  VC_DISCHARGE_SEGMENTS,
+  VC_DISCHARGE_START_H,
   VC_COMPOSITE_WGSL,
   VC_PARAMS_OFFSETS,
   VC_PARAMS_UBO_BYTES,
@@ -1052,7 +1064,13 @@ describe('VolumetricClouds — 源码守卫（WGSL 硬规矩 / 协议 / 释放�
     expect(ray).toContain('vc.misc.x > 1e-3');
     expect(ray).not.toMatch(/vc\.misc\.x\s*\*\s*VC_FLASH_GAIN/);
     expect(ray).toContain('let tone = mix(vec3<f32>(1.0, 1.0, 1.0), VC_DECK_TONE, deckW);');
+    // E2-R2：放电通道（解析求交版）发光不再加进散射源 S（旧 `+ discharge` 已删，避免与循环内 wStep 叠加）；S 回到纯云散射式
+    expect(ray).toContain('let discharge0 = (vec3<f32>(0.78, 0.86, 1.0) * chanA * VC_DISCHARGE_CORE_GAIN + vec3<f32>(0.45, 0.60, 1.0) * haloA * VC_DISCHARGE_HALO_GAIN) * boltDrive;');
+    expect(ray).toContain('let dischargeE = discharge0 / (1.0 + discharge0 / VC_DISCHARGE_CAP);');
     expect(ray).toContain('let S = (vc.sunColor.rgb * (lit + rim) + ambient) * tone + vec3<f32>(0.8, 0.85, 1.0) * flash;');
+    expect(ray).not.toContain('* flash + discharge;'); // 不得回到 R1 的「加进 S」路径（与循环内 emissive 双计、且被 scat 权重抹淡）
+    expect(ray).not.toContain('chanSum'); // R1 逐步进高斯求和已被解析版取代
+    expect(ray).not.toContain('haloSum');
     // W6（波 D 轨 B）云内方位照亮（R2：水平距离 = 云塔到雷击通道轴的东 / 北距离；三维距离恒 ≥ ~3.6 km 的实测坑见注释）：
     // 采样点 p 与落点 vc.bolt.xyz 同为锚点局部 ENU 米 → dH = |p.xy − bolt.xy|（不含 z，垂直方向不拉远）
     expect(ray).toContain('let boltDhM = length(p.xy - vc.bolt.xyz.xy);');
@@ -1060,7 +1078,7 @@ describe('VolumetricClouds — 源码守卫（WGSL 硬规矩 / 协议 / 释放�
     expect(ray).toContain('let boltAtten = VC_BOLT_BASE + VC_BOLT_GAIN * exp(-(boltRel * boltRel));');
     expect(ray).not.toContain('distance(p, vc.bolt.xyz)'); // 不得回到三维距离（落点地面 / 云底 3900 m → 恒 ≥ 3.6 km → 权重近均匀且偏暗）
     expect(ray).toContain('let directional = clamp(vc.bolt.w, 0.0, 1.0);');
-    expect(ray).toContain('let flashAtten = select(1.0, mix(1.0, boltAtten, directional), directional > 0.0);');
+    expect(ray).toContain('let flashAtten = select(1.0, mix(1.0, boltAtten, directional) + haloA * VC_DISCHARGE_ION_GAIN * directional, directional > 0.0);'); // E2-R2 电离晕加成（解析 haloA，每像素常量）
     // 方位项只乘在 flash0 上（不改 flashMask / dFlash / flash 软上限 / 色调 / 合成式）；旧常数原值不动
     expect(ray).not.toContain('flashMask * dFlash * flashAtten');
     expect(ray).toContain('const VC_FLASH_GAIN: f32 = 18.0;');
@@ -2499,7 +2517,7 @@ describe('VolumetricClouds — W6 云内闪电方位照亮（VcParams.bolt @384�
     vc.prepare();
   });
 
-  it('不变量：VC_BOLT_* 导出常量 = WGSL 同名 const；方位项按水平距离近强远弱、远侧只留微弱底光（R2 定值 1600 / 0.10 / 2.40）', () => {
+  it('不变量：VC_BOLT_* 导出常量 = WGSL 同名 const；方位项按水平距离近强远弱、远侧只留微弱底光（E2-R2 定值 1600 / 0.10 / 1.55）', () => {
     const code = blankWgslComments(VC_RAY_WGSL);
     const wgslConst = (name: string): number => {
       const m = new RegExp(`const\\s+${name}\\s*:\\s*f32\\s*=\\s*([0-9.eE+-]+)\\s*;`).exec(code);
@@ -2510,28 +2528,28 @@ describe('VolumetricClouds — W6 云内闪电方位照亮（VcParams.bolt @384�
     expect(wgslConst('VC_BOLT_BASE')).toBe(VC_BOLT_BASE);
     expect(wgslConst('VC_BOLT_GAIN')).toBe(VC_BOLT_GAIN);
     // 常量钉值（R2 定值：水平距离 + boltDrive 后按真机隔离复测调参 —— BASE 0.30 时远侧底光在 ACES 下也亮到 ~116 灰阶、近 / 远只差 +3；
-    // 降到 BASE 0.10、GAIN 2.40 保持通道正上方 2.5 不变 → 远侧只留微弱底光、近 / 远比 ≈25×；
+    // 降到 BASE 0.10、GAIN 2.40（E2-R2 再降到 1.55 留对比度余量）→ 远侧只留微弱底光、近 / 远比 ≈16.5×；
     // 半径最后定值 2600 → 1600：抬头机位下 2600 m 的亮区铺满几乎整个云盖，1600 m 让亮区局部化（衰减点 R=1600 / 2R=3200 / ≥3R=4800）
     expect(VC_BOLT_RADIUS_M).toBe(1600);
     expect(VC_BOLT_BASE).toBe(0.1);
-    expect(VC_BOLT_GAIN).toBe(2.4);
-    expect(VC_BOLT_BASE + VC_BOLT_GAIN).toBeCloseTo(2.5, 12); // 通道正上方 atten 不变 = 2.5
+    expect(VC_BOLT_GAIN).toBe(1.55); // E2-R2：2.40 → 1.55（真机 p99≈217 成片近白、细丝无对比度；RADIUS / BASE 不动）
+    expect(VC_BOLT_BASE + VC_BOLT_GAIN).toBeCloseTo(1.65, 12); // 通道正上方 atten = 0.10 + 1.55 = 1.65
     expect(VC_BOLT_BASE).toBeGreaterThanOrEqual(0.06); // 底光设计区间 0.06–0.12（过大抹平对比、过小远侧无底光）
     expect(VC_BOLT_BASE).toBeLessThanOrEqual(0.12);
     // 镜像 WGSL 方位项：atten(dH) = base + gain·exp(−(dH/r)²)，dH = 水平（东 / 北）距离，米
     const atten = (dH: number): number => VC_BOLT_BASE + VC_BOLT_GAIN * Math.exp(-((dH / VC_BOLT_RADIUS_M) ** 2));
     expect(atten(0)).toBeCloseTo(VC_BOLT_BASE + VC_BOLT_GAIN, 12);
-    expect(atten(0)).toBeCloseTo(2.5, 12); // 通道正上方 2.5 > flash 软上限 1.8（饱和但不纯白）
-    expect(atten(0)).toBeGreaterThan(1.8);
-    expect(atten(VC_BOLT_RADIUS_M)).toBeCloseTo(VC_BOLT_BASE + VC_BOLT_GAIN * Math.exp(-1), 12); // ≈ 0.983
-    expect(atten(VC_BOLT_RADIUS_M)).toBeCloseTo(0.983, 3);
-    expect(atten(2 * VC_BOLT_RADIUS_M)).toBeCloseTo(VC_BOLT_BASE + VC_BOLT_GAIN * Math.exp(-4), 12); // ≈ 0.144
-    expect(atten(2 * VC_BOLT_RADIUS_M)).toBeCloseTo(0.144, 3);
-    expect(atten(3 * VC_BOLT_RADIUS_M)).toBeLessThan(VC_BOLT_BASE + 0.01); // ≥3R 回落到接近底光（≈0.1003）
-    expect(atten(3 * VC_BOLT_RADIUS_M)).toBeCloseTo(0.1003, 3);
-    // 近 / 远比 ≈ 25×（2.5 / 0.1003）—— ACES / 软上限下近落点列仍显著亮于远侧
-    expect(atten(0) / atten(3 * VC_BOLT_RADIUS_M)).toBeGreaterThan(24);
-    expect(atten(0) / atten(3 * VC_BOLT_RADIUS_M)).toBeLessThan(26);
+    expect(atten(0)).toBeCloseTo(1.65, 12); // 通道正上方 atten 1.65（< flash 软上限 1.8：不再压进 ACES 肩部成片近白）
+    expect(atten(0)).toBeGreaterThan(1.5);
+    expect(atten(VC_BOLT_RADIUS_M)).toBeCloseTo(VC_BOLT_BASE + VC_BOLT_GAIN * Math.exp(-1), 12); // ≈ 0.670
+    expect(atten(VC_BOLT_RADIUS_M)).toBeCloseTo(0.670, 3);
+    expect(atten(2 * VC_BOLT_RADIUS_M)).toBeCloseTo(VC_BOLT_BASE + VC_BOLT_GAIN * Math.exp(-4), 12); // ≈ 0.128
+    expect(atten(2 * VC_BOLT_RADIUS_M)).toBeCloseTo(0.128, 3);
+    expect(atten(3 * VC_BOLT_RADIUS_M)).toBeLessThan(VC_BOLT_BASE + 0.01); // ≥3R 回落到接近底光（≈0.1002）
+    expect(atten(3 * VC_BOLT_RADIUS_M)).toBeCloseTo(0.1002, 3);
+    // 近 / 远比 ≈ 16.5×（1.65 / 0.1002）—— 软上限压缩后近落点 column 仍显著亮于远侧
+    expect(atten(0) / atten(3 * VC_BOLT_RADIUS_M)).toBeGreaterThan(15);
+    expect(atten(0) / atten(3 * VC_BOLT_RADIUS_M)).toBeLessThan(18);
     let prev = Number.POSITIVE_INFINITY;
     for (let d = 0; d <= 12000; d += 250) {
       const a = atten(d);
@@ -2575,13 +2593,13 @@ describe('VolumetricClouds — W6 云内闪电方位照亮（VcParams.bolt @384�
     for (let i = 1; i < near.length; i++) expect(near[i]).toBeGreaterThan(near[i - 1]);
     expect(near[0]).toBeCloseTo(0.25 * (VC_BOLT_BASE + VC_BOLT_GAIN) + 0.75, 12);
     expect(near[3]).toBeCloseTo(VC_BOLT_BASE + VC_BOLT_GAIN, 12);
-    expect(near[3]).toBeCloseTo(2.5, 12);
+    expect(near[3]).toBeCloseTo(1.65, 12);
     const farAtten = wgslAtten(1, VC_BOLT_RADIUS_M * 3);
     expect(farAtten).toBeGreaterThanOrEqual(VC_BOLT_BASE);
-    expect(farAtten).toBeLessThan(0.12); // ≈ 0.1003（微弱底光；R2 定值前 0.30 在 ACES 下过亮）
-    expect(farAtten).toBeCloseTo(0.1003, 3);
-    expect(near[3] / farAtten).toBeGreaterThan(24); // 权重近 / 远比 ≈ 25×（directional = 0.8 时 mix 后 ≈ 7.9×）
-    expect(near[3] / farAtten).toBeLessThan(26);
+    expect(farAtten).toBeLessThan(0.12); // ≈ 0.1002（微弱底光；R2 定值前 0.30 在 ACES 下过亮）
+    expect(farAtten).toBeCloseTo(0.1002, 3);
+    expect(near[3] / farAtten).toBeGreaterThan(15); // 权重近 / 远比 ≈ 16.5×（directional = 0.8 时 mix 后 ≈ 5.2×）
+    expect(near[3] / farAtten).toBeLessThan(18);
     expect(flashOf(9, near[3])).toBeGreaterThan(flashOf(9, farAtten)); // 通道正上方云塔发光 > 水平远侧
     expect(flashOf(9, farAtten)).toBeGreaterThan(0.55); // 远侧仍有微弱底光（≈ 0.601，不掉到 0）
     expect(flashOf(9, farAtten)).toBeGreaterThan(flashOf(9, VC_BOLT_BASE)); // 3R 处略高于纯底光
@@ -2604,10 +2622,10 @@ describe('VolumetricClouds — W6 云内闪电方位照亮（VcParams.bolt @384�
     for (const mx of [0, 1e-30, 0.1, 0.5, 0.8, 1]) {
       expect(lit(mx, 0, 0)).toBe(lit(mx, 0, VC_BOLT_RADIUS_M * 3));
     }
-    // 直接 bolt.strike()（misc.x = 0）：directional = 1 → 通道正上方显著亮（≈1.588）、水平远侧只剩微弱底光（≈0.416）；directional = 0 → 不发光（旧行为）
+    // 直接 bolt.strike()（misc.x = 0）：directional = 1 → 通道正上方显著亮（≈1.498）、水平远侧只剩微弱底光（≈0.416）；directional = 0 → 不发光（旧行为）
     const boltOnlyNear = lit(0, 1, 0);
     const boltOnlyFar = lit(0, 1, VC_BOLT_RADIUS_M * 3);
-    expect(boltOnlyNear).toBeGreaterThan(1.5);
+    expect(boltOnlyNear).toBeGreaterThan(1.45); // GAIN 1.55 后 ≈ 1.4975（旧 GAIN 2.40 时 ≈ 1.588）
     expect(boltOnlyFar).toBeGreaterThan(0.3); // 微弱底光仍 > 0（远侧不黑）
     expect(boltOnlyFar).toBeLessThan(0.5); // R2 定值：底光不再被 ACES 推到高亮
     expect(boltOnlyNear / boltOnlyFar).toBeGreaterThan(3); // 软上限后近 / 远亮度比 ≈ 3.8×（atten 比 25× 被 cap 压缩）
@@ -2861,3 +2879,321 @@ describe('VolumetricClouds — W8 运行时质量档 setQuality', () => {
   });
 });
 
+/**
+ * E2（波 F）云内放电通道（filamentary intra-cloud discharge）· R2 解析求交版。六属性：
+ *  - 状态：bolt 落点 xy / 云底云顶（bandLo/bandHi）/ directional / boltDrive / 每像素解析量（chanA、haloA、tHit、hasHit）；
+ *  - 转移：directional == 0 → 不进通道块 → chanA/haloA/tHit ≡ 0、hasHit = false、dischargeE ≡ 0、flashAtten ≡ 1.0（逐位同旧）；
+ *    directional > 0 → 4 分支 × SEGMENTS 段折线最近点 → chan/halo/tHit → flashAtten 电离晕加成 + 跨步发光（wStep·Tdis·E'）；
+ *  - 前置条件：通道仅存在于高度带 [START_H, END_H] 内（折线顶点 z = bandLo + u·spanZ，u ∈ {1/SEGMENTS … 1}）；
+ *  - 后置条件：底端钉在落点列（u=0 偏移 0）、顶端收敛（u=1 偏移 ≤ 0.15·AMP·amp）；E 经 CAP 软限幅 ≤ CAP；tHit ∈ [tLo, tHi]；
+ *    跨步权重 Σ wStep ≡ 1（连续步区间上恰含 tHit 的一步覆盖，无抖动量调制）；未跨过时由循环后余量补 1 次（不重复）；
+ *  - 不变量：确定性（同光线同落点同值）、解析最近距离 = 暴力采样最小距离（误差 ≤ 0.05 m）、exp 衰减律自洽、>3·HALO ≈ 0；
+ *  - 活性：directional ∈ (0,1] 任一正强度都产生非零通道发光（随 boltDrive 线性驱动、过载封顶）。
+ * 镜像（JS）与 WGSL 逐式同写（见 VolumetricCloudShader.ts vcRaySegDist 与 vcRaymarch 顶部 E2-R2 块 / 循环内 wStep 块），数值对照用。
+ */
+describe('VolumetricClouds — E2 云内放电通道（VC_DISCHARGE_*）', () => {
+  const fract = (x: number): number => x - Math.floor(x);
+  const smooth = (a: number, b: number, x: number): number => {
+    const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
+    return t * t * (3 - 2 * t);
+  };
+  const SHELL_LO = 3900;
+  const SHELL_HI = 9100;
+  const BAND_LO = SHELL_LO + (SHELL_HI - SHELL_LO) * VC_DISCHARGE_START_H;
+  const BAND_HI = SHELL_LO + (SHELL_HI - SHELL_LO) * VC_DISCHARGE_END_H;
+  const SPAN_Z = BAND_HI - BAND_LO;
+  /** 分支参数镜像（主通道 + 3 分叉；方位 / 相位 / 频率由落点 xy 哈希微扰）。 */
+  const branchParams = (bx: number, by: number, k: number): { az: number; amp: number; wgt: number; f1: number; f2: number; ph1: number; ph2: number; seedH: number } => {
+    const seedH = fract(Math.sin(bx * 12.9898 + by * 78.233) * 43758.5453);
+    let az = 0.6, amp = 0.25, wgt = 1.0;
+    if (k === 1) { az = 2.5; amp = 0.8; wgt = 0.75; } else if (k === 2) { az = 4.1; amp = 0.9; wgt = 0.65; } else if (k === 3) { az = 5.4; amp = 1.0; wgt = 0.55; }
+    az += (fract(seedH + k * 0.618) - 0.5) * 0.5;
+    return {
+      az, amp, wgt, seedH,
+      ph1: fract(seedH * 7.31 + k * 1.37) * 6.2831853,
+      ph2: fract(seedH * 3.71 + k * 2.53) * 6.2831853,
+      f1: 5.3 + fract(seedH + k * 0.317) * 1.1,
+      f2: 11.7 + fract(seedH * 1.91 + k * 0.419) * 3.1,
+    };
+  };
+  /** 高度分数 u 处分支 k 的中心点（局部 ENU 米）。 */
+  const centerAt = (bx: number, by: number, k: number, u: number): [number, number, number] => {
+    const pr = branchParams(bx, by, k);
+    const zigS = smooth(0, 0.18, u) * (1 - 0.85 * smooth(0.8, 1, u));
+    const z = zigS * (Math.sin(u * pr.f1 + pr.ph1) * 0.65 + Math.sin(u * pr.f2 + pr.ph2) * 0.35);
+    return [bx + Math.cos(pr.az) * VC_DISCHARGE_AMP_M * pr.amp * z, by + Math.sin(pr.az) * VC_DISCHARGE_AMP_M * pr.amp * z, BAND_LO + u * SPAN_Z];
+  };
+  /** dot3 / clamp01（镜像 WGSL 的点积 / 钳制用）。 */
+  const dot3 = (u: readonly number[], v: readonly number[]): number => u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+  const clamp01 = (x: number): number => Math.min(1, Math.max(0, x));
+  /**
+   * 光线–线段最近距离（与 WGSL vcRaySegDist 逐式同写）：解无约束最近点 → 钳 s → 按钳后 s 重投影 t（钳 [tLo, tHi]）→ 再投影回 s。
+   * 返回 [tHit, distM]。近平行分支与 WGSL 同（s 投影 + t 重投影）。
+   */
+  const raySegDist = (ro: readonly number[], rd: readonly number[], pa: readonly number[], pb: readonly number[], tLo: number, tHi: number): [number, number] => {
+    const D = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+    const w0 = [ro[0] - pa[0], ro[1] - pa[1], ro[2] - pa[2]];
+    const a = dot3(rd, rd);
+    const b = dot3(rd, D);
+    const cS = Math.max(dot3(D, D), 1e-8);
+    const e = dot3(w0, rd);
+    const g = dot3(w0, D);
+    const denom = a * cS - b * b;
+    let t = 0, s = 0;
+    if (denom > 1e-8) {
+      t = (b * g - e * cS) / denom;
+      s = (g - b * e) / denom;
+    } else {
+      s = clamp01(g / cS);
+      t = (s * b - e) / a;
+    }
+    s = clamp01(s);
+    t = Math.min(tHi, Math.max(tLo, (s * b - e) / a));
+    s = clamp01(dot3([w0[0] + t * rd[0], w0[1] + t * rd[1], w0[2] + t * rd[2]], D) / cS);
+    const diff = [w0[0] + t * rd[0] - s * D[0], w0[1] + t * rd[1] - s * D[1], w0[2] + t * rd[2] - s * D[2]];
+    return [t, Math.hypot(diff[0], diff[1], diff[2])];
+  };
+  /**
+   * 解析求交整点镜像（E2-R2；与 WGSL vcRaymarch 顶部 E2-R2 块逐式同写）：光线 (ro, rd)、窗口 [tLo, tHi]、落点 (bx, by)、
+   * directional / drive → { chan, halo, tHit, hasHit, discharge0, dischargeE }。仅 directional > 0 计算；全局取最近段。
+   */
+  const mirror = (ro: readonly number[], rd: readonly number[], tLo: number, tHi: number, bx: number, by: number, directional: number, drive: number) => {
+    let chan = 0, halo = 0, tHit = 0, hasHit = false;
+    if (directional > 0) {
+      let bestD = 1e9, bestW = 0, bestT = 0;
+      for (let k = 0; k < VC_DISCHARGE_BRANCHES; k++) {
+        const pr = branchParams(bx, by, k);
+        let pPrev: number[] = [bx, by, BAND_LO];
+        for (let j = 0; j < VC_DISCHARGE_SEGMENTS; j++) {
+          const u1 = (j + 1) / VC_DISCHARGE_SEGMENTS;
+          const p1 = centerAt(bx, by, k, u1);
+          const [th, d] = raySegDist(ro, rd, pPrev, p1, tLo, tHi);
+          if (d < bestD) { bestD = d; bestW = pr.wgt; bestT = th; }
+          pPrev = p1;
+        }
+      }
+      const crA = bestD / VC_DISCHARGE_CORE_RADIUS_M;
+      chan = bestW * Math.exp(-(crA * crA));
+      const hrA = bestD / VC_DISCHARGE_HALO_RADIUS_M;
+      halo = bestW * Math.exp(-(hrA * hrA));
+      tHit = bestT;
+      hasHit = true;
+    }
+    const d0 = [
+      0.78 * chan * VC_DISCHARGE_CORE_GAIN + 0.45 * halo * VC_DISCHARGE_HALO_GAIN,
+      0.86 * chan * VC_DISCHARGE_CORE_GAIN + 0.60 * halo * VC_DISCHARGE_HALO_GAIN,
+      1.0 * chan * VC_DISCHARGE_CORE_GAIN + 1.0 * halo * VC_DISCHARGE_HALO_GAIN,
+    ].map((x) => x * drive);
+    const dis = d0.map((x) => x / (1 + x / VC_DISCHARGE_CAP));
+    return { chan, halo, tHit, hasHit, discharge0: d0, dischargeE: dis };
+  };  const BX = 539.478, BY = 5247.672; // 主会话 p8 机位实测落点局部 ENU（米）
+  /** 测试光线：RO = C0 − 3000·x̂，RD = x̂ → 恰好穿过主通道 u=0.5 顶点 C0（t = 3000 处 d = 0）。 */
+  const C0 = centerAt (BX, BY, 0, 0.5);
+  const RO: readonly number[] = [C0[0] - 3000, C0[1], C0[2]];
+  const RD: readonly number[] = [1, 0, 0];
+  const TLO = 0, THI = 6000;
+
+  it('不变量：VC_DISCHARGE_* 导出常量 = WGSL 同名 const；设计终值（分支 4、段数 10、高度带、core<halo、CAP 3.6、ION 0.6、PIERCE 0.08）；骨架端点固定且确定性', () => {
+    const code = blankWgslComments(VC_RAY_WGSL);
+    const wgslConst = (name: string): number => {
+      const re = new RegExp('const\\s+' + name + '\\s*:\\s*f32\\s*=\\s*([0-9.eE+-]+)\\s*;');
+      const m = re.exec(code);
+      expect(m, `WGSL 常量 ${name} 不存在`).not.toBeNull();
+      return Number(m![1]);
+    };
+    const pairs: ReadonlyArray<readonly [string, number]> = [
+      ['VC_DISCHARGE_BRANCHES', VC_DISCHARGE_BRANCHES], ['VC_DISCHARGE_START_H', VC_DISCHARGE_START_H],
+      ['VC_DISCHARGE_END_H', VC_DISCHARGE_END_H], ['VC_DISCHARGE_AMP_M', VC_DISCHARGE_AMP_M],
+      ['VC_DISCHARGE_CORE_RADIUS_M', VC_DISCHARGE_CORE_RADIUS_M], ['VC_DISCHARGE_HALO_RADIUS_M', VC_DISCHARGE_HALO_RADIUS_M],
+      ['VC_DISCHARGE_CORE_GAIN', VC_DISCHARGE_CORE_GAIN], ['VC_DISCHARGE_HALO_GAIN', VC_DISCHARGE_HALO_GAIN],
+      ['VC_DISCHARGE_ION_GAIN', VC_DISCHARGE_ION_GAIN], ['VC_DISCHARGE_CAP', VC_DISCHARGE_CAP],
+      ['VC_DISCHARGE_SEGMENTS', VC_DISCHARGE_SEGMENTS], ['VC_DISCHARGE_PIERCE', VC_DISCHARGE_PIERCE],
+    ];
+    for (const [name, v] of pairs) expect(wgslConst(name), name).toBe(v);
+    expect([VC_DISCHARGE_BRANCHES, VC_DISCHARGE_START_H, VC_DISCHARGE_END_H, VC_DISCHARGE_AMP_M]).toEqual([4, 0.04, 0.85, 1300]);
+    expect([VC_DISCHARGE_CORE_RADIUS_M, VC_DISCHARGE_HALO_RADIUS_M, VC_DISCHARGE_CORE_GAIN, VC_DISCHARGE_HALO_GAIN]).toEqual([70, 420, 6.0, 0.6]);
+    expect([VC_DISCHARGE_ION_GAIN, VC_DISCHARGE_CAP]).toEqual([0.6, 3.6]);
+    expect([VC_DISCHARGE_SEGMENTS, VC_DISCHARGE_PIERCE]).toEqual([10, 0.08]);
+    expect(VC_DISCHARGE_CAP).toBeGreaterThanOrEqual(3.2);
+    expect(VC_DISCHARGE_CAP).toBeLessThanOrEqual(4.0);
+    expect(VC_DISCHARGE_SEGMENTS).toBeGreaterThanOrEqual(8);
+    expect(VC_DISCHARGE_SEGMENTS).toBeLessThanOrEqual(12);
+    expect(VC_DISCHARGE_PIERCE).toBeGreaterThanOrEqual(0.07);
+    expect(VC_DISCHARGE_PIERCE).toBeLessThanOrEqual(0.10);
+    // R3 终值含义：PIERCE 0.08 → τ=10 时 Tdis = e^−0.8 ≈ 0.449、τ=20 时 e^−1.6 ≈ 0.202（深部通道仍可辨、向上自然渐弱）
+    expect(Math.exp(-10 * VC_DISCHARGE_PIERCE)).toBeCloseTo(0.449, 3);
+    expect(Math.exp(-20 * VC_DISCHARGE_PIERCE)).toBeCloseTo(0.202, 3);
+    // R3：软上限峰值 E'（drive = 1、chan = halo = 1）≈ 2.08–2.33 radiance（CAP 2.4 时 1.62–1.76 抬峰不足）
+    const peakE = [0.78 * VC_DISCHARGE_CORE_GAIN + 0.45 * VC_DISCHARGE_HALO_GAIN, 0.86 * VC_DISCHARGE_CORE_GAIN + 0.60 * VC_DISCHARGE_HALO_GAIN, 1.0 * VC_DISCHARGE_CORE_GAIN + 1.0 * VC_DISCHARGE_HALO_GAIN].map((x) => x / (1 + x / VC_DISCHARGE_CAP));
+    expect(peakE[0]).toBeCloseTo(2.084, 3);
+    expect(peakE[2]).toBeCloseTo(2.329, 3);
+    expect(peakE[2]).toBeLessThan(VC_DISCHARGE_CAP);
+    expect(VC_DISCHARGE_START_H).toBeGreaterThan(0);
+    expect(VC_DISCHARGE_START_H).toBeLessThan(VC_DISCHARGE_END_H);
+    expect(VC_DISCHARGE_END_H).toBeLessThan(1);
+    expect(VC_DISCHARGE_CORE_RADIUS_M).toBeLessThan(VC_DISCHARGE_HALO_RADIUS_M);
+    for (let k = 0; k < VC_DISCHARGE_BRANCHES; k++) {
+      const pr = branchParams(BX, BY, k);
+      const c0 = centerAt(BX, BY, k, 0);
+      expect(c0[0]).toBe(BX); expect(c0[1]).toBe(BY); expect(c0[2]).toBeCloseTo(BAND_LO, 9);
+      const c1 = centerAt(BX, BY, k, 1);
+      expect(c1[2]).toBeCloseTo(BAND_HI, 9);
+      const off1 = Math.hypot(c1[0] - BX, c1[1] - BY);
+      expect(off1).toBeLessThanOrEqual(0.15 * VC_DISCHARGE_AMP_M * pr.amp + 1e-9);
+      expect(pr.amp).toBeGreaterThanOrEqual(0.25);
+      expect(pr.wgt).toBeLessThanOrEqual(1); expect(pr.wgt).toBeGreaterThanOrEqual(0.55);
+    }
+    const a = mirror(RO, RD, TLO, THI, BX, BY, 1, 1);
+    const b = mirror(RO, RD, TLO, THI, BX, BY, 1, 1);
+    expect(a).toEqual(b);
+    expect(branchParams(BX, BY, 0).seedH).not.toBe(branchParams(BX + 137, BY - 91, 0).seedH);
+    expect(BAND_LO).toBeCloseTo(3900 + 5200 * 0.04, 9);
+    expect(BAND_HI).toBeCloseTo(3900 + 5200 * 0.85, 9);
+  });
+
+  it('转移 + 不变量：directional = 0 → 不进通道块（chan/halo/tHit ≡ 0、hasHit=false、dischargeE ≡ 0）且 flashAtten ≡ 1.0（逐位同旧）；directional > 0 → 解析最近点 + 电离晕 + drive 线性 + CAP 软限幅；raySegDist vs 暴力采样；ΣwStep ≡ 1', () => {
+    // ① directional = 0：不进通道块 → chan/halo/tHit 恒 0、hasHit = false → dischargeE ≡ 0（flashAtten 经 select 恰 1.0）
+    const off = mirror(RO, RD, TLO, THI, BX, BY, 0, 0.7);
+    expect(off.chan).toBe(0);
+    expect(off.halo).toBe(0);
+    expect(off.tHit).toBe(0);
+    expect(off.hasHit).toBe(false);
+    expect(off.discharge0).toEqual([0, 0, 0]);
+    expect(off.dischargeE).toEqual([0, 0, 0]);
+    // flashAtten select 门：directional = 0 → 恒 1.0；×1.0 对 f32 逐位不变（覆盖 +0 / 次正规 / 大值）
+    const atten = (directional: number, boltAtten: number, halo: number): number =>
+      directional > 0 ? (1 - directional) + boltAtten * directional + halo * VC_DISCHARGE_ION_GAIN * directional : 1.0;
+    expect(atten(0, 0.1, 0)).toBe(1.0);
+    for (const fb of [0, 1e-30, 0.3, 1.7, 9.9]) {
+      const f32 = Math.fround(fb);
+      expect(Object.is(Math.fround(f32 * atten(0, 1.65, 0)), f32)).toBe(true);
+    }
+    // ② directional > 0：光线穿过主通道 u=0.5 顶点 C0 → 解析最近距离 0 → chan = 主支权重 1.0、halo = 1.0、tHit = 3000
+    const on = mirror(RO, RD, TLO, THI, BX, BY, 1, 1);
+    expect(on.hasHit).toBe(true);
+    expect(on.tHit).toBeCloseTo(3000, 0);
+    expect(on.chan).toBeGreaterThan(0.999);
+    expect(on.chan).toBeLessThanOrEqual(1 + 1e-12);
+    expect(on.halo).toBeGreaterThan(0.999);
+    // 电离晕加成：flashAtten = R2 权重 + halo·ION·directional > 纯 R2 权重；ION 0.6 → 增量 ≤ 0.6
+    const dHp = Math.hypot(C0[0] - BX, C0[1] - BY);
+    const ba = VC_BOLT_BASE + VC_BOLT_GAIN * Math.exp(-((dHp / VC_BOLT_RADIUS_M) ** 2)); // R2 水平距离权重（E2-R2：GAIN 1.55）
+    expect(atten(1, ba, on.halo)).toBeGreaterThan(ba);
+    expect(atten(1, ba, on.halo) - ba).toBeLessThanOrEqual(VC_DISCHARGE_ION_GAIN + 1e-12);
+    // ③ 发光随 drive 单调驱动、过 CAP 软限幅 ≤ CAP 且增幅饱和（drive 翻倍 → 增幅 < 翻倍）；蓝通道经软限幅仍 > 1（亮而不纯白）
+    const d1 = mirror(RO, RD, TLO, THI, BX, BY, 1, 1).dischargeE;
+    const d2 = mirror(RO, RD, TLO, THI, BX, BY, 1, 0.5).dischargeE;
+    const d4 = mirror(RO, RD, TLO, THI, BX, BY, 1, 2).dischargeE;
+    for (let c = 0; c < 3; c++) {
+      expect(d2[c]).toBeGreaterThan(0);
+      expect(d2[c]).toBeLessThan(d1[c]);
+      expect(d1[c]).toBeLessThanOrEqual(VC_DISCHARGE_CAP + 1e-12);
+      expect(d4[c]).toBeGreaterThan(d1[c]);
+      expect(d4[c]).toBeLessThan(VC_DISCHARGE_CAP);
+      expect(d4[c]).toBeLessThan(d1[c] * 2 - 1e-9);
+      expect(d1[c]).toBeLessThan(d2[c] * 2 - 1e-9);
+    }
+    expect(on.dischargeE[2]).toBeGreaterThan(1);
+    // ④ 解析 vs 暴力采样核对：t 网格 0.05 m 步进 × 每点对线段的解析最近距离（点-段最近点解析钳 s）
+    const brute = (ro: readonly number[], rd: readonly number[], pa: readonly number[], pb: readonly number[], tLo: number, tHi: number): [number, number] => {
+      let bestD = Infinity, bestT = tLo;
+      for (let t = tLo; t <= tHi; t += 0.05) {
+        const qx = ro[0] + t * rd[0] - pa[0];
+        const qy = ro[1] + t * rd[1] - pa[1];
+        const qz = ro[2] + t * rd[2] - pa[2];
+        const px = pb[0] - pa[0], py = pb[1] - pa[1], pz = pb[2] - pa[2];
+        const s = clamp01((qx * px + qy * py + qz * pz) / (px * px + py * py + pz * pz));
+        const d = Math.hypot(qx - s * px, qy - s * py, qz - s * pz);
+        if (d < bestD) { bestD = d; bestT = t; }
+      }
+      return [bestT, bestD];
+    };
+    for (let k = 0; k < VC_DISCHARGE_BRANCHES; k++) {
+      for (const j of [0, 4, 9]) {
+        const pa = centerAt(BX, BY, k, j / VC_DISCHARGE_SEGMENTS);
+        const pb = centerAt(BX, BY, k, (j + 1) / VC_DISCHARGE_SEGMENTS);
+        const mid = [(pa[0] + pb[0]) / 2, (pa[1] + pb[1]) / 2, (pa[2] + pb[2]) / 2];
+        const ro = [mid[0] + 210, mid[1] - 140, mid[2] + 60];
+        const L = Math.hypot(-0.75, 0.5, 0.25);
+        const rd = [-0.75 / L, 0.5 / L, 0.25 / L]; // 单位方向 → t 即米
+        const [th, d] = raySegDist(ro, rd, pa, pb, 0, 1200);
+        const [bt, bd] = brute(ro, rd, pa, pb, 0, 1200);
+        expect(Math.abs(d - bd), `d k=${k} j=${j}`).toBeLessThan(0.05);
+        expect(Math.abs(th - bt), `tHit k=${k} j=${j}`).toBeLessThan(0.2);
+      }
+    }
+    // ⑤ 跨步权重不变量（镜像循环内 wStep 块）：步区间 [t, t+ds]（t = t0 + (k+jitter)·ds，连续划片）上恰一步含 tHit，
+    // wStep = clamp((t+ds−tHit)/ds,0,1) + clamp((tHit−t)/ds,0,1) ≡ 1（不被 jitter 调制成；边界两步合计亦为 1）；
+    // tHit 落在首片起点之前（< t0 + jitter·ds）→ 循环内 0 次、由循环后余量补 1 → 总权重恒 ≡ 1（且不重复）。
+    for (const jitter of [0, 0.23, 0.5, 0.999]) {
+      const t0 = 100, ds = 37.5, steps = 64;
+      for (const tHit of [t0 + 1, t0 + jitter * ds + 1e-3, t0 + jitter * ds + 500.3, t0 + 1500.77, t0 + steps * ds - 1e-3]) {
+        let sum = 0, hits = 0;
+        for (let k = 0; k < steps; k++) {
+          const t = t0 + (k + jitter) * ds;
+          if (t <= tHit && tHit < t + ds) {
+            sum += clamp01((t + ds - tHit) / ds) + clamp01((tHit - t) / ds);
+            hits++;
+          }
+        }
+        const residual = hits === 0 ? 1 : 0; // 循环后余量（hasHit && !hitDone）
+        const total = sum + residual;
+        if (tHit < t0 + jitter * ds) { expect(hits).toBe(0); } else { expect(hits).toBe(1); expect(sum).toBeCloseTo(1, 12); }
+        expect(total).toBeCloseTo(1, 12);
+      }
+    }
+    // ⑥ 衰减律自洽：chan = wgt·exp(−(d/CORE)²)、halo = wgt·exp(−(d/HALO)²)（d = 解析最近距离，米）；>3·HALO 远场 ≈ 0
+    const law = (bestD: number, wgt: number): [number, number] => [wgt * Math.exp(-((bestD / VC_DISCHARGE_CORE_RADIUS_M) ** 2)), wgt * Math.exp(-((bestD / VC_DISCHARGE_HALO_RADIUS_M) ** 2))];
+    expect(law(0, 1)).toEqual([1, 1]);
+    let prevC = Infinity;
+    for (let dd = 0; dd <= 3 * VC_DISCHARGE_HALO_RADIUS_M; dd += 105) {
+      const [cc, hh] = law(dd, 0.75);
+      expect(cc).toBeLessThanOrEqual(prevC + 1e-15); // 随 d 单调不增
+      expect(hh).toBeGreaterThanOrEqual(0);
+      prevC = cc;
+    }
+    expect(law(3 * VC_DISCHARGE_HALO_RADIUS_M + 1, 1)[0]).toBeLessThan(0.01); // core: e^−36² ≈ 0
+    expect(law(3 * VC_DISCHARGE_HALO_RADIUS_M + 1, 1)[1]).toBeLessThan(0.01); // halo: e^−3² ≈ 1.2e−4
+    // 远场光线：侧向偏离通道 3000 m → chan、halo 均 < 0.01
+    const far = mirror([C0[0] - 3000, C0[1] + 3000, C0[2] + 3000], RD, TLO, THI, BX, BY, 1, 1);
+    expect(far.hasHit).toBe(true);
+    expect(far.chan).toBeLessThan(0.01);
+    expect(far.halo).toBeLessThan(0.01);
+    // ⑦ WGSL 结构守卫（E2-R2 解析版）：线段最近点函数 + 折线段循环 + 每像素解析量 + 跨步发光 + 余量；R1 per-step 高斯求和已删
+    const ray = blankWgslComments(VC_RAY_WGSL);
+    expect(ray).toContain('fn vcRaySegDist(ro: vec3<f32>, rd: vec3<f32>, pa: vec3<f32>, pb: vec3<f32>, tLo: f32, tHi: f32) -> vec2<f32> {');
+    expect(ray).toContain('let invNSeg = 1.0 / VC_DISCHARGE_SEGMENTS;');
+    expect(ray).toContain('for (var j: i32 = 0; j < i32(VC_DISCHARGE_SEGMENTS); j = j + 1) {');
+    expect(ray).toContain('let hit = vcRaySegDist(vc.camPosL.xyz, rd, pPrev, p1, t0, endT);');
+    expect(ray).toContain('chanA = bestW * exp(-(crA * crA));');
+    expect(ray).toContain('haloA = bestW * exp(-(hrA * hrA));');
+    expect(ray).toContain('tHit = bestT;');
+    expect(ray).toContain('var tHit = 0.0;');
+    expect(ray).toContain('var hasHit = false;');
+    expect(ray).toContain('if (hasHit && t <= tHit && tHit < t + ds) {');
+    expect(ray).toContain('let wStep = clamp((t + ds - tHit) / ds, 0.0, 1.0) + clamp((tHit - t) / ds, 0.0, 1.0);');
+    expect(ray).toContain('let Tdis = exp(-tau * VC_DISCHARGE_PIERCE);');
+    expect(ray).toContain('res.radiance = res.radiance + Tdis * dischargeE * wStep;');
+    expect(ray).toContain('if (hasHit && !hitDone) {');
+    expect(ray).toContain('res.radiance = res.radiance + exp(-tau * VC_DISCHARGE_PIERCE) * dischargeE;');
+    expect(ray).toContain('let dischargeE = discharge0 / (1.0 + discharge0 / VC_DISCHARGE_CAP);');
+    expect(ray).toContain('let zigS = smoothstep(0.0, 0.18, u1) * (1.0 - 0.85 * smoothstep(0.8, 1.0, u1));');
+    expect(ray).toContain('let seedH = fract(sin(dot(vc.bolt.xyz.xy, vec2<f32>(12.9898, 78.233))) * 43758.5453);');
+    // R1 per-step 高斯求和彻底删除（解析版取代，不两套叠加）；S 不再含 discharge
+    expect(ray).not.toContain('chanSum');
+    expect(ray).not.toContain('haloSum');
+    expect(ray).not.toContain('let chan = chanSum;');
+    expect(ray).not.toContain('let halo = haloSum;');
+    expect(ray).toContain('let S = (vc.sunColor.rgb * (lit + rim) + ambient) * tone + vec3<f32>(0.8, 0.85, 1.0) * flash;');
+    expect(ray).not.toContain('* flash + discharge;');
+    // 顺序：vcRaySegDist 定义 < 折线求交块（invNSeg / 分支循环）< 跨步发光；跨步发光在 break 之后、sdf 早退（continue）之前 → 云隙也发光
+    expect(ray.indexOf('fn vcRaySegDist(')).toBeLessThan(ray.indexOf('let invNSeg = 1.0 / VC_DISCHARGE_SEGMENTS;'));
+    expect(ray.indexOf('let invNSeg = 1.0 / VC_DISCHARGE_SEGMENTS;')).toBeLessThan(ray.indexOf('for (var k: i32 = 0; k < i32(VC_DISCHARGE_BRANCHES); k = k + 1) {'));
+    expect(ray.indexOf('if (hasHit && t <= tHit && tHit < t + ds) {')).toBeLessThan(ray.indexOf('if (sdf <= 0.0) { continue; }'));
+    expect(ray.indexOf('let Tdis = exp(-tau * VC_DISCHARGE_PIERCE);')).toBeLessThan(ray.indexOf('if (hasHit && !hitDone) {'));
+    // R3 守卫：余量分支在循环之后（tau 累加语句 < 余量 if）→ 深部 tHit（tau 截断 / renderMax / endT 停步）仍以 tauExit 的 Tdis 计入
+    expect(ray.indexOf('tau = tau + sigma * ds * endFade;')).toBeLessThan(ray.indexOf('if (hasHit && !hitDone) {'));
+    expect(ray).toContain('res.radiance = res.radiance + exp(-tau * VC_DISCHARGE_PIERCE) * dischargeE;');
+    expect(ray).not.toContain('?');
+  });
+});

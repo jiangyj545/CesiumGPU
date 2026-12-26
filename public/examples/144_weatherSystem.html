@@ -52,7 +52,7 @@
     <label>机位 <button data-view="far" class="on">远眺</button><button data-view="mid">中景</button><button data-view="ground">近地</button></label>
     <label>云 <button id="vcToggle" data-testid="vc-toggle" title="在体积云（光线步进 raymarch）与旧版 CloudLayer 之间切换">体积云：开</button><span class="val" id="vcMode">体积（high）</span></label>
     <label>质量 <button id="wqOff" data-testid="wq-off" title="关：只跑天气状态机，不挂载任何特效（灯 / 天 / 云 / 雨雪 / 闪电 / 后处理都不驱动）">关</button><button id="wqLow" data-testid="wq-low" title="低：仅雨雪粒子 + 灯 / 天 / 云 / 雾（旧粒子：不锚定、不受光），体积云低档；无雾散射 / 流动、无闪电本体 / 云内方位 / 镜头雨滴 / GodRays">低</button><button id="wqMid" data-testid="wq-mid" title="中：全部特效但无涟漪溅水、无雾流动、无镜头雨滴；体积云中档；GodRays 照常">中</button><button id="wqHigh" data-testid="wq-high" class="on" title="高：全部特效（粒子受光 + 世界锚定 + 湿膜积雪涟漪溅水 + 雾散射 / 流动 + 闪电本体 + 云内方位 + 镜头雨滴 + GodRays），体积云保持自身质量档">高</button></label>
-    <label>效果 <button id="boltToggle" data-testid="bolt-toggle" title="闪电几何本体（折线 + 分叉 + 多回击）；关掉只隐藏折线，整屏闪白 / 云内照亮 / 雷声照常">闪电本体：开</button><button id="lensToggle" data-testid="lens-toggle" title="镜头雨滴（仰视淋雨时镜头上的水珠与流痕；采样 sceneColorHistory；晴天零开销）">镜头雨滴：关</button><button id="soundToggle" data-testid="sound-toggle" title="雨声 / 风声 / 雷声（纯 WebAudio 合成；点击后启动，失败不影响渲染）">声音：关</button></label>
+    <label>效果 <button id="boltToggle" data-testid="bolt-toggle" title="闪电几何本体（折线 + 分叉 + 多回击）；关掉只隐藏折线，整屏闪白 / 云内照亮 / 雷声照常">闪电本体：开</button><button id="lensToggle" data-testid="lens-toggle" title="镜头雨滴（仰视淋雨时镜头上的水珠与流痕；采样 sceneColorHistory；晴天零开销）">镜头雨滴：关</button><button id="vfogToggle" data-testid="vfog-toggle" title="froxel 体积雾（可选，缺省关）：按天气预设叠加太阳前向散射辉光 + 高度雾幕 + 流动噪声；仅高质量档可用；纯加色叠加在现有雾之上">体积雾：关</button><button id="soundToggle" data-testid="sound-toggle" title="雨声 / 风声 / 雷声（纯 WebAudio 合成；点击后启动，失败不影响渲染）">声音：关</button></label>
     <div class="metrics" id="readout">初始化中…</div>
     <div class="sub">实时天气（仅点击按钮时联网；请求只带取整到 0.01° 的经纬度）</div>
     <label>纬度 <input id="latIn" type="number" step="0.01" value="27.70" /> 经度 <input id="lonIn" type="number" step="0.01" value="117.66" /></label>
@@ -277,7 +277,7 @@
       const bus = new AudioBus();
       const thunder = new ThunderSynth(bus);
       const sc = new WeatherSoundscape(bus);
-      let boltOn = true, lensOn = false, soundOn = false;
+      let boltOn = true, lensOn = false, vfogOn = URL_PARAMS.get('vfog') === '1', soundOn = false;
       // W8 天气质量档（构造期档；切档 = destroy + 重建；?weather= 优先，其次 ?q= 档位映射，缺省 'high'）
       const WQ_NAMES = ['off', 'low', 'medium', 'high'];
       const WQ_LABEL = { off: '关', low: '低', medium: '中', high: '高' };
@@ -287,6 +287,7 @@
       const WQ_NO_FX_TITLE = '当前质量档不含此效果';
       const BOLT_TITLE = '闪电几何本体（折线 + 分叉 + 多回击）；关掉只隐藏折线，整屏闪白 / 云内照亮 / 雷声照常';
       const LENS_TITLE = '镜头雨滴（仰视淋雨时镜头上的水珠与流痕；采样 sceneColorHistory；晴天零开销）';
+      const VFOG_TITLE = 'froxel 体积雾（可选，缺省关）：按天气预设叠加太阳前向散射辉光 + 高度雾幕 + 流动噪声；仅高质量档可用；纯加色叠加在现有雾之上';
       let wqName = engine.weatherQualityFromUrl(location.search) ?? (WQ_CLOUD_FROM_TIER[engine.qualityFromUrl(location.search)] ?? 'high');
       function startAudio() {
         try {
@@ -311,6 +312,7 @@
         const qp = engine.WEATHER_QUALITY_PRESETS[wqName];
         set('boltToggle', `闪电本体：${boltOn ? '开' : '关'}`, qp.lightningBolt && boltOn);
         set('lensToggle', `镜头雨滴：${lensOn ? '开' : '关'}`, qp.lensDroplets && lensOn);
+        set('vfogToggle', `体积雾：${vfogOn ? '开' : '关'}`, qp.volumetricFog && vfogOn);
         set('soundToggle', `声音：${soundOn ? '开' : '关'}`, soundOn);
       }
       /** W8：质量按钮 on / aria + 本体 / 镜头按钮 disabled / title（按 engine.WEATHER_QUALITY_PRESETS[wqName] 能力表）。 */
@@ -326,6 +328,8 @@
         if (bt) { bt.disabled = !qp.lightningBolt; bt.title = qp.lightningBolt ? BOLT_TITLE : WQ_NO_FX_TITLE; }
         const lt = $('lensToggle');
         if (lt) { lt.disabled = !qp.lensDroplets; lt.title = qp.lensDroplets ? LENS_TITLE : WQ_NO_FX_TITLE; }
+        const vft = $('vfogToggle');
+        if (vft) { vft.disabled = !qp.volumetricFog; vft.title = qp.volumetricFog ? VFOG_TITLE : WQ_NO_FX_TITLE; }
       }
       /**
        * 把当前闪电本体的雷声回调挂到 (new) weather 上（重建后必须重挂），并按 boltOn 经 WeatherSystem API 应用本体显隐。
@@ -357,6 +361,24 @@
         updateFxUi();
         updateHud();
         return lensOn;
+      }
+      /**
+       * 波 F-E1：froxel 体积雾开 / 关（同 setLens 的重建路径）。非 high 档请求开 → 直接 return false 不重建（门控 = 能力表
+       * engine.WEATHER_QUALITY_PRESETS[wqName].volumetricFog）；同值不重建；记录目标预设 → destroy → 赋 vfogOn → 新 WeatherSystem
+       * （volumetricFog 随 weatherOptions 带上）→ hookBoltAudio / updateFxUi / updateHud。
+       */
+      function setVFog(on) {
+        const next = !!on;
+        if (next === vfogOn) return vfogOn;
+        if (next && !engine.WEATHER_QUALITY_PRESETS[wqName].volumetricFog) return false; // 非 high 档不建体积雾（不重建）
+        const presetName = weather.target.preset;
+        weather.destroy();
+        vfogOn = next;
+        weather = new engine.WeatherSystem({ ...weatherOptions(presetName) }); // volumetricFog 选项随 weatherOptions 带上
+        hookBoltAudio();
+        updateFxUi();
+        updateHud();
+        return vfogOn;
       }
       function setSound(on) {
         soundOn = !!on;
@@ -397,6 +419,7 @@
         // W6 / W7 / D2a：闪电几何本体缺省启用（boltOn 只切本体 show，不重建）；镜头雨滴缺省关（lensOn 切换时重建天气系统）；
         // GodRays 由天气预设表驱动（太阳同源，太阳不在画面内自动关）。
         lightningBolt: true, lens: lensOn, godRays: true,
+        volumetricFog: vfogOn, // 波 F-E1：froxel 体积雾（缺省 false；仅 high 档生效；?vfog=1 可开；纯加色叠加在现有雾之上）
         quality: wqName, // W8：天气质量档（构造期档；缺省 high；切档由 setQuality 重建）
       });
       let weather = new engine.WeatherSystem({ ...weatherOptions('clear') });
@@ -628,6 +651,18 @@
         lightningBolt: () => weather.lightningBolt,
         boltVisible: () => weather.lightningBoltVisible, // W6 R2：本体几何开关标志（setBolt 经 WeatherSystem API 写入；_apply 不再覆盖）
         lensDroplets: () => weather.lensDroplets,
+        setVFog: (on = false) => setVFog(on),
+        // 波 F-E1：froxel 体积雾读数（未挂载 → null）；含全部驱动量供真机探针核对
+        volumetricFog: () => {
+          const vf = weather.volumetricFog;
+          if (!vf) return null;
+          const fp = vf.fogParams;
+          return {
+            show: vf.show, sigmaPerM: vf.sigmaPerM, heightScaleM: fp.heightScaleM, baseAltM: fp.baseAltM, noiseAmp: fp.noiseAmp,
+            sunGain: vf.sun.gain, sunDir: vf.sun.dir ? Array.from(vf.sun.dir) : null, ambientColor: fp.ambientColor,
+            wind: vf.wind, marchSteps: vf.marchSteps, extinction: vf.extinction,
+          };
+        },
         soundOn: () => soundOn,
         // W8：查看 / 切换天气质量档（'off' | 'low' | 'medium' | 'high'）；setQuality 返回实际档名，非法返回 null
         quality: () => wqName,
@@ -671,6 +706,7 @@
       $('vcToggle').onclick = () => { setCloudKind(cloudKind === 'volumetric' ? 'layer' : 'volumetric'); }; // W2：体积云开 / 关
       $('boltToggle').onclick = () => { setBolt(!boltOn); };    // W6：闪电本体开 / 关（不重建）
       $('lensToggle').onclick = () => { setLens(!lensOn); };    // W7：镜头雨滴开 / 关（同预设重建天气系统）
+      $('vfogToggle').onclick = () => { setVFog(!vfogOn); };    // 波 F-E1：体积雾开 / 关（同预设重建天气系统；仅 high 档）
       $('soundToggle').onclick = () => { setSound(!soundOn); }; // W6：声音开 / 关（首次开启即用户手势 → bus.resume → start）
       for (const k of WQ_NAMES) { // W8：质量档按钮（关 / 低 / 中 / 高；id 用 WQ_BTN 显式映射）
         const b = $(WQ_BTN[k]);

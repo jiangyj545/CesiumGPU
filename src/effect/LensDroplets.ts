@@ -31,12 +31,19 @@ export { LENS_DROPLETS_SHADER, LENS_DROPLETS_UNIFORM_BYTES, LENS_DROPLETS_UNIFOR
  *    全部 GPU 资源懒建在 `prepare()`（execute 仅在「强度 > 0 且 history 视图非空」时才调用它）→
  *    晴天一个 buffer / 管线都不分配。本类构造期不碰 GPU device。
  *
- * ── 强度 ──
+ * ── 强度（波 F-C：全视角可用）──
  * 由 `lensDropletIntensity({ rainIntensity, snowIntensity?, elevationDot? })` 纯函数给出：
- * `clamp01(rainIntensity × exposure)`，`exposure = smoothstep(-0.1, 0.45, elevationDot)`，
- * elevationDot = dot(normalize(camera.direction), normalize(camera.position))（仰视 → 大，淋得多；
- * 俯视 → 0；远眺地平线仅 ~0.09 很弱）。雪系数 `LENS_DROPLET_SNOW_COEFFICIENT = 0`：雪不在镜头上
- * 结珠，并保证 `rainIntensity = 0` 恒为 0。W 轨每帧喂强度二选一：
+ * `clamp01(rainIntensity × exposure)`，`exposure = smoothstep(-0.62, 0.30, elevationDot)`
+ * （波 F-C 放宽区间：far 机位 pitch −10°≈ dot −0.17 → ~0.48·rain、地平线 dot 0 → ~0.75·rain、
+ * 轻俯视 dot −0.3 → ~0.28·rain；强俯视 dot ≤ −0.7 → 趋 0，避免挡住近地操作）。
+ * elevationDot = dot(normalize(camera.direction), normalize(camera.position))。雪系数
+ * `LENS_DROPLET_SNOW_COEFFICIENT = 0`：雪不在镜头上结珠，并保证 `rainIntensity = 0` 恒为 0。
+ * 观感（波 F-C R4「同域差值叠加」）：纯加色（dst 保留 100%，alpha 输出 0）：out = dst + deltaRefr + hl，
+ * delta = clamp(refr×(REFR_GAIN 1.55 × grad) − base, ≥ −base×DARK_CLAMP 0.30) × lensW × cov，
+ * grad = GRAD_BASE 1.10 + ny×0.08（下缘更亮、上缘略收）；lensW = smoothstep(0, CORE_SOFT 0.55, nz)；dst 的雾亮基线不丢 → 不再有烟色珠；鱼眼缩小采样
+ * zoomUv = centerUv + rel×ZOOM_PULL 2.0；色散 ±0.35px 沿滴径向；Fresnel 亮环（pow 2.2 × 0.85）+ 柔主高光
+ * （pow 28 × 0.8）+ 弱二次反射点（pow 42 × 0.32）；珠滴半径 0.09–0.30 格（sqrt(h3) 偏中大珠）、密度 ≤0.80；
+ * 流痕为「头珠 + ≤2 颗渐小短泪珠」断续珠串（去蝌蚪拖尾）。W 轨每帧喂强度二选一：
  *   `lens.setIntensity(lensDropletIntensity({ rainIntensity, snowIntensity, elevationDot }))`
  * 或 `lens.setWeatherInfluence({ rainIntensity, snowIntensity })`（内部用 `updateCamera` 存下的
  * 相机仰角；Scene 每帧自动调用 `updateCamera`）。缺省 `intensity = 0`（未喂强度不渲染）。
@@ -55,14 +62,14 @@ export interface LensDropletInput {
   elevationDot?: number;
 }
 
-/** 暴露度平滑阶跃下沿（elevationDot ≈ −5.7° 以下 exposure = 0：俯视 / 平视偏下完全无水滴）。 */
-export const LENS_DROPLET_ELEVATION_MIN = -0.1;
-/** 暴露度平滑阶跃上沿（elevationDot ≥ 0.45，仰角约 26.7° 以上 exposure = 1：仰视淋满）。 */
-export const LENS_DROPLET_ELEVATION_MAX = 0.45;
+/** 暴露度平滑阶跃下沿（波 F-C：elevationDot ≤ −0.62（约 −38°）exposure = 0 → 强俯视趋 0）。 */
+export const LENS_DROPLET_ELEVATION_MIN = -0.62;
+/** 暴露度平滑阶跃上沿（elevationDot ≥ 0.30（约 17.5°）exposure = 1：仰视淋满）。 */
+export const LENS_DROPLET_ELEVATION_MAX = 0.30;
 /** 雪天系数：雪不在镜头上结珠 → 0（同时保证 rainIntensity = 0 时恒 0）。 */
 export const LENS_DROPLET_SNOW_COEFFICIENT = 0;
-/** 1080p 基准最大折射偏移像素（uniform params.w 的缺省值；实际 × 屏高/1080 × (0.55 + 0.45·强度)）。 */
-export const LENS_DROPLET_REFRACTION_PX = 8;
+/** 1080p 基准最大折射偏移像素（uniform params.w 缺省 13；实际 × 屏高/1080 × (0.55 + 0.45·强度)）。 */
+export const LENS_DROPLET_REFRACTION_PX = 13;
 
 /** 数值钳制（非有限回退 fallback）。 */
 function clampNum(v: unknown, lo: number, hi: number, fallback = 0): number {
@@ -83,7 +90,9 @@ export function lensSmoothstep(e0: number, e1: number, x: number): number {
  *   intensity = clamp01(rainIntensity × exposure + LENS_DROPLET_SNOW_COEFFICIENT × snowIntensity)
  * - `rainIntensity` 缺省 / 非有限 / ≤ 0 → 恒 0（即使 snowIntensity > 0）。
  * - `elevationDot` 缺省 / 非有限 → 按 1（全暴露）处理；越界钳 [-1, 1]。
- * - 性质（单测见 tests/effect/lensDroplets.spec.ts）：值域 [0,1]；对 rainIntensity、elevationDot 单调不减。
+ * - 性质（单测见 tests/effect/lensDroplets.spec.ts）：值域 [0,1]；对 rainIntensity、elevationDot 单调不减；
+ *   波 F-C 机位期望（rain=1）：dot −0.62 → 0、−0.5 → ≈0.047、−0.3 → ≈0.279、−0.17 → ≈0.484、0 → ≈0.750、
+ *   +0.24 → ≈0.988、≥0.30 → 1。
  */
 export function lensDropletIntensity(input: LensDropletInput | null | undefined): number {
   if (!input) return 0;
@@ -132,20 +141,65 @@ export function lensCameraElevationDot(
 /** 每屏高的珠滴网格格数（WGSL `LENS_GRID_CELLS`）。 */
 export const LENS_DROPLET_GRID_CELLS = 12;
 /** 珠滴半径下限（格单位；WGSL `LENS_BEAD_RMIN`）。 */
-export const LENS_DROPLET_BEAD_RADIUS_MIN = 0.07;
+export const LENS_DROPLET_BEAD_RADIUS_MIN = 0.09;
 /** 珠滴半径上限（格单位；WGSL `LENS_BEAD_RMAX`）。 */
-export const LENS_DROPLET_BEAD_RADIUS_MAX = 0.22;
+export const LENS_DROPLET_BEAD_RADIUS_MAX = 0.3;
 /** 滴心相对格心的静态随机偏移上限（格单位；WGSL `LENS_BEAD_OFFSET`）。 */
-export const LENS_DROPLET_BEAD_OFFSET_MAX = 0.14;
+export const LENS_DROPLET_BEAD_OFFSET_MAX = 0.09;
 /** 滴心微抖动幅度（格单位；WGSL `LENS_BEAD_WOBBLE`）。 */
 export const LENS_DROPLET_BEAD_WOBBLE = 0.02;
 /** 生命周期后半段的最大重力下滑量（格单位；WGSL `LENS_BEAD_SLIDE`）。 */
-export const LENS_DROPLET_BEAD_SLIDE_MAX = 0.1;
+export const LENS_DROPLET_BEAD_SLIDE_MAX = 0.08;
 /** 格占用概率下限 / 上限（intensity 0→1 线性插值；WGSL `LENS_BEAD_DENS_LO/HI`）。 */
 export const LENS_DROPLET_BEAD_DENSITY_MIN = 0.2;
-export const LENS_DROPLET_BEAD_DENSITY_MAX = 0.72;
+export const LENS_DROPLET_BEAD_DENSITY_MAX = 0.8;
 /** 圆顶法线 xy 斜率（WGSL `LENS_DOME_SLOPE`）：n = (q.x·s, q.y·s, √(1 − |q_xy·s|²))，|q|≤1 时单位长。 */
-export const LENS_DROPLET_DOME_SLOPE = 0.85;
+export const LENS_DROPLET_DOME_SLOPE = 0.92;
+
+// ── 波 F-C 观感常量（WGSL const 的 TS 镜像，规格守卫逐值钉住）──────────────────
+
+/** 色散：R/B 通道沿滴径向各偏 ±0.35 px @1080p（G 直通；WGSL `LENS_DISPERSION_PX`）。 */
+export const LENS_DROPLET_DISPERSION_PX = 0.35;
+/** 同域差值增益（WGSL `LENS_REFR_GAIN`）：delta = refr×(GAIN×grad) − base，>1 → 均匀背景处净提亮（集光感）。 */
+export const LENS_DROPLET_REFR_GAIN = 1.55;
+/** 内部亮度梯度：基准（WGSL `LENS_GRAD_BASE`）与随法线 ny 的幅度（下缘更亮、上缘略收；`LENS_GRAD_NY`）。 */
+export const LENS_DROPLET_GRAD_BASE = 1.1;
+export const LENS_DROPLET_GRAD_NY = 0.08;
+/** 负 delta 钳位（WGSL `LENS_DARK_CLAMP`）：每通道 ≥ −base×0.30 → 结构上不会出现整块黑珠。 */
+export const LENS_DROPLET_DARK_CLAMP = 0.3;
+/** 核心权重软边（WGSL `LENS_CORE_SOFT`）：lensW = smoothstep(0, 0.55, nz) → 滴内主体全权重、外缘经 cov 形状 AA 归零。 */
+export const LENS_DROPLET_CORE_SOFT = 0.55;
+/** 鱼眼缩小采样系数 K（WGSL `LENS_ZOOM_PULL`）：K = 2 > 1 → 滴内按 rel×K 向滴心外围取材（收进周围一大圈背景）。 */
+export const LENS_DROPLET_ZOOM_PULL = 2;
+/** 折射偏移像素上限（@1080p；WGSL `LENS_REFR_MAX_PX`；≥ REFRACTION_PX×DOME_SLOPE=11.96 → 仅护栏）。 */
+export const LENS_DROPLET_REFR_MAX_PX = 12;
+/** 原景基色 3-tap 对角轻模糊半径（px @1080p；WGSL `LENS_BLUR_PX`）。 */
+export const LENS_DROPLET_BLUR_PX = 2.2;
+/** 柔主高光指数 / 增益（WGSL `LENS_SPEC_POW/GAIN`）：pow 28 半径约为旧 pow 64 的 2 倍、边缘更柔。 */
+export const LENS_DROPLET_SPEC_POW = 28;
+export const LENS_DROPLET_SPEC_GAIN = 0.8;
+/** 弱二次反射点指数 / 增益（WGSL `LENS_SPEC2_POW/GAIN`）：位于主高光对侧（右下），更小更弱。 */
+export const LENS_DROPLET_SPEC2_POW = 42;
+export const LENS_DROPLET_SPEC2_GAIN = 0.32;
+/** Fresnel 边缘亮环指数 / 增益（WGSL `LENS_RIM_POW/FRESNEL_GAIN`）：R3 环稍粗更亮（外侧约 20% 半径）。 */
+export const LENS_DROPLET_RIM_POW = 2.2;
+export const LENS_DROPLET_FRESNEL_GAIN = 0.85;
+/** 流痕列数 / 行周期（屏高单位；WGSL `LENS_STREAK_COLS/ROWS`）。 */
+export const LENS_DROPLET_STREAK_COLS = 10;
+export const LENS_DROPLET_STREAK_ROWS = 3.5;
+/** 流痕头珠半径范围（屏高单位；WGSL `LENS_STREAK_RMIN/RMAX`）。 */
+export const LENS_DROPLET_STREAK_RADIUS_MIN = 0.004;
+export const LENS_DROPLET_STREAK_RADIUS_MAX = 0.0075;
+/** 流痕列占用概率范围（WGSL `LENS_STREAK_DENS_LO/HI`）。 */
+export const LENS_DROPLET_STREAK_DENSITY_MIN = 0.08;
+export const LENS_DROPLET_STREAK_DENSITY_MAX = 0.55;
+/** 尾珠串（去蝌蚪拖尾）：间距（×头半径）、两颗尾珠横径因子、椭圆纵径比、随机缺席门限（WGSL `LENS_STREAK_TAIL_*`）。 */
+export const LENS_DROPLET_STREAK_TAIL_GAP = 2.2;
+export const LENS_DROPLET_STREAK_TAIL_RX1 = 0.55;
+export const LENS_DROPLET_STREAK_TAIL_RX2 = 0.38;
+export const LENS_DROPLET_STREAK_TAIL_ELONG = 1.25;
+export const LENS_DROPLET_STREAK_TAIL_GATE1 = 0.35;
+export const LENS_DROPLET_STREAK_TAIL_GATE2 = 0.65;
 
 /** 与 WGSL 字面值一致的 2π 近似（WGSL 内写 6.2832；不用 Math.PI*2 以保持同式）。 */
 const LENS_TAU_FIXED = 6.2832;
@@ -210,7 +264,7 @@ export function lensDropletCell(
     return { present: false, offsetX: 0, offsetY: 0, radius: 0, life, envelope };
   }
   const size = 0.62 + 0.38 * inten;
-  const radius = lensMix(LENS_DROPLET_BEAD_RADIUS_MIN, LENS_DROPLET_BEAD_RADIUS_MAX, h3 * h3) * size * (0.74 + 0.26 * envelope);
+  const radius = lensMix(LENS_DROPLET_BEAD_RADIUS_MIN, LENS_DROPLET_BEAD_RADIUS_MAX, Math.sqrt(h3)) * size * (0.74 + 0.26 * envelope);
   const slide = lensSmoothstep(0.55, 1, life) * LENS_DROPLET_BEAD_SLIDE_MAX * (0.35 + 0.65 * h4);
   const wobbleX = Math.sin(t * 0.7 + h3 * LENS_TAU_FIXED) * LENS_DROPLET_BEAD_WOBBLE;
   const wobbleY = Math.cos(t * 0.53 + h4 * LENS_TAU_FIXED) * LENS_DROPLET_BEAD_WOBBLE;
@@ -238,7 +292,7 @@ export function lensDomeNormal(rx: number, ry: number): [number, number, number]
 export interface LensDropletsOptions {
   /** 初始强度 0..1（缺省 0：未喂强度不渲染、不分配任何 GPU 资源）。 */
   intensity?: number;
-  /** 1080p 基准最大折射偏移像素（缺省 LENS_DROPLET_REFRACTION_PX = 8；钳 [0, 32]）。 */
+  /** 1080p 基准最大折射偏移像素（缺省 LENS_DROPLET_REFRACTION_PX = 13；钳 [0, 32]）。 */
   refractionPx?: number;
   /** 流痕层强度 0..1（缺省 1；0 = 只留珠滴，不画长条流痕）。 */
   streakAmount?: number;
@@ -448,10 +502,10 @@ export class LensDroplets implements IPass {
         entryPoint: 'fs_main',
         targets: [{
           format: this._targetFormat,
-          // 预乘 alpha：滴内由折射色接管（one），滴外 discard 保留目标（雾 / 闪白）。
+          // R4 纯加色（dst 原样保留 100%）：输出 deltaRefr + hl、alpha=0；alpha 槽 zero/one 保持目标 alpha 不变。
           blend: {
-            color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-            alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+            color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+            alpha: { srcFactor: 'zero', dstFactor: 'one', operation: 'add' },
           },
         }],
       },

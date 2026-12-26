@@ -61,6 +61,8 @@ import type { DirectionalLight } from '../scene/DirectionalLight';
 import { FogEffect, LightningEffect, type FogFlow, type FogScatter } from './WeatherFx';
 import { LightningBolt, BOLT_DEFAULT_BOTTOM_M, type BoltCameraLike, type BoltTerrainHost } from './LightningBolt';
 import { LensDroplets, lensDropletIntensity, lensCameraElevationDot, type LensDropletsCameraLike } from './LensDroplets';
+import { VolumetricFog } from './VolumetricFog';
+import { FROXEL_FOG_NOISE_MAX_AMP } from '../shaders/VolumetricFogShader';
 import { Weather, WEATHER_SNOW_FLAKE_M, type WeatherArea, type WeatherLighting, type WeatherOptions } from './Weather';
 import type { CloudLayer } from './CloudLayer';
 import type { VolumetricClouds } from './VolumetricClouds';
@@ -254,11 +256,13 @@ const FOG_LIFT_VEIL_HI = 0.55;
  * 晴 `0` = **不启用**（`setScatter(null)`，旧输出逐位不变）；其余向朝阳辉光倾斜（雾最亮、毛毛雨次之）；
  * 雷暴 0.12 保持不动（远眺已偏亮）；增益不随灯强缩放（否则雷暴灯暗时朝阳散射看不见）。
  * 过渡中按端点线性插值（FogDerived.scatterGain）；drift 表 `FOG_FLOW_AMP` 不受影响。
- * E-polish：rain 0.17 → 0.14（R2 检查方：rain far 比 R1 更亮 sky +8.4% / gnd +11.7%，建议回 0.12–0.14；其余键不动）。
+ * 波 E-polish：rain 0.17 → 0.14；波 F 大气收尾（远眺亮度回拉，目标：晴不变、雨/雾 ≤ +5%/+6%、雷暴 ≤ +8%）：
+ * rain 0.14 → 0.10、thunderstorm 0.12 → 0.08、fog 0.30 → 0.22、drizzle 0.24 → 0.16、overcast 0.15 → 0.10、
+ * snow 0.15 → 0.10、blizzard 0.21 → 0.15、heavyRain 0.19 → 0.13、partlyCloudy 0.07 → 0.05（朝阳辉光仍可感知）。
  */
 export const FOG_SCATTER_GAIN: Readonly<Record<WeatherPresetName, number>> = {
-  clear: 0, partlyCloudy: 0.07, overcast: 0.15, drizzle: 0.24, rain: 0.14,
-  heavyRain: 0.19, thunderstorm: 0.12, snow: 0.15, blizzard: 0.21, fog: 0.30,
+  clear: 0, partlyCloudy: 0.05, overcast: 0.10, drizzle: 0.16, rain: 0.10,
+  heavyRain: 0.13, thunderstorm: 0.08, snow: 0.10, blizzard: 0.15, fog: 0.22,
 };
 /**
  * W5-D1：雾的流动噪声幅度（按预设；±amplitude 调制地形像素雾量，0 = 关闭；上限 FOG_NOISE_MAX_AMP 0.25）。
@@ -268,6 +272,37 @@ export const FOG_FLOW_AMP: Readonly<Record<WeatherPresetName, number>> = {
   clear: 0, partlyCloudy: 0.04, overcast: 0.08, drizzle: 0.12, rain: 0.16,
   heavyRain: 0.20, thunderstorm: 0.22, snow: 0.12, blizzard: 0.22, fog: 0.25,
 };
+/**
+ * 波 F-E1：froxel 体积雾的消光增益（按预设；σ_vf = 天空雾消光 σ × 本表，0 = 体积雾零编码早退）。
+ * 语义与 {@link FOG_SCATTER_GAIN} 同类：主会话真机扫 10 预设 × 多机位标定（vfog-smoke.cjs：before→after 全幅均值
+ * 上升幅度按天气强度递增、零 GPU / page / console 错、fps≈162）；晴 0 = 完全不画（缺省路径逐位不变）。
+ * 过渡中按端点线性插值（FogDerived.vfSigmaGain）。
+ */
+export const VOLUMETRIC_FOG_SIGMA_GAIN: Readonly<Record<WeatherPresetName, number>> = {
+  clear: 0, partlyCloudy: 3, overcast: 5, drizzle: 7, rain: 8, heavyRain: 9, thunderstorm: 8, snow: 4, blizzard: 1, fog: 1,
+};
+/**
+ * 波 F-E1：froxel 体积雾的太阳前向散射增益系数（按预设；sunGain = σ_vf × 本表；dimensionless，模块内钳 [0,64]）。
+ * 太阳项每米 = sunColor·gain·(4π·dualHG)·T_sun·ρ（正对太阳峰 ≈ 7.604）→ 与 {@link VOLUMETRIC_FOG_SIGMA_GAIN} 相乘后
+ * 得到「雨幕 / 雾幕上的太阳辉光」。终值来自主会话真机标定（同上）。
+ */
+export const VOLUMETRIC_FOG_SUN_GAIN: Readonly<Record<WeatherPresetName, number>> = {
+  clear: 0, partlyCloudy: 0.12, overcast: 0.15, drizzle: 0.16, rain: 0.18,
+  heavyRain: 0.20, thunderstorm: 0.22, snow: 0.20, blizzard: 0.20, fog: 0.25,
+};
+/**
+ * 波 F-E1：froxel 体积雾的环境项颜色系数（按预设；ambientColor = 雾色 tint × σ_vf × 本表；线性 RGB 每米内散射）。
+ * fog 最大（0.13：整层体积薄幕），雨族小（0.05–0.055：只给雨幕一点底亮）；晴 0。终值来自主会话真机标定（同上）。
+ */
+export const VOLUMETRIC_FOG_AMBIENT_GAIN: Readonly<Record<WeatherPresetName, number>> = {
+  clear: 0, partlyCloudy: 0.04, overcast: 0.05, drizzle: 0.05, rain: 0.05,
+  heavyRain: 0.055, thunderstorm: 0.06, snow: 0.06, blizzard: 0.08, fog: 0.13,
+};
+/**
+ * 波 F-E1：预设 `heightScaleM < 1`（无高度分层：partly / overcast / drizzle / rain / heavyRain 为 0）时体积雾的等效标高（米）。
+ * > 1 的预设（雾 100 / 雪 / 雷暴 350 / 暴雪 800）直接用雾的高度层；等效标高给无分层天气一层薄幕而不是全屏糊。
+ */
+export const VOLUMETRIC_FOG_UNIFORM_HEIGHT_M = 1200;
 /**
  * D2a / W6：GodRays 光柱强度的按预设倍率（× 构造时快照的 `postProcess.godRays.intensity` 基准；0 = 关闭）。
  * 晴无光柱；雷暴全云覆盖关闭；雾最亮（×3.4）；雨 / 暴雨 / 毛毛雨 / 阴中等；雪 / 暴雪 ×1.0（避免雪粒子被拉成人工拖尾）。
@@ -297,6 +332,18 @@ export const GOD_RAYS_THRESHOLD_SCALE: Readonly<Record<WeatherPresetName, number
 export const GOD_RAYS_WEIGHT_SCALE: Readonly<Record<WeatherPresetName, number>> = {
   clear: 1, partlyCloudy: 1.5, overcast: 2.0, drizzle: 2.4, rain: 3.0,
   heavyRain: 3.0, thunderstorm: 1, snow: 1.0, blizzard: 1.0, fog: 2.9,
+};
+/**
+ * 波 F-B：GodRays 过曝软限幅的按预设**绝对值** k（不是倍率；写入 `postProcess.godRays.softLimit`，0 = 关闭 → 合成逐位不变）。
+ * > 0 时引擎侧（godRays-d-godrays 轨）做 `g' = g/(1 + k·lum(g))`：单通道渐近上界 ≈ 1/k —— 压顶部天带 ≥250 灰阶的糊白
+ * （主会话真机扫描 we-main/tune-soft.log，fog/rain/snow 朝太阳机位 k∈{0,.5,.8,1,1.2,1.5,2,3}）：
+ *   fog  k=0 天空带 ≥250 像素 0.675% → k≥0.5 为 0%；k=1.2 全幅 lumMAD 0.94 / skyMAD 1.62（相对 k=0，辉光仍清晰）；
+ *   rain k=0 有 0.91% 全幅 ≥250（太阳耀斑）→ k=1.0 为 0%、MAD 3.32 / skyMAD 4.78（相对真 off 仍清晰）；snow 本就 0%。
+ * 晴 / 雷暴 0 = 不参与。旧 PostProcessManager / 测试宿主没有 `softLimit` 字段时跳过写入（不抛错、逐位不变）。
+ */
+export const GOD_RAYS_SOFT_LIMIT: Readonly<Record<WeatherPresetName, number>> = {
+  clear: 0, partlyCloudy: 0.5, overcast: 0.8, drizzle: 0.8, rain: 1.0,
+  heavyRain: 1.0, thunderstorm: 0, snow: 0.6, blizzard: 0.8, fog: 1.2,
 };
 /** GodRays 开启的太阳仰角下限（sin 仰角 = dot(相机径向单位向量, 指向太阳单位向量)；太阳贴近 / 低于地平线时关）。 */
 export const GOD_RAYS_MIN_ELEVATION_SIN = 0.03;
@@ -338,6 +385,8 @@ export interface WeatherQualityPreset {
   readonly lensDroplets: boolean;
   /** GodRays 天气策略 + 太阳方向覆盖（`postProcess.godRays` 快照接管；false 时不快照不接管）。 */
   readonly godRays: boolean;
+  /** 波 F-E1：允许 froxel 体积雾（仍需 `options.volumetricFog === true`；非 high 档不建，`volumetricFog === null`）。 */
+  readonly volumetricFog: boolean;
 }
 
 /**
@@ -350,22 +399,22 @@ export const WEATHER_QUALITY_PRESETS: Readonly<Record<WeatherQuality, WeatherQua
   off: {
     tier: 'off', effects: false, cloudQuality: null, cloudResolutionDiv: 2, cloudSteps: 64, cloudLightSteps: 6,
     precipLit: false, precipAnchored: false, wetSurface: false, wetRipples: false, fogScatter: false, fogFlow: false,
-    lightningBolt: false, lensDroplets: false, godRays: false,
+    lightningBolt: false, lensDroplets: false, godRays: false, volumetricFog: false,
   },
   low: {
     tier: 'low', effects: true, cloudQuality: 'low', cloudResolutionDiv: 4, cloudSteps: 24, cloudLightSteps: 4,
     precipLit: false, precipAnchored: false, wetSurface: false, wetRipples: false, fogScatter: false, fogFlow: false,
-    lightningBolt: false, lensDroplets: false, godRays: false,
+    lightningBolt: false, lensDroplets: false, godRays: false, volumetricFog: false,
   },
   medium: {
     tier: 'medium', effects: true, cloudQuality: 'medium', cloudResolutionDiv: 2, cloudSteps: 32, cloudLightSteps: 6,
     precipLit: true, precipAnchored: true, wetSurface: true, wetRipples: false, fogScatter: true, fogFlow: false,
-    lightningBolt: true, lensDroplets: false, godRays: true,
+    lightningBolt: true, lensDroplets: false, godRays: true, volumetricFog: false,
   },
   high: {
     tier: 'high', effects: true, cloudQuality: null, cloudResolutionDiv: 2, cloudSteps: 64, cloudLightSteps: 6,
     precipLit: true, precipAnchored: true, wetSurface: true, wetRipples: true, fogScatter: true, fogFlow: true,
-    lightningBolt: true, lensDroplets: true, godRays: true,
+    lightningBolt: true, lensDroplets: true, godRays: true, volumetricFog: true,
   },
 };
 
@@ -430,6 +479,14 @@ export interface WeatherSystemOptions {
    */
   godRays?: boolean;
   /**
+   * 波 F-E1：froxel 体积雾 `VolumetricFog`（160×90×32 视锥体素；太阳单散射 + Chapman 透过率 + 3D 噪声调密度）。**缺省 false** =
+   * 不 new、不 add、零命令（缺省路径零回归）。仅 `high` 档生效（`WEATHER_QUALITY_PRESETS[quality].volumetricFog`；medium / low / off
+   * 即使传 true 也不建，{@link WeatherSystem.volumetricFog} 为 null）。开启时挂 `scene.effects`（雾之后、镜头雨滴之前），每帧由
+   * {@link VOLUMETRIC_FOG_SIGMA_GAIN} 等三张表驱动；**纯加色叠加在现有雾之上**——与 `FogEffect` 同开是「高度 / 光照雾 + 体积辉光」
+   * 叠加，不替换 `FogEffect`；`destroy()` 移除并销毁。
+   */
+  volumetricFog?: boolean;
+  /**
    * W8：天气质量档（**构造期档**；缺省 `'high'` = 现状逐项不变）。`off` 只跑状态机不挂任何特效；`low` = 旧粒子 + 灯 / 天 / 云 / 雾
    * （波 A 能力）；`medium` / `high` 逐项见 {@link WEATHER_QUALITY_PRESETS}。非法值构造抛 `RangeError`。
    * 本版不做运行时切档（anchored / 是否建 bolt·lens 属构造期）→ 切档请 `destroy()` 后重建。`low` / `off` 下 `bolt` / `lens` /
@@ -473,6 +530,8 @@ interface FogScatterHost {
 /** D2a：`postProcess.godRays` 的结构子集（`GodRaysParams`；不 import postprocessing 层）。 */
 interface GodRaysHost {
   enabled: boolean; intensity: number; decay: number; density: number; weight: number; threshold: number; tint: [number, number, number];
+  /** 波 F-B：过曝软限幅绝对值 k（可选；引擎 godRays-d-godrays 轨新增；0 = 关闭）。旧 PostProcessManager / 测试桩没有时不写不抛、逐位不变。 */
+  softLimit?: number;
 }
 /** D2a：后处理宿主的太阳同源入口（`PostProcessManager.setSunDirection` 的结构子集；旧实现没有该方法时只跳过覆盖）。 */
 interface SunDirectionHost {
@@ -488,7 +547,7 @@ function snapshotGodRays(pp: SunDirectionHost | null | undefined, enabled: boole
   const tint = Array.isArray(tintIn) ? tintIn : [1, 1, 1];
   return {
     enabled: !!g.enabled, intensity: g.intensity, decay: num(g.decay, 0.96), density: num(g.density, 0.92),
-    weight: num(g.weight, 0.45), threshold: num(g.threshold, 1.0),
+    weight: num(g.weight, 0.45), threshold: num(g.threshold, 1.0), softLimit: num(g.softLimit, 0),
     tint: [num(tint[0], 1), num(tint[1], 1), num(tint[2], 1)],
   };
 }
@@ -499,6 +558,8 @@ interface FogDerived {
   sigma: number; maxOpacity: number; skyVeil: number; skyB: number; horizonLift: number; heightScaleM: number; mist: number; tint: [number, number, number];
   /** W5-D1：太阳内散射增益 k 与流动噪声幅度（按端点预设查表，过渡中与其余派生量一样线性插值）。 */
   scatterGain: number; flowAmp: number;
+  /** 波 F-E1：froxel 体积雾的消光增益 / 太阳前向散射系数 / 环境项系数（按端点预设查表，过渡中线性插值 → 中点不硬切）。 */
+  vfSigmaGain: number; vfSunK: number; vfAmbK: number;
 }
 
 /** 空气侧标量（maxOpacity / skyVeil / skyB / horizonLift / 雾色 / tint …）的端点线性插值；σ / H / floor 由端点雾场权重单独混合。 */
@@ -651,6 +712,9 @@ function deriveFog(s: WeatherState, art: number, haze: Rgb): FogDerived {
     tint: computeFogTint(s, sigma, art, haze),
     scatterGain: presetLookup(FOG_SCATTER_GAIN, s.preset),
     flowAmp: presetLookup(FOG_FLOW_AMP, s.preset),
+    vfSigmaGain: presetLookup(VOLUMETRIC_FOG_SIGMA_GAIN, s.preset),
+    vfSunK: presetLookup(VOLUMETRIC_FOG_SUN_GAIN, s.preset),
+    vfAmbK: presetLookup(VOLUMETRIC_FOG_AMBIENT_GAIN, s.preset),
   };
 }
 
@@ -659,6 +723,7 @@ function cloneFogDerived(d: FogDerived): FogDerived {
     sigma: d.sigma, maxOpacity: d.maxOpacity, skyVeil: d.skyVeil, skyB: d.skyB, horizonLift: d.horizonLift,
     heightScaleM: d.heightScaleM, mist: d.mist, tint: [d.tint[0], d.tint[1], d.tint[2]],
     scatterGain: d.scatterGain, flowAmp: d.flowAmp,
+    vfSigmaGain: d.vfSigmaGain, vfSunK: d.vfSunK, vfAmbK: d.vfAmbK,
   };
 }
 
@@ -675,6 +740,9 @@ function lerpFogDerived(a: FogDerived, b: FogDerived, p: number): FogDerived {
     tint: [mix(a.tint[0], b.tint[0]), mix(a.tint[1], b.tint[1]), mix(a.tint[2], b.tint[2])],
     scatterGain: mix(a.scatterGain, b.scatterGain),
     flowAmp: mix(a.flowAmp, b.flowAmp),
+    vfSigmaGain: mix(a.vfSigmaGain, b.vfSigmaGain),
+    vfSunK: mix(a.vfSunK, b.vfSunK),
+    vfAmbK: mix(a.vfAmbK, b.vfAmbK),
   };
 }
 
@@ -779,6 +847,8 @@ export class WeatherSystem {
   private _boltVisible = true;
   /** W7：镜头雨滴（仅 `lens:true` 时自建并挂在雾之后；缺省 null）。destroy 后置 null。 */
   private _lens: LensDroplets | null = null;
+  /** 波 F-E1：froxel 体积雾（仅 `quality` 档表允许且 `options.volumetricFog === true` 时自建并加入 scene.effects；缺省 / 其余档 null）。 */
+  private _vfog: VolumetricFog | null = null;
   /** D2a：GodRays 接管宿主（`scene.postProcess` 的结构子集）与构造时快照；不接管时均为 null。 */
   private _godRaysHost: (ExposureHost & SunDirectionHost & { godRays?: GodRaysHost | null }) | null = null;
   private readonly _godRaysBase: GodRaysHost | null;
@@ -925,7 +995,6 @@ export class WeatherSystem {
     // R4 起增强雨是屏幕空间定尺 1.25 px 细线，近处不再成板；10–35 m 淡出反而把低空俯视机位 C12 的可见雨丝段整屏压暗）。
     // 雪近淡出保持原值（flakeM×4..×14 = 4.8→16.8 m；雪 C6 的 ground/A60/far 雪盒仍原盒）。低空俯视的密集盒在 Weather 内按类型阈值处理：
     // 雨 0.06（C12 压缩）、雪 0.01（仅当原盒预测可见占比 < 0.01 才压缩，A60/far/ground 雪不受影响）。
-    // 雨 0.06（C12 压缩）、雪 0.01（仅当原盒预测可见占比 < 0.01 才压缩，A60/far/ground 雪不受影响）。
     // W8：近淡出属「世界锚定」能力（precipAnchored）→ low / off 不调 setNearFade（旧粒子行为）。
     if (q.precipAnchored) {
       this._rain.setNearFade(WEATHER_RAIN_NEAR_FADE_M[0], WEATHER_RAIN_NEAR_FADE_M[1]);
@@ -1010,6 +1079,16 @@ export class WeatherSystem {
     this._fogSkyE0 = this._volumeCloud
       ? WEATHER_VOLUME_CLOUD_FOG_SKY_E0_RAD
       : (this._fogBase ? this._fogBase.skyE0 : WEATHER_FOG_SKY_E0_RAD);
+
+    // ── 波 F-E1：froxel 体积雾（可选，缺省关；仅 high 档 + volumetricFog:true 时自建，挂 fog 之后、镜头雨滴之前）──
+    // 纯加色叠加在现有雾之上（不替换 FogEffect）；构造只存 context（不碰 device），全部 GPU 资源惰性到首帧 execute；
+    // 缺省路径不 new / 不 add / 每帧不调 → 零命令零回归。σ = 0（晴）时模块自身 execute 零编码早退。
+    if (q.volumetricFog && options.volumetricFog === true) {
+      const vf = new VolumetricFog(context);
+      vf.setScenePosView(() => (scene.gbufferPass ? scene.gbufferPass.textures.worldPosView : null));
+      scene.effects.add(vf);
+      this._vfog = vf;
+    }
 
     // ── W7：镜头雨滴（缺省关；仅 lens:true 时自建，挂 scene.effects 末尾 = 雾之后 → 水滴盖在雾 / 雨丝 / 闪白之上）──
     // 折射源 = scene.sceneColorHistory（TAA 前、不含 post 层特效的干净场景色；TAA 开时带抖动）：惰性 getter，每帧重查，
@@ -1116,6 +1195,7 @@ export class WeatherSystem {
         gr.tint[0] = gb.tint[0];
         gr.tint[1] = gb.tint[1];
         gr.tint[2] = gb.tint[2];
+        if ('softLimit' in gr) gr.softLimit = gb.softLimit ?? 0;   // 波 F-B：软限幅基准回写（旧宿主无该字段时跳过）
       }
       this._godRaysHost.setSunDirection?.(null);
     }
@@ -1174,6 +1254,13 @@ export class WeatherSystem {
         if (this._q.fogFlow) { fh.setFlow?.(fb.flow); fh.setFlowTime?.(fb.flowTimeSec); } else if (this._q.fogScatter) fh.setFlow?.(fb.flow);
         fog.show = fb.show;
       }
+    }
+    // 6a. 波 F-E1 froxel 体积雾（仅 volumetricFog:true 且 high 档时自建 → 移除并销毁；幂等）
+    const vf = this._vfog;
+    if (vf) {
+      scene.effects.remove(vf);
+      vf.destroy();
+      this._vfog = null;
     }
     // 7. W7 镜头雨滴（仅 lens:true 时自建 → 移除并销毁）
     const lens = this._lens;
@@ -1371,6 +1458,7 @@ export class WeatherSystem {
     this._applySurface(s);
     this._applyPrecip(s);
     this._applyFog();
+    this._applyVolumetricFog();
     this._applyLens(s);
     this._applyLightning(s, flash);
     this._applyExposure(s);
@@ -1685,6 +1773,46 @@ export class WeatherSystem {
   }
 
   /**
+   * 波 F-E1：froxel 体积雾逐帧下发（仅 `_vfog` 存在时；缺省 / 非 high 档 / off 档直接 return → 每帧零调用）。
+   * - σ_vf = 天空雾消光 σ × {@link VOLUMETRIC_FOG_SIGMA_GAIN}（0 = 模块 execute 零编码早退）；
+   * - 标高 = 雾高度层 `heightScaleM >= 1` 时用雾层；否则用 {@link VOLUMETRIC_FOG_UNIFORM_HEIGHT_M}（无分层天气的等效薄幕）；
+   * - 参考海拔 = 端点雾场第一段的 floorAltM（构造时 `fogFloorAltM` 选项 / 地形估算），无雾场时回 `_fogFloorCache` / 0；
+   * - 噪声幅度 = `min(FROXEL_FOG_NOISE_MAX_AMP, flowAmp)`（与雾流动同一状态量，上限 0.25）；
+   * - 环境项 = 雾色 tint × σ_vf × {@link VOLUMETRIC_FOG_AMBIENT_GAIN}（线性 RGB 每米内散射）；
+   * - 太阳项：sunDir = `_sunDirTowardSun()`（与雾散射 / GodRays 同源）；sunColor = 首盏灯色 × 灯强；
+   *   gain = σ_vf × {@link VOLUMETRIC_FOG_SUN_GAIN}；无太阳 / 无灯 → `setSun(null, …)` 关闭太阳项；
+   * - 风取状态 `windDirDeg / windSpeedMs`；显隐随 `_hidden`。
+   */
+  private _applyVolumetricFog(): void {
+    const vf = this._vfog;
+    if (!vf) return;
+    vf.show = !this._hidden;
+    const d = this._fogCur;
+    const s = this._state;
+    const sigmaVf = d.sigma * d.vfSigmaGain;
+    const hv = d.heightScaleM >= 1 ? d.heightScaleM : VOLUMETRIC_FOG_UNIFORM_HEIGHT_M;
+    const piece0 = this._fogPieces.length > 0 ? this._fogPieces[0] : null;
+    const floorAlt = piece0 !== null && typeof piece0.floorAltM === 'number' ? piece0.floorAltM : (this._fogFloorCache ?? 0);
+    vf.setFog({
+      sigmaPerM: sigmaVf, heightScaleM: hv, baseAltM: floorAlt,
+      noiseAmp: Math.min(FROXEL_FOG_NOISE_MAX_AMP, d.flowAmp),
+      ambientColor: [d.tint[0] * sigmaVf * d.vfAmbK, d.tint[1] * sigmaVf * d.vfAmbK, d.tint[2] * sigmaVf * d.vfAmbK],
+    });
+    const sun = this._sunDirTowardSun();
+    const lights = this._scene.lights;
+    const l0 = lights.length > 0 ? lights[0] : null;
+    const c = l0 ? l0.color : null;
+    if (sun !== null && l0 !== null && c !== null
+        && Number.isFinite(c[0]) && Number.isFinite(c[1]) && Number.isFinite(c[2])) {
+      const li = typeof l0.intensity === 'number' && Number.isFinite(l0.intensity) ? l0.intensity : 1;
+      vf.setSun([sun[0], sun[1], sun[2]], [c[0] * li, c[1] * li, c[2] * li], sigmaVf * d.vfSunK);
+    } else {
+      vf.setSun(null, [0, 0, 0], 0);
+    }
+    vf.setWind(s.windDirDeg, s.windSpeedMs);
+  }
+
+  /**
    * W7：镜头雨滴强度（仅 `lens:true` 时存在）：`lensDropletIntensity({ rainIntensity, snowIntensity, elevationDot })` =
    * clamp01(rain × smoothstep(−0.1, 0.45, dot(normalize(camera.direction), normalize(camera.position))))；雪系数 0、雨 0 恒 0。
    * 显隐随 `_hidden`（隐藏时 EffectManager 跳过该 pass，不下发格式也不调 execute）。
@@ -1704,8 +1832,10 @@ export class WeatherSystem {
    * - `godRays.intensity = 快照基准 intensity × GOD_RAYS_INTENSITY_SCALE[state.preset]`（表按预设查，过渡中点在 0.5 切换）；
    * - `godRays.threshold = 快照基准 threshold × GOD_RAYS_THRESHOLD_SCALE[state.preset]`（阴雨 / 雾压低源像素门槛；晴 / 雷暴 1）；
    * - `godRays.weight = 快照基准 weight × GOD_RAYS_WEIGHT_SCALE[state.preset]`（加大每步 march 贡献；晴 / 雷暴 1）；
+   * - `godRays.softLimit = GOD_RAYS_SOFT_LIMIT[state.preset]`（波 F-B 过曝软限幅**绝对值** k，非倍率；仅当宿主有该可选字段时写，
+   *   旧宿主 / 旧桩跳过不抛；0 = 关闭逐位不变；晴 / 雷暴 0）；
    * - `godRays.enabled = !hidden && scale > 0 && 太阳仰角 sin > GOD_RAYS_MIN_ELEVATION_SIN && 太阳投影在画面内（|NDC| ≤ 1）`。
-   * 不写 decay / density / tint（destroy 按快照整份写回，含 enabled / intensity / threshold / weight）。
+   * 不写 decay / density / tint（destroy 按快照整份写回，含 enabled / intensity / threshold / weight / softLimit（有该字段时））。
    */
   private _applyGodRays(s: WeatherState): void {
     const host = this._godRaysHost;
@@ -1719,6 +1849,9 @@ export class WeatherSystem {
     gr.intensity = base.intensity * scale;
     gr.threshold = base.threshold * presetLookup(GOD_RAYS_THRESHOLD_SCALE, s.preset);
     gr.weight = base.weight * presetLookup(GOD_RAYS_WEIGHT_SCALE, s.preset);
+    // 波 F-B：过曝软限幅（可选字段）：直接取表值（**绝对值 k，不是倍率** —— 构造快照 base.softLimit 缺省 0，乘基准会恒 0 从未生效）；
+    // 仅当宿主对象真的有 softLimit 字段时写（旧宿主 / 旧桩跳过，逐位不变不抛）。destroy 仍按快照 gb.softLimit ?? 0 恢复。
+    if ('softLimit' in gr) gr.softLimit = presetLookup(GOD_RAYS_SOFT_LIMIT, s.preset);
     const on = !this._hidden && scale > 0 && sun !== null
       && this._sunElevationSin(sun) > GOD_RAYS_MIN_ELEVATION_SIN && this._isSunInView(sun);
     gr.enabled = on;
@@ -1878,6 +2011,11 @@ export class WeatherSystem {
   /** W7：镜头雨滴（仅构造选项 `lens: true` 时非 null；destroy 后为 null）。只读引用。 */
   get lensDroplets(): LensDroplets | null {
     return this._lens;
+  }
+
+  /** 波 F-E1：froxel 体积雾（仅 `quality: 'high'` 且构造选项 `volumetricFog: true` 时非 null；缺省 / 其余档 / destroy 后为 null）。只读引用。 */
+  get volumetricFog(): VolumetricFog | null {
+    return this._vfog;
   }
 
   /**

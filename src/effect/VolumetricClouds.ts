@@ -1017,11 +1017,18 @@ export class VolumetricClouds implements IPass, TargetFormatAware {
    * xyz = 落点局部 ENU 米，w = 方位强度）。着色器在 `flash0` 处乘权重：
    *   directional = clamp(vc.bolt.w, 0, 1)；atten = base + gain·exp(−(dH / r)²)（dH = 采样点到落点的**水平**米距离 |p.xy − bolt.xy|，
    *   即云塔到雷击通道轴的东 / 北距离 —— 落点在地面、云底在 3900 m，三维距离恒 ≥ ~3.6 km 会让权重近均匀且整体偏暗，故用水平距离）；
-   *   flashAtten = select(1.0, mix(1.0, atten, directional), directional > 0) —— 通道正上方整根云塔显著更亮（atten 2.5）、水平远侧回落到 base 底光
-   *   （R2 定值 base 0.10 / gain 2.40 / r 1600 m：底光过大在 ACES / 软上限压缩下会把远侧也推到高亮、抹平空间对比；r 由 2600 → 1600 让亮区局部化到落点列 ±~1600 m 的云塔，近 / 远 ≈ 25×）；
+   *   flashAtten = select(1.0, mix(1.0, atten, directional) + haloA·ION_GAIN·directional, directional > 0) —— 通道正上方整根云塔显著更亮、水平远侧回落到 base 底光
+   *   （E2-R2 终值 base 0.10 / gain 1.55 / r 1600 m：底光过大在 ACES / 软上限压缩下会把远侧也推到高亮、抹平空间对比；r 由 2600 → 1600 让亮区局部化到落点列 ±~1600 m 的云塔，
+   *   近 / 远 atten ≈ 16.5×；gain 2.40 曾把通道列云体推成成片近白、细丝无对比度 → 1.55）；
    *   驱动源 boltDrive = max(vc.misc.x, directional)（R2 根因二）：与 {@link setLightningFlash} 的整层标量取大者 ——
    *   直接 `bolt.strike()` 而 legacy 整层为 0 时仍按方位项独立发光；legacy > 0 时两者同源同量级、方位项只做空间再分配；
    *   directional == 0 时 boltDrive ≡ vc.misc.x、权重恒 1.0 → 与旧式逐位一致。
+   *   E2-R2：directional > 0 时着色器每像素做一次「光线–折线解析最近距离」（4 条程序化分叉各 SEGMENTS 10 段折线；蓝白细丝 core 70 m /
+   *   电离晕 halo 420 m；软限幅 CAP 3.6；电离晕按 ION_GAIN 0.6 加成到 flashAtten）；发光在跨过命中深度 tHit 的那一步以
+   *   Tdis·E'·wStep 并入射线积分（Tdis = exp(−tau·PIERCE)，PIERCE 0.08；不乘 1−exp(−σds)，云隙也发光）；
+   *   R3：主循环在 tau > VC_TAU_EXIT 提前 break 时深部 tHit 走不到 → 循环后 hasHit && !hitDone 以退出 tau（tauExit，透射上界）
+   *   补一次 Tdis·E' → 通道沿全长可见、向上随 tau 自然渐弱 ——
+   *   常量与公式见 `VolumetricCloudShader.ts` 的 VC_DISCHARGE_*（bolt.w == 0 / 未调用 → 逐位同旧；UBO 400 B 布局不变）。
    * `originEcef === null`、强度 ≤ 0 / 非有限、落点非有限或非三元组 → `bolt` 槽全 0（权重恒 1.0 → 与旧式逐位一致；不抛错，
    * 供宿主每帧无条件下发）。只影响云的内部散射发光，不是整屏加白。destroy() 之后为空操作。
    */
