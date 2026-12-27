@@ -2,8 +2,8 @@
   "schemaVersion": 1,
   "entry": "src/index.ts",
   "tsVersion": "5.9.3",
-  "generatedAt": "2026-12-26T14:03:35.630Z",
-  "exportCount": 1961,
+  "generatedAt": "2026-12-27T00:38:50.594Z",
+  "exportCount": 1962,
   "exports": [
     {
       "name": "ALL_PLOT_TYPES",
@@ -2263,7 +2263,7 @@
       "name": "FOG_FLOW_AMP",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 283,
+      "line": 287,
       "fingerprint": "f3c9000b31d9ce04"
     },
     {
@@ -2333,7 +2333,7 @@
       "name": "FOG_SCATTER_GAIN",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 275,
+      "line": 279,
       "fingerprint": "f3c9000b31d9ce04"
     },
     {
@@ -2760,35 +2760,35 @@
       "name": "GOD_RAYS_INTENSITY_SCALE",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 325,
+      "line": 329,
       "fingerprint": "f3c9000b31d9ce04"
     },
     {
       "name": "GOD_RAYS_MIN_ELEVATION_SIN",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 361,
+      "line": 365,
       "fingerprint": "f93c0df6dd73c1df"
     },
     {
       "name": "GOD_RAYS_SOFT_LIMIT",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 356,
+      "line": 360,
       "fingerprint": "f3c9000b31d9ce04"
     },
     {
       "name": "GOD_RAYS_THRESHOLD_SCALE",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 335,
+      "line": 339,
       "fingerprint": "f3c9000b31d9ce04"
     },
     {
       "name": "GOD_RAYS_WEIGHT_SCALE",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 344,
+      "line": 348,
       "fingerprint": "f3c9000b31d9ce04"
     },
     {
@@ -3446,7 +3446,7 @@
       "name": "InjectPbrOptions",
       "kind": "interface",
       "file": "src/shaders/LightingShader.ts",
-      "line": 1561,
+      "line": 1636,
       "fingerprint": "b350c2f597961099"
     },
     {
@@ -3614,21 +3614,21 @@
       "name": "LIGHTING_GROUP3_BINDINGS",
       "kind": "const",
       "file": "src/shaders/LightingShader.ts",
-      "line": 1130,
+      "line": 1205,
       "fingerprint": "b08541f52dd84afb"
     },
     {
       "name": "LIGHTING_SHADER_SHADOW",
       "kind": "const",
       "file": "src/shaders/LightingShader.ts",
-      "line": 918,
+      "line": 993,
       "fingerprint": "e06be7826ed4ebdd"
     },
     {
       "name": "LIGHTING_SHADER_SHADOW_HDR",
       "kind": "const",
       "file": "src/shaders/LightingShader.ts",
-      "line": 921,
+      "line": 996,
       "fingerprint": "e06be7826ed4ebdd"
     },
     {
@@ -3642,7 +3642,7 @@
       "name": "LIGHTNING_INTENSITY_VOLUME_CLOUD",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 189,
+      "line": 193,
       "fingerprint": "bdf63481b0e18319"
     },
     {
@@ -3831,14 +3831,14 @@
       "name": "LightingAdvancedOptions",
       "kind": "interface",
       "file": "src/shaders/LightingShader.ts",
-      "line": 1164,
+      "line": 1239,
       "fingerprint": "2f7f06fcab5fe853"
     },
     {
       "name": "LightingOutputOptions",
       "kind": "interface",
       "file": "src/shaders/LightingShader.ts",
-      "line": 1641,
+      "line": 1716,
       "fingerprint": "893afcabd397a87c"
     },
     {
@@ -4909,7 +4909,7 @@
       "name": "PBR_PARAMS_UBO_BYTES",
       "kind": "const",
       "file": "src/shaders/LightingShader.ts",
-      "line": 1156,
+      "line": 1231,
       "fingerprint": "b52728aeab5fa057"
     },
     {
@@ -7835,28 +7835,28 @@
       "name": "VOLUMETRIC_FOG_AMBIENT_GAIN",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 309,
+      "line": 313,
       "fingerprint": "f3c9000b31d9ce04"
     },
     {
       "name": "VOLUMETRIC_FOG_SIGMA_GAIN",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 293,
+      "line": 297,
       "fingerprint": "f3c9000b31d9ce04"
     },
     {
       "name": "VOLUMETRIC_FOG_SUN_GAIN",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 301,
+      "line": 305,
       "fingerprint": "f3c9000b31d9ce04"
     },
     {
       "name": "VOLUMETRIC_FOG_UNIFORM_HEIGHT_M",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 317,
+      "line": 321,
       "fingerprint": "2894475d3a56b376"
     },
     {
@@ -8220,42 +8220,49 @@
       "name": "VolumetricFog",
       "kind": "class",
       "file": "src/effect/VolumetricFog.ts",
-      "line": 121,
-      "fingerprint": "12b2a96173e17cc7"
+      "line": 149,
+      "fingerprint": "b08a55a25835fa70"
     },
     {
       "name": "VolumetricFogCamera",
       "kind": "interface",
       "file": "src/effect/VolumetricFog.ts",
-      "line": 52,
+      "line": 58,
       "fingerprint": "1f018328c0cbc701"
     },
     {
       "name": "VolumetricFogFogParams",
       "kind": "interface",
       "file": "src/effect/VolumetricFog.ts",
-      "line": 60,
+      "line": 66,
       "fingerprint": "1abda4cafbd12ee8"
     },
     {
       "name": "VolumetricFogPhase",
       "kind": "interface",
       "file": "src/effect/VolumetricFog.ts",
-      "line": 76,
+      "line": 82,
       "fingerprint": "4622ad8da883c264"
+    },
+    {
+      "name": "VolumetricFogShadowSource",
+      "kind": "interface",
+      "file": "src/effect/VolumetricFog.ts",
+      "line": 94,
+      "fingerprint": "846690f1ec1f1fbd"
     },
     {
       "name": "VolumetricFogSun",
       "kind": "interface",
       "file": "src/effect/VolumetricFog.ts",
-      "line": 69,
+      "line": 75,
       "fingerprint": "844f1156cf769a98"
     },
     {
       "name": "VolumetricFogWind",
       "kind": "interface",
       "file": "src/effect/VolumetricFog.ts",
-      "line": 79,
+      "line": 85,
       "fingerprint": "b0a23382124ac815"
     },
     {
@@ -8388,7 +8395,7 @@
       "name": "WEATHER_QUALITY_PRESETS",
       "kind": "const",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 410,
+      "line": 414,
       "fingerprint": "18b6d58120792d3a"
     },
     {
@@ -8514,7 +8521,7 @@
       "name": "Weather",
       "kind": "class",
       "file": "src/effect/Weather.ts",
-      "line": 440,
+      "line": 449,
       "fingerprint": "c5c18524f8b87a82"
     },
     {
@@ -8584,7 +8591,7 @@
       "name": "WeatherQuality",
       "kind": "type",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 369,
+      "line": 373,
       "fingerprint": "7a3013632b237e9c"
     },
     {
@@ -8598,7 +8605,7 @@
       "name": "WeatherQualityPreset",
       "kind": "interface",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 372,
+      "line": 376,
       "fingerprint": "138b2d1d3118bb52"
     },
     {
@@ -8612,14 +8619,14 @@
       "name": "WeatherSystem",
       "kind": "class",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 829,
-      "fingerprint": "3fe6fb87f8ca457c"
+      "line": 833,
+      "fingerprint": "3839783187d6c520"
     },
     {
       "name": "WeatherSystemOptions",
       "kind": "interface",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 439,
+      "line": 443,
       "fingerprint": "e105de610f47d186"
     },
     {
@@ -11195,14 +11202,14 @@
       "name": "froxDistM",
       "kind": "function",
       "file": "src/effect/VolumetricFog.ts",
-      "line": 99,
+      "line": 127,
       "fingerprint": "8414446694968e11"
     },
     {
       "name": "froxDsM",
       "kind": "function",
       "file": "src/effect/VolumetricFog.ts",
-      "line": 107,
+      "line": 135,
       "fingerprint": "4fba0f714286b8b7"
     },
     {
@@ -11552,35 +11559,35 @@
       "name": "injectLinearOutputCore",
       "kind": "function",
       "file": "src/shaders/LightingShader.ts",
-      "line": 821,
+      "line": 896,
       "fingerprint": "77c91b84bb372391"
     },
     {
       "name": "injectLocalLightCore",
       "kind": "function",
       "file": "src/shaders/LightingShader.ts",
-      "line": 1258,
+      "line": 1333,
       "fingerprint": "a9494c9f908c64a4"
     },
     {
       "name": "injectPbrCore",
       "kind": "function",
       "file": "src/shaders/LightingShader.ts",
-      "line": 1574,
+      "line": 1649,
       "fingerprint": "4c4f965a62606786"
     },
     {
       "name": "injectShadowCore",
       "kind": "function",
       "file": "src/shaders/LightingShader.ts",
-      "line": 908,
+      "line": 983,
       "fingerprint": "0bf8a4d3077f7930"
     },
     {
       "name": "injectSsaoCore",
       "kind": "function",
       "file": "src/shaders/LightingShader.ts",
-      "line": 1276,
+      "line": 1351,
       "fingerprint": "ba19d0ed59714634"
     },
     {
@@ -12994,7 +13001,7 @@
       "name": "selectLightingShader",
       "kind": "function",
       "file": "src/shaders/LightingShader.ts",
-      "line": 1663,
+      "line": 1738,
       "fingerprint": "15ee3ee4908e3009"
     },
     {
@@ -13624,14 +13631,14 @@
       "name": "volumetricFogPhase",
       "kind": "function",
       "file": "src/effect/VolumetricFog.ts",
-      "line": 113,
+      "line": 141,
       "fingerprint": "de68d102b0d67b3e"
     },
     {
       "name": "weatherGust",
       "kind": "function",
       "file": "src/effect/WeatherSystem.ts",
-      "line": 820,
+      "line": 824,
       "fingerprint": "0ed07c33c3b6728d"
     },
     {

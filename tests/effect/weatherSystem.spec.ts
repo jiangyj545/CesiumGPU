@@ -3642,4 +3642,59 @@ describe('波 F-E1 · froxel 体积雾接线（VolumetricFog 可选 IPass）', (
     expect(vf.fogParams.heightScaleM).toBeCloseTo(100, 9);
     ws.destroy();
   });
+  it('【活性 / 状态 / 转移 / 后置条件】波 H-C 阴影接线：每帧 _applyVolumetricFog 调 vf.setShadowSource(_scene.shadow.receiverBinding()) —— 返回对象 → 同一引用直达；换新对象 → 下一帧新引用；返回 null / shadow 缺失 / null / receiverBinding 非函数 → null 不抛；destroy → shadowSource 归 null、再 update 不抛', () => {
+    const { ws, scene } = mkVf({ extra: { ...PAGE_LIKE, initialPreset: 'rain' } });
+    const vf = ws.volumetricFog!;
+    const seen: unknown[] = [];
+    const orig = vf.setShadowSource.bind(vf);
+    vf.setShadowSource = (src?: unknown): void => { seen.push(src); orig(src as any); };
+    // 1) 桩场景（makeScene）没有 shadow 字段：构造时已 _apply 一次（早于这里的包装）→ 已按 null 下发，不抛
+    expect(vf.shadowSource).toBeNull();
+    expect(seen).toEqual([]);                          // 包装发生在构造之后：构造那一次不在记录里
+    // 2) 注入阴影宿主（receiverBinding 形状同 ShadowMap.receiverBinding()：返回 { ubo, textureView, comparisonSampler } 或 null）
+    const binding = { ubo: {}, textureView: {}, comparisonSampler: {} };
+    let calls = 0;
+    let ret: unknown = binding;
+    (scene as any).shadow = { receiverBinding: (): unknown => { calls++; return ret; } };
+    ws.update(0.01);
+    expect(calls).toBe(1);
+    expect(seen[seen.length - 1]).toBe(binding);
+    expect(vf.shadowSource).toBe(binding);              // 同一引用直达（setShadowSource 身份比较 → 同引用不重建）
+    ws.update(0.01);
+    ws.update(0.01);
+    expect(calls).toBe(3);                              // 每帧取一次
+    expect(seen.slice(-2)).toEqual([binding, binding]);
+    // 3) 阴影宿主返回新对象（如阴影贴图重建）→ 下一帧拿到新引用
+    const binding2 = { ubo: {}, textureView: {}, comparisonSampler: {} };
+    ret = binding2;
+    ws.update(0.01);
+    expect(vf.shadowSource).toBe(binding2);
+    // 4) 未启用 / 无 caster / 未就绪 → receiverBinding() 返回 null → shadowSource === null（雾回兜底 → 无影）
+    ret = null;
+    ws.update(0.01);
+    expect(vf.shadowSource).toBeNull();
+    // 5) shadow 存在但 receiverBinding 非函数 / shadow 为 null → 按 null 下发、不抛
+    (scene as any).shadow = {};
+    expect(() => ws.update(0.01)).not.toThrow();
+    expect(vf.shadowSource).toBeNull();
+    (scene as any).shadow = null;
+    expect(() => ws.update(0.01)).not.toThrow();
+    expect(vf.shadowSource).toBeNull();
+    (scene as any).shadow = { receiverBinding: 42 };
+    expect(() => ws.update(0.01)).not.toThrow();
+    expect(vf.shadowSource).toBeNull();
+    // 6) 有源 → ws.destroy()：vf 被 destroy → shadowSource 归 null；之后 update 被忽略、不再调 setShadowSource、不抛
+    (scene as any).shadow = { receiverBinding: () => binding };
+    ws.update(0.01);
+    expect(vf.shadowSource).toBe(binding);
+    const seenBefore = seen.length;
+    ws.destroy();
+    expect(ws.volumetricFog).toBeNull();
+    expect(vf.shadowSource).toBeNull();
+    expect(() => ws.update(0.01)).not.toThrow();
+    expect(seen.length).toBe(seenBefore);
+    // 逐帧下发（包装之后）：binding ×3（同引用）→ binding2 → null ×4（ret=null / shadow={} / shadow=null / receiverBinding 非函数）→ binding；destroy 后不再下发
+    expect(seen).toEqual([binding, binding, binding, binding2, null, null, null, null, binding]);
+    expect(seen.length).toBe(seenBefore);
+  });
 });

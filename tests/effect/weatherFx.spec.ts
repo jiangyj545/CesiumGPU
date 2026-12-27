@@ -1607,9 +1607,9 @@ describe('W4 降水粒子 · Weather（世界锚定 / 连续密度 / 受光 / �
 //  - 状态：锚定模式格位相位 = ∫v dt 的分数相位（drift = wmod(frac·S − 相机/地面锚, S)）；近地密集盒权重 _boxW 首帧取目标、之后按 dt 指数平滑；
 //  - 转移：钉死 time → 相位 / 盒权 / drift 槽逐位冻结（阵风改速也不动）；time 推进 dt → 位移 = v·dt；回退 / dt ≤ 0 不变；大跳钳 0.5 s；
 //    相机从 ground 跳到 C12 → 盒高按 τ = 0.25 s 单调指数收敛；回 ground → 收敛后吸附回精确原盒（800×600×800）；
-//  - 前置条件：resolveAnchoredBox 预测 ≥ 阈值 → 原盒；NaN / 未知地形（无 scene / 采样 NaN / agl ≤ 0.05 m）→ 原盒；阈值可覆盖（雪 0.01）；
+//  - 前置条件：resolveAnchoredBox 预测 ≥ 阈值 → 原盒；NaN / 未知地形（无 scene / 采样 NaN / agl ≤ 0.05 m）→ 原盒；阈值可覆盖（雪 0.004）；
 //  - 后置条件：ground / A60 / mid / far（雨）与 ground / A60 / mid / far（雪）的盒 uniform 与未知地形时逐位相同；旧非锚定路径不经此段（既有用例）；
-//  - 不变量：A60（真值可见占比 0.086）不压缩；C12 雨盒 ≈ 87.5 × 11.65 × 87.5 m、可见雨丝数 ∈ [0.5, 1.5] × A60；雪 C12 可见雪花 ≈ 96；实例上限 8000 / 16000 未改；
+//  - 不变量：A60（真值可见占比 0.086）不压缩；C12 雨盒 ≈ 87.5 × 11.65 × 87.5 m、可见雨丝数 ∈ [0.5, 1.5] × A60；雪 C12 可见雪花 ≈ 79（126.41 × 43.83 × 126.41 m）；实例上限 8000 / 16000 未改；
 //  - 活性：平滑 3 s 内收敛到密集盒（12τ）；time 正常推进时相位按累计 v·dt 前进（mod S）。
 
 const R2_GROUND_M = 120;
@@ -1800,25 +1800,35 @@ describe('W4-R2 降水粒子 · 近地密集盒 + 相位积分（雨雪低空可
       expect(counts.far!).toBeGreaterThan(1000);     // ≈ 1500
     });
   });
-  it('【状态·前置条件·活性】雪：C12 用雪专用阈值 0.01 → 中等压缩盒（≈ 126 × 44 × 126 m）、可见雪花 ≈ 96（留白可控、不白幕）；A60 俯角 −20° 自然可见度 0.036 ≥ 0.01 仍原盒', () => {
+  it('【状态·前置条件·活性】雪：C12 雪专用阈值 0.004（波 H-R2）→ w = 117/128 档；A60 俯角 −20° 自然可见度 0.036 ≥ 0.004 仍原盒', () => {
     r2SeededRandom(0x5A0, () => {
       const h = makeW4Harness();
       const w = makeSnow(h, 0.6, r2Scene(() => R2_GROUND_M));
       const cam = r2Camera(R2_VIEW.C12);
       const u = w4Run(h, w, cam, 10);
       const box = r2Box(u);
-      expect(box.sy).toBeLessThan(80);
-      expect(box.sy).toBeGreaterThan(25);
-      expect(box.sx).toBeLessThan(200);
-      expect(box.sx).toBeGreaterThan(90);
+      // 波 H-R2（雪阈值 0.006 → 0.004）按确定性预测器重算：R3 640 样本 + 6 次二分 → w 只能取 1/128 的奇数倍。
+      // C12 雪机位在阈值 0.004 下给出 w = 117/128 = 0.9140625（0.0032–0.0046 同档；阈值 ≥ 0.0048 → 121/128 档 = 盒 126.4 × 43.8 × 126.4 m，
+      // 即旧值 0.01 与波 H-R1 的 0.006 是同一档、空操作；真机像素覆盖见 effects.md「波 H」）。
+      // 代入 anchoredBoxAtWeight：sy = 600(1−w) + 11.65w = 62.211；sx = sz = 800(1−w) + 87.444w（1.55 × 落地距离 56.415 m）= 148.679；
+      // lo = −500(1−w) + (−11.65)w → cy = lo + sy/2 = −22.512；cz = 346.41(1−w) + 28.208w = 55.553。
+      const wSnow = 117 / 128;
+      expect(box.sy).toBeCloseTo(62.2113, 3);
+      expect(box.sy).toBeCloseTo(600 * (1 - wSnow) + 11.65 * wSnow, 2);
       expect(box.sy).toBeGreaterThan(WEATHER_NEAR_GROUND_BOX.minBandM);
+      expect(box.sx).toBeCloseTo(148.6793, 2);
+      expect(box.sz).toBeCloseTo(box.sx, 3);
+      expect(box.cx).toBeCloseTo(0, 3);
+      expect(box.cy).toBeCloseTo(-22.5119, 3);
+      expect(box.cz).toBeCloseTo(55.5533, 3);
       const visOldBox = r2VisibleCount(u, seededOf(h, w), 'snow', cam, R2_VIEW.C12.agl, 0.6,
         { sx: 800, sy: 600, sz: 800, cx: 0, cy: -200, cz: 346.41 });
       const vis = r2VisibleCount(u, seededOf(h, w), 'snow', cam, R2_VIEW.C12.agl, 0.6);
       expect(visOldBox).toBeLessThan(3);
-      expect(vis).toBeGreaterThan(55);
-      expect(vis).toBeLessThan(170);
-      // 雪 A60 俯角 −20°（可见占比 0.036 > 雪阈值 0.01）→ 不压缩（与雨阈值 0.06 的行为不同 → 证明 visibleFraction 覆盖生效）
+      // 重算值 46.767（波 H-R2 阈值 0.004 / w = 117/128；阈值 ≥ 0.0048 的 121/128 档为 78.966 —— 盒体积 700,326 → 1,375,214 m³ ≈ 1.96×、
+      // 实例数不变 → 可见数 78.97 → 46.77）
+      expect(vis).toBeCloseTo(46.767, 1);
+      // 雪 A60 俯角 −20°（可见占比 0.036 > 雪阈值 0.004）→ 不压缩（与雨阈值 0.06 的行为不同 → 证明 visibleFraction 覆盖生效）
       const h2 = makeW4Harness();
       const w2 = makeSnow(h2, 0.6, r2Scene(() => R2_GROUND_M));
       const u2 = w4Run(h2, w2, r2Camera({ agl: 60, heading: 225, pitch: -20 }), 10);
@@ -1832,11 +1842,11 @@ describe('W4-R2 降水粒子 · 近地密集盒 + 相位积分（雨雪低空可
       expect(r2Box(u3).sx).toBeCloseTo(800, 1);      // 顶射线在地平线以下但落地远（ratio 1.07 ≥ 0.8）→ 只竖向压缩
     });
   });
-  it('【前置条件·转移·后置条件】resolveAnchoredBox 纯函数：p0 ≥ 0.06 → 原盒；p1 ≤ 0.06 → w = 1；否则二分到预测 ≈ 阈值；NaN / 未知地形 → 原盒；雪阈值 0.01 可覆盖', () => {
+  it('【前置条件·转移·后置条件】resolveAnchoredBox 纯函数：p0 ≥ 0.06 → 原盒；p1 ≤ 0.06 → w = 1；否则二分到预测 ≈ 阈值；NaN / 未知地形 → 原盒；雪阈值 0.004 可覆盖', () => {
     const base: AnchoredBoxContext = { areaW: 800, areaH: 600, areaD: 800, fx: 0, fy: -0.5, fz: 0.8660254, aglM: 12, tanHalfFovY: 0.32476 };
     const C = WEATHER_NEAR_GROUND_BOX;
     expect(C.visibleFraction).toBe(0.06);
-    expect(C.snowVisibleFraction).toBe(0.01);
+    expect(C.snowVisibleFraction).toBe(0.004);
     expect(C.predictSamples).toBe(640);
     // 无预测器 / 未知地形 → 原盒（w = 0，尺寸 = area，盒心 = 前向·depth/2）
     for (const ctx of [base, { ...base, aglM: null }, { ...base, aglM: 0 }, { ...base, aglM: Number.NaN }]) {
@@ -1882,11 +1892,12 @@ describe('W4-R2 降水粒子 · 近地密集盒 + 相位积分（雨雪低空可
     // NaN 预测 → 原盒
     expect(resolveAnchoredBox({ ...base, visibleFractionAt: (w) => (w === 0 ? 0.01 : Number.NaN) }).weight).toBe(0);
     expect(resolveAnchoredBox({ ...base, visibleFractionAt: () => Number.NaN }).weight).toBe(0);
-    // 阈值覆盖（雪 0.01）：p0 = 0.036 → 原盒（默认阈值下会压缩）
+    // 阈值覆盖（雪 0.004）：p0 = 0.036 → 原盒（默认阈值下会压缩）
     expect(resolveAnchoredBox({ ...base, visibleFractionAt: () => 0.036 }).weight).toBeGreaterThan(0);
     const snowCtx = resolveAnchoredBox({ ...base, visibleFraction: C.snowVisibleFraction, visibleFractionAt: () => 0.036 });
     expect(snowCtx.weight).toBe(0);
     expect(snowCtx.visibleFraction).toBe(0.036);
+    // 0.01 是「阈值覆盖」机制的独立字面量（与雪常量的取值无关）：p(w) = 0.004 + 0.06w → w = (0.01 − 0.004) / 0.06
     const snowLin = resolveAnchoredBox({ ...base, visibleFraction: 0.01, visibleFractionAt: (w) => 0.004 + 0.06 * w });
     expect(snowLin.weight).toBeCloseTo((0.01 - 0.004) / 0.06, 1);
   });

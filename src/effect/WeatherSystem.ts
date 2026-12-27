@@ -183,8 +183,12 @@ export const LIGHTNING_INTENSITY = 0.85;
  * Δsky +27.19 / Δgnd +23.13 = 1.176（13/23 单帧 < 1.2，单帧 1.056–1.288）；钉住 rng 手动 11 击 1.247（4/11 单帧 < 1.2）；
  * 合并 34 击 1.198 正压阈值 → 余量不够。自然路径扫参：0.065 → 1.282（7 击，最低 1.203）；0.06 → 1.342（9 击，2 帧 < 1.2，最低 1.158）；
  * 0.05 → 1.521（n=10，0/10 < 1.2，但单帧最低 1.201 压线）。
+ * 读数出处：上面自然路径扫参 0.065 / 0.06 两档 = 独立检查方 G-R1 读数（`.omc/tmp/weather-check/wg/gn065.json` / `gn06.json`）；
+ * 0.05 一行 = 主会话读数（`.omc/tmp/weather-check/we-main/gm05n.json`），独立检查方同参数读数 `wg/gn05.json` = 1.545、n=11、单帧最低 1.396。
  * 终值 0.045（自然路径两轮 n=23：Δsky +26.01 / Δmid +2.19 / Δgnd +17.15 ≈ 1.52；单帧 1.399–1.631，0/23 < 1.2；Δgnd 区间 15.83–18.79）
  * —— 兼顾「云 ÷ 地 ≥ 1.2 有余量」与「下半带 Δgnd ≥ +12 仍可见」（叠层全关时下半带仅 +1.8）。自然路径 = 不打桩、每击首张可捕获帧。
+ * 终值独立复核（独立检查 G-R2，静默基线 4 轮共 45 击）：Δsky +27.076 / Δmid +2.100 / Δgnd +16.964 = 1.596，单帧 1.384–1.822，
+ * 0/45 < 1.2；剔除闪电本体 1.670；钉 rng 手动 6 击 1.698。
  */
 export const LIGHTNING_INTENSITY_VOLUME_CLOUD = 0.045;
 /**
@@ -1793,7 +1797,9 @@ export class WeatherSystem {
    * - 环境项 = 雾色 tint × σ_vf × {@link VOLUMETRIC_FOG_AMBIENT_GAIN}（线性 RGB 每米内散射）；
    * - 太阳项：sunDir = `_sunDirTowardSun()`（与雾散射 / GodRays 同源）；sunColor = 首盏灯色 × 灯强；
    *   gain = σ_vf × {@link VOLUMETRIC_FOG_SUN_GAIN}；无太阳 / 无灯 → `setSun(null, …)` 关闭太阳项；
-   * - 风取状态 `windDirDeg / windSpeedMs`；显隐随 `_hidden`。
+   * - 风取状态 `windDirDeg / windSpeedMs`；显隐随 `_hidden`；
+   * - 阴影源（波 H-C）= `scene.shadow.receiverBinding()`（CSSM 级联阴影，喂给 froxel 注入的太阳项；未启用 / 无 caster / 未就绪 → null
+   *   → 雾无影）；桩场景没有 `shadow` 字段时按 null 下发；同一对象引用每帧零开销（VolumetricFog.setShadowSource 身份比较）。
    */
   private _applyVolumetricFog(): void {
     const vf = this._vfog;
@@ -1822,6 +1828,10 @@ export class WeatherSystem {
       vf.setSun(null, [0, 0, 0], 0);
     }
     vf.setWind(s.windDirDeg, s.windSpeedMs);
+    // 波 H-C：froxel 太阳项的 CSSM 阴影源。测试桩 _scene 可能没有 shadow 字段 / receiverBinding 方法 → 可选防御，一律不抛。
+    const shadowHost = (this._scene as Partial<Scene>).shadow;
+    const shadowSrc = shadowHost && typeof shadowHost.receiverBinding === 'function' ? shadowHost.receiverBinding() : null;
+    vf.setShadowSource(shadowSrc);
   }
 
   /**

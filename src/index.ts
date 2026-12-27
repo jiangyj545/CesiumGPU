@@ -592,7 +592,7 @@ export type {
 } from './effect/LensDroplets';
 // 波 F-E1：froxel 体积雾（160×90×32 视锥体素；太阳单散射 + Chapman 透过率 + 3D 噪声调密度；独立可选 IPass，缺省不挂载；纯加色或预乘消光两模式）
 export { VolumetricFog, froxDistM, froxDsM, volumetricFogPhase } from './effect/VolumetricFog';
-export type { VolumetricFogCamera, VolumetricFogFogParams, VolumetricFogSun, VolumetricFogPhase, VolumetricFogWind } from './effect/VolumetricFog';
+export type { VolumetricFogCamera, VolumetricFogFogParams, VolumetricFogSun, VolumetricFogPhase, VolumetricFogWind, VolumetricFogShadowSource } from './effect/VolumetricFog';
 
 // Gimbal video overlay（云台视频流贴地投影，device_osd 遥测驱动）
 export { VideoOverlay } from './media/VideoOverlay';

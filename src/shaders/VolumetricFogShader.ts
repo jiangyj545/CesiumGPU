@@ -14,7 +14,15 @@ import { FULLSCREEN_VS } from './postprocess/Fullscreen';
  * 缺省不被任何页面挂载（主会话探针 / 接线轨决定挂载点）；未挂载 = 零命令、零回归。
  *
  * 资源：
- *   compute（froxel_inject）: binding 0 uniform（160 B）+ binding 1 texture_storage_3d<rgba16float, write>
+ *   compute（froxel_inject）: 组 0 = binding 0 uniform（160 B）+ binding 1 texture_storage_3d<rgba16float, write>；
+ *     组 1（波 H-C 太阳阴影）= binding 0 uniform（CSSM 接收端 UBO 512 B，`ShadowUniforms` 布局与 ShadowShader 接收端逐成员相同）
+ *     + binding 1 texture_depth_2d_array（3 层 CSSM 级联深度）+ binding 2 sampler_comparison。
+ *     阴影采样口径：CSSM 精确路径 —— pos = relEye + camToCenter[ci].xyz（relEye = 相机 → froxel 中心的归一化向量 dir·tC/R，
+ *     无 normal offset）；biasM = params2.w + texelM·camToCenter[ci].w·FROXEL_FOG_SHADOW_BIAS_SLOPE；固定 3×3 PCF（不跑 PCSS、
+ *     不随 params2.x 变）；级联过渡带 FROXEL_FOG_SHADOW_BLEND_FRACTION 内与下一级联 smoothstep 混合（末级淡出到 1.0）；
+ *     出界 / 阴影关（params.x < 0.5）→ 1.0。无阴影源时组 1 绑兜底（全零 UBO → params.x = enabled = 0 → 可见度恒 1.0 →
+ *     太阳项 × 1.0 逐位不变；1×1 depth32float + 比较采样器占位）。由 WeatherSystem._applyVolumetricFog 喂
+ *     （scene.shadow.receiverBinding() → VolumetricFog.setShadowSource）。
  *   composite（fs_composite）: binding 0 uniform + 1 texture_3d<f32>（可过滤）+ 2 sampler（filtering）
  *                             + 3 texture_2d<f32>（unfilterable-float，G-Buffer worldPos）+ 4 sampler（non-filtering）
  *   3D 纹理 = 160 × 90 × 32 rgba16float（STORAGE_BINDING | TEXTURE_BINDING；同一 view 先 storage 写、后采样读，
@@ -170,12 +178,118 @@ fn froxelValueNoise(p : vec3<f32>) -> f32 {
 }
 `;
 
+/** 阴影接收端 UBO 字节数（= ShadowMap.SHADOW_RECEIVER_UBO_SIZE；布局单一来源 SHADOW_RECEIVER_OFFSETS）。 */
+export const FROXEL_FOG_SHADOW_UNIFORM_BYTES = 512;
+/** 雾的斜率偏置系数（tanθ 口径）：雾悬在空中没有自阴影痤疮 → 固定 1 个纹素当量（远小于接收端 8 倍上限 → 影子不被推离物体）。 */
+export const FROXEL_FOG_SHADOW_BIAS_SLOPE = 1.0;
+/** 固定 3×3 PCF 的纹素半径：偏移 ±1 纹素 × 该值 / params.w（不跑 PCSS）。 */
+export const FROXEL_FOG_SHADOW_PCF_TEXELS = 1.0;
+/** 级联过渡带占该级联跨度的比例（= 接收端 cssmBlendFraction，ShadowShader.ts）。 */
+export const FROXEL_FOG_SHADOW_BLEND_FRACTION = 0.1;
+
+/**
+ * froxel 注入的太阳阴影可见度片段（compute，@group(1)）：按雾格子的世界位置采样 CSSM 级联阴影深度图。
+ * - 结构体 ShadowUniforms 与 ShadowShader.ts 接收端的 struct ShadowUniforms 逐成员相同（名字 / 顺序 / 类型）——
+ *   512 B 接收端 UBO 的布局靠它对上；三个绑定由 VolumetricFog 组 1 的 bind group 提供（缺省 = 兜底全零 UBO + 1×1 depth）。
+ * - 只管「太阳项」：可见度 ∈ [0,1]（1 = 全光照）由调用方乘进太阳单散射；环境项 / 透射率 / 噪声不乘。
+ * - 走 CSSM 精确路径（相机相对小量 relEye + camToCenter[ci].xyz 乘无平移光源矩阵）；雾点没有表面法线 → 不做 normal offset；
+ *   固定 3×3 PCF（9 次 textureSampleCompareLevel —— 非 Level 版本在 compute 里不允许；不跑 PCSS：46 万格子每格 34 次采样太贵，
+ *   柔边交给 froxel 分辨率与 3D 纹理线性过滤）。
+ * - 阴影关（params.x < 0.5）/ 超出级联覆盖范围 → 1.0（调用方乘 1.0 逐位恒等 → 无阴影源时零回归）。
+ */
+export const FROXEL_FOG_SHADOW_WGSL = /* wgsl */ `
+struct ShadowUniforms {
+  cascadeMatrix  : array<mat4x4<f32>, 3>,
+  splitEnds      : vec4<f32>,
+  texelSizes     : vec4<f32>,
+  params         : vec4<f32>,
+  cascadeRotProj : array<mat4x4<f32>, 3>,
+  camToCenter    : array<vec4<f32>, 3>,
+  params2        : vec4<f32>,
+  zRanges        : vec4<f32>,
+}
+@group(1) @binding(0) var<uniform> fogShadow : ShadowUniforms;
+@group(1) @binding(1) var fogShadowTex : texture_depth_2d_array;
+@group(1) @binding(2) var fogShadowCmp : sampler_comparison;
+
+const FROXEL_SHADOW_BIAS_SLOPE : f32 = ${FROXEL_FOG_SHADOW_BIAS_SLOPE.toFixed(1)};
+const FROXEL_SHADOW_PCF_TEXELS : f32 = ${FROXEL_FOG_SHADOW_PCF_TEXELS.toFixed(1)};
+const FROXEL_SHADOW_BLEND_FRACTION : f32 = ${FROXEL_FOG_SHADOW_BLEND_FRACTION.toFixed(1)};
+
+// 按视距（归一化单位）选级联；超出覆盖范围返回 -1（无阴影）。与接收端 cssmSelectCascade 同口径。
+fn froxelShadowCascade(viewDist : f32) -> i32 {
+  if (viewDist < fogShadow.splitEnds.x) { return 0; }
+  if (viewDist < fogShadow.splitEnds.y) { return 1; }
+  if (viewDist < fogShadow.splitEnds.z) { return 2; }
+  return -1;
+}
+
+// 固定 3×3 PCF（比较采样器 nearest → 每次 0 / 1；9 次求平均）。不随 params2.x 变（不跑 PCSS）。
+fn froxelShadowPcf3x3(uv : vec2<f32>, ci : i32, refDepth : f32) -> f32 {
+  let texelUV = FROXEL_SHADOW_PCF_TEXELS / fogShadow.params.w;
+  var sum = 0.0;
+  for (var dy : i32 = -1; dy <= 1; dy++) {
+    for (var dx : i32 = -1; dx <= 1; dx++) {
+      let tap = uv + vec2<f32>(f32(dx), f32(dy)) * texelUV;
+      sum = sum + textureSampleCompareLevel(fogShadowTex, fogShadowCmp, tap, ci, refDepth);
+    }
+  }
+  return sum / 9.0;
+}
+
+// 单个级联的可见度（1 = 全光照，0 = 全影；出界也返回 1）。精确路径：
+// pos = relEye + camToCenter[ci].xyz（相机相对级联中心的小量；无 normal offset —— 雾点没有表面法线）。
+// 偏置 tanθ 固定取 1.0：biasM = params2.w + texelM * camToCenter[ci].w * FROXEL_SHADOW_BIAS_SLOPE（米）。
+fn froxelShadowCascadeFactor(ci : i32, relEye : vec3<f32>) -> f32 {
+  let texelW = select(select(fogShadow.texelSizes.x, fogShadow.texelSizes.y, ci == 1), fogShadow.texelSizes.z, ci == 2);
+  let zRange = select(select(fogShadow.zRanges.x, fogShadow.zRanges.y, ci == 1), fogShadow.zRanges.z, ci == 2);
+  let pos = relEye + fogShadow.camToCenter[ci].xyz;
+  let lp = fogShadow.cascadeRotProj[ci] * vec4<f32>(pos, 1.0);
+  let proj = lp.xyz / lp.w;
+  if (proj.x < -1.0 || proj.x > 1.0 || proj.y < -1.0 || proj.y > 1.0 || proj.z < 0.0 || proj.z >= 1.0) {
+    return 1.0;
+  }
+  let uv = vec2<f32>(proj.x * 0.5 + 0.5, 0.5 - 0.5 * proj.y);
+  let texelM = texelW * fogShadow.zRanges.w;
+  let biasM = fogShadow.params2.w + texelM * fogShadow.camToCenter[ci].w * FROXEL_SHADOW_BIAS_SLOPE;
+  let refDepth = proj.z - biasM / (zRange * fogShadow.zRanges.w);
+  return froxelShadowPcf3x3(uv, ci, refDepth);
+}
+
+// 太阳可见度（1 = 全光照，0 = 全影；阴影关 / 超出覆盖范围恒 1.0）。relEye / viewDist 均为归一化单位（地球半径 = 1）。
+// 级联过渡带 [farEnd − band, farEnd]（band = 该级联跨度 × FROXEL_SHADOW_BLEND_FRACTION）内同时算本级联与下一级联，
+// 按视距 smoothstep 混合；最后一级在带内淡出到 1.0。带外 w = 0，只算一次。与接收端 cssmShadowFactor 同口径。
+fn froxelShadowVisibility(relEye : vec3<f32>, viewDist : f32) -> f32 {
+  if (fogShadow.params.x < 0.5) { return 1.0; }
+  let ci = froxelShadowCascade(viewDist);
+  if (ci < 0) { return 1.0; }
+  let farEnd = select(select(fogShadow.splitEnds.x, fogShadow.splitEnds.y, ci == 1), fogShadow.splitEnds.z, ci == 2);
+  let nearEnd = select(select(0.0, fogShadow.splitEnds.x, ci == 1), fogShadow.splitEnds.y, ci == 2);
+  let band = (farEnd - nearEnd) * FROXEL_SHADOW_BLEND_FRACTION;
+  let t = clamp((viewDist - (farEnd - band)) / max(band, 1e-12), 0.0, 1.0);
+  let w = t * t * (3.0 - 2.0 * t);
+  let f0 = froxelShadowCascadeFactor(ci, relEye);
+  var f1 = f0;
+  if (w > 0.0) {
+    if (ci == 2) {
+      f1 = 1.0;
+    } else {
+      f1 = froxelShadowCascadeFactor(ci + 1, relEye);
+    }
+  }
+  return mix(f0, f1, w);
+}
+`;
+
 /**
  * froxel 注入（compute）：逐格子算太阳单散射（线性辐射率/米）与段透射率，写入 storage 3D 纹理。
+ * 波 H-C：太阳项乘 {@link FROXEL_FOG_SHADOW_WGSL} 的 froxelShadowVisibility（组 1 的 CSSM 级联阴影采样）；
+ * u.ambientG.w（太阳增益）≤ 0 时跳过采样（太阳项恒 0）；阴影关时可见度 = 1.0 → 太阳项逐位不变。
  */
 export const FROXEL_FOG_INJECT_SHADER = `${FROXEL_FOG_COMMON_WGSL}
 @group(0) @binding(0) var<uniform> u : FroxelUniforms;
 @group(0) @binding(1) var volumeOut : texture_storage_3d<rgba16float, write>;
+${FROXEL_FOG_SHADOW_WGSL}
 
 // 流动噪声密度倍率（1 ± amp·(2n−1)）：世界 ECEF 米坐标 2 倍频值噪声（风平流 + 按 froxel 足迹淡出）；
 // compute 里由 if (u.fogCfg.z > 0.0) 门控，amp ≤ 0 时不求值（m = 1 逐位等价无噪声）。
@@ -228,7 +342,15 @@ fn froxel_inject(@builtin(global_invocation_id) gid : vec3<u32>) {
   let sunMu = max(dot(u.sunDirG.xyz, upW), 0.05);
   let tauSun = u.camFwdS.w * hs * rho / sunMu;
   let tSun = exp(-min(tauSun, 20.0));
-  let lPerM = u.sunColG.rgb * (u.ambientG.w * phase * tSun) * rho + u.ambientG.rgb * rho;
+  // 波 H-C：太阳项乘 CSSM 阴影可见度 vis（组 1）。relEye = dir * tNorm（相机 → froxel 中心的归一化向量），
+  // viewDist = tNorm = tC / FROXEL_EARTH_R。太阳增益 u.ambientG.w ≤ 0 → 太阳项恒 0，省掉阴影采样；
+  // 阴影关时 froxelShadowVisibility 立即返回 1.0 → 乘 1.0 逐位恒等（无阴影源零回归）。环境项不乘 vis。
+  var vis = 1.0;
+  if (u.ambientG.w > 0.0) {
+    let tNorm = tC / FROXEL_EARTH_R;
+    vis = froxelShadowVisibility(dir * tNorm, tNorm);
+  }
+  let lPerM = u.sunColG.rgb * (u.ambientG.w * phase * tSun * vis) * rho + u.ambientG.rgb * rho;
   let ts = exp(-sigmaLocal * ds);
   textureStore(volumeOut, vec3<i32>(gid), vec4<f32>(lPerM, ts));
 }

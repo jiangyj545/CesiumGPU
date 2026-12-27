@@ -206,11 +206,30 @@ describe('F6/W3 LightingPass.setWeatherSurface（组 0 binding 2，32 B，缺省
       expect(src).toContain('let relief = clamp(baseLum / 0.30, 0.55, 1.12);');
       expect(src).toContain('a = mix(a, vec3<f32>(0.82, 0.85, 0.90) * relief, gWeatherSnow);');
       expect(src).toContain('a = mix(a, vec3<f32>(0.04, 0.05, 0.06), gWeatherPuddle * 0.85);');
-      // W3-R2 prepare：湿掩膜 / 积水（puddleAmount 曲线 0.35–0.90，成片阈值 0.42–0.64）/ 只雨门控 / 涟漪 / 溅水门控。
+      // W3-R2 → 波 H-R1 → 波 H-R2 prepare：湿掩膜 / 积水（puddleAmount 曲线 0.25–1.0；成片阈值带 [0.42, 0.68] + pudFill 上移、幅度 pudAmp 饱和 = 连续水深 d）/ 只雨门控 / 涟漪 / 溅水门控。
       expect(src).toContain('fn weatherSurfacePrepare(rawNormal: vec3<f32>, rawWorldPos: vec3<f32>, px: vec2<f32>) {');
       expect(src).toContain('let wetMask = wet * (0.35 + 0.65 * smoothstep(0.0, 0.6, up));');
       expect(src).toContain('let pudAmt = smoothstep(WX_PUD_WET_LO, WX_PUD_WET_HI, wet);');
-      expect(src).toContain('gWeatherPuddle = clamp(pudAmt * smoothstep(WX_PUD_SOLID_LO, WX_PUD_SOLID_HI, n) * smoothstep(0.55, 0.90, up) * liquid, 0.0, 1.0);');
+      // 波 H-R2 两段式：pudFill（湿度不足时成片阈值带上移）+ pudAmp（积水幅度饱和）；朝上门控 smoothstep(0.55, 0.90, up) × liquid 与 clamp 不变。
+      expect(src).toContain('let pudFill = (1.0 - pudAmt) * WX_PUD_FILL;');
+      expect(src).toContain('let pudAmp = smoothstep(0.0, WX_PUD_AMP_SAT, pudAmt);');
+      expect(src).toContain('gWeatherPuddle = clamp(pudAmp * smoothstep(WX_PUD_SOLID_LO + pudFill, WX_PUD_SOLID_HI + pudFill, n) * smoothstep(0.55, 0.90, up) * liquid, 0.0, 1.0);');
+      expect(src).not.toContain('clamp(pudAmt * smoothstep(WX_PUD_SOLID_LO, WX_PUD_SOLID_HI, n)');   // 旧式（pudAmt 直乘、阈值带不上移）已替换
+      // 波 H-R1 水洼形态：分布场 = 跨 tile 64 m 大尺度 + 8 m 中尺度 + 2 m 细碎（权重走 WX_PUD_WGT_*）；微倾 = 8 m 层前向差分梯度投到切平面。
+      expect(src).toContain('fn weatherPuddleLarge(l: vec2<f32>, tile: vec2<f32>, tilesPerCell: f32) -> f32 {');
+      expect(src).toContain('let cell = floor(tile / tilesPerCell);');
+      expect(src).toContain('let f = (tile - cell * tilesPerCell + l / WX_TILE_M) / tilesPerCell;');
+      expect(src).toContain('return weatherPuddleLarge(l, tile, WX_PUD_LARGE_TILES) * WX_PUD_WGT_LARGE + nMid * WX_PUD_WGT_MID');
+      expect(src).toContain('+ weatherTileVnoise(l, tile, 8.0) * WX_PUD_WGT_SMALL;');
+      expect(src).toContain('let nMid = weatherTileVnoise(l, tile, 2.0);');
+      expect(src).toContain('let n = weatherPuddleField(l, tile, nMid);');
+      expect(src).not.toContain('weatherPuddleField(l, tile);');   // 旧两层签名已替换
+      expect(src).toContain('let gx = weatherTileVnoise(l + vec2<f32>(WX_PUD_TILT_STEP_M, 0.0), tile, 2.0) - nMid;');
+      expect(src).toContain('let gz = weatherTileVnoise(l + vec2<f32>(0.0, WX_PUD_TILT_STEP_M), tile, 2.0) - nMid;');
+      expect(src).toContain('let gTilt = vec3<f32>(gx, 0.0, gz);');
+      expect(src).toContain('gWeatherPuddleTilt = gTilt - upTilt * dot(gTilt, upTilt);');
+      expect(src).toContain('var<private> gWeatherPuddleTilt : vec3<f32> = vec3<f32>(0.0, 0.0, 0.0);');
+      expect(src).toContain('gWeatherPuddle = 0.0;\n  gWeatherPuddleTilt = vec3<f32>(0.0, 0.0, 0.0);\n  gWeatherRipple = vec3<f32>(0.0, 0.0, 0.0);');
       expect(src).toContain('let rainOnly = 1.0 - smoothstep(0.06, 0.25, snowCov);');
       expect(src).toContain('let rippleAmt = clamp(precip * 1.2, 0.0, 1.0) * wet * liquid * rainOnly;');
       expect(src).toContain('if (rippleAmt > 0.0 && distM < WX_RIPPLE_FADE_HI_M) {');
@@ -238,7 +257,21 @@ describe('F6/W3 LightingPass.setWeatherSurface（组 0 binding 2，32 B，缺省
       expect(src).toContain('outC += skyProxy * (gWeatherWetMask * WX_SHEEN_GAIN * liquid * pbrAtten);');   // sheen 不乘 farFade（≈ R1 旧 sheen 量级）
       expect(src).toContain('outC += envW * (Fw * wetFilm * wetGain * WX_FILM_GAIN * gWeatherFarFade * pbrAtten);');
       expect(src).toContain('let F = WX_PUD_F0 + (1.0 - WX_PUD_F0) * pow(1.0 - ndv, WX_PUD_POW);');
-      expect(src).toContain('outC += env * (F * gWeatherPuddle * wetGain * WX_PUD_GAIN * gWeatherFarFade * pbrAtten);');
+      // 波 H-R1 积水辐射：反射法线 nP = normalize(nW + tilt × WX_PUD_TILT)，Fresnel ndv 与反射方向都用 nP；env 再乘天光方向性 sunAz。
+      expect(src).toContain('let nP = normalize(nW + gWeatherPuddleTilt * WX_PUD_TILT);');
+      expect(src).toContain('let ndv = clamp(dot(nP, viewDir), 0.0, 1.0);');
+      expect(src).toContain('let R = reflect(-viewDir, nP);');
+      expect(src).toContain('let toSun = -lighting.lights[0].direction.xyz;');
+      expect(src).toContain('let Rh = R - upW * dot(R, upW);');
+      expect(src).toContain('let Sh = toSun - upW * dot(toSun, upW);');
+      expect(src).toContain('if (rhLen > 1e-6 && shLen > 1e-6) {');
+      expect(src).toContain('az = max(dot(Rh / rhLen, Sh / shLen), 0.0);');
+      expect(src).toContain('let sunAz = 1.0 + WX_PUD_SUN_AZ_GAIN * pow(az, WX_PUD_SUN_AZ_POW);');
+      expect(src).toContain('outC += env * (F * gWeatherPuddle * wetGain * WX_PUD_GAIN * gWeatherFarFade * pbrAtten * sunAz);');
+      expect(src).not.toContain('outC += env * (F * gWeatherPuddle * wetGain * WX_PUD_GAIN * gWeatherFarFade * pbrAtten);');   // R2 旧式（无 sunAz）已替换
+      // 湿膜 (2) 仍用 nW / 旧式；太阳镜面项仍用 nW 且公式未动。
+      expect(src).toContain('let envW = weatherEnvColor(reflect(-viewDir, nW), upW);');
+      expect(src).toContain('let ndh = max(dot(nW, H), 0.0);');
       expect(src).toContain('sun += pow(ndh, WX_PUD_SUN_POW) * lighting.lights[i].color.rgb * ndl;');
       expect(src).toContain('outC += min(sun * (gWeatherPuddle * WX_PUD_SUN_GAIN * gWeatherFarFade * pbrAtten), vec3<f32>(WX_PUD_SUN_CAP));');
       expect(src).toContain('outC += skyProxy * (gWeatherRippleCrest * WX_RIPPLE_CREST_GAIN * gWeatherFarFade * pbrAtten);');
@@ -323,10 +356,10 @@ describe('W3 天气地表（波 C）：uniform 打包 / 偏移 / 阈值纯函数
     expect(LIGHTING_SHADER).toContain('anim   : vec4<f32>,   // @16 x=timeSec y=camRelX z=camRelZ w=tileIndexZ');
   });
 
-  it('【状态·转移·单调】puddleAmount = smoothstep(0.35, 0.90, wetness)（R2）：≤0.35 恒 0、0.625 → 0.5、≥0.90 → 1；drizzle 0.50 < rain 0.85 < heavyRain 1.0 严格递增；反射强度 weatherPuddleAmount·wetGain 随湿度严格递增', () => {
-    for (const w of [-1, 0, 0.25, 0.35]) expect(weatherPuddleAmount(w)).toBe(0);
-    for (const w of [0.90, 1, 1.7]) expect(weatherPuddleAmount(w)).toBe(1);
-    expect(weatherPuddleAmount(0.625)).toBeCloseTo(0.5, 12);
+  it('【状态·转移·单调】puddleAmount = smoothstep(0.25, 1.0, wetness)（波 H-R2 重标定）：≤0.25 恒 0、0.625 → 0.5、≥1.0 → 1；drizzle 0.50 < rain 0.85 < heavyRain 1.0 严格递增；反射强度 weatherPuddleAmount·wetGain 随湿度严格递增；两段式 pudFill / pudAmp 语义', () => {
+    for (const w of [-1, 0, 0.25]) expect(weatherPuddleAmount(w)).toBe(0);
+    for (const w of [1.0, 1.7]) expect(weatherPuddleAmount(w)).toBe(1);
+    expect(weatherPuddleAmount(0.625)).toBeCloseTo(0.5, 12);   // 新中点 (0.25 + 1.0) / 2 = 0.625
     expect(weatherPuddleAmount(Number.NaN)).toBe(0);
     let prev = -1;
     for (let w = 0; w <= 1.0001; w += 0.01) {
@@ -334,19 +367,33 @@ describe('W3 天气地表（波 C）：uniform 打包 / 偏移 / 阈值纯函数
       expect(v).toBeGreaterThanOrEqual(prev);
       prev = v;
     }
-    // 三档预设 wetness（drizzle 0.50 / rain 0.85 / heavyRain 1.0）：积水量严格递增（R1 的 0.45–0.95 让 drizzle≈0、rain 0.896）。
+    // 三档预设 wetness（drizzle 0.50 / rain 0.85 / heavyRain 1.0）：积水量严格递增（波 H-R2：0.2593 < 0.8960 < 1；W3-R2 旧式 0.35–0.90 给 0.1826 / 0.9767）。
     const T = WEATHER_SURFACE_TUNING;
     const wetGain = (w: number): number => T.wetGainLo + (T.wetGainHi - T.wetGainLo) * w;
     const reflStrength = (w: number): number => weatherPuddleAmount(w) * wetGain(w);   // 积水反射 ∝ pudAmt × wetGain
-    expect(weatherPuddleAmount(0.50)).toBeCloseTo(0.1826, 3);
-    expect(weatherPuddleAmount(0.85)).toBeCloseTo(0.9767, 3);
+    expect(weatherPuddleAmount(0.50)).toBeCloseTo(0.2593, 3);
+    expect(weatherPuddleAmount(0.85)).toBeCloseTo(0.8960, 3);
     expect(weatherPuddleAmount(0.50)).toBeLessThan(weatherPuddleAmount(0.85));
     expect(weatherPuddleAmount(0.85)).toBeLessThan(weatherPuddleAmount(1.0));
     expect(reflStrength(0.25)).toBe(0);
+    expect(reflStrength(0.50)).toBeCloseTo(0.2399, 3);   // 0.2593 × (0.70 + 0.45 × 0.50) = 0.2593 × 0.925
+    expect(reflStrength(0.85)).toBeCloseTo(0.9699, 3);   // 0.8960 × (0.70 + 0.45 × 0.85) = 0.8960 × 1.0825
     expect(reflStrength(0.50)).toBeLessThan(reflStrength(0.85));
     expect(reflStrength(0.85)).toBeLessThan(reflStrength(1.0));
     expect(reflStrength(1.0)).toBeCloseTo(T.wetGainHi, 12);
-    for (let w = 0.36; w <= 1.0001; w += 0.02) expect(reflStrength(w)).toBeGreaterThan(reflStrength(w - 0.02));
+    for (let w = 0.26; w <= 1.0001; w += 0.02) expect(reflStrength(w)).toBeGreaterThan(reflStrength(w - 0.02));   // 起点 = puddleWetLo + 0.01
+    // 波 H-R2 两段式（TS 镜像，WGSL 同式见下方源码钉值）：pudFill = (1 − pudAmt)·puddleFillSpread 抬高成片阈值带；pudAmp = smoothstep(0, puddleAmpSat, pudAmt) 饱和幅度。
+    const ss = (a: number, b: number, x: number): number => { const t = Math.min(Math.max((x - a) / (b - a), 0), 1); return t * t * (3 - 2 * t); };
+    const pudFill = (w: number): number => (1 - weatherPuddleAmount(w)) * T.puddleFillSpread;
+    const pudAmp = (w: number): number => ss(0, T.puddleAmpSat, weatherPuddleAmount(w));
+    expect(pudFill(0.85)).toBeCloseTo(0.0624, 4);       // rain：(1 − 0.896) × 0.60 → 成片明显少于暴雨
+    expect(pudFill(1.0)).toBe(0);                        // heavyRain：阈值带不上移 → 成片最多
+    expect(pudFill(0.50)).toBeCloseTo(0.444, 3);         // drizzle：(1 − 0.2593) × 0.60 → 阈值带 [0.864, 1.124]，只剩零散小洼
+    expect(pudFill(0.50)).toBeGreaterThan(pudFill(0.85));
+    expect(pudAmp(0.85)).toBe(1);                        // 中雨幅度已饱和（pudAmt 0.896 > puddleAmpSat 0.80）
+    expect(pudAmp(1.0)).toBe(1);
+    expect(pudAmp(0.50)).toBeCloseTo(0.247, 3);          // 毛毛雨幅度弱
+    expect(T.puddleSolidLo + pudFill(1.0)).toBeLessThan(T.puddleSolidLo + pudFill(0.85));
     // 着色器同式（阈值由 WX_* 常量给出）：prepare 门控 + 20 km 预算闸。
     expect(LIGHTING_SHADER).toContain('let pudAmt = smoothstep(WX_PUD_WET_LO, WX_PUD_WET_HI, wet);');
     expect(LIGHTING_SHADER).toContain('if (pudAmt > 0.0 && distM < 20000.0) {');
@@ -376,12 +423,19 @@ describe('W3 天气地表（波 C）：uniform 打包 / 偏移 / 阈值纯函数
   it('【不变量·对账】WEATHER_SURFACE_TUNING 每个数值 ↔ WGSL WX_* 常量字面值逐一相等（两处必须同步）', () => {
     const T = WEATHER_SURFACE_TUNING as Record<string, number>;
     const MAP: [string, string, string][] = [
-      ['wetGainLo', 'WX_WET_GAIN_LO', '0.70'], ['wetGainHi', 'WX_WET_GAIN_HI', '1.45'], ['sheenGain', 'WX_SHEEN_GAIN', '0.04'],
+      ['wetGainLo', 'WX_WET_GAIN_LO', '0.70'], ['wetGainHi', 'WX_WET_GAIN_HI', '1.15'], ['sheenGain', 'WX_SHEEN_GAIN', '0.04'],
       ['filmF0', 'WX_FILM_F0', '0.02'], ['filmPow', 'WX_FILM_POW', '5.0'], ['filmGain', 'WX_FILM_GAIN', '0.38'],
-      ['envHorizon', 'WX_ENV_HORIZON', '1.6'], ['envZenith', 'WX_ENV_ZENITH', '1.0'], ['envApLo', 'WX_ENV_AP_LO', '0.75'], ['envApHi', 'WX_ENV_AP_HI', '2.2'],
+      ['envHorizon', 'WX_ENV_HORIZON', '1.3'], ['envZenith', 'WX_ENV_ZENITH', '1.0'], ['envApLo', 'WX_ENV_AP_LO', '0.75'], ['envApHi', 'WX_ENV_AP_HI', '2.2'],
       ['farFadeLoM', 'WX_FAR_FADE_LO_M', '220.0'], ['farFadeHiM', 'WX_FAR_FADE_HI_M', '1000.0'], ['farFloor', 'WX_FAR_FLOOR', '0.20'],
-      ['puddleWetLo', 'WX_PUD_WET_LO', '0.35'], ['puddleWetHi', 'WX_PUD_WET_HI', '0.90'], ['puddleSolidLo', 'WX_PUD_SOLID_LO', '0.42'], ['puddleSolidHi', 'WX_PUD_SOLID_HI', '0.64'],
-      ['puddleF0', 'WX_PUD_F0', '0.08'], ['puddlePow', 'WX_PUD_POW', '3.5'], ['puddleGain', 'WX_PUD_GAIN', '1.05'],
+      ['puddleWetLo', 'WX_PUD_WET_LO', '0.25'], ['puddleWetHi', 'WX_PUD_WET_HI', '1.0'], ['puddleSolidLo', 'WX_PUD_SOLID_LO', '0.42'], ['puddleSolidHi', 'WX_PUD_SOLID_HI', '0.68'],
+      // 波 H-R2 两段式新增 2 键（湿度不足时阈值带上移幅度 / 积水幅度饱和点）——同样逐项对账 + 参与变异。
+      ['puddleFillSpread', 'WX_PUD_FILL', '0.60'], ['puddleAmpSat', 'WX_PUD_AMP_SAT', '0.80'],
+      // 波 H-R1 新增 8 键（水洼形态：大尺度 64 m / 权重 / 微倾 / 太阳方位）——同样逐项对账 + 参与变异。
+      ['puddleWgtLarge', 'WX_PUD_WGT_LARGE', '0.50'], ['puddleWgtMid', 'WX_PUD_WGT_MID', '0.35'], ['puddleWgtSmall', 'WX_PUD_WGT_SMALL', '0.15'],
+      ['puddleLargeTiles', 'WX_PUD_LARGE_TILES', '4.0'],
+      ['puddleTilt', 'WX_PUD_TILT', '0.20'], ['puddleTiltStepM', 'WX_PUD_TILT_STEP_M', '2.0'],
+      ['puddleSunAzGain', 'WX_PUD_SUN_AZ_GAIN', '0.45'], ['puddleSunAzPow', 'WX_PUD_SUN_AZ_POW', '1.5'],
+      ['puddleF0', 'WX_PUD_F0', '0.05'], ['puddlePow', 'WX_PUD_POW', '4.0'], ['puddleGain', 'WX_PUD_GAIN', '0.70'],
       ['puddleSunPow', 'WX_PUD_SUN_POW', '220.0'], ['puddleSunGain', 'WX_PUD_SUN_GAIN', '4.0'], ['puddleSunCap', 'WX_PUD_SUN_CAP', '0.9'],
       ['rippleNormal', 'WX_RIPPLE_NORMAL', '0.42'], ['rippleCrestGain', 'WX_RIPPLE_CREST_GAIN', '0.30'],
       ['rippleFadeLoM', 'WX_RIPPLE_FADE_LO_M', '40.0'], ['rippleFadeHiM', 'WX_RIPPLE_FADE_HI_M', '140.0'],
@@ -401,6 +455,34 @@ describe('W3 天气地表（波 C）：uniform 打包 / 偏移 / 阈值纯函数
     expect(T.rippleNormal).toBeGreaterThan(0.11);
     expect(T.splashLifeSec).toBeGreaterThan(0.18);
     expect(T.splashRadiusM).toBeGreaterThan(0.12);
+    // 对账表共 52 键（W3-R2 42 键 + 波 H-R1 8 键 + 波 H-R2 2 键）；三权重严格和为 1（±1e-9）；Lo < Hi；largeTiles 为整数 ≥ 1；波 H-R2 两段式常量取值域。
+    expect(MAP).toHaveLength(52);
+    expect(Object.keys(T)).toHaveLength(52);
+    expect(T.puddleFillSpread).toBeGreaterThan(0);       // 波 H-R2 两段式：阈值带上移幅度 > 0
+    expect(T.puddleAmpSat).toBeGreaterThan(0);           // 幅度饱和点 ∈ (0, 1]
+    expect(T.puddleAmpSat).toBeLessThanOrEqual(1);
+    expect(T.puddleWgtLarge + T.puddleWgtMid + T.puddleWgtSmall).toBeCloseTo(1, 9);
+    expect(Math.abs(T.puddleWgtLarge + T.puddleWgtMid + T.puddleWgtSmall - 1)).toBeLessThanOrEqual(1e-9);
+    expect(T.puddleWgtLarge).toBeGreaterThan(0);
+    expect(T.puddleWgtMid).toBeGreaterThan(0);
+    expect(T.puddleWgtSmall).toBeGreaterThan(0);
+    expect(T.puddleSolidLo).toBeLessThan(T.puddleSolidHi);
+    expect(Number.isInteger(T.puddleLargeTiles)).toBe(true);
+    expect(T.puddleLargeTiles).toBeGreaterThanOrEqual(1);
+    expect(T.puddleTiltStepM).toBeGreaterThan(0);
+    expect(T.puddleSunAzPow).toBeGreaterThan(0);
+    // 新 WGSL 函数存在；大尺度跨 tile 取值走 weatherTileHash(cell + {0,1})；干燥早退 / 20 km 闸 / 只改积水项的边界文本未被破坏。
+    expect(LIGHTING_SHADER).toContain('fn weatherPuddleLarge(');
+    expect(LIGHTING_SHADER).toContain('fn weatherPuddleField(l: vec2<f32>, tile: vec2<f32>, nMid: f32) -> f32 {');
+    expect(LIGHTING_SHADER).toContain('let a = weatherTileHash(cell);');
+    const largeFn = LIGHTING_SHADER.slice(LIGHTING_SHADER.indexOf('fn weatherPuddleLarge('), LIGHTING_SHADER.indexOf('fn weatherPuddleLarge(') + 700);
+    for (const corner of ['weatherTileHash(cell + vec2<f32>(1.0, 0.0))', 'weatherTileHash(cell + vec2<f32>(0.0, 1.0))', 'weatherTileHash(cell + vec2<f32>(1.0, 1.0))']) {
+      expect(largeFn).toContain(corner);
+    }
+    expect(LIGHTING_SHADER).toContain('if (w.x <= 0.0 && w.y <= 0.0) { return base; }');     // 干燥早退（albedo）
+    expect(LIGHTING_SHADER).toContain('if (dot(rawNormal, rawNormal) < 0.5) { return; }');     // prepare 早退（unlit）
+    expect(LIGHTING_SHADER).toContain('if (pudAmt > 0.0 && distM < 20000.0) {');               // 积水分支门控（所有新计算都在其内）
+    expect(LIGHTING_SHADER).toContain('gWeatherSplash = clamp(sp * rainGate * distFade * smoothstep(0.35, 0.80, up), 0.0, 1.0);');   // 溅水未动
   });
 
   it('【活动性·边界·零值恒等】溅水环：0→0.30 m 线性扩散并淡出、生命 0.34 s（~120 ms 采样可连拍 ≥2 帧）、1.0 m 格内不裁成方形、55% 格可触发；干/雪门控为 0', () => {

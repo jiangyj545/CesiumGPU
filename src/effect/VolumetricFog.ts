@@ -2,7 +2,7 @@
  * VolumetricFog – froxel（视锥体素）体积雾 pass（波 F-E1，独立可选；缺省不被任何页面挂载 → 零命令、零回归）。
  *
  * 大白话：把相机视锥切成 160×90×32 的「雾格子」，compute pass（froxel_inject）逐格子算
- * 「这一小段雾里被太阳照亮的散射光有多少」（太阳单散射 + Chapman 太阳透过率 + 可选 2 倍频世界噪声调密度），
+ * 「这一小段雾里被太阳照亮的散射光有多少」（太阳单散射 × CSSM 太阳阴影可见度 + Chapman 太阳透过率 + 可选 2 倍频世界噪声调密度），
  * 写进一张 160×90×32 3D 纹理（rgba16float；rgb = 单位长度内散射，a = 段透射率 exp(−σ·ds)），
  * 全屏合成 pass（fs_composite）沿视线在 [2 m, min(地形距离, 最大距离)] 间按对数均匀分 8–32 段积分，
  * 把体积光柱加到 HDR 场景目标上（loadOp 'load'）。缺省不声明 taaLayer → EffectManager 归入 'post' 层
@@ -11,7 +11,12 @@
  * 与 FogEffect 关系：缺省 extinction 'off' = 纯加色体积光柱层（color blend one/one，输出 alpha=0 不碰目标 alpha），
  * 与屏幕空间高度雾 FogEffect 可叠加；setExtinction('on') → 预乘 (acc, 1−T) 消光合成（与 FogEffect 同开 = 双重雾）。
  *
- * 资源：compute BGL = uniform(160 B) + storage 3D（rgba16float write-only）；composite BGL =
+ * 资源：compute 组 0 BGL = uniform(160 B) + storage 3D（rgba16float write-only）；compute 组 1 BGL（波 H-C 太阳阴影）=
+ * uniform（CSSM 接收端 UBO 512 B）+ texture_depth_2d_array（3 层级联深度，sampleType 'depth'）+ sampler（comparison）。
+ * 无阴影源时组 1 绑兜底三件（512 B 全零 UBO + 1×1 depth32float 的 2d-array 视图 + compare:'less' 比较采样器 → params.x =
+ * enabled = 0 → 着色器可见度恒 1.0 → 太阳项 × 1.0 逐位不变）。阴影源由 WeatherSystem._applyVolumetricFog 喂
+ * （scene.shadow.receiverBinding() → setShadowSource；同一对象引用每帧零开销；变化只丢组 1 绑定组、下一帧 prepare 重建；
+ * 不持有 / 不销毁调用方资源）。composite BGL =
  * uniform + texture_3d（filtering）+ sampler（filtering）+ texture_2d（unfilterable-float，G-Buffer worldPos，
  * 视线终点/天空判定，与 FogEffect.setScenePosView 同契约）+ sampler（non-filtering）。同一 3D view 先 storage 写、
  * 后采样读，跨 pass 由 WebGPU 自动同步（仓库先例 VolumetricClouds 云影 compute storage → LightingPass 采样）。
@@ -37,6 +42,7 @@ import {
   FROXEL_FOG_PHASE_G2,
   FROXEL_FOG_PHASE_MIX,
   FROXEL_FOG_PHASE_NORM,
+  FROXEL_FOG_SHADOW_UNIFORM_BYTES,
   FROXEL_FOG_SLICE_DS_K,
   FROXEL_FOG_SUN_GAIN_DEFAULT,
   FROXEL_FOG_TEX_FORMAT,
@@ -77,6 +83,28 @@ export interface VolumetricFogPhase { g1: number; g2: number; mix: number }
 
 /** 风：吹向方位角（真北 0° 顺时针）；风速（米/秒，负/非有限 → 0）。 */
 export interface VolumetricFogWind { windDirDeg: number; windSpeedMs: number }
+
+/**
+ * 太阳阴影源（波 H-C；compute 组 1 的三件资源）。与 shadow 层 `ShadowReceiverBinding` 结构兼容 —— 本模块
+ * 不 import shadow 层类型，保持松耦合（喂入方：`WeatherSystem._applyVolumetricFog` ← `scene.shadow.receiverBinding()`）。
+ * ubo = CSSM 接收端 UBO（512 B，布局 = ShadowShader 的接收端 `ShadowUniforms`；`params.x` = enabled，0 → 可见度恒 1.0）；
+ * textureView = 3 层 depth32float 的 2d-array 视图；comparisonSampler = 比较采样器（compare:'less'、nearest）。
+ * 本类只借用引用、不销毁；无源时绑兜底资源（全零 UBO + 1×1 depth + 比较采样器）。
+ */
+export interface VolumetricFogShadowSource {
+  ubo: GPUBuffer;
+  textureView: GPUTextureView;
+  comparisonSampler: GPUSampler;
+}
+
+/** 阴影源净化：三件（ubo / textureView / comparisonSampler）缺一或非对象 → null（不抛错；不探测 GPU 对象内部状态）。 */
+function sanitizeShadowSource(source: unknown): VolumetricFogShadowSource | null {
+  if (!source || typeof source !== 'object') return null;
+  const s = source as Partial<VolumetricFogShadowSource>;
+  const isObj = (v: unknown): boolean => !!v && typeof v === 'object';
+  if (!isObj(s.ubo) || !isObj(s.textureView) || !isObj(s.comparisonSampler)) return null;
+  return s as VolumetricFogShadowSource;
+}
 
 /** 数值钳制：非有限 → fallback。 */
 function clampNum(v: unknown, fallback: number, lo: number, hi: number): number {
@@ -157,6 +185,16 @@ export class VolumetricFog implements IPass {
   private _fallbackTex: GPUTexture | null = null;
   private _injectPipeline: GPUComputePipeline | null = null;
   private _injectBG: GPUBindGroup | null = null;
+  /** 波 H-C：当前太阳阴影源（借用引用，不归本类销毁）；null = 无阴影 → 组 1 绑兜底。 */
+  private _shadowSource: VolumetricFogShadowSource | null = null;
+  /** 组 1 布局 + 阴影绑定组（源变化时置 null，下一帧 prepare 惰性重建）。 */
+  private _injectShadowBGL: GPUBindGroupLayout | null = null;
+  private _injectShadowBG: GPUBindGroup | null = null;
+  /** 无阴影源时的兜底三件：全零 UBO（enabled = 0）+ 1×1 depth 纹理（2d-array 视图）+ 比较采样器。 */
+  private _fallbackShadowUBO: GPUBuffer | null = null;
+  private _fallbackShadowTex: GPUTexture | null = null;
+  private _fallbackShadowView: GPUTextureView | null = null;
+  private _fallbackShadowSampler: GPUSampler | null = null;
   private _renderPipeline: GPURenderPipeline | null = null;
   private _renderBG: GPUBindGroup | null = null;
   private _boundScenePos: GPUTextureView | null = null;
@@ -218,6 +256,11 @@ export class VolumetricFog implements IPass {
     return { windDirDeg: this._windDirDeg, windSpeedMs: this._windSpeedMs };
   }
 
+  /** 波 H-C：当前太阳阴影源（只读引用；null = 无阴影 → 组 1 绑兜底全零 UBO，可见度恒 1.0）。 */
+  get shadowSource(): VolumetricFogShadowSource | null {
+    return this._shadowSource;
+  }
+
   /** 最大行进距离（米；无场景位置纹理/天空像素时的积分终点）。 */
   get maxDistM(): number {
     return this._maxDistM;
@@ -271,6 +314,19 @@ export class VolumetricFog implements IPass {
     const d0 = typeof windDirDeg === 'number' && Number.isFinite(windDirDeg) ? windDirDeg : 0;
     this._windDirDeg = ((d0 % 360) + 360) % 360;
     this._windSpeedMs = typeof windSpeedMs === 'number' && Number.isFinite(windSpeedMs) && windSpeedMs > 0 ? windSpeedMs : 0;
+  }
+
+  /**
+   * 波 H-C：注入 / 清除 CSSM 太阳阴影源（`scene.shadow.receiverBinding()`；null / undefined / 残缺对象 → 无阴影）。
+   * 净化输入不抛错；与当前源同一对象引用 → 直接返回（每帧调用零开销）；变化时只丢组 1 绑定组（下一帧 prepare 重建：
+   * 有源绑源的三件，无源绑兜底三件）。不销毁调用方资源；destroy 后调用被忽略（保持 null）。
+   */
+  setShadowSource(source: VolumetricFogShadowSource | null | undefined): void {
+    if (this._destroyed) return;
+    const src = sanitizeShadowSource(source);
+    if (src === this._shadowSource) return;
+    this._shadowSource = src;
+    this._injectShadowBG = null;
   }
 
   /** 合成端步数（钳 [8, 32]）。 */
@@ -347,9 +403,10 @@ export class VolumetricFog implements IPass {
     this._tanHalfFovX = this._tanHalfFovY * aspect;
   }
 
-  /** 惰性建 compute 侧资源；幂等；失败置 _failed（log 后禁用）。 */
+  /** 惰性建 compute 侧资源（组 0：雾 UBO / 3D 纹理；组 1：阴影布局 + 兜底三件）；幂等；失败置 _failed（log 后禁用）。 */
   private _ensureInject(): void {
-    if (this._injectPipeline && this._injectBG && this._uniformBuffer && this._volumeTex && this._volumeView && this._samplerVol && this._samplerPos && this._fallbackTex) return;
+    if (this._injectPipeline && this._injectBG && this._uniformBuffer && this._volumeTex && this._volumeView && this._samplerVol && this._samplerPos && this._fallbackTex
+        && this._injectShadowBGL && this._fallbackShadowUBO && this._fallbackShadowTex && this._fallbackShadowView && this._fallbackShadowSampler) return;
     const device = this._context.device;
     this._uniformBuffer = device.createBuffer({
       label: 'VolumetricFog.UBO',
@@ -372,6 +429,22 @@ export class VolumetricFog implements IPass {
       format: 'rgba32float',
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
     });
+    // 波 H-C 阴影兜底三件（无阴影源时组 1 绑它们）：全零 UBO → params.x = enabled = 0 → 可见度恒 1.0；
+    // 1×1 depth32float（2d-array 视图）+ 比较采样器只为满足绑定类型（着色器在 enabled < 0.5 时不采样）。
+    this._fallbackShadowUBO = device.createBuffer({
+      label: 'VolumetricFog.ShadowFallbackUBO',
+      size: FROXEL_FOG_SHADOW_UNIFORM_BYTES,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this._context.writeBuffer(this._fallbackShadowUBO, 0, new Float32Array(FROXEL_FOG_SHADOW_UNIFORM_BYTES / 4));
+    this._fallbackShadowTex = device.createTexture({
+      label: 'VolumetricFog.ShadowFallback',
+      size: { width: 1, height: 1, depthOrArrayLayers: 1 },
+      format: 'depth32float',
+      usage: GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this._fallbackShadowView = this._fallbackShadowTex.createView({ label: 'VolumetricFog.ShadowFallbackView', dimension: '2d-array' });
+    this._fallbackShadowSampler = this._context.createSampler({ compare: 'less' });
     const module = this._context.createShaderModule(FROXEL_FOG_INJECT_SHADER, 'VolumetricFog.Inject');
     const bgl = device.createBindGroupLayout({
       label: 'VolumetricFog.Inject.BGL',
@@ -380,9 +453,21 @@ export class VolumetricFog implements IPass {
         { binding: 1, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: 'write-only', format: FROXEL_FOG_TEX_FORMAT, viewDimension: '3d' } },
       ],
     });
+    // 波 H-C：组 1 = CSSM 太阳阴影（接收端 UBO + 3 层 depth 2d-array + 比较采样器），与 FROXEL_FOG_SHADOW_WGSL 的
+    // @group(1) @binding(0..2) 逐项对应。组 1 的 binding 0/1 与组 0 的类型不同（uniform / depth 纹理 vs storage 3d），
+    // 不能复用组 0 的 BGL → 单独一个 shadowBgl，管线布局含 2 组 [组 0, 组 1]。
+    const shadowBgl = device.createBindGroupLayout({
+      label: 'VolumetricFog.Inject.ShadowBGL',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'depth', viewDimension: '2d-array' } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'comparison' } },
+      ],
+    });
+    this._injectShadowBGL = shadowBgl;
     this._injectPipeline = device.createComputePipeline({
       label: 'VolumetricFog.Inject.Pipeline',
-      layout: device.createPipelineLayout({ bindGroupLayouts: [bgl] }),
+      layout: device.createPipelineLayout({ bindGroupLayouts: [bgl, shadowBgl] }),
       compute: { module, entryPoint: 'froxel_inject' },
     });
     this._injectBG = device.createBindGroup({
@@ -390,6 +475,30 @@ export class VolumetricFog implements IPass {
       entries: [
         { binding: 0, resource: { buffer: this._uniformBuffer } },
         { binding: 1, resource: this._volumeView },
+      ],
+    });
+  }
+
+  /**
+   * 波 H-C：惰性建 / 重建 inject 组 1（太阳阴影）绑定组（幂等；在 prepare 的 try/catch 内调用 → 失败照旧置 _failed）。
+   * 有源 → 绑源的三件（ubo / textureView / comparisonSampler，借用不销毁）；无源 → 绑兜底三项（全零 UBO + 1×1 depth + 比较采样器）。
+   * 源变化时 setShadowSource 已把 _injectShadowBG 置 null → 下一帧 prepare 走到这里重建。兜底 / 布局 / 源不齐 → 保持 null（execute 跳过）。
+   */
+  private _ensureShadowBindGroup(): void {
+    if (this._injectShadowBG) return;
+    const bgl = this._injectShadowBGL;
+    const src = this._shadowSource;
+    const ubo = src ? src.ubo : this._fallbackShadowUBO;
+    const view = src ? src.textureView : this._fallbackShadowView;
+    const smp = src ? src.comparisonSampler : this._fallbackShadowSampler;
+    if (!bgl || !ubo || !view || !smp) return;
+    this._injectShadowBG = this._context.device.createBindGroup({
+      label: src ? 'VolumetricFog.Inject.ShadowBG' : 'VolumetricFog.Inject.ShadowFallbackBG',
+      layout: bgl,
+      entries: [
+        { binding: 0, resource: { buffer: ubo } },
+        { binding: 1, resource: view },
+        { binding: 2, resource: smp },
       ],
     });
   }
@@ -447,6 +556,7 @@ export class VolumetricFog implements IPass {
     if (this._failed || this._destroyed) return;
     try {
       this._ensureInject();
+      this._ensureShadowBindGroup();
       this._ensureComposite();
     } catch (e) {
       this._failed = true;
@@ -467,7 +577,10 @@ export class VolumetricFog implements IPass {
     this._renderBG = null;
   }
 
-  /** 执行：门控早退 -> 写 UBO -> compute 注入 -> 全屏合成（loadOp 'load'，不 clear HDR 场景目标）。 */
+  /**
+   * 执行：门控早退 -> 写 UBO -> compute 注入（组 0 = 雾；组 1 = 太阳阴影，无源时兜底全零 UBO → 可见度恒 1.0）
+   * -> 全屏合成（loadOp 'load'，不 clear HDR 场景目标）。
+   */
   execute(encoder: GPUCommandEncoder, target: GPUTextureView, time: number): void {
     if (this._destroyed || !this.show) return;
     if (!(this._sigma > 0)) return;
@@ -478,10 +591,11 @@ export class VolumetricFog implements IPass {
     this._refreshBindGroup();
     const injectPipeline = this._injectPipeline;
     const injectBG = this._injectBG;
+    const shadowBG = this._injectShadowBG;
     const renderPipeline = this._renderPipeline;
     const renderBG = this._renderBG;
     const ubo = this._uniformBuffer;
-    if (!injectPipeline || !injectBG || !renderPipeline || !renderBG || !ubo) return;
+    if (!injectPipeline || !injectBG || !shadowBG || !renderPipeline || !renderBG || !ubo) return;
 
     const U = FROXEL_FOG_PARAMS_OFFSETS;
     const d = this._uniform;
@@ -516,6 +630,7 @@ export class VolumetricFog implements IPass {
     const cpass = encoder.beginComputePass({ label: 'VolumetricFog.Inject' });
     cpass.setPipeline(injectPipeline);
     cpass.setBindGroup(0, injectBG);
+    cpass.setBindGroup(1, shadowBG);
     cpass.dispatchWorkgroups(wgX, wgY, wgZ);
     cpass.end();
 
@@ -529,17 +644,26 @@ export class VolumetricFog implements IPass {
     pass.end();
   }
 
-  /** 释放 GPU 资源（幂等；destroy 后 execute 空操作，读数为纯 CPU 字段仍可读）。 */
+  /** 释放 GPU 资源（幂等；destroy 后 execute 空操作，读数为纯 CPU 字段仍可读；阴影源引用置 null，不销毁调用方资源）。 */
   destroy(): void {
     if (this._destroyed) return;
     this._destroyed = true;
     this._uniformBuffer?.destroy();
     this._volumeTex?.destroy();
     this._fallbackTex?.destroy();
+    this._fallbackShadowUBO?.destroy();
+    this._fallbackShadowTex?.destroy();
     this._uniformBuffer = null;
     this._volumeTex = null;
     this._volumeView = null;
     this._fallbackTex = null;
+    this._fallbackShadowUBO = null;
+    this._fallbackShadowTex = null;
+    this._fallbackShadowView = null;
+    this._fallbackShadowSampler = null;
+    this._injectShadowBGL = null;
+    this._injectShadowBG = null;
+    this._shadowSource = null;
     this._samplerVol = null;
     this._samplerPos = null;
     this._injectPipeline = null;

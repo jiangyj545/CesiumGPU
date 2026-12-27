@@ -55,19 +55,33 @@ const wxClamp01 = (v: unknown): number => (typeof v === 'number' && Number.isFin
 /**
  * W3-R2 湿表面调参表（TS ↔ WGSL 字面值一一对应，单测对账）。R1 检查 FAIL 后的重标定：
  *  - 积水：可见性靠「反射天光 > 被压暗的漫反射」→ 湿膜 / 积水都加 Fresnel 天光反射（AP 用 LUT 但按环境光代理钳幅），
- *    积水 F0 0.08、Schlick 幂 3.5、增益 1.05；反射强度随湿度的 wetGain 继续上升（0.70→1.45）；
+ *    积水 F0 / Schlick 幂 / 增益 = 0.05 / 4.0 / 0.70（波 H-R2 值；W3-R2 值 0.08 / 3.5 / 1.05）；反射强度随湿度的 wetGain 继续上升（0.70 → 1.15；W3-R2 值 0.70 → 1.45）；
  *  - 涟漪：法线 ×0.42、环更大更慢；另设加性波峰闪点（gWeatherRippleCrest，只近场 <140 m、只雨）；
  *  - 溅水：1.0 m 格（16 m tile / 16）、周期 1.0 s、生命 0.34 s、环半径 0→0.30 m、环宽 0.05 m、<60 m 渐隐、只雨。
+ *  - 波 H-R2 重标定（水洼两段式：pudFill / pudAmp；表共 52 键）：旧式下中雨 / 暴雨积水近饱和、毛毛雨反比中雨暗 →
+ *    pudAmt = smoothstep(0.25, 1.0, wetness)，湿度不足时成片阈值带上移 pudFill = (1 − pudAmt)·puddleFillSpread、
+ *    积水幅度饱和 pudAmp = smoothstep(0, puddleAmpSat, pudAmt)；非 AP 环境色地平线因子 1.6 → 1.3。
  */
 export const WEATHER_SURFACE_TUNING = Object.freeze({
-  wetGainLo: 0.70, wetGainHi: 1.45, sheenGain: 0.04,
+  wetGainLo: 0.70, wetGainHi: 1.15, sheenGain: 0.04,
   filmF0: 0.02, filmPow: 5.0, filmGain: 0.38,
-  envHorizon: 1.6, envZenith: 1.0, envApLo: 0.75, envApHi: 2.2,
+  envHorizon: 1.3, envZenith: 1.0, envApLo: 0.75, envApHi: 2.2,
   // R2-far：新增反射类项（湿膜 Fresnel / 积水 env / 积水太阳 / 波峰闪点）的远距衰减：distM ≥ hi 时只保留 floor 倍；
   // A60 ROI（93–222 m）几乎不动，C12/ground（<60 m）不动，远眺（5–36 km）回落接近 R1/R4。
   farFadeLoM: 220, farFadeHiM: 1000, farFloor: 0.20,
-  puddleWetLo: 0.35, puddleWetHi: 0.90, puddleSolidLo: 0.42, puddleSolidHi: 0.64,
-  puddleF0: 0.08, puddlePow: 3.5, puddleGain: 1.05,
+  puddleWetLo: 0.25, puddleWetHi: 1.0, puddleSolidLo: 0.42, puddleSolidHi: 0.68,
+  // 波 H-R2 重标定（水洼两段式）：pudAmt = smoothstep(puddleWetLo, puddleWetHi, wetness)（W3-R2 值 0.35, 0.90）；湿度不足时成片阈值带整体上移
+  // pudFill = (1 − pudAmt) · puddleFillSpread（rain pudAmt 0.896 → 上移 0.0624；heavyRain 1.0 → 0）→ 实际阈值带 = [puddleSolidLo + pudFill, puddleSolidHi + pudFill]
+  // （puddleSolidLo / Hi 的波 H-R1 值 0.46 / 0.76）；积水幅度饱和 pudAmp = smoothstep(0, puddleAmpSat, pudAmt)（中雨近满幅、毛毛雨 ≈ 0.25）。
+  puddleFillSpread: 0.60, puddleAmpSat: 0.80,
+  // 波 H-R1（水洼形态；R2 旧值只作历史对照）：分布场 n = 大尺度 64 m（puddleLargeTiles = 4 tile / 格）× puddleWgtLarge
+  // + 中尺度 8 m（每 tile 2 格）× puddleWgtMid + 细碎 2 m（每 tile 8 格）× puddleWgtSmall（三权重和 = 1；R2 旧值 0.70 / 0.30 两层）；
+  // 成片阈值带基础宽度 0.26（puddleSolidHi − puddleSolidLo；波 H-R1 值 0.46–0.76、W3-R2 旧值 0.42–0.64）= 数米宽的连续「水深」渐变）；gWeatherPuddle 即连续水深 d ∈ [0,1]；
+  // 每片水洼微倾：8 m 层前向差分（步长 puddleTiltStepM 米，x / z 各一次）× puddleTilt，只改积水反射法线；
+  // 天光方向性：积水 env × (1 + puddleSunAzGain · pow(max(az, 0), puddleSunAzPow))（az = 反射方向与太阳方位水平分量余弦）。
+  puddleWgtLarge: 0.50, puddleWgtMid: 0.35, puddleWgtSmall: 0.15, puddleLargeTiles: 4,
+  puddleTilt: 0.20, puddleTiltStepM: 2.0, puddleSunAzGain: 0.45, puddleSunAzPow: 1.5,
+  puddleF0: 0.05, puddlePow: 4.0, puddleGain: 0.70,
   puddleSunPow: 220, puddleSunGain: 4.0, puddleSunCap: 0.9,
   rippleNormal: 0.42, rippleCrestGain: 0.30, rippleFadeLoM: 40, rippleFadeHiM: 140,
   rippleRateA: 0.85, rippleRateB: 1.4, rippleRadiusA: 0.52, rippleRadiusB: 0.30,
@@ -75,9 +89,9 @@ export const WEATHER_SURFACE_TUNING = Object.freeze({
   splashPeriodSec: 1.0, splashLifeSec: 0.34, splashRadiusM: 0.30, splashWidthM: 0.05,
   splashGate: 0.45, splashFadeLoM: 22, splashFadeHiM: 60, splashSkyGain: 0.34, splashSunGain: 0.12,
 });
-/** 纯函数：积水量 = smoothstep(0.35, 0.90, wetness)（R2 提前起量：drizzle 0.50 少量 → rain 0.85 近乎成片 → 暴雨满）。 */
+/** 纯函数：积水量 pudAmt = smoothstep(0.25, 1.0, wetness)（波 H-R2 重标定：drizzle 0.50 少量零星 → rain 0.85 成片未满 → heavyRain 1.00 满；W3-R2 旧式 0.35, 0.90）。 */
 export function weatherPuddleAmount(wetness: number): number {
-  const t = Math.min(Math.max((wxClamp01(wetness) - 0.35) / 0.55, 0), 1);
+  const t = Math.min(Math.max((wxClamp01(wetness) - 0.25) / 0.75, 0), 1);
   return t * t * (3 - 2 * t);
 }
 /** 纯函数：雨滴涟漪强度 = clamp(precipIntensity·1.2, 0, 1) · wetness · (1 − smoothstep(0.06, 0.25, snowCover))（雪景严格 0）。 */
@@ -235,7 +249,8 @@ var<private> gWeatherActive : f32 = 0.0;
 var<private> gWeatherUp : f32 = 0.0;
 var<private> gWeatherWetMask : f32 = 0.0;   // wet × (0.35 + 0.65·smoothstep(0, 0.6, up))
 var<private> gWeatherSnow : f32 = 0.0;      // 实际积雪量（含分布场 / 浮雕）
-var<private> gWeatherPuddle : f32 = 0.0;    // 积水掩膜 0..1
+var<private> gWeatherPuddle : f32 = 0.0;    // 积水连续水深 d ∈ [0,1]（波 H-R1：内部全水、边缘渐变露底；R2 旧语义 = 成片掩膜）
+var<private> gWeatherPuddleTilt : vec3<f32> = vec3<f32>(0.0, 0.0, 0.0); // 每片水洼微倾向量（波 H-R1：8 m 层前向差分梯度投到切平面；只改积水反射法线）
 var<private> gWeatherRipple : vec3<f32> = vec3<f32>(0.0, 0.0, 0.0); // 涟漪法线扰动（世界空间，已含强度·k）
 var<private> gWeatherSplash : f32 = 0.0;    // 溅水亮环强度 0..1
 var<private> gWeatherPbr : f32 = 0.0;       // PBR 像素 = 1（PBR_MATERIAL_LOAD 置位）
@@ -296,12 +311,12 @@ const WX_EARTH_M : f32 = 6378137.0;
 const WX_TILE_M : f32 = 16.0;            // 与 TS WEATHER_TILE_M 一致
 // W3-R2 调参（与 TS WEATHER_SURFACE_TUNING 字面值一一对应；改一处必须同步另一处 + weatherSurface.spec.ts）。
 const WX_WET_GAIN_LO : f32 = 0.70;       // 湿反射增益 mix(lo, hi, wetness)：越湿反射越强（单调性来源之一）
-const WX_WET_GAIN_HI : f32 = 1.45;
+const WX_WET_GAIN_HI : f32 = 1.15;       // 全湿时反射增益上限（波 H-R2：0.70 → 1.15；W3-R2 旧值 1.45 → 压低暴雨档反射，解决毛毛雨 < 中雨倒挂）
 const WX_SHEEN_GAIN : f32 = 0.04;        // 湿膜环境光加色 proxy·wetMask·k（proxy = 灯色归一 × ambientIntensity）
 const WX_FILM_F0 : f32 = 0.02;           // 湿膜（非积水）Fresnel F0 / 幂（水膜标准 Schlick）
 const WX_FILM_POW : f32 = 5.0;
 const WX_FILM_GAIN : f32 = 0.38;         // 湿膜 Fresnel 天光反射增益（env × Fw × wetMask × (1−puddle) × wetGain × k）
-const WX_ENV_HORIZON : f32 = 1.6;        // 非 AP 环境色方向因子：反射朝地平线（dot(R,up)=0）→ 1.6；朝上 ≥0.6 → 1.0
+const WX_ENV_HORIZON : f32 = 1.3;        // 非 AP 环境色方向因子：反射朝地平线（dot(R,up)=0）→ 1.3（波 H-R2；W3-R2 旧值 1.6）；朝上 ≥0.6 → 1.0
 const WX_ENV_ZENITH : f32 = 1.0;
 const WX_ENV_AP_LO : f32 = 0.75;         // AP 变体：skyView LUT 值按环境光代理钳幅 [proxy·0.75, proxy·2.2]
 const WX_ENV_AP_HI : f32 = 2.2;
@@ -309,13 +324,24 @@ const WX_ENV_AP_HI : f32 = 2.2;
 const WX_FAR_FADE_LO_M : f32 = 220.0;    // 220 m 内全强（A60 ROI 93–222 m 基本不动；C12/ground 远小于此）
 const WX_FAR_FADE_HI_M : f32 = 1000.0;   // 1 km 起只剩 floor（远眺地面 5–36 km 全部落底）
 const WX_FAR_FLOOR : f32 = 0.20;         // 远距残余比例（保留 20% 湿反射光泽，避免远眺整片泛亮）
-const WX_PUD_WET_LO : f32 = 0.35;        // pudAmt = smoothstep(0.35, 0.90, wet)
-const WX_PUD_WET_HI : f32 = 0.90;
-const WX_PUD_SOLID_LO : f32 = 0.42;      // 积水成片：smoothstep(0.42, 0.64, n)
-const WX_PUD_SOLID_HI : f32 = 0.64;
-const WX_PUD_F0 : f32 = 0.08;            // 积水 Fresnel F0（略高于纯水 0.02：水洼不是理想镜面）
-const WX_PUD_POW : f32 = 3.5;            // Schlick 幂 3.5：中低仰角也有可见天光反射
-const WX_PUD_GAIN : f32 = 1.05;          // 积水天光反射增益（env × F × puddle × wetGain × k）
+const WX_PUD_WET_LO : f32 = 0.25;        // pudAmt = smoothstep(0.25, 1.0, wet)（波 H-R2 重标定；W3-R2 旧式 0.35, 0.90）
+const WX_PUD_WET_HI : f32 = 1.0;
+const WX_PUD_SOLID_LO : f32 = 0.42;      // 积水成片阈值下沿（波 H-R2 值 0.42；波 H-R1 值 0.46）：实际阈值带 = [LO + pudFill, HI + pudFill]
+const WX_PUD_SOLID_HI : f32 = 0.68;      // 成片阈值上沿（波 H-R2 值 0.68；波 H-R1 值 0.76）→ gWeatherPuddle 为连续水深 d ∈ [0,1]，内部全水、边缘渐变露底
+const WX_PUD_FILL : f32 = 0.60;          // 波 H-R2 两段式之一：湿度不足时阈值带上移幅度 pudFill = (1 − pudAmt) × 本值（heavyRain pudAmt 1.0 → 0；rain 0.896 → 0.0624）
+const WX_PUD_AMP_SAT : f32 = 0.80;       // 波 H-R2 两段式之二：积水幅度饱和点 pudAmp = smoothstep(0, 本值, pudAmt)（中雨近满幅；毛毛雨 pudAmt 0.259 → 幅度 ≈ 0.25）
+// 波 H-R1 水洼形态：大尺度 64 m / 微倾 / 太阳方位（与 TS 表 puddleWgt* / puddleLargeTiles / puddleTilt* / puddleSunAz* 同值）；成片阈值带见上（波 H-R2）。
+const WX_PUD_WGT_LARGE : f32 = 0.50;     // 跨 tile 大尺度层权重（格边 = WX_PUD_LARGE_TILES × 16 m = 64 m；R2 旧值无此层）
+const WX_PUD_WGT_MID : f32 = 0.35;       // 中尺度 8 m 层权重（每 tile 2 格；R2 旧值 0.70）
+const WX_PUD_WGT_SMALL : f32 = 0.15;     // 细碎 2 m 层权重（每 tile 8 格；R2 旧值 0.30）；三权重和 = 1
+const WX_PUD_LARGE_TILES : f32 = 4.0;    // 大尺度每格 tile 数（整数 ≥ 1；4 tile = 64 m）
+const WX_PUD_TILT : f32 = 0.20;          // 每片水洼微倾强度：积水反射法线 nP = normalize(nW + gWeatherPuddleTilt × 0.20)
+const WX_PUD_TILT_STEP_M : f32 = 2.0;    // 微倾前向差分步长（米；8 m 层 x / z 各比一次，投到切平面）
+const WX_PUD_SUN_AZ_GAIN : f32 = 0.45;   // 天光方向性：env × (1 + 0.45 × pow(max(az, 0), WX_PUD_SUN_AZ_POW))，az = 反射 / 太阳方位水平余弦
+const WX_PUD_SUN_AZ_POW : f32 = 1.5;
+const WX_PUD_F0 : f32 = 0.05;            // 积水 Fresnel F0（略高于纯水 0.02：水洼不是理想镜面；波 H-R2 值 0.05，W3-R2 旧值 0.08）
+const WX_PUD_POW : f32 = 4.0;            // Schlick 幂 4.0：中低仰角也有可见天光反射（波 H-R2 值 4.0，W3-R2 旧值 3.5）
+const WX_PUD_GAIN : f32 = 0.70;          // 积水天光反射增益（env × F × puddle × wetGain × k）；波 H-R2 压低掠射反射给毛毛雨留亮度余量（W3-R2 旧值 1.05）
 const WX_PUD_SUN_POW : f32 = 220.0;      // 积水太阳镜面宽瓣指数（R1: 1200 太尖只几个像素）
 const WX_PUD_SUN_GAIN : f32 = 4.0;       // 积水太阳镜面增益（R1: 3.0）
 const WX_PUD_SUN_CAP : f32 = 0.9;        // 太阳镜面项上限（显示域加色；封顶防白爆 / 过曝亮块）
@@ -360,9 +386,26 @@ fn weatherTileVnoise(l: vec2<f32>, tile: vec2<f32>, cells: f32) -> f32 {
   return mix(mix(a, b, t.x), mix(c, d, t.x), t.y);
 }
 
-// 积水分布场：大斑块 8 m（每 tile 2 格）+ 细碎 2 m（每 tile 8 格）→ 0..1。
-fn weatherPuddleField(l: vec2<f32>, tile: vec2<f32>) -> f32 {
-  return weatherTileVnoise(l, tile, 2.0) * 0.70 + weatherTileVnoise(l, tile, 8.0) * 0.30;
+// 波 H-R1：跨 tile 大尺度值噪声（格边 = tilesPerCell × 16 m）。cell = floor(tile / tilesPerCell)；
+// f = (tile − cell·tilesPerCell + l / 16) / tilesPerCell ∈ [0,1)：全是小量 f32 无损，四角取 weatherTileHash(cell + 0/1)，
+// 与 weatherTileVnoise 同款 smoothstep 双线性插值 → 相邻格在 tile 边界连续（weatherTileVnoise 只在 tile 内取格，做不出 32–64 m 大斑块）。
+fn weatherPuddleLarge(l: vec2<f32>, tile: vec2<f32>, tilesPerCell: f32) -> f32 {
+  let cell = floor(tile / tilesPerCell);
+  let f = (tile - cell * tilesPerCell + l / WX_TILE_M) / tilesPerCell;
+  let t = f * f * (3.0 - 2.0 * f);
+  let a = weatherTileHash(cell);
+  let b = weatherTileHash(cell + vec2<f32>(1.0, 0.0));
+  let c = weatherTileHash(cell + vec2<f32>(0.0, 1.0));
+  let d = weatherTileHash(cell + vec2<f32>(1.0, 1.0));
+  return mix(mix(a, b, t.x), mix(c, d, t.x), t.y);
+}
+
+// 积水分布场（波 H-R1）→ 0..1：跨 tile 大尺度 64 m（WX_PUD_LARGE_TILES = 4 tile / 格）× 0.50 + 中尺度 8 m（每 tile 2 格）× 0.35
+// + 细碎 2 m（每 tile 8 格）× 0.15（R2 旧值：8 m × 0.70 + 2 m × 0.30 → 碎斑小岛）。
+// nMid = 8 m 层在 (l, tile) 的值：调用方同时用它算微倾前向差分，免得重复采样。
+fn weatherPuddleField(l: vec2<f32>, tile: vec2<f32>, nMid: f32) -> f32 {
+  return weatherPuddleLarge(l, tile, WX_PUD_LARGE_TILES) * WX_PUD_WGT_LARGE + nMid * WX_PUD_WGT_MID
+       + weatherTileVnoise(l, tile, 8.0) * WX_PUD_WGT_SMALL;
 }
 
 // 雨滴涟漪单层（W3-R2）：世界格（每 tile cells 格）内每格一个随机落点，随 time 周期扩散同心环；
@@ -436,6 +479,7 @@ fn weatherSurfacePrepare(rawNormal: vec3<f32>, rawWorldPos: vec3<f32>, px: vec2<
   gWeatherWet = wet;
   gWeatherSnow = snowAmt;
   gWeatherPuddle = 0.0;
+  gWeatherPuddleTilt = vec3<f32>(0.0, 0.0, 0.0);
   gWeatherRipple = vec3<f32>(0.0, 0.0, 0.0);
   gWeatherRippleCrest = 0.0;
   gWeatherSplash = 0.0;
@@ -457,12 +501,29 @@ fn weatherSurfacePrepare(rawNormal: vec3<f32>, rawWorldPos: vec3<f32>, px: vec2<
   let tile = vec2<f32>(weatherSurface.params.w, weatherSurface.anim.w) + carry;
   let liquid = 1.0 - snowAmt;
   gWeatherActive = 1.0;
-  // (a) 积水（W3-R2）：pudAmt = smoothstep(0.35, 0.90, wetness) 提前起量、满档成片；朝上（smoothstep(0.55,0.90,up)）+
-  //     噪声成片阈值 smoothstep(0.42, 0.64, n)；积雪处不积水；20 km 外跳过（预算 / 精度）。R1→R2：阈值 (0.45,0.95)/(0.50,0.72)。
+  // (a) 积水（W3-R2 → 波 H-R1 → 波 H-R2）：pudAmt = smoothstep(0.25, 1.0, wetness)（纯函数 weatherPuddleAmount 同式）；朝上（smoothstep(0.55,0.90,up)）+
+  //     积雪处不积水；20 km 外跳过（预算 / 精度）。连续水深 d = clamp(pudAmp × smoothstep(SOLID_LO + pudFill, SOLID_HI + pudFill, n) × 朝上 × liquid)。
+  //     波 H-R2 两段式（大白话：地没湿透时只有地势高处先积水，湿透了才大面积成片）：
+  //       pudFill = (1 − pudAmt) × WX_PUD_FILL —— 湿度不足时成片阈值带整体上移：rain（pudAmt 0.896）上移 0.0624（成片明显少于暴雨）、
+  //       heavyRain（1.0）上移 0（阈值带最低、成片最多）、drizzle（0.259）上移 0.444 → 阈值带 [0.864, 1.124]，n 很少够到 → 只剩零散小洼；
+  //       pudAmp = smoothstep(0, WX_PUD_AMP_SAT, pudAmt) —— 积水反射幅度随 pudAmt 在 0 → 0.80 间平滑饱和（中雨已近满幅、毛毛雨幅度 ≈ 0.25）。
+  //     H-R1：分布场 = 跨 tile 64 m 大尺度 × 0.50 + 8 m × 0.35 + 2 m × 0.15；每片水洼微倾 = 8 m 层前向差分梯度（步长 2 m）投到切平面
+  //     （gWeatherPuddleTilt，缺省 0；只在 pudAmt > 0 且 < 20 km 的分支里写 → 干燥 / 湿膜像素逐位不变）。
   let pudAmt = smoothstep(WX_PUD_WET_LO, WX_PUD_WET_HI, wet);
+  let pudFill = (1.0 - pudAmt) * WX_PUD_FILL;
+  let pudAmp = smoothstep(0.0, WX_PUD_AMP_SAT, pudAmt);
   if (pudAmt > 0.0 && distM < 20000.0) {
-    let n = weatherPuddleField(l, tile);
-    gWeatherPuddle = clamp(pudAmt * smoothstep(WX_PUD_SOLID_LO, WX_PUD_SOLID_HI, n) * smoothstep(0.55, 0.90, up) * liquid, 0.0, 1.0);
+    let nMid = weatherTileVnoise(l, tile, 2.0);
+    let n = weatherPuddleField(l, tile, nMid);
+    gWeatherPuddle = clamp(pudAmp * smoothstep(WX_PUD_SOLID_LO + pudFill, WX_PUD_SOLID_HI + pudFill, n) * smoothstep(0.55, 0.90, up) * liquid, 0.0, 1.0);
+    // 微倾只在真有积水的像素上算（水深 = 0 的像素辐射段不读 tilt，省 2 次采样）。
+    if (gWeatherPuddle > 0.0) {
+      let gx = weatherTileVnoise(l + vec2<f32>(WX_PUD_TILT_STEP_M, 0.0), tile, 2.0) - nMid;
+      let gz = weatherTileVnoise(l + vec2<f32>(0.0, WX_PUD_TILT_STEP_M), tile, 2.0) - nMid;
+      let gTilt = vec3<f32>(gx, 0.0, gz);
+      let upTilt = normalize(rawWorldPos);
+      gWeatherPuddleTilt = gTilt - upTilt * dot(gTilt, upTilt);
+    }
   }
   // 「只在下雨」门控（W3-R2）：积雪覆盖 ≥ 0.25 即归零 → snow / blizzard 的涟漪与溅水严格为 0（R1 只有 prep 强度因子）。
   let rainOnly = 1.0 - smoothstep(0.06, 0.25, snowCov);
@@ -631,7 +692,7 @@ fn weatherSurfaceRadiance(normal: vec3<f32>, viewDir: vec3<f32>, worldPos: vec3<
   let nW = normalize(normal + gWeatherRipple);
   let skyProxy = weatherSkyProxy();
   let pbrAtten = mix(1.0, 0.35, gWeatherPbr);      // PBR 像素已由 GGX / IBL 承担大部分 → 附加项 ×0.35（保留）
-  let wetGain = mix(WX_WET_GAIN_LO, WX_WET_GAIN_HI, gWeatherWet);   // 反射增益随湿度继续上升（0.70 → 1.45）
+  let wetGain = mix(WX_WET_GAIN_LO, WX_WET_GAIN_HI, gWeatherWet);   // 反射增益随湿度继续上升（0.70 → 1.15）
   // (1) 非 PBR（globe 地表 / legacy 图元）：湿膜 Blinn 光泽 —— 指数 mix(32, 180, wetMask)、强度 mix(0.3, 1.4, wetMask)；
   //     旧循环已有 pow(N·H, 32)·0.3·gGlobeSpecScale（地表刻意置 0），这里只补「湿后 − 旧有」增量（地表全额）。
   if (gWeatherPbr < 0.5) {
@@ -661,15 +722,29 @@ fn weatherSurfaceRadiance(normal: vec3<f32>, viewDir: vec3<f32>, worldPos: vec3<
     outC += skyProxy * (gWeatherWetMask * WX_SHEEN_GAIN * liquid * pbrAtten);
     outC += envW * (Fw * wetFilm * wetGain * WX_FILM_GAIN * gWeatherFarFade * pbrAtten);
   }
-  // (3) 积水：Fresnel 天光反射 env(reflect(−V, nW)) × F × puddle × wetGain × 1.05（F = 0.08 + 0.92·(1 − N·V)^3.5）；
+  // (3) 积水：Fresnel 天光反射 env(reflect(−V, nP)) × F × puddle × wetGain × 0.70（F = 0.05 + 0.95·(1 − N·V)^4.0；波 H-R2 值，W3-R2 旧 1.05 / 0.08 + 0.92·^3.5）；
   //     太阳镜面宽瓣 pow(N·H, 220) × lightColor × N·L × puddle × 4，逐通道封顶 0.9（不白爆）。
+  //     波 H-R1：反射法线带每片水洼的微倾 nP = normalize(nW + tilt × 0.20)（Fresnel 的 ndv 与反射方向都用 nP；太阳镜面项仍用 nW）；
+  //     天光方向性 sunAz = 1 + 0.45 · pow(max(az, 0), 1.5)，az = 反射方向 / 太阳方位各自去 up 分量后的余弦（零向量 → 0）。
   if (gWeatherPuddle > 0.0) {
     let upW = normalize(worldPos);
-    let ndv = clamp(dot(nW, viewDir), 0.0, 1.0);
+    let nP = normalize(nW + gWeatherPuddleTilt * WX_PUD_TILT);
+    let ndv = clamp(dot(nP, viewDir), 0.0, 1.0);
     let F = WX_PUD_F0 + (1.0 - WX_PUD_F0) * pow(1.0 - ndv, WX_PUD_POW);
-    let R = reflect(-viewDir, nW);
+    let R = reflect(-viewDir, nP);
     let env = weatherEnvColor(R, upW);
-    outC += env * (F * gWeatherPuddle * wetGain * WX_PUD_GAIN * gWeatherFarFade * pbrAtten);
+    // 天光方向性（朝太阳方位一侧更亮）：Rh / Sh = 反射方向 / 指向太阳方向减去 up 分量；长度 < 1e-6（太阳在头顶等）→ az 取 0。
+    let toSun = -lighting.lights[0].direction.xyz;
+    let Rh = R - upW * dot(R, upW);
+    let Sh = toSun - upW * dot(toSun, upW);
+    let rhLen = length(Rh);
+    let shLen = length(Sh);
+    var az = 0.0;
+    if (rhLen > 1e-6 && shLen > 1e-6) {
+      az = max(dot(Rh / rhLen, Sh / shLen), 0.0);
+    }
+    let sunAz = 1.0 + WX_PUD_SUN_AZ_GAIN * pow(az, WX_PUD_SUN_AZ_POW);
+    outC += env * (F * gWeatherPuddle * wetGain * WX_PUD_GAIN * gWeatherFarFade * pbrAtten * sunAz);
     var sun = vec3<f32>(0.0);
     for (var i: u32 = 0u; i < lighting.lightCount; i++) {
       let L = normalize(-lighting.lights[i].direction.xyz);
@@ -693,7 +768,7 @@ fn weatherSurfaceRadiance(normal: vec3<f32>, viewDir: vec3<f32>, worldPos: vec3<
 `;
 const W3_ENV_FALLBACK = /* wgsl */`
 fn weatherEnvColor(dir: vec3<f32>, upW: vec3<f32>) -> vec3<f32> {
-  // 非 AP 变体（示例 144 实走这条）：proxy × mix(1.6, 1.0, smoothstep(0, 0.6, dot(dir, upW))) ——
+  // 非 AP 变体（示例 144 实走这条）：proxy × mix(1.3, 1.0, smoothstep(0, 0.6, dot(dir, upW))) ——
   // 反射方向越贴地平线（掠射）越亮（阴雨天光多集中在地平带），朝上 ≥0.6 归 1.0。
   let upness = clamp(dot(dir, upW), 0.0, 1.0);
   return weatherSkyProxy() * mix(WX_ENV_HORIZON, WX_ENV_ZENITH, smoothstep(0.0, 0.6, upness));
