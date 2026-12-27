@@ -309,14 +309,23 @@ describe('fetchRealtimeWeather（降级链；注入 fetchImpl，不联网）', (
   });
 
   it('【转移】主源 500 → 自动降级到 MET Norway（只加 Accept: application/json 头）；结果带备源署名', async () => {
-    const impl = vi.fn(async (url: string) => (url.includes('open-meteo') ? bad(500) : ok(metno)));
-    const r = await call(impl, { providers: ['open-meteo', 'met-no'] });
-    expect(impl).toHaveBeenCalledTimes(2);
-    expect(String(impl.mock.calls[1][0])).toContain('api.met.no/weatherapi/locationforecast/2.0/compact?lat=27.70&lon=117.66');
-    expect((impl.mock.calls[1][1] as RequestInit).headers).toEqual({ Accept: 'application/json' });
-    expect(r.provider).toBe('met-no');
-    expect(r.attribution).toBe(WEATHER_ATTRIBUTION['met-no']);
-    expect(r.wmoCode).not.toBeNull();
+    // 夹具 metno.json 抓取于 2026-12-24T03:00Z，逐小时段 next_1_hours 只到 2026-12-26T17:00Z；normalizeMetNo 取
+    // 「time ≥ 现在」的第一条且只读 next_1_hours → fetchRealtimeWeather 走真实时钟，越过该窗口后 wmoCode 恒为 null。
+    // 这里把时钟钉回夹具窗口内（只伪造 Date，不动定时器 / Promise），断言与真实日期无关。
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.parse('2026-12-24T06:30:00Z'));
+    try {
+      const impl = vi.fn(async (url: string) => (url.includes('open-meteo') ? bad(500) : ok(metno)));
+      const r = await call(impl, { providers: ['open-meteo', 'met-no'] });
+      expect(impl).toHaveBeenCalledTimes(2);
+      expect(String(impl.mock.calls[1][0])).toContain('api.met.no/weatherapi/locationforecast/2.0/compact?lat=27.70&lon=117.66');
+      expect((impl.mock.calls[1][1] as RequestInit).headers).toEqual({ Accept: 'application/json' });
+      expect(r.provider).toBe('met-no');
+      expect(r.attribution).toBe(WEATHER_ATTRIBUTION['met-no']);
+      expect(r.wmoCode).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('【转移】主源超时（fetch 挂到 abort）→ 备源；坏 JSON → 兜底 wttr.in（路径坐标 + ?format=j1）', async () => {
