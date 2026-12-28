@@ -15,6 +15,11 @@
 #      token 不拼进 remote URL，而是经 `git -c http.extraHeader="Authorization: Basic ..."` 传递
 #      （避免出现在进程参数 / 错误日志里的 URL 中，也可安全重试）；
 #   3. 推送失败最多重试 2 次（共 3 次尝试，退避 10s / 20s）。
+#   4. 推送成功后，用同一个仓库自带的 `GITHUB_TOKEN` 显式触发镜像仓 CI
+#      （`gh workflow run ci.yml --ref main`，属 `workflow_dispatch` 事件；workflow 级另声明
+#      `permissions: actions: write`）。`GITHUB_TOKEN` 推送产生的 `push` 事件不会连锁触发其它
+#      workflow，而 `workflow_dispatch` 是例外，所以 CI 的 `check` 会在刚同步到镜像 `main` 的
+#      提交上实跑一遍；推送失败（3 次尝试全败）时不触发。
 #
 # ── Owner bootstrap（首次启用步骤，凭据与仓权限由 owner 配置，不在仓库写 token）──
 #   1. 准备 gitee 克隆凭据（二选一）：
@@ -28,10 +33,11 @@
 #   2. 本地已完成首次手动同步（运行 `node scripts/sync-github.mjs` 把 main + tags 推到 GitHub）；
 #      本 workflow 文件也随该次推送才进入镜像仓，改动需推送后才会在 GitHub Actions 里生效。
 #   3. GitHub 仓 Settings → Actions → General：确认 Actions 允许运行（默认启用）；
-#      本 workflow 已在顶层声明 `permissions: contents: write`，若组织策略禁用了
-#      workflow 写权限，需 owner 在仓库设置中放行。
+#      本 workflow 已在顶层声明 `permissions: contents: write`（推送镜像）与 `actions: write`
+#      （触发镜像仓 CI），若组织策略禁用了 workflow 写权限，需 owner 在仓库设置中放行。
 #   4. 手动验证一次：GitHub 仓 Actions → “Mirror Sync” → Run workflow，确认日志显示
-#      clone 与 push 成功、镜像 main 与 gitee main 一致（`git ls-remote` 对比提交号）。
+#      clone 与 push 成功、镜像 main 与 gitee main 一致（`git ls-remote` 对比提交号）；
+#      随后 Actions → “CI” 应出现一次由 `workflow_dispatch` 触发、跑在该提交上的 `check`。
 #   5. 之后每日自动同步；定时任务只同步分支与 tag（`--mirror` 为强镜像语义：GitHub 侧
 #      独有提交/分支会被 gitee 状态覆盖或删除，因此不要直接向 GitHub 镜像仓提交）。
 #
@@ -44,8 +50,11 @@
 # 说明：GitHub 托管的 public 仓 `GITHUB_TOKEN` 无法触发其他 workflow 的 push 事件链：
 # 本 workflow 用 `GITHUB_TOKEN` 推送后，镜像仓里由 `push` 触发的 workflow（如 pages.yml）
 # **不会**被自动触发，需在 Actions 里手动 Run workflow: Pages（详见 docs/releasing.md 第 5 步）。
-# 本 workflow 自身只做 refs 同步，不依赖 push 事件；镜像仓 CI（ci.yml）仍可由手动
-# workflow_dispatch 或 PR 触发。
+# 例外是 `workflow_dispatch` 事件：`GITHUB_TOKEN` 可以触发它。因此镜像推送成功后，本 workflow
+# 紧接着用同一个 `GITHUB_TOKEN`（`permissions: actions: write`）执行
+# `gh workflow run ci.yml --ref main`，让镜像仓 CI 的 `check` 在刚同步的 main 提交上实跑一遍；
+# 推送失败（3 次尝试全败）时不会触发。本 workflow 自身只做 refs 同步 + 这一次 CI 触发，不依赖
+# push 事件；除 ci.yml 外的 workflow（如 pages.yml）不在自动触发之列。
 
 name: Mirror Sync (gitee -> GitHub)
 
@@ -56,6 +65,8 @@ on:
 
 permissions:
   contents: write
+  # 仅用于推送成功后显式触发 ci.yml（workflow_dispatch）；不新增任何 PAT / secret。
+  actions: write
 
 concurrency:
   group: mirror-sync
@@ -128,3 +139,17 @@ jobs:
           done
           echo "Mirror sync failed after 3 attempts." >&2
           exit 1
+
+      # 只有上一步（镜像 push）成功退出 0 才执行；clone / push 失败时本步跳过、不触发 CI。
+      # `GITHUB_TOKEN` 产生的 push 不会连锁触发其它 workflow，`workflow_dispatch` 是例外：这里用
+      # 同一个仓库自带 token 显式触发 ci.yml，让 `check` 在刚同步的 main 提交上运行。
+      # token 只经环境变量交给 gh CLI（runner 预装，非第三方 action），不出现在命令行参数或日志里。
+      - name: Trigger CI on mirror main
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh workflow run ci.yml --repo "$TARGET_REPO" --ref main
+          echo "Dispatched CI (ci.yml) on main of ${TARGET_REPO}."

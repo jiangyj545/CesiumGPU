@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # 手动触发；mirror-sync.yml 在镜像推送成功后也经此事件显式触发本 workflow
+  # （镜像 push 用的是 GITHUB_TOKEN，它产生的 push 事件不会连锁触发本 workflow）。
+  workflow_dispatch:
 
 jobs:
   check:

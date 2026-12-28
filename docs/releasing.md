@@ -167,6 +167,7 @@ npm run release:check                         # 现在应显示「tag v0.2.0 指
    - **GitHub Actions 手动触发**：镜像仓 Actions → **Mirror Sync (gitee -> GitHub)** → Run workflow（`workflow_dispatch`）。它 `git clone --mirror` gitee 主仓后 `git push --mirror` 到镜像仓（含 tags，剔除 `refs/pull/*`），用仓库自带的 `GITHUB_TOKEN`（`permissions: contents: write`）。
      - gitee 仓公开时走匿名 clone；要求登录时在镜像仓配 `GITEE_USERNAME` / `GITEE_TOKEN` 两个 Secret，凭据经 `git -c http.extraHeader` 传递，不拼进 URL、不打印到日志。scheme 必须是首字母大写的 `Basic`——Gitee 会无视小写的 `basic` 并按匿名请求回 401（该修复 `dd523fe` 已在镜像 `main` 上，2026-12-24 手动运行 success）。
      - 只配了其中一个 Secret 视为配置错误，workflow 直接失败，不会静默退回匿名 clone。
+     - **推送成功后自动触发镜像仓 CI**：镜像 push 用的是 `GITHUB_TOKEN`，它产生的 `push` 事件不会连锁触发其它 workflow（`workflow_dispatch` 是例外），所以 `mirror-sync.yml` 在推送成功的下一步用同一个 `GITHUB_TOKEN`（顶层另声明 `permissions: actions: write`）执行 `gh workflow run ci.yml --ref main`，让 [ci.yml](../.github/workflows/ci.yml) 的 `check` 在刚同步到镜像 `main` 的提交上实跑一遍；推送失败（重试 3 次仍失败）时不触发。同步后在镜像仓 Actions → **CI** 确认有一次 `workflow_dispatch` 事件、跑在该提交上的 `check` 运行；[ci.yml](../.github/workflows/ci.yml) 也支持在 Actions → **CI** → Run workflow 手动触发。
    - 同步后核对：
 
      ```bash
@@ -183,7 +184,7 @@ npm run release:check                         # 现在应显示「tag v0.2.0 指
 
    没有就在网页 Releases → Draft a new release 选同一个 tag。可选附件：`npm pack` 生成的 `cesiumgpu-0.2.0.tgz`（`v0.1.0` 的 Release 没有附件）。
 4. **Gitee Release**：网页「发行版 → 创建发行版」，选已推送的 tag `v0.2.0`、标题与正文同上。gitee 的 Release 列表匿名 API 查不到（返回 `Not Found Project`），需登录后操作与核对。
-5. **文档站需手动触发**：GitHub 不会用 `GITHUB_TOKEN` 产生的 push 去触发其它 workflow，所以镜像同步后，由 `push` 触发的 [pages.yml](../.github/workflows/pages.yml) **不会自动运行**。请到 GitHub 仓 Actions → Pages → Run workflow（`workflow_dispatch`，选 `main`）发布 / 更新文档站；文档未变化时可以跳过。
+5. **文档站需手动触发**：GitHub 不会用 `GITHUB_TOKEN` 产生的 push 去触发其它 workflow，所以镜像同步后，由 `push` 触发的 [pages.yml](../.github/workflows/pages.yml) **不会自动运行**（`ci.yml` 是例外：由 `mirror-sync.yml` 在推送成功后显式触发，见第 2 点）。请到 GitHub 仓 Actions → Pages → Run workflow（`workflow_dispatch`，选 `main`）发布 / 更新文档站；文档未变化时可以跳过。
 6. **发布后验证**（只读）：
 
    ```bash
