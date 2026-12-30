@@ -516,10 +516,13 @@
         missionUi.active = null;
       }
     }
-    /** 裁决事件驱动的实时状态（在 handleEvents 的循环里调用，不受告警去重影响） */
+    /** 裁决事件驱动的实时状态（在 handleEvents 的循环里调用，不受告警去重影响）。
+     *  与 applyMissionFrame 同一约束：任务信号只看长机帧——内核只给 vehicle_id 0 挂裁决器；
+     *  这里再筛一次，免得将来裁决事件若挂到伴飞帧上会重复入账 */
     function applyMissionEvent(e, f) {
       const type = e.type;
       if (!JUDGE_EVENTS.has(type)) return;
+      if ((f.vehicle_id ?? 0) !== 0) return;
       missionUi.seen = true;
       const pl = (e.payload && typeof e.payload === 'object') ? e.payload : {};
       const t = typeof e.t === 'number' ? e.t : (typeof f.sim_t_s === 'number' ? f.sim_t_s : 0);
