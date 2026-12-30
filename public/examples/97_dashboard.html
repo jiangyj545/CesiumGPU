@@ -83,6 +83,32 @@
     #wfLegend .sw { width: 20px; height: 9px; border-radius: 2px;
       border: 1px solid rgba(255,255,255,.22); }
     #wfLegend .lb { font: 11px/1.4 Consolas, monospace; color: var(--dim); margin-left: 7px; }
+    /* ── M2：任务阶段 · 实时扣分（取 SSE 帧里的 phase 与裁决事件；非 mission 场景恒不显示、零影响）── */
+    #missionBar { top: 54px; left: 50%; transform: translateX(-50%); width: 520px; padding: 8px 12px; display: none; }
+    #missionBar .mbHd { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+    #missionBar .mbHd h2 { margin-bottom: 0; }
+    .mbTag { margin-left: auto; font: 11px/1.7 Consolas, monospace; padding: 0 9px; border-radius: 8px;
+      background: #1b3a55; color: var(--accent); white-space: nowrap; }
+    .mbTag.pass { background: rgba(61,220,132,.16); color: var(--ok); }
+    .mbTag.fail { background: rgba(255,92,106,.16); color: var(--danger); }
+    .mbPhases { display: flex; flex-wrap: wrap; gap: 4px; }
+    .mbPhase { font: 11.5px/1.6 Consolas, monospace; padding: 1px 8px; border-radius: 6px; border: 1px solid var(--line);
+      color: var(--dim); background: rgba(9,14,21,.6); white-space: nowrap; }
+    .mbPhase .st { opacity: .72; margin-left: 4px; }
+    .mbPhase.done { color: var(--ok); border-color: rgba(61,220,132,.45); background: rgba(61,220,132,.08); }
+    .mbPhase.active { color: #06121e; background: var(--accent); border-color: var(--accent); font-weight: 600; }
+    .mbPhase.warn { color: var(--warn); border-color: rgba(255,184,76,.5); background: rgba(255,184,76,.08); }
+    .mbPhase.bad { color: var(--danger); border-color: rgba(255,92,106,.5); background: rgba(255,92,106,.08); }
+    #mbGate { font: 11.5px/1.6 Consolas, monospace; color: var(--warn); margin-top: 4px; }
+    #mbGate:empty { display: none; }
+    .mbDedRow { display: flex; align-items: baseline; gap: 10px; margin-top: 6px; padding-top: 5px;
+      border-top: 1px solid var(--line); font: 12px Consolas, monospace; color: var(--dim); }
+    .mbDedRow b { color: var(--danger); font-size: 15px; font-weight: 600; }
+    .mbDedRow .score { margin-left: auto; color: var(--text); }
+    #mbDeds { max-height: 66px; overflow: auto; margin-top: 2px; font: 11.5px/1.7 Consolas, monospace; color: #b9c7d6; }
+    #mbDeds .d { white-space: nowrap; }
+    #mbDeds .d b { color: var(--danger); font-weight: 600; }
+    #mbDeds .d .r { color: var(--warn); }
   </style>
 </head>
 <body>
@@ -112,6 +138,16 @@
     <button id="btnFree">自由视角</button>
   </div>
 
+  <!-- 任务阶段 · 实时扣分（M2）：只读 SSE 帧里的 phase 与裁决事件、done manifest 的 mission_status / scorecard；
+       场景没有 mission（帧上没有 phase、没有裁决事件）时整块不显示 -->
+  <div class="hud" id="missionBar">
+    <div class="mbHd"><h2>任务阶段 · 实时扣分</h2><span id="mbVerdict" class="mbTag">进行中</span></div>
+    <div id="mbPhases" class="mbPhases"></div>
+    <div id="mbGate"></div>
+    <div class="mbDedRow"><span>已扣 <b id="mbDeducted">0</b> 分</span><span id="mbCount"></span><span class="score" id="mbScore"></span></div>
+    <div id="mbDeds"></div>
+  </div>
+
   <div class="hud" id="alertBar">
     <h2>事件流</h2>
     <div id="alertList"><div class="ev">— 暂无事件 —</div></div>
@@ -136,6 +172,8 @@
     const INIT_FILE = urlQ.get('scenario') || 'guanggu-swarm-echelon.json';
     const INIT_SEED = urlQ.get('seed') || '42';
     const SPEC_DIR = 'D:\\work\\仿真\\scenario\\examples\\';   // 引导页同款：经 vite /@fs 读平台仓场景 JSON
+    /** scenario 参数：文件名按官方示例目录拼；带路径分隔符 / 盘符的按绝对路径用（便于指向任务场景或临时场景） */
+    const specPathOf = (file) => (/[\\/:]/.test(file) ? file : SPEC_DIR + file);
     // 风场箭头层（B2-3 多机态势+风场同屏）：?windfield=1|<url>。空/0/缺省 =
     // 不加载（默认大屏零回归红线）；1 = 缺省光谷走廊风场（vite /@fs 跨仓读
     // 平台仓工具产出，fetchSpec 先例同款）；其余值按 URL 处理。
@@ -155,6 +193,9 @@
       { file: 'guanggu-swarm-wedge8.json', name: '楔形密集 · 八机', n: 8 },
       { file: 'guanggu-swarm-morph8.json', name: '楔形→纵队 · 八机', n: 8 },
       { file: 'guanggu-swarm-2.json', name: '同高对头 · 二机', n: 2 },
+      // 任务阶段化示例（平台仓 scenario/examples/mission-*.json）：带 mission + 评分规则，需在线（?live=1）才有阶段 / 扣分数据
+      { file: 'mission-patrol-multirotor.json', name: '任务 · 多旋翼巡检', n: 1, mission: true },
+      { file: 'mission-amphibious-hexapod.json', name: '任务 · 六足两栖侦察', n: 1, mission: true },
     ];
 
     // ── 城市网格常量（90 页同款：50×40，间距 11m ≈ 500m×430m）──
@@ -171,7 +212,7 @@
     async function fetchSpec(file) {
       if (specCache[file] !== undefined) return specCache[file];
       try {
-        const r = await fetch('/@fs/' + (SPEC_DIR + file).replaceAll('\\', '/'));
+        const r = await fetch('/@fs/' + specPathOf(file).replaceAll('\\', '/'));
         specCache[file] = r.ok ? JSON.parse(await r.text()) : null;
       } catch (e) {
         console.warn('[97] 场景 spec 读取失败（vite /@fs）:', e.message);
@@ -366,6 +407,20 @@
       get trajDrawn() { return trajEntities.map((te) => (te && te.entity) ? te.nDrawn : 0); },
       evCounts, get waypointReached() { return evCounts.waypoint_reached || 0; },
       get done() { return sseState === 'done'; },
+      // M2 任务阶段 / 实时扣分诊断出口（verify-mission-ui.cjs 断言源）
+      get mission() {
+        const bar = document.getElementById('missionBar');
+        return {
+          seen: missionUi.seen, status: missionUi.status, active: missionUi.active,
+          phases: missionUi.phases.map((p) => ({ id: p.id, title: p.title, status: p.status })),
+          gate: missionUi.gate ? { ...missionUi.gate } : null,
+          deducted: missionUi.deducted,
+          deductions: missionUi.deductions.map((d) => ({ t: d.t, rule: d.rule, mode: d.mode, points: d.points, t_start: d.t_start, t_end: d.t_end })),
+          verdict: missionUi.verdict, finalPoints: missionUi.finalPoints, totalPoints: missionUi.totalPoints,
+          pendingManual: missionUi.pendingManual, failReasons: missionUi.failReasons,
+          barShown: !!bar && bar.style.display !== 'none',
+        };
+      },
       get camMode() { return camMode; },
       // 相机诊断（贴地保护 FLOOR_H 联动）：hM=椭球离地高度(米)
       get cam() {
@@ -407,6 +462,164 @@
       },
     };
 
+    // ═══════════════ M2：任务阶段 · 实时扣分 ═══════════════
+    // 数据来源：SSE 帧上的 `phase`（当前活跃阶段，无活跃阶段不带该键）、帧内裁决事件（phase_* / gate_* /
+    // rule_deducted，内核在线裁决写入、与原生事件同在一帧），以及结束时 `done` 事件的 manifest
+    // （mission_status 与 scorecard）。非 mission 场景这些都不存在 → missionUi.seen 恒 false，整块不显示。
+    const JUDGE_EVENTS = new Set(['phase_entered', 'phase_completed', 'phase_timed_out', 'mission_failed',
+      'gate_held', 'gate_opened', 'gate_timed_out', 'rule_deducted']);
+    const PHASE_STATE_TXT = { pending: '', active: '进行中', completed: '完成', timed_out: '超时', failed: '失败',
+      aborted: '中止', not_reached: '未进入' };
+    const PHASE_STATE_CLS = { pending: '', active: 'active', completed: 'done', timed_out: 'warn', failed: 'bad',
+      aborted: 'bad', not_reached: '' };
+    const MB_MODE = { once: '首次即扣', per_occurrence: '按次', per_second: '按秒', manual: '人工' };
+    const missionUi = {
+      seen: false, active: null, status: null, gate: null,
+      phases: [], deductions: [], deducted: 0,
+      verdict: null, finalPoints: null, totalPoints: null, deductedFinal: null, pendingManual: null, failReasons: null,
+    };
+    const mbEl = () => document.getElementById('missionBar');
+    function resetMissionUi() {
+      missionUi.seen = false; missionUi.active = null; missionUi.status = null; missionUi.gate = null;
+      missionUi.phases = []; missionUi.deductions = []; missionUi.deducted = 0;
+      missionUi.verdict = null; missionUi.finalPoints = null; missionUi.totalPoints = null;
+      missionUi.deductedFinal = null; missionUi.pendingManual = null; missionUi.failReasons = null;
+      renderMissionBar();
+    }
+    function missionPhase(id) {
+      let p = missionUi.phases.find((x) => x.id === id);
+      if (!p) { p = { id, title: null, status: 'pending' }; missionUi.phases.push(p); }
+      return p;
+    }
+    /** 每帧：帧上带 phase → 当前活跃阶段；seen 之后帧上没了 phase → 此刻无活跃阶段（阶段闭合或任务结束） */
+    function applyMissionFrame(f) {
+      if (typeof f.phase === 'string') {
+        missionUi.seen = true;
+        missionUi.active = f.phase;
+        const p = missionPhase(f.phase);
+        if (p.status === 'pending' || p.status === 'aborted') p.status = 'active';
+      } else if (missionUi.seen && missionUi.active !== null) {
+        missionUi.active = null;
+      }
+    }
+    /** 裁决事件驱动的实时状态（在 handleEvents 的循环里调用，不受告警去重影响） */
+    function applyMissionEvent(e, f) {
+      const type = e.type;
+      if (!JUDGE_EVENTS.has(type)) return;
+      missionUi.seen = true;
+      const pl = (e.payload && typeof e.payload === 'object') ? e.payload : {};
+      const t = typeof e.t === 'number' ? e.t : (typeof f.sim_t_s === 'number' ? f.sim_t_s : 0);
+      if (type === 'phase_entered') {
+        const p = missionPhase(String(pl.phase));
+        p.status = 'active'; missionUi.active = p.id;
+        // 门控提示保留「最近一次门控」的结果（放行 / 超时放行）直到下一次门控事件或切换场景——
+        // 若在下一阶段进入时清掉，until 与 complete 同帧成立的放行提示只存在 20ms，实时大屏上根本看不到
+      } else if (type === 'phase_completed') {
+        const p = missionPhase(String(pl.phase));
+        p.status = 'completed'; if (missionUi.active === p.id) missionUi.active = null;
+      } else if (type === 'phase_timed_out') {
+        const p = missionPhase(String(pl.phase));
+        p.status = 'timed_out'; if (missionUi.active === p.id) missionUi.active = null;
+      } else if (type === 'mission_failed') {
+        const p = missionPhase(String(pl.phase));
+        p.status = 'failed'; missionUi.status = 'failed'; missionUi.active = null;
+      } else if (type === 'gate_held') {
+        missionUi.gate = { phase: pl.phase, waypoint: pl.waypoint, t, state: 'held', waited: null };
+      } else if (type === 'gate_opened' || type === 'gate_timed_out') {
+        missionUi.gate = { phase: pl.phase, waypoint: null, t, state: type === 'gate_opened' ? 'opened' : 'timed_out', waited: pl.waited_s };
+      } else if (type === 'rule_deducted') {
+        const pts = Number(pl.points) || 0;
+        missionUi.deductions.push({ t, rule: String(pl.rule), mode: String(pl.mode), points: pts,
+          t_start: typeof pl.t_start === 'number' ? pl.t_start : null, t_end: typeof pl.t_end === 'number' ? pl.t_end : null });
+        missionUi.deducted = Math.round((missionUi.deducted + pts) * 100) / 100;
+      }
+      renderMissionBar();
+    }
+    /** done 事件的 manifest：mission_status 与 scorecard 收口最终状态（阶段全表 / 总分 / 结论） */
+    function applyMissionDone(m) {
+      if (!m || typeof m !== 'object') return;
+      const sc = (m.scorecard && m.scorecard.schema === 'scorecard/v1') ? m.scorecard : null;
+      if (m.mission_status === undefined && !sc) return;
+      missionUi.seen = true;
+      missionUi.status = m.mission_status || (sc && sc.mission_status) || missionUi.status;
+      missionUi.active = null;
+      if (sc) {
+        missionUi.verdict = sc.verdict; missionUi.finalPoints = sc.final_points; missionUi.totalPoints = sc.total_points;
+        missionUi.deductedFinal = sc.deducted_points; missionUi.pendingManual = sc.pending_manual;
+        missionUi.failReasons = Array.isArray(sc.fail_reasons) ? sc.fail_reasons : [];
+        missionUi.deducted = sc.deducted_points;
+        if (Array.isArray(sc.phases) && sc.phases.length) {
+          missionUi.phases = sc.phases.map((p) => ({ id: p.id, title: p.title || null, status: p.status }));
+        }
+        if (Array.isArray(sc.deductions)) {
+          missionUi.deductions = sc.deductions.map((d) => ({ t: d.t_s, rule: d.rule_id, mode: d.mode, points: Number(d.points) || 0,
+            t_start: typeof d.t_start === 'number' ? d.t_start : null, t_end: typeof d.t_end === 'number' ? d.t_end : null }));
+        }
+      }
+      renderMissionBar();
+    }
+    function renderMissionBar() {
+      const bar = mbEl();
+      if (!bar) return;
+      if (!missionUi.seen) { bar.style.display = 'none'; return; }
+      bar.style.display = 'block';
+      // 结论 / 状态标签
+      const tag = document.getElementById('mbVerdict');
+      if (missionUi.verdict !== null) {
+        const pass = missionUi.verdict === 'pass';
+        tag.textContent = `${pass ? '合格' : '不合格'} · ${missionUi.finalPoints} / ${missionUi.totalPoints} 分`;
+        tag.className = `mbTag ${pass ? 'pass' : 'fail'}`;
+      } else if (missionUi.status === 'failed') { tag.textContent = '任务失败'; tag.className = 'mbTag fail'; }
+      else if (missionUi.status === 'completed') { tag.textContent = '已完成'; tag.className = 'mbTag pass'; }
+      else if (missionUi.status === 'incomplete') { tag.textContent = '未完成'; tag.className = 'mbTag fail'; }
+      else { tag.textContent = '进行中'; tag.className = 'mbTag'; }
+      // 阶段链
+      const phBox = document.getElementById('mbPhases');
+      phBox.textContent = '';
+      for (const p of missionUi.phases) {
+        const chip = document.createElement('span');
+        chip.className = `mbPhase ${PHASE_STATE_CLS[p.status] || ''}`;
+        chip.dataset.phase = p.id;
+        chip.dataset.state = p.status;
+        chip.appendChild(document.createTextNode(p.title ? `${p.id} ${p.title}` : p.id));
+        const stEl = document.createElement('span');
+        stEl.className = 'st';
+        stEl.textContent = PHASE_STATE_TXT[p.status] !== undefined ? PHASE_STATE_TXT[p.status] : p.status;
+        chip.appendChild(stEl);
+        phBox.appendChild(chip);
+      }
+      // 门控提示
+      const gateBox = document.getElementById('mbGate');
+      const g = missionUi.gate;
+      gateBox.textContent = !g ? ''
+        : g.state === 'held' ? `门控停等：阶段 ${g.phase} 在航点下标 ${g.waypoint} 等待放行（t=${g.t.toFixed(2)}s）`
+        : g.state === 'opened' ? `门控放行：阶段 ${g.phase} 停等 ${g.waited}s 后放行（t=${g.t.toFixed(2)}s）`
+        : `门控等待超时放行：阶段 ${g.phase} 等满 ${g.waited}s（t=${g.t.toFixed(2)}s）`;
+      // 实时扣分
+      document.getElementById('mbDeducted').textContent = String(missionUi.deducted);
+      document.getElementById('mbCount').textContent = `${missionUi.deductions.length} 条`;
+      const scoreEl = document.getElementById('mbScore');
+      scoreEl.textContent = missionUi.verdict !== null
+        ? `最终 ${missionUi.finalPoints} / ${missionUi.totalPoints} 分${missionUi.pendingManual > 0 ? ` · 待考官录入 ${missionUi.pendingManual} 项` : ''}`
+        : '';
+      const dedsBox = document.getElementById('mbDeds');
+      dedsBox.textContent = '';
+      for (const d of [...missionUi.deductions].reverse().slice(0, 30)) {
+        const row = document.createElement('div');
+        row.className = 'd';
+        // 按秒口径显示违规段起止，其余显示触发时刻
+        const spell = d.mode === 'per_second' && d.t_start !== null && d.t_end !== null;
+        row.appendChild(document.createTextNode('t='));
+        const tb = document.createElement('b');
+        tb.textContent = spell ? `${d.t_start.toFixed(2)}–${d.t_end.toFixed(2)}` : d.t.toFixed(2);
+        row.appendChild(tb);
+        row.appendChild(document.createTextNode('s '));
+        const rEl = document.createElement('span'); rEl.className = 'r'; rEl.textContent = `${d.rule} ${MB_MODE[d.mode] || d.mode}`; row.appendChild(rEl);
+        row.appendChild(document.createTextNode(` −${d.points} 分`));
+        dedsBox.appendChild(row);
+      }
+    }
+
     // ═══════════════ SSE 接入 ═══════════════
     function closeSse() {
       if (es) { es.close(); es = null; }
@@ -423,6 +636,7 @@
       vehiclesLatest[vid] = f;
       sampleTraj(vid, f);
       handleEvents(vid, f);
+      applyMissionFrame(f);
     }
     /** 离线演示编队：默认不连本地 8895 后端（未启动时 EventSource 反复重连 → 控制台资源错误），
      *  仅当 URL 显式给 ?simUrl= 或 ?live=1 才走 SSE；否则按 spec 机数合成 5Hz 帧喂同一条
@@ -438,8 +652,12 @@
       for (const k of Object.keys(lastSampleEnu)) delete lastSampleEnu[k];
       seenEvKeys.clear();
       for (const k of Object.keys(evCounts)) delete evCounts[k];
+      resetMissionUi();   // M2：切到离线演示编队（无 mission 数据）→ 任务面板复位并隐藏
       sseState = 'offline';
       pushAlert({ type: 'sys' }, `未指定仿真后端：离线演示编队（${n} 机合成轨迹）`);
+      if (spec && spec.mission) {
+        pushAlert({ type: 'sys' }, '该场景带任务阶段表：任务阶段 / 实时扣分取自仿真后端的 SSE 帧，需在线（?live=1 或 ?simUrl=）');
+      }
       rebuildTrajEntities();
       rebuildVCards();
       const t0 = performance.now();
@@ -481,6 +699,7 @@
       for (const k of Object.keys(lastSampleEnu)) delete lastSampleEnu[k];
       seenEvKeys.clear();
       for (const k of Object.keys(evCounts)) delete evCounts[k];
+      resetMissionUi();   // M2：切场景复位任务阶段 / 实时扣分
       curFile = file; curSeed = seed;
       sseState = 'connecting';
       pushAlert({ type: 'sys' }, `切换场景 ${file}（seed=${seed}），连接 ${SIM_URL}/stream …`);
@@ -489,17 +708,23 @@
       // 场景绝对路径 percent-encode（中文路径必须 encode）；SIM_URL 绝对地址，
       // 相对 /stream 会打到 vite——90 页同款约束；跨源依赖 sim-kernel CORS 头。
       es = new EventSource(
-        `${SIM_URL}/stream?scenario=${encodeURIComponent(SPEC_DIR + file)}` +
+        `${SIM_URL}/stream?scenario=${encodeURIComponent(specPathOf(file))}` +
         `&seed=${encodeURIComponent(seed)}`);
       es.addEventListener('frame', (ev) => {
         let f = null;
         try { f = JSON.parse(ev.data); } catch (e) { badFrames += 1; return; }
         applyFrame(f);
       });
-      es.addEventListener('done', () => {
+      es.addEventListener('done', (ev) => {
         sseState = 'done';
         const f0 = Object.values(vehiclesLatest)[0];
         pushAlert({ type: 'done' }, `场景完成（t=${f0 ? f0.sim_t_s.toFixed(1) : '?'}s），SSE 关闭`);
+        // M2：done 事件携带 manifest（含 mission_status 与 scorecard）——收口任务面板的最终阶段 / 总分 / 结论
+        try {
+          applyMissionDone(JSON.parse(ev.data));
+        } catch (e) {
+          /* done 不带 data 或非 JSON：非 mission 流或无 manifest 的服务端，忽略 */
+        }
         closeSse();
       });
       es.onerror = () => {
@@ -512,6 +737,7 @@
       for (const e of (Array.isArray(f.events) ? f.events : [])) {
         const type = e.type || 'unknown';
         evCounts[type] = (evCounts[type] || 0) + 1;
+        applyMissionEvent(e, f);   // M2：裁决事件先更新任务面板（不受下面告警去重影响；非裁决事件是空操作）
         // near_miss/collision 两机对称挂——按 (type,t,payload) 去重，收一侧即完整
         const key = `${type}|${(f.sim_t_s ?? 0).toFixed(2)}|${e.payload ? JSON.stringify(e.payload) : ''}`;
         if (seenEvKeys.has(key)) continue;
@@ -533,9 +759,9 @@
     const alertList = document.getElementById('alertList');
     function pushAlert(e, text, t) {
       const type = e.type || 'sys';
-      // near_miss/collision 红色、battery_low/critical/empty 橙色、其余灰
-      const cls = /near_miss|collision/.test(type) ? 'ev-red'
-        : /battery_low|battery_critical|battery_empty/.test(type) ? 'ev-orange' : 'ev';
+      // near_miss/collision 红色；battery_low/critical/empty 与扣分 / 超时类裁决事件橙色；其余灰
+      const cls = /near_miss|collision|mission_failed/.test(type) ? 'ev-red'
+        : /battery_low|battery_critical|battery_empty|rule_deducted|phase_timed_out|gate_timed_out/.test(type) ? 'ev-orange' : 'ev';
       const el = document.createElement('div');
       el.className = `ev ${cls}`;
       el.textContent = `[${t || nowClock()}] ${text}`;
