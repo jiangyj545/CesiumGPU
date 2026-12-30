@@ -477,6 +477,7 @@
       seen: false, active: null, status: null, gate: null,
       phases: [], deductions: [], deducted: 0,
       verdict: null, finalPoints: null, totalPoints: null, deductedFinal: null, pendingManual: null, failReasons: null,
+      lastT: null,   // 最近一帧长机的 sim_t_s：用来识别「时间倒退」（SSE 断线重连后服务端从 t=0 重放）
     };
     const mbEl = () => document.getElementById('missionBar');
     function resetMissionUi() {
@@ -484,6 +485,7 @@
       missionUi.phases = []; missionUi.deductions = []; missionUi.deducted = 0;
       missionUi.verdict = null; missionUi.finalPoints = null; missionUi.totalPoints = null;
       missionUi.deductedFinal = null; missionUi.pendingManual = null; missionUi.failReasons = null;
+      missionUi.lastT = null;
       renderMissionBar();
     }
     function missionPhase(id) {
@@ -491,8 +493,20 @@
       if (!p) { p = { id, title: null, status: 'pending' }; missionUi.phases.push(p); }
       return p;
     }
-    /** 每帧：帧上带 phase → 当前活跃阶段；seen 之后帧上没了 phase → 此刻无活跃阶段（阶段闭合或任务结束） */
+    /** 每帧（在处理本帧事件之前调用）：长机帧的 sim_t_s 倒退 = SSE 断线重连后服务端从头重放
+     *  （/stream 不带 id:、不认 Last-Event-ID，每次重连都是新开一轮）→ 先把任务面板清零，
+     *  否则重放里的 rule_deducted 会重复入账、phase_entered 会把已完成阶段改回「进行中」 */
+    function missionFrameGuard(f) {
+      if ((f.vehicle_id ?? 0) !== 0) return;   // 只有长机挂裁决器，伴飞帧不带任务信号
+      const t = f.sim_t_s;
+      if (typeof t !== 'number' || !Number.isFinite(t)) return;
+      if (missionUi.lastT !== null && t < missionUi.lastT) resetMissionUi();
+      missionUi.lastT = t;
+    }
+    /** 每帧：帧上带 phase → 当前活跃阶段；之后帧上没了 phase → 此刻无活跃阶段（阶段闭合或任务结束）。
+     *  只看长机帧——伴飞帧没有 phase，拿它清当前阶段会让诊断出口在多机任务里失真 */
     function applyMissionFrame(f) {
+      if ((f.vehicle_id ?? 0) !== 0) return;
       if (typeof f.phase === 'string') {
         missionUi.seen = true;
         missionUi.active = f.phase;
@@ -554,6 +568,12 @@
         if (Array.isArray(sc.deductions)) {
           missionUi.deductions = sc.deductions.map((d) => ({ t: d.t_s, rule: d.rule_id, mode: d.mode, points: Number(d.points) || 0,
             t_start: typeof d.t_start === 'number' ? d.t_start : null, t_end: typeof d.t_end === 'number' ? d.t_end : null }));
+        }
+      } else {
+        // 无评分卡（场景声明了 mission 但没引评分规则，manifest 只带 mission_status）：done 时收尾事件推导下仍标
+        // 「进行中」的阶段——任务完成记完成，否则（未完成 / 失败）记中止；不能让它一直停在「进行中」
+        for (const p of missionUi.phases) {
+          if (p.status === 'active') p.status = missionUi.status === 'completed' ? 'completed' : 'aborted';
         }
       }
       renderMissionBar();
@@ -635,6 +655,7 @@
       const vid = f.vehicle_id ?? 0;
       vehiclesLatest[vid] = f;
       sampleTraj(vid, f);
+      missionFrameGuard(f);   // M2：长机帧时间倒退（断线重连后从头重放）先清零任务面板，必须在处理本帧事件之前
       handleEvents(vid, f);
       applyMissionFrame(f);
     }
@@ -728,8 +749,10 @@
         closeSse();
       });
       es.onerror = () => {
-        // 主动 close 后不会再触发；其余交 EventSource 自动重连
-        if (es && sseState !== 'done') sseState = 'error';
+        // 主动 close 后不会再触发；其余交 EventSource 自动重连。
+        // M2：断线即把任务面板清零——重连后服务端从 t=0 重放（/stream 不带 id:、不认 Last-Event-ID），
+        // 若沿用旧状态，rule_deducted 会重复入账、phase_entered 会把已完成阶段改回「进行中」
+        if (es && sseState !== 'done') { sseState = 'error'; resetMissionUi(); }
       };
     }
 

@@ -112,7 +112,8 @@
       数据契约 dataset-tools/schema/frame-record.ts。默认加载 demo-episode.json
       （200 帧 @5Hz，guanggu-500m 航线），也可选择本地 episode json。
       带任务阶段的 episode（帧内有 phase_* / gate_* / rule_deducted 裁决事件）另画阶段条与扣分标记，
-      点击即跳到那一刻；顶层带 scorecard（平台仓 cli judge --emit 写入）时显示评分卡侧栏。
+      点击即跳到那一刻；右侧评分卡侧栏读 episode 顶层的 scorecard（平台仓 cli judge --emit 写入），
+      没有评分卡时标「待评分」并给出补算办法。
     </p>
     <div class="row">
       <span style="font-size:12px;color:#9db4d0">底图</span>
@@ -432,11 +433,32 @@
       return r;
     }
 
+    /** 清空任务面板 DOM（隐藏 + 不留上一个 episode 的残留内容：畸形评分卡回落或换到无 mission 的 episode 时） */
+    function clearMissionDom() {
+      clearChildren($id('phaseStrip'));
+      clearChildren($id('dedTrack'));
+      $id('phaseNote').textContent = '';
+      $id('spVerdict').textContent = '—';
+      $id('spVerdict').className = 'sp-badge';
+      $id('spMeta').textContent = '';
+      $id('spFinal').textContent = '—';
+      $id('spSub').textContent = '';
+      clearChildren($id('spReasons'));
+      clearChildren($id('spItemsBody'));
+      clearChildren($id('spManual'));
+      $id('spHint').textContent = '';
+    }
+
     /** 阶段条 + 扣分标记 + 侧栏评分卡（episode 装配时整体重建一次；播放位置由 updateMissionCursor 跟随） */
     function renderMissionUI() {
       const panel = $id('missionPanel');
       const score = $id('scorePanel');
-      if (!missionUI) { panel.style.display = 'none'; score.style.display = 'none'; return; }
+      if (!missionUI) {
+        panel.style.display = 'none';
+        score.style.display = 'none';
+        clearMissionDom();
+        return;
+      }
       panel.style.display = 'flex';
       score.style.display = 'block';
       const dur = duration > 0 ? duration : 1;
@@ -639,14 +661,17 @@
         polyline: { positions: [state.posList[0], state.posList[0]], width: 4, color: new engine.Color(1.0, 0.65, 0.15, 0.95) },
       });
       rebuildFlown(0);
-      // 任务视图（M2）：有 mission 裁决事件 / mission 快照 / scorecard 才显示阶段条、扣分标记与评分卡
+      // 任务视图（M2）：有 mission 裁决事件 / mission 快照 / scorecard 才显示阶段条、扣分标记与评分卡。
+      // 建模与渲染一并包住：畸形数据（如 manual: [null] 这种违反 scorecard/v1 契约的手改文件）在渲染中途抛错时，
+      // 回落为「无 mission」并隐藏两块面板，不留写了一半的 DOM
       try {
         missionUI = buildMissionModel(ep);
+        renderMissionUI();
       } catch (err) {
-        console.warn('[91] 任务视图构造失败，按无 mission 处理:', err && err.message);
+        console.warn('[91] 任务视图构造 / 渲染失败，按无 mission 处理:', err && err.message);
         missionUI = null;
+        renderMissionUI();
       }
-      renderMissionUI();
       render();
 
       // P3-S1 real 源（meta.source==='real'）：轨迹可远离页面默认取景（光谷），
