@@ -793,6 +793,11 @@
        * 点名 battery（SITL 桥在飞控从未报有效电量时就是这样）→ 不再把 null 悄悄当满电：
        * 仍填 validator 要求的数值形状，但带 source:'placeholder'，并在帧 placeholder_fields 点名。
        * sim-kernel 给真实数值电量时行为不变，不带 source 标记。
+       * 位置占位（2027-01-01）：SITL 桥在飞控 EKF 原点未建立的最初几秒报 lat=lon=0，pos_ecef /
+       * pos_enu 是离场景几千公里的离群值，桥在 sse.placeholder_fields 里点名 pos_ecef / pos_enu。
+       * 位置向量没有 source 字段可标 → 照来源映射成帧内点路径 action.pos_ecef / action.pos_enu
+       * 写进 rec.placeholder_fields（列进即声明占位，帧契约同日放开这两条路径）。不透传的话这几帧的
+       * 假坐标会被下游（cli judge / 数据集）当真值用。sim-kernel 帧不点名，行为不变。
        */
       function patchWithSse(rec, sse) {
         const ssePh = new Set(Array.isArray(sse.placeholder_fields) ? sse.placeholder_fields : []);
@@ -847,11 +852,14 @@
           ? { ...sseEnv.gnss, source: 'placeholder' }
           : { sv_visible: 18, hdop: 0.9, nlos_masked: [], noise_std_m: 1.5, source: 'placeholder' };
         // 占位清单（点路径）：本页 GNSS 恒为常量占位；电量仅在来源给真值时不算占位；
-        // 风仅当来源声明占位并给出占位值时列入
+        // 风仅当来源声明占位并给出占位值时列入；位置仅当来源点名 pos_ecef / pos_enu 时列入（纯声明，
+        // 映射成帧内点路径——桥的顶层简称不是帧内路径，原样抄进去会被 validator 拒收）
         rec.placeholder_fields = [
           ...(battPlaceholder ? ['action.battery'] : []),
           'environment.gnss',
           ...(srcWindPh ? ['environment.wind'] : []),
+          ...(ssePh.has('pos_ecef') ? ['action.pos_ecef'] : []),
+          ...(ssePh.has('pos_enu') ? ['action.pos_enu'] : []),
         ];
         // F32：取走锁存事件（含采样窗口内到达的全部瞬态事件——near_miss/
         // waypoint_reached/gnss_degraded/done；splice 清空，下帧窗口重新累计）
