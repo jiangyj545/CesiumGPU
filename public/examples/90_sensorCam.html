@@ -230,6 +230,13 @@
     let sseLatest = null;          // 最新帧缓存（页面驱动循环消费，只保留最新）
     let sseMsgCount = 0;
     let sseUnpairedDropped = 0;    // pose=sse 下没配上 SSE 真值而被丢弃的帧数（防御计数，正常恒 0；__POSE_DEBUG 透出）
+    // 2027-01-01（断流修复）：SSE 真值新鲜度 / 流状态——只由下面的 frame / done / onerror 监听器更新。
+    //   lastFrameAt：最近一次长机帧到达的墙钟（performance.now）；broken：流出错（onerror，含服务端不发 done 就断开）；
+    //   ended：流正常结束（done）。录制路径据此判断「最后一帧还能不能当真值用」：流断了 / 结束了 / 超过
+    //   SSE_STALE_MS 没有新帧 → 视为断流：停止采集并收窗，绝不拿最后一帧旧位姿续录（旧行为：断流后每拍都写同一帧的旧时间与旧位姿）。
+    //   onEnd / onBreak 是录制态挂上的收窗钩子（done / onerror 一到即刻收窗；未录制时为 null）。
+    const SSE_STALE_MS = 1000;   // 正常 SSE 帧间隔约 20 ms（sim-kernel serve 与 SITL 桥 ~50 Hz）；1 s 无新帧即判断流
+    const sseState = { lastFrameAt: 0, broken: false, ended: false, onEnd: null, onBreak: null };
     // F32 事件锁存队列：SSE 帧到达即收集长机 events（near_miss_swarm 等
     // 边缘触发事件只挂产生帧，sseLatest 覆盖式缓存会在 5Hz 录制采样前
     // 丢失——锁存后 patchWithSse 在采样帧 splice 取走，零丢失窗口）。
@@ -266,6 +273,8 @@
         // sseMsgCount 仍计全部帧；F24：id ≥1 位姿进伴飞机缓存（实体渲染）。
         if (f.vehicle_id === undefined || f.vehicle_id === 0) {
           sseLatest = f;
+          sseState.lastFrameAt = performance.now();   // 2027-01-01：真值新鲜度计时（断流修复）
+          sseState.broken = false;
           // F32：锁存长机帧事件（伴飞帧事件跳过——near_miss 两机对称挂，
           // 收长机侧即完整；全收会重复）。advanceWpCursor 照旧读 sseLatest。
           if (Array.isArray(f.events) && f.events.length) pendingEvents.push(...f.events);
@@ -275,9 +284,18 @@
       es.addEventListener('done', (ev) => {
         window.__POSE_MANIFEST = JSON.parse(ev.data);
         window.__POSE_DONE = true;
+        sseState.ended = true;   // 2027-01-01（断流修复）：流正常结束
         es.close();
+        // 正在录 / 正在等首帧：done 一到就收窗（不再等 100 ms 看门狗，更不会拿最后一帧重录一帧）
+        if (sseState.onEnd) sseState.onEnd();
       });
-      es.onerror = () => { /* 断流保持最近帧；状态面板显示 msg 计数 */ };
+      es.onerror = () => {
+        // 2027-01-01（断流修复）：流出错 = 真值断流。旧行为「断流保持最近帧」——录制中会拿最后一帧旧位姿一直续录（重复旧时间戳），
+        // 重连后 sim-kernel 还会从 t=0 重放导致时间倒退。现在：置 broken，录制中的页面立即收窗（onBreak 钩子），
+        // 等首帧中的按断流以 0 帧收窗；重连后也不自动重新开录。状态面板照旧显示 msg 计数。
+        sseState.broken = true;
+        if (sseState.onBreak) sseState.onBreak();
+      };
       if (SCENARIO_SPEC == null) {
         console.warn('[90] pose=sse 未提供 spec 参数：command 目标航点将退化为当前位置');
       }
@@ -939,6 +957,12 @@
             // 正常路径由 start() 的首帧门挡住（首帧到达前不开录），这里是最后一道闸。
             throw new Error('SSE 位姿未就绪（尚未收到任何 SSE 帧）：拒绝用 mock 兜底位姿采集');
           }
+          if (POSE_SSE && (sseState.broken || sseState.ended
+              || (sseState.lastFrameAt > 0 && performance.now() - sseState.lastFrameAt > SSE_STALE_MS))) {
+            // 2027-01-01（断流修复）：SSE 真值已断流 / 陈旧（流出错、已结束、或超过 SSE_STALE_MS 没收到新帧）——
+            // 拒绝拿最后一帧旧位姿采集。抛出后 SensorRecorder 按丢帧计、不出帧；事件钩子 / 看门狗随即收窗。
+            throw new Error('SSE 真值已断流或陈旧（不再有新帧到达）：拒绝用最后一帧旧位姿采集');
+          }
           pendingSseQueue.push({ tSim: t, sse: m.sseFrame ?? null });
           return m;
         },
@@ -1057,6 +1081,9 @@
       // 看到首帧才真正开录；stop() 可取消（收窗 0 帧，之后首帧到了也不迟到开录）。首帧之前不产生任何帧。
       let awaitingSse = false;
       let sseWaitHandle = null;
+      // 2027-01-01（断流修复）：本段录制的收窗原因——null 正常（手动 / 时长上限 / done）；'break' 流出错；'stall' 超时无新帧。
+      // beginFinalize 把它写进状态栏（「SSE 断流，提前收窗」/「SSE 真值超过 1000 ms 未更新…」），随后清零。
+      let finalizeCause = null;
 
       // ── 状态栏 = 基础文本 + 采集失败提示 ──
       // P2-20：采集抛错（如分辨率与传感器不一致）在引擎里按丢帧计并留在
@@ -1117,11 +1144,32 @@
       function beginFinalize() {
         if (!finalizing) {
           recording = false;
+          // 2027-01-01：收窗的三条入口（看门狗 / 流事件钩子 / stop）统一在这里停掉收窗看门狗并摘钩子（幂等）
+          if (watchHandle !== null) {
+            clearInterval(watchHandle);
+            watchHandle = null;
+          }
+          sseState.onEnd = null;
+          sseState.onBreak = null;
+          const cause = finalizeCause;
+          finalizeCause = null;
           finalizing = (async () => {
             const res = await recorder.stop();
             // 收窗期间在飞帧若失败，status() 里的计数已更新，但看门狗在 stop 前就清了——补一次同步，
             // 状态栏的「失败 N 帧」不留到最后一次轮询的旧值
             syncCaptureFailNote();
+            // 2027-01-01（断流修复）：因断流收窗时，去掉尾部「沿用同一帧旧位姿」的重复帧——判断流（SSE_STALE_MS）
+            // 或出错前一瞬采集到的帧，真值并没有更新（sim_time_s 与前一帧相同），不是新的真值；从尾部逐帧退回到
+            // 最近一帧有新真值的帧。正常收尾（done / 时长 / 手动）不裁。裁剪必须在 toJsonSafe(res) 之前做，status().nFrames 与分块 take() 才同口径。
+            let droppedDup = 0;
+            if (POSE_SSE && (cause === 'break' || cause === 'stall')) {
+              while (res.frames.length > 1
+                  && res.frames[res.frames.length - 1].sim_time_s === res.frames[res.frames.length - 2].sim_time_s) {
+                res.frames.pop();
+                droppedDup += 1;
+              }
+              res.stats.nFrames = res.frames.length;
+            }
             // W9：不再整集 JSON.stringify（100 帧 RGB dataURL + 全分辨率 RLE 在
             // 白模入画后超 V8 字符串上限 RangeError: Invalid string length——
             // 老基线单集已 397MB 贴顶）。episode 保内存对象，仅深拷贝把
@@ -1131,7 +1179,11 @@
             document.getElementById('btnStart').disabled = false;
             document.getElementById('btnStop').disabled = true;
             document.getElementById('btnDownload').disabled = false;
-            setStatusBase(statusBaseText + `\n收窗完成：${res.stats.nFrames} 帧`);
+            // 因断流提前收窗的在状态栏写明原因，不伪装成正常收尾
+            const why = cause === 'break' ? '（SSE 断流，提前收窗）'
+              : cause === 'stall' ? `（SSE 真值超过 ${SSE_STALE_MS} ms 未更新，判断流提前收窗）` : '';
+            const trim = droppedDup > 0 ? `；已去掉 ${droppedDup} 帧断流后沿用旧位姿的重复帧` : '';
+            setStatusBase(statusBaseText + `\n收窗完成：${res.stats.nFrames} 帧` + why + trim);
             return episode;
           })();
         }
@@ -1185,6 +1237,9 @@
       // 首帧一到自动开录（≤50ms 轮询）；stop() 可取消（收窗 0 帧，之后首帧到了也不迟到开录）。录制路径永不
       // 使用 poseAtSse 的 mock 兜底位姿：poseAt 包装无 SSE 真值即抛错（SensorRecorder 按丢帧计），
       // onFrame 配不上真值即丢帧（计数 __POSE_DEBUG.sseUnpairedDropped）——任何情况下都不出 mock 形态的帧。
+      // 2027-01-01（断流修复）：录制中 SSE 流出错（onerror）或静默卡住超过 SSE_STALE_MS(1 s) 没有新帧 → 立即收窗并在
+      // 状态栏写明原因（不再拿最后一帧旧位姿续录）；流自然结束（done）也即刻收窗。等首帧期间断流同样以 0 帧收窗；
+      // 重连后不自动重新开录。
       window.__SENSOR_RECORD = {
         start(opts = {}) {
           if (recording) return;
@@ -1215,6 +1270,10 @@
           const beginRecording = () => {
             recorder.start();
             watchT0 = performance.now();
+            // 2027-01-01（断流修复）：流自然结束（done）或出错（onerror）→ 事件到即刻收窗（不等看门狗，不再采旧帧）。
+            // 钩子只在本录制段有效，beginFinalize / stop 会摘掉；两个钩子都只在 recording 为真时动作（幂等）。
+            sseState.onEnd = () => { if (recording) { finalizeCause = null; void beginFinalize(); } };
+            sseState.onBreak = () => { if (recording) { finalizeCause = 'break'; void beginFinalize(); } };
             watchHandle = setInterval(() => {
               const elapsedS = (performance.now() - watchT0) / 1000;
               // P2-20：把引擎留下的采集失败（recorder.status().failedFrames / lastCaptureError）
@@ -1222,9 +1281,14 @@
               syncCaptureFailNote();
               const hitDone = POSE_SSE && window.__POSE_DONE === true;
               const hitCap = durationCapS > 0 && elapsedS >= durationCapS;
-              if (hitDone || hitCap) {
+              // 2027-01-01（断流修复）：静默卡住（无 onerror、无 done，只是不再有新帧）——超过 SSE_STALE_MS 没有新帧
+              // 即判断流：收窗（原因 'stall'；流出错但钩子没赶上的记 'break'），不再拿最后一帧旧位姿续录。
+              const hitStall = POSE_SSE && sseState.lastFrameAt > 0
+                && performance.now() - sseState.lastFrameAt > SSE_STALE_MS;
+              if (hitDone || hitCap || hitStall) {
                 clearInterval(watchHandle);
                 watchHandle = null;
+                if (!hitDone && !hitCap) finalizeCause = sseState.broken ? 'break' : 'stall';
                 void beginFinalize();
               }
             }, 100);
@@ -1236,6 +1300,15 @@
             setStatusBase(`录制中（${recorder._opts.hz}Hz，SSE ${SIM_URL}）…\n等待 SSE 首帧（收到才开录，不录 mock 兜底位姿）…`);
             sseWaitHandle = setInterval(() => {
               if (!awaitingSse) return;
+              // 2027-01-01（断流修复）：首帧还没等到流就断了 / 已结束 → 不再干等：以 0 帧收窗（断流写明原因）
+              if (sseState.broken || sseState.ended) {
+                awaitingSse = false;
+                clearInterval(sseWaitHandle);
+                sseWaitHandle = null;
+                finalizeCause = sseState.broken ? 'break' : null;
+                void beginFinalize();
+                return;
+              }
               if (sseLatest === null) return;      // 首帧还没到：继续等，不出帧
               awaitingSse = false;
               clearInterval(sseWaitHandle);
@@ -1302,6 +1375,9 @@
             clearInterval(sseWaitHandle);
             sseWaitHandle = null;
           }
+          // 2027-01-01（断流修复）：stop 取消后不再让 done / onerror 钩子动作（finalizeCause 由 beginFinalize 自己取）
+          sseState.onEnd = null;
+          sseState.onBreak = null;
           if (watchHandle !== null) {
             clearInterval(watchHandle);
             watchHandle = null;

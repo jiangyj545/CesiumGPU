@@ -12,6 +12,11 @@ import { join } from 'node:path';
  *   1. recorder 的 poseAt 包装：POSE_SSE 且返回值没有 sseFrame（= mock 兜底）→ 抛错拒采（SensorRecorder 按丢帧计，不出帧）；
  *   2. onFrame：POSE_SSE 却配不上 SSE 真值 → 从 recorder._frames 摘掉这一帧并计数告警，不回填、不预览、不出帧；
  *   3. mock 航线（POSE_SSE=false）与配上真值的正常路径行为不变。
+ *
+ * 2027-01-01（修断流续录）：poseAt 包装再加一道「真值新鲜度」闸——SSE 流出错（broken）、已结束（ended）、或超过
+ * SSE_STALE_MS(1 s) 没收到新帧（陈旧）→ 同样抛错拒采，绝不拿最后一帧旧位姿续录：
+ *   g. 流出错 → 抛错不入队；h. 流已结束 → 抛错不入队；i. 陈旧（> 阈值）→ 抛错不入队；
+ *   j. 新鲜（≤ 阈值，正常 ~50 Hz 流）→ 照常返回并入队；mock 航线不看这些状态。
  */
 
 const PAGE = readFileSync(join(__dirname, '../../public/examples/90_sensorCam.html'), 'utf8');
@@ -35,13 +40,25 @@ interface QueueEntry { tSim: number; sse: unknown }
 const mockPose = () => ({ pose: { lonDeg: 114.4, latDeg: 30.5, heightM: 780, headingRad: 0, pitchRad: -1.57, rollRad: 0 }, targetEnu: [0, 0, 0], setpoint: { vx: 8, vy: 0, vz: 0, yawRate: 0 }, velEnu: [8, 0, 0], posEnu: [4, 0, 780] });
 const ssePose = (t = 0.373) => ({ ...mockPose(), pose: { ...mockPose().pose, heightM: 155, posEcefM: [-2271351, 5009490, 3218273] }, sseFrame: { sim_t_s: t, pos_ecef: [-2271351, 5009490, 3218273], pos_enu: [0, 0, 0] } });
 
-/** 抽出页面里的 poseAt 包装（recorder 录参）用假依赖执行 */
-function makePoseAt(opts: { poseSse: boolean; poseAtSse: (t: number) => unknown; mock?: (t: number) => unknown }) {
+/**
+ * 抽出页面里的 poseAt 包装（recorder 录参）用假依赖执行。
+ * sseState / SSE_STALE_MS / performance 是断流修复后包装里引用的页面状态：默认「刚收到帧、流正常、墙钟 now=10000」。
+ */
+function makePoseAt(opts: {
+  poseSse: boolean; poseAtSse: (t: number) => unknown; mock?: (t: number) => unknown;
+  sse?: Partial<{ lastFrameAt: number; broken: boolean; ended: boolean; now: number; staleMs: number }>;
+}) {
   const pendingSseQueue: QueueEntry[] = [];
-  const fn = new Function('POSE_SSE', 'poseAtSse', 'poseAt', 'pendingSseQueue', `return (${POSE_FN_SRC});`)(
+  const now = opts.sse?.now ?? 10000;
+  const sseState = {
+    lastFrameAt: opts.sse?.lastFrameAt ?? now - 20, broken: opts.sse?.broken ?? false, ended: opts.sse?.ended ?? false,
+    onEnd: null as null | (() => void), onBreak: null as null | (() => void),
+  };
+  const fn = new Function('POSE_SSE', 'poseAtSse', 'poseAt', 'pendingSseQueue', 'sseState', 'SSE_STALE_MS', 'performance', `return (${POSE_FN_SRC});`)(
     opts.poseSse, opts.poseAtSse, opts.mock ?? ((t: number) => mockPose()), pendingSseQueue,
+    sseState, opts.sse?.staleMs ?? 1000, { now: () => now },
   ) as (t: number) => ReturnType<typeof mockPose> & { sseFrame?: unknown };
-  return { fn, pendingSseQueue };
+  return { fn, pendingSseQueue, sseState };
 }
 
 interface FakeFrame { width: number; height: number; depth: Float32Array; seg: Uint8Array; segIds: Uint32Array; instanceSegIds?: Uint32Array; meta: { tCaptureSim: number } }
@@ -142,5 +159,36 @@ describe('90 页 pose=sse 录制路径拒绝 mock 兜底位姿（2027-01-01）',
     expect(record.action.battery).toEqual({ v: 22.2, a: 8.5, soc: 1 });
     expect(record.environment).toEqual({ gnss: { sv_visible: 18, hdop: 0.9, nlos_masked: [], noise_std_m: 1.5 } });
     expect(h.previewCalls.length).toBe(1);
+  });
+
+  it('g. poseAt 包装（断流修复）：流出错（broken）→ 即使 sseLatest 还在也抛错拒采、不入队', () => {
+    const h = makePoseAt({ poseSse: true, poseAtSse: () => ssePose(0.373), sse: { broken: true, lastFrameAt: 9990 } });
+    expect(() => h.fn(1.25)).toThrow(/SSE 真值已断流或陈旧.*拒绝用最后一帧旧位姿采集/);
+    expect(h.pendingSseQueue).toEqual([]);
+  });
+
+  it('h. poseAt 包装（断流修复）：流已结束（ended）→ 抛错拒采、不入队', () => {
+    const h = makePoseAt({ poseSse: true, poseAtSse: () => ssePose(0.373), sse: { ended: true, lastFrameAt: 9995 } });
+    expect(() => h.fn(1.25)).toThrow(/SSE 真值已断流或陈旧/);
+    expect(h.pendingSseQueue).toEqual([]);
+  });
+
+  it('i. poseAt 包装（断流修复）：静默陈旧——超过 SSE_STALE_MS 没收到新帧 → 抛错拒采、不入队（阈值边界：恰为 1000 ms 仍算新鲜）', () => {
+    const stale = makePoseAt({ poseSse: true, poseAtSse: () => ssePose(0.373), sse: { now: 10000, lastFrameAt: 10000 - 1001 } });
+    expect(() => stale.fn(1.25)).toThrow(/SSE 真值已断流或陈旧/);
+    expect(stale.pendingSseQueue).toEqual([]);
+    const edge = makePoseAt({ poseSse: true, poseAtSse: () => ssePose(0.373), sse: { now: 10000, lastFrameAt: 10000 - 1000 } });
+    expect(() => edge.fn(1.25)).not.toThrow();
+    expect(edge.pendingSseQueue.length).toBe(1);
+  });
+
+  it('j. poseAt 包装（断流修复）：新鲜真值（正常 ~50 Hz 流，20 ms 前刚到帧）照常返回并入队；mock 航线不看流状态', () => {
+    const fresh = makePoseAt({ poseSse: true, poseAtSse: () => ssePose(0.5), sse: { now: 10000, lastFrameAt: 9980 } });
+    expect(fresh.fn(1.25).sseFrame).toEqual(ssePose(0.5).sseFrame);
+    expect(fresh.pendingSseQueue.length).toBe(1);
+    // mock 航线：即便流状态是 broken/ended/陈旧，包装也不检查 SSE 状态
+    const mockMode = makePoseAt({ poseSse: false, poseAtSse: () => mockPose(), sse: { broken: true, ended: true, now: 10000, lastFrameAt: 0 } });
+    expect(() => mockMode.fn(1.25)).not.toThrow();
+    expect(mockMode.pendingSseQueue).toEqual([{ tSim: 1.25, sse: null }]);
   });
 });

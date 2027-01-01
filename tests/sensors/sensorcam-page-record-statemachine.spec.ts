@@ -31,6 +31,16 @@ import { join } from 'node:path';
  *   l. 等首帧期间 stop()：取消等待、收窗 0 帧、running 归 false，之后首帧到了也不迟到开录；已有帧后再 start 立即开录；
  *   m. mock 航线（POSE_SSE=false）行为不变。
  * 录制路径拒绝 mock 位姿本身（poseAt 包装抛错、onFrame 配不上真值丢帧）见 sensorcam-page-sse-truth.spec.ts。
+ *
+ * 2027-01-01（修断流续录）：录制中 SSE 流出错（onerror）、静默卡住超过 SSE_STALE_MS(1 s) 没有新帧、或流自然结束（done）
+ *   → 立即收窗并在状态栏写明原因，不再拿最后一帧旧位姿续录。页面里流状态由监听器写进 sseState
+ *   （lastFrameAt / broken / ended）并经 onEnd / onBreak 钩子触发收窗，这里直接操作夹具暴露的 sseState：
+ *   n. 流出错 → onBreak 钩子立即收窗（不等看门狗），状态栏「SSE 断流，提前收窗」，钩子摘除且幂等；
+ *   o. 静默卡住：SSE_STALE_MS 内不误伤，超过后看门狗收窗（「SSE 真值超过 1000 ms 未更新」）；
+ *   p. 流自然结束 → onEnd 钩子立即收窗且是正常「收窗完成」；没有钩子时看门狗 hitDone 仍兜底；
+ *   q. 等首帧期间断流 / 结束 → 以 0 帧收窗；
+ *   r. 断流收窗后帧再来也不自动重开；s. stop() 摘钩子；t. mock 航线不受 SSE 断流状态影响；
+ *   u. 因断流收窗时去掉尾部沿用同一帧旧位姿的重复帧（sim_time_s 与前一帧相同），正常 done 收尾不裁。
  */
 
 const PAGE = readFileSync(join(__dirname, '../../public/examples/90_sensorCam.html'), 'utf8');
@@ -85,8 +95,12 @@ interface Harness {
   completeness: Record<string, unknown>;
   /** 推进假墙钟（预飞放行要求至少观察 500ms；renderPreview 节流 200ms） */
   advance: (ms: number) => void;
-  /** 设置页面闭包里的 sseLatest（null = SSE 首帧未到；对象 = 首帧已到） */
+  /** 设置页面闭包里的 sseLatest（null = SSE 首帧未到；对象 = 首帧已到）；同时像页面 frame 监听器那样刷新 sseState.lastFrameAt、清 broken */
   setSseLatest: (v: unknown) => void;
+  /** 页面的 SSE 流状态（页面里由 frame / done / onerror 监听器维护；测试里直接改 broken / ended 并调钩子） */
+  sseState: { lastFrameAt: number; broken: boolean; ended: boolean; onEnd: (() => void) | null; onBreak: (() => void) | null };
+  /** 注入给页面的 window（__POSE_DONE） */
+  window: Record<string, unknown>;
 }
 
 /** renderPreview 需要的最小帧（SensorFrame 的子集）。 */
@@ -144,6 +158,8 @@ function boot(opts: { clockMode?: string; brokenLayer?: boolean; sse?: boolean }
     poseAtSse: () => ({ pose: poseAt(0).pose }),
     POSE_SSE: !!opts.sse, SIM_URL: opts.sse ? 'http://localhost:8891' : '', TOTAL_LEN: 1400, SPEED_MS: 8,
     sseLatest: null,   // pose=sse 首帧缓存：测试里用 setSseLatest 推进（null → {sim_t_s}）
+    sseState: { lastFrameAt: 0, broken: false, ended: false, onEnd: null, onBreak: null },   // 断流修复：流状态 + 收窗钩子
+    SSE_STALE_MS: 1000,
     SENSOR_FOVY_DEG: 45,   // 页面里定义在 SensorCam 构造之前，不在抽取范围内
     document: { getElementById: (id: string) => (elements[id] ??= { disabled: false, value: '5', textContent: '' }) },
     statusEl,
@@ -156,9 +172,13 @@ function boot(opts: { clockMode?: string; brokenLayer?: boolean; sse?: boolean }
   deps.window = win;   // 页面源码里写的是 `window.…`：注入一个名为 window 的参数遮蔽全局
   const names = Object.keys(deps);
   // eslint-disable-next-line @typescript-eslint/no-implied-eval -- 被测对象就是页面里的这两段源码
-  const factory = new Function(...names, `${RENDER_SRC}\n${SRC}\nreturn { record: window.__SENSOR_RECORD, renderPreview, __setSseLatest: (v) => { sseLatest = v; } };`) as (...args: unknown[]) => Pick<Harness, 'record' | 'renderPreview'> & { __setSseLatest: (v: unknown) => void };
+  const factory = new Function(...names, `${RENDER_SRC}\n${SRC}\nreturn { record: window.__SENSOR_RECORD, renderPreview, __setSseLatest: (v) => { sseLatest = v; sseState.lastFrameAt = performance.now(); sseState.broken = false; } };`) as (...args: unknown[]) => Pick<Harness, 'record' | 'renderPreview'> & { __setSseLatest: (v: unknown) => void };
   const { record, renderPreview, __setSseLatest } = factory(...names.map((n) => deps[n]));
-  return { record, renderPreview, recorder, views, timers, elements, statusEl, completeness, advance: (ms: number) => { now += ms; }, setSseLatest: __setSseLatest };
+  return {
+    record, renderPreview, recorder, views, timers, elements, statusEl, completeness,
+    advance: (ms: number) => { now += ms; }, setSseLatest: __setSseLatest,
+    sseState: deps.sseState as Harness['sseState'], window: win,
+  };
 }
 
 /** 预览画布替身：renderPreview 只用到 width / height 与 2D 上下文的 createImageData / putImageData。 */
@@ -405,6 +425,181 @@ describe('90 页 pose=sse 首帧门（2027-01-01 修 mock 兜底，抽出页面�
     h.record.start({ hz: 5, durationS: 3, seed: 42 });
     expect(h.recorder.started).toBe(1);
     expect(h.timers.count(50)).toBe(0);
+    expect(h.record.status().running).toBe(true);
+  });
+});
+
+/** beginFinalize 里的 async 闭包要 await 一次 recorder.stop()：冲几次微任务让收窗跑完 */
+async function flushFinalize(): Promise<void> { for (let i = 0; i < 6; i++) await Promise.resolve(); }
+
+describe('90 页 pose=sse 断流即收窗（2027-01-01 修断流续录，抽出页面源码执行）', () => {
+  const startRecording = (h: Harness) => {
+    h.record.start({ hz: 5, durationS: 600, seed: 42 });   // durationS 给足：排除「时长上限收窗」
+    h.setSseLatest({ sim_t_s: 1 });
+    h.timers.tick(50);                                     // 等首帧轮询放行 → 开录
+    expect(h.recorder.started).toBe(1);
+  };
+
+  it('n. 录制中流出错（onerror → broken + onBreak 钩子）：立即收窗、不等看门狗；状态栏写明断流；钩子摘除且幂等', async () => {
+    const h = boot({ sse: true });
+    startRecording(h);
+    expect(h.timers.count(100)).toBe(1);
+    h.sseState.broken = true;            // 页面 onerror 监听器做的事
+    h.sseState.onBreak!();               // 监听器随后调的钩子
+    await flushFinalize();
+    expect(h.recorder.stopped).toBe(1);
+    expect(h.timers.count(100)).toBe(0);
+    expect(h.record.status().running).toBe(false);
+    expect(h.statusEl.textContent).toContain('收窗完成');
+    expect(h.statusEl.textContent).toContain('SSE 断流，提前收窗');
+    expect(h.sseState.onBreak).toBeNull();
+    expect(h.sseState.onEnd).toBeNull();
+    // 迟到的重复 onerror / done / 看门狗都不再触发第二次收窗
+    h.sseState.onEnd?.();
+    h.sseState.onBreak?.();
+    h.timers.tickAll();
+    await flushFinalize();
+    expect(h.recorder.stopped).toBe(1);
+    expect(h.record.status().running).toBe(false);
+  });
+
+  it('o. 静默卡住（无 onerror、无 done）：SSE_STALE_MS 内不误伤；超过后看门狗收窗并写明「超过 1000 ms 未更新」', async () => {
+    const h = boot({ sse: true });
+    startRecording(h);
+    h.advance(900);
+    h.timers.tick(100);                  // 900 ms 没有新帧：未到阈值，照常录
+    expect(h.recorder.stopped).toBe(0);
+    expect(h.record.status().running).toBe(true);
+    h.setSseLatest({ sim_t_s: 5 });      // 新帧到了：新鲜度刷新
+    h.advance(900);
+    h.timers.tick(100);
+    expect(h.recorder.stopped).toBe(0);  // 仍然正常
+    h.advance(150);                      // 距上一帧 1050 ms > 1000 ms
+    h.timers.tick(100);
+    await flushFinalize();
+    expect(h.recorder.stopped).toBe(1);
+    expect(h.record.status().running).toBe(false);
+    expect(h.timers.count(100)).toBe(0);
+    expect(h.statusEl.textContent).toContain('SSE 真值超过 1000 ms 未更新');
+    expect(h.statusEl.textContent).not.toContain('SSE 断流');   // 没有出错事件，是超时
+  });
+
+  it('p. 流自然结束（done → ended + onEnd 钩子）：立即收窗且是正常「收窗完成」；没有钩子时看门狗 hitDone 仍兜底', async () => {
+    const h = boot({ sse: true });
+    startRecording(h);
+    h.sseState.ended = true;
+    h.window.__POSE_DONE = true;
+    h.sseState.onEnd!();
+    await flushFinalize();
+    expect(h.recorder.stopped).toBe(1);
+    expect(h.timers.count(100)).toBe(0);
+    expect(h.record.status().running).toBe(false);
+    expect(h.statusEl.textContent).toContain('收窗完成');
+    expect(h.statusEl.textContent).not.toContain('断流');
+    expect(h.statusEl.textContent).not.toContain('未更新');
+    // 兜底路径：看门狗 100 ms 一拍自己看到 __POSE_DONE 也收窗（旧行为保留）
+    const h2 = boot({ sse: true });
+    startRecording(h2);
+    h2.sseState.onEnd = null;
+    h2.window.__POSE_DONE = true;
+    h2.timers.tick(100);
+    await flushFinalize();
+    expect(h2.recorder.stopped).toBe(1);
+    expect(h2.record.status().running).toBe(false);
+    expect(h2.statusEl.textContent).toContain('收窗完成');
+    expect(h2.statusEl.textContent).not.toContain('断流');
+  });
+
+  it('q. 等首帧期间流断开 / 流已结束：不再干等，以 0 帧收窗、running 归 false', async () => {
+    for (const [flag, expectBreak] of [['broken', true], ['ended', false]] as const) {
+      const h = boot({ sse: true });
+      h.record.start({ hz: 5, durationS: 600, seed: 42 });   // 首帧未到 → 等首帧
+      expect(h.recorder.started).toBe(0);
+      h.sseState[flag] = true;
+      h.timers.tick(50);                                     // 等首帧轮询看到流断了/结束了
+      await flushFinalize();
+      expect(h.recorder.started).toBe(0);                    // 从未开录
+      expect(h.recorder.stopped).toBe(1);
+      expect(h.timers.count(50)).toBe(0);
+      expect(h.record.status().running).toBe(false);
+      expect(h.statusEl.textContent).toContain('收窗完成：0 帧');
+      if (expectBreak) expect(h.statusEl.textContent).toContain('SSE 断流，提前收窗');
+      else expect(h.statusEl.textContent).not.toContain('断流');
+    }
+  });
+
+  it('r. 断流收窗后帧再来（重连）也不会自动重新开录', async () => {
+    const h = boot({ sse: true });
+    startRecording(h);
+    h.sseState.broken = true;
+    h.sseState.onBreak!();
+    await flushFinalize();
+    expect(h.recorder.stopped).toBe(1);
+    h.sseState.broken = false;           // EventSource 自动重连、新帧到达（页面监听器会这么做）
+    h.setSseLatest({ sim_t_s: 0.02 });   // sim-kernel 重连后从 t=0 重放
+    h.timers.tickAll();
+    await flushFinalize();
+    expect(h.recorder.started).toBe(1);  // 没有第二次开录
+    expect(h.record.status().running).toBe(false);
+    expect(h.recorder.stopped).toBe(1);
+  });
+
+  it('s. 录制中手动 stop()：收窗钩子被摘掉，之后的 done / onerror 不会再触发收窗', async () => {
+    const h = boot({ sse: true });
+    startRecording(h);
+    expect(typeof h.sseState.onEnd).toBe('function');
+    expect(typeof h.sseState.onBreak).toBe('function');
+    await h.record.stop();
+    expect(h.sseState.onEnd).toBeNull();
+    expect(h.sseState.onBreak).toBeNull();
+    expect(h.recorder.stopped).toBe(1);
+    expect(h.statusEl.textContent).not.toContain('断流');
+    expect(h.statusEl.textContent).not.toContain('未更新');
+  });
+
+  it('u. 因断流收窗时去掉尾部「沿用同一帧旧位姿」的重复帧（sim_time_s 与前一帧相同）；正常收尾（done）不裁', async () => {
+    const frameList = () => [{ sim_time_s: 1 }, { sim_time_s: 2 }, { sim_time_s: 2 }, { sim_time_s: 2 }, { sim_time_s: 2.5 }, { sim_time_s: 2.5 }];
+    const installFrames = (h: Harness) => {
+      const fr = frameList();
+      h.recorder.stop = async () => ({ frames: fr, stats: { nFrames: fr.length, droppedMs: 0 } });
+      return fr;
+    };
+    // 断流（break）收窗：尾部连续两帧同为 2.5（后一帧沿用旧位姿）→ 裁到只剩一帧 2.5（去掉 1 帧）；中间那组 2、2、2 不动（只裁尾）
+    const h = boot({ sse: true });
+    startRecording(h);
+    const fr = installFrames(h);
+    h.sseState.broken = true;
+    h.sseState.onBreak!();
+    await flushFinalize();
+    expect(fr.map((f) => f.sim_time_s)).toEqual([1, 2, 2, 2, 2.5]);
+    expect(h.record.nFrames()).toBe(5);
+    expect(h.record.take(0, 10).length).toBe(5);
+    expect(h.statusEl.textContent).toContain('收窗完成：5 帧（SSE 断流，提前收窗）；已去掉 1 帧断流后沿用旧位姿的重复帧');
+    // 正常收尾（done）：同样的帧列表一帧不裁
+    const h2 = boot({ sse: true });
+    startRecording(h2);
+    const fr2 = installFrames(h2);
+    h2.sseState.ended = true;
+    h2.window.__POSE_DONE = true;
+    h2.sseState.onEnd!();
+    await flushFinalize();
+    expect(fr2.length).toBe(6);
+    expect(h2.record.nFrames()).toBe(6);
+    expect(h2.statusEl.textContent).toContain('收窗完成：6 帧');
+    expect(h2.statusEl.textContent).not.toContain('去掉');
+  });
+
+  it('t. mock 航线（POSE_SSE=false）不受 SSE 断流状态影响：broken / 陈旧都不收窗', async () => {
+    const h = boot({ clockMode: 'wall' });
+    h.record.start({ hz: 5, durationS: 600, seed: 42 });
+    expect(h.recorder.started).toBe(1);
+    h.sseState.broken = true;
+    h.sseState.ended = true;
+    h.sseState.lastFrameAt = -1e9;       // 早已「陈旧」
+    h.advance(5000);
+    h.timers.tick(100);
+    await flushFinalize();
+    expect(h.recorder.stopped).toBe(0);  // 时长上限没到、mock 航线与 SSE 无关：照常录
     expect(h.record.status().running).toBe(true);
   });
 });
