@@ -229,6 +229,7 @@
     //              body→ENU, vel_e, ang_rate_e, motor[4]归一化, events[], battery}
     let sseLatest = null;          // 最新帧缓存（页面驱动循环消费，只保留最新）
     let sseMsgCount = 0;
+    let sseUnpairedDropped = 0;    // pose=sse 下没配上 SSE 真值而被丢弃的帧数（防御计数，正常恒 0；__POSE_DEBUG 透出）
     // F32 事件锁存队列：SSE 帧到达即收集长机 events（near_miss_swarm 等
     // 边缘触发事件只挂产生帧，sseLatest 覆盖式缓存会在 5Hz 录制采样前
     // 丢失——锁存后 patchWithSse 在采样帧 splice 取走，零丢失窗口）。
@@ -247,6 +248,8 @@
       // F23 探针对账：SSE 收到的全部帧计数（多机=含全部 vehicle_id 帧；
       // sseLatest 只保留长机——见 frame 监听器注释）
       get sseMsgCount() { return sseMsgCount; },
+      // 2027-01-01：pose=sse 录制里「没配上 SSE 真值而被丢弃」的帧数（防御闸；正常恒 0）
+      get sseUnpairedDropped() { return sseUnpairedDropped; },
     };
     if (POSE_SSE && SCENARIO_PATH) {
       // 注意必须用 SimKernel 绝对地址（SIM_URL）：相对 /stream 会打到 vite(3599)；
@@ -332,7 +335,10 @@
      */
     function poseAtSse(_tSimS) {
       const f = sseLatest;
-      if (!f) return poseAt(_tSimS ?? 0);   // 流未到帧：mock 兜底
+      // 流未到帧：这里只给预览/主视角渲染一个占位画面看（返回值不带 sseFrame = mock 位姿）。
+      // 录制路径绝不使用 mock 兜底（2027-01-01）：start() 在首帧到达前不开录，recorder 的 poseAt 包装
+      // 见到无 sseFrame 的返回值直接抛错拒采。
+      if (!f) return poseAt(_tSimS ?? 0);
       advanceWpCursor(f.events);
       const [e, n, u] = f.pos_enu;
       const { lon, lat } = enuToLonLat(e, n);
@@ -927,6 +933,12 @@
         poseAt: (t) => {
           // 包装位姿源：当帧 SSE 真值连同 tSim 入队，供 onFrame 按 tCaptureSim 精确配对
           const m = POSE_SSE ? poseAtSse(t) : poseAt(t);
+          if (POSE_SSE && !m.sseFrame) {
+            // 2027-01-01（修 mock 兜底）：pose=sse 却没有 SSE 真值——poseAtSse 此刻只能给 mock 兜底位姿，
+            // 绝不让它进采集。抛出后 SensorRecorder 按丢帧计（failedFrames + lastCaptureError，不出帧）。
+            // 正常路径由 start() 的首帧门挡住（首帧到达前不开录），这里是最后一道闸。
+            throw new Error('SSE 位姿未就绪（尚未收到任何 SSE 帧）：拒绝用 mock 兜底位姿采集');
+          }
           pendingSseQueue.push({ tSim: t, sse: m.sseFrame ?? null });
           return m;
         },
@@ -940,7 +952,16 @@
             if (head.tSim === frame.meta.tCaptureSim) { curSse = head.sse; break; }
           }
           if (POSE_SSE && curSse) patchWithSse(record, curSse);
-          else if (!POSE_SSE) {
+          else if (POSE_SSE) {
+            // 2027-01-01（修 mock 兜底）：pose=sse 的帧必须配上 SSE 真值。poseAt 包装对「无真值」已会抛错，
+            // 正常到不了这里；万一配不上（契约漂移）：宁可丢掉这一帧，也不让没回填的 mock 形态记录混进数据集。
+            // SensorRecorder 调 onFrame 之前刚把本帧 push 进 _frames（同步、严格保序），此处摘掉并计数告警。
+            const arr = recorder._frames;
+            if (Array.isArray(arr) && arr.length > 0 && arr[arr.length - 1] === record) arr.pop();
+            sseUnpairedDropped += 1;
+            console.warn(`[90] pose=sse 帧缺少配对的 SSE 真值，已丢弃（不出无真值帧）：step=${record.step_index}`);
+            return;
+          } else {
             // mock 航线模式：无 SSE 真值，回填 validator 约束缺省（电池满/晴空
             // GNSS），与 patchWithSse 的常量一致——否则 battery.v=0 / hdop=0
             // 触发 validate-frame FAIL（任务约定：帧校验必须 PASS）。
@@ -1031,6 +1052,11 @@
       });
       let preparing = false;   // 首帧前「预飞」期间为 true
       let prepHandle = null;   // 预飞定时器句柄：stop() 要能取消预飞（见 __SENSOR_RECORD.stop）
+      // 2027-01-01（修 mock 兜底）：pose=sse 且流还没到首帧时 start() 不开录——poseAtSse 此刻只有 mock 兜底位姿。
+      // awaitingSse=true 期间 status().running 保持 true（轮询方不误判为已结束），sseWaitHandle（50ms 轮询）
+      // 看到首帧才真正开录；stop() 可取消（收窗 0 帧，之后首帧到了也不迟到开录）。首帧之前不产生任何帧。
+      let awaitingSse = false;
+      let sseWaitHandle = null;
 
       // ── 状态栏 = 基础文本 + 采集失败提示 ──
       // P2-20：采集抛错（如分辨率与传感器不一致）在引擎里按丢帧计并留在
@@ -1155,6 +1181,10 @@
       // P2-18：grid 时钟 + mock 航线下 start() 先「预飞」——status().running 在预飞期间
       // 即为 true、recorder 尚未开录；stop() 可取消预飞。预飞准备失败（放相机 / 取图层
       // 抛错）时回滚标志位与按钮后**向外抛错**，调用方需接异常（startReady:false 可关）。
+      // 2027-01-01（修 mock 兜底）：pose=sse 且流还没到首帧时 start() 同样不开录——status().running 保持 true、
+      // 首帧一到自动开录（≤50ms 轮询）；stop() 可取消（收窗 0 帧，之后首帧到了也不迟到开录）。录制路径永不
+      // 使用 poseAtSse 的 mock 兜底位姿：poseAt 包装无 SSE 真值即抛错（SensorRecorder 按丢帧计），
+      // onFrame 配不上真值即丢帧（计数 __POSE_DEBUG.sseUnpairedDropped）——任何情况下都不出 mock 形态的帧。
       window.__SENSOR_RECORD = {
         start(opts = {}) {
           if (recording) return;
@@ -1199,6 +1229,22 @@
               }
             }, 100);
           };
+          // 2027-01-01（修 mock 兜底）：pose=sse 而流还没到首帧——此刻开录只能采到 poseAtSse 的 mock 兜底位姿。
+          // 登记「等首帧」：running 保持 true、按钮已切到录制态；首帧一到（≤50ms 轮询）才 beginRecording()。
+          if (POSE_SSE && sseLatest === null) {
+            awaitingSse = true;
+            setStatusBase(`录制中（${recorder._opts.hz}Hz，SSE ${SIM_URL}）…\n等待 SSE 首帧（收到才开录，不录 mock 兜底位姿）…`);
+            sseWaitHandle = setInterval(() => {
+              if (!awaitingSse) return;
+              if (sseLatest === null) return;      // 首帧还没到：继续等，不出帧
+              awaitingSse = false;
+              clearInterval(sseWaitHandle);
+              sseWaitHandle = null;
+              setStatusBase(`录制中（${recorder._opts.hz}Hz，SSE ${SIM_URL}）…`);
+              beginRecording();
+            }, 50);
+            return;
+          }
           // P2-18 ③（仅 grid 时钟 + mock 航线）：开录前「预飞」——把主相机对齐到
           // 传感器视锥并放到航线起点（tSim = 0 的位姿），等该视锥的影像瓦片全部
           // 完成（ImageryLayer.completeness.settled，至少观察 500ms；上限 120s 后
@@ -1250,6 +1296,12 @@
             prepHandle = null;
           }
           preparing = false;
+          // 2027-01-01：取消「等 SSE 首帧」——之后首帧到了也不迟到开录；recorder 从未开录 → 收窗 0 帧
+          awaitingSse = false;
+          if (sseWaitHandle !== null) {
+            clearInterval(sseWaitHandle);
+            sseWaitHandle = null;
+          }
           if (watchHandle !== null) {
             clearInterval(watchHandle);
             watchHandle = null;
@@ -1271,8 +1323,8 @@
         status() {
           const st = recorder.status();
           // tiles：P2-18 瓦片加载完成度（additive，既有字段不变）；
-          // running 在「首帧前预飞」期间保持 true（否则 farm / 探针会误判为已结束）
-          return { ...st, running: (recording && st.recording) || preparing, done: window.__POSE_DONE === true, tiles: tileLoadState() };
+          // running 在「首帧前预飞」与「pose=sse 等首帧」期间保持 true（否则 farm / 探针会误判为已结束）
+          return { ...st, running: (recording && st.recording) || preparing || awaitingSse, done: window.__POSE_DONE === true, tiles: tileLoadState() };
         },
         // 分块取帧辅助（真实三通道帧单 episode 可达数百 MB，超出 CDP 单消息
         // 64MB 上限；farm 检测到本方法即分块拉取。mock-page 无此方法走旧契约。）

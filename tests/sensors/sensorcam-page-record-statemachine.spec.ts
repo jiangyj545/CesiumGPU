@@ -24,6 +24,13 @@ import { join } from 'node:path';
  *   h. 失败后又一帧成功，失败提示仍在（onFrame 的 renderPreview 整体重写状态栏也不冲掉）；
  *   i. 收窗期间在飞帧的失败也上屏（stop() 之后补一次同步，看门狗已清也不丢）。
  * 为此夹具把页面里 onFrame 写状态栏的 renderPreview 也原样抽出、与状态机段放进同一个函数体执行。
+ *
+ * 2027-01-01（修 mock 兜底）：pose=sse 且 SSE 首帧未到时 start() 不再立刻开录——
+ *   j. 等首帧期间不开录（running 保持 true、50ms 轮询在跑、状态栏提示等首帧）；
+ *   k. 首帧到达（sseLatest 变为非 null）→ 下一拍自动开录，等待定时器清掉、收窗看门狗接上；
+ *   l. 等首帧期间 stop()：取消等待、收窗 0 帧、running 归 false，之后首帧到了也不迟到开录；已有帧后再 start 立即开录；
+ *   m. mock 航线（POSE_SSE=false）行为不变。
+ * 录制路径拒绝 mock 位姿本身（poseAt 包装抛错、onFrame 配不上真值丢帧）见 sensorcam-page-sse-truth.spec.ts。
  */
 
 const PAGE = readFileSync(join(__dirname, '../../public/examples/90_sensorCam.html'), 'utf8');
@@ -78,6 +85,8 @@ interface Harness {
   completeness: Record<string, unknown>;
   /** 推进假墙钟（预飞放行要求至少观察 500ms；renderPreview 节流 200ms） */
   advance: (ms: number) => void;
+  /** 设置页面闭包里的 sseLatest（null = SSE 首帧未到；对象 = 首帧已到） */
+  setSseLatest: (v: unknown) => void;
 }
 
 /** renderPreview 需要的最小帧（SensorFrame 的子集）。 */
@@ -95,7 +104,7 @@ const poseAt = (t: number) => ({
   targetEnu: [0, 0, -120], setpoint: { vx: 8, vy: 0, vz: 0, yawRate: 0 }, velEnu: [8, 0, 0], posEnu: [0, 0, 120],
 });
 
-function boot(opts: { clockMode?: string; brokenLayer?: boolean } = {}): Harness {
+function boot(opts: { clockMode?: string; brokenLayer?: boolean; sse?: boolean } = {}): Harness {
   const timers = fakeTimers();
   const views: ViewArg[] = [];
   const elements: Harness['elements'] = {};
@@ -133,7 +142,8 @@ function boot(opts: { clockMode?: string; brokenLayer?: boolean } = {}): Harness
   const deps: Record<string, unknown> = {
     recorder, viewer, engine, poseAt,
     poseAtSse: () => ({ pose: poseAt(0).pose }),
-    POSE_SSE: false, SIM_URL: '', TOTAL_LEN: 1400, SPEED_MS: 8,
+    POSE_SSE: !!opts.sse, SIM_URL: opts.sse ? 'http://localhost:8891' : '', TOTAL_LEN: 1400, SPEED_MS: 8,
+    sseLatest: null,   // pose=sse 首帧缓存：测试里用 setSseLatest 推进（null → {sim_t_s}）
     SENSOR_FOVY_DEG: 45,   // 页面里定义在 SensorCam 构造之前，不在抽取范围内
     document: { getElementById: (id: string) => (elements[id] ??= { disabled: false, value: '5', textContent: '' }) },
     statusEl,
@@ -146,9 +156,9 @@ function boot(opts: { clockMode?: string; brokenLayer?: boolean } = {}): Harness
   deps.window = win;   // 页面源码里写的是 `window.…`：注入一个名为 window 的参数遮蔽全局
   const names = Object.keys(deps);
   // eslint-disable-next-line @typescript-eslint/no-implied-eval -- 被测对象就是页面里的这两段源码
-  const factory = new Function(...names, `${RENDER_SRC}\n${SRC}\nreturn { record: window.__SENSOR_RECORD, renderPreview };`) as (...args: unknown[]) => Pick<Harness, 'record' | 'renderPreview'>;
-  const { record, renderPreview } = factory(...names.map((n) => deps[n]));
-  return { record, renderPreview, recorder, views, timers, elements, statusEl, completeness, advance: (ms: number) => { now += ms; } };
+  const factory = new Function(...names, `${RENDER_SRC}\n${SRC}\nreturn { record: window.__SENSOR_RECORD, renderPreview, __setSseLatest: (v) => { sseLatest = v; } };`) as (...args: unknown[]) => Pick<Harness, 'record' | 'renderPreview'> & { __setSseLatest: (v: unknown) => void };
+  const { record, renderPreview, __setSseLatest } = factory(...names.map((n) => deps[n]));
+  return { record, renderPreview, recorder, views, timers, elements, statusEl, completeness, advance: (ms: number) => { now += ms; }, setSseLatest: __setSseLatest };
 }
 
 /** 预览画布替身：renderPreview 只用到 width / height 与 2D 上下文的 createImageData / putImageData。 */
@@ -322,5 +332,79 @@ describe('90 页录制状态机（P2-18，抽出页面源码执行）', () => {
     await h.record.stop();
     expect(h.statusEl.textContent).toContain('收窗完成');
     expect(h.statusEl.textContent).toContain('采集失败 2 帧（最近一次）：收窗时才失败的在飞帧');
+  });
+});
+
+describe('90 页 pose=sse 首帧门（2027-01-01 修 mock 兜底，抽出页面源码执行）', () => {
+  it('j. SSE 首帧未到：start() 不开录（recorder 未启动、running 保持 true、50ms 等首帧轮询在跑、状态栏提示）', () => {
+    const h = boot({ sse: true });
+    h.record.start({ hz: 5, durationS: 3, seed: 42 });
+    expect(h.recorder.started).toBe(0);
+    expect(h.recorder.recording).toBe(false);
+    expect(h.record.status().running).toBe(true);
+    expect(h.record.status().recording).toBe(false);
+    expect(h.timers.count(50)).toBe(1);    // 等首帧轮询
+    expect(h.timers.count(100)).toBe(0);   // 还没起收窗看门狗
+    expect(h.statusEl.textContent).toContain('等待 SSE 首帧');
+    // 首帧一直不来：轮询空转多少拍都不开录、不出帧
+    for (let i = 0; i < 12; i++) { h.advance(50); h.timers.tick(50); }
+    expect(h.recorder.started).toBe(0);
+    expect(h.recorder.frames.length).toBe(0);
+    expect(h.record.status().running).toBe(true);
+  });
+
+  it('k. SSE 首帧到达 → 下一拍自动开录：recorder 启动、等待定时器清掉、收窗看门狗接上、running 连续为 true', () => {
+    const h = boot({ sse: true });
+    h.record.start({ hz: 5, durationS: 3, seed: 42 });
+    expect(h.recorder.started).toBe(0);
+    h.setSseLatest({ sim_t_s: 0.373 });
+    h.advance(250);
+    h.timers.tick(50);
+    expect(h.recorder.started).toBe(1);
+    expect(h.record.status().running).toBe(true);
+    expect(h.record.status().recording).toBe(true);
+    expect(h.timers.count(50)).toBe(0);    // 等待定时器已清
+    expect(h.timers.count(100)).toBe(1);   // 收窗看门狗在跑
+    expect(h.statusEl.textContent).toContain('录制中（5Hz');
+    expect(h.statusEl.textContent).not.toContain('等待 SSE 首帧');
+    // 再空转等待定时器也不会重复开录
+    for (let i = 0; i < 5; i++) h.timers.tick(50);
+    expect(h.recorder.started).toBe(1);
+  });
+
+  it('l. 等首帧期间 stop()：取消等待、收窗 0 帧、running 归 false；之后首帧到了也不迟到开录；已有帧后再 start 立即开录', async () => {
+    const h = boot({ sse: true });
+    h.record.start({ hz: 5, durationS: 3, seed: 42 });
+    expect(h.record.status().running).toBe(true);
+    const res = await h.record.stop() as { stats: { nFrames: number } };
+    expect(res.stats.nFrames).toBe(0);
+    expect(h.recorder.started).toBe(0);    // recorder 从未开录
+    expect(h.recorder.stopped).toBe(1);    // 收窗仍走 recorder.stop()（返回空集）
+    expect(h.record.status().running).toBe(false);
+    expect(h.record.status().recording).toBe(false);
+    expect(h.timers.count(50)).toBe(0);
+    // 之后首帧到了：不得迟到开录
+    h.setSseLatest({ sim_t_s: 0.373 });
+    h.advance(300);
+    h.timers.tickAll();
+    expect(h.recorder.started).toBe(0);
+    expect(h.record.status().running).toBe(false);
+    expect(h.record.status().recording).toBe(false);
+    expect(h.timers.count(100)).toBe(0);
+    // 已有 SSE 帧后再 start()：立即开录，不等
+    h.record.start({ hz: 5, durationS: 3, seed: 43 });
+    expect(h.recorder.started).toBe(1);
+    expect(h.record.status().running).toBe(true);
+    expect(h.record.status().recording).toBe(true);
+    expect(h.timers.count(50)).toBe(0);
+    expect(h.timers.count(100)).toBe(1);
+  });
+
+  it('m. mock 航线（POSE_SSE=false）行为不变：start() 立即开录、不起等首帧轮询', () => {
+    const h = boot({ clockMode: 'wall' });
+    h.record.start({ hz: 5, durationS: 3, seed: 42 });
+    expect(h.recorder.started).toBe(1);
+    expect(h.timers.count(50)).toBe(0);
+    expect(h.record.status().running).toBe(true);
   });
 });

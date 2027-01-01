@@ -78,8 +78,9 @@ function makeTileLoadState(): (viewer: unknown) => TileState {
 describe('90 页 status().tiles：瓦片加载完成度信号（P2-18）', () => {
   it('a. status() 透传 tiles: tileLoadState()，既有字段 running / done 不变', () => {
     expect(PAGE).toMatch(/status\(\) \{\s*const st = recorder\.status\(\);/);
-    // running 在「首帧前预飞」期间保持 true（preparing），否则 farm / 探针会误判为已结束
-    expect(PAGE).toMatch(/return \{ \.\.\.st, running: \(recording && st\.recording\) \|\| preparing, done: window\.__POSE_DONE === true, tiles: tileLoadState\(\) \};/);
+    // running 在「首帧前预飞」期间保持 true（preparing），否则 farm / 探针会误判为已结束；
+    // 2027-01-01 起 pose=sse「等 SSE 首帧」期间同样保持 true（awaitingSse，修 mock 兜底）
+    expect(PAGE).toMatch(/return \{ \.\.\.st, running: \(recording && st\.recording\) \|\| preparing \|\| awaitingSse, done: window\.__POSE_DONE === true, tiles: tileLoadState\(\) \};/);
     // 定义先于 __SENSOR_RECORD，读者不用往后翻
     expect(PAGE.indexOf('function tileLoadState()')).toBeLessThan(PAGE.indexOf('window.__SENSOR_RECORD = {'));
   });
