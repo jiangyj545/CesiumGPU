@@ -1,6 +1,6 @@
 # 更新日志
 
-版本条目按发布顺序排列：`[Unreleased]` 收纳已合入但尚未定格的改动（当前为空模板）；`[0.3.0]` 为 2026-12-26 的待发布版本段（统一天气系统 W1–W9，尚未打 tag）；`[0.2.0]` 的条目已于 2026-12-25 定格（相对 tag `v0.1.0`）；`[0.1.0]` 的条目已于 2026-12-20 随 tag `v0.1.0` 定格。格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本（SemVer）。
+版本条目按发布顺序排列：`[Unreleased]` 收纳已合入但尚未定格的改动（2027-01-01 起：90 页 `pose=sse` 录制路径三处修复）；`[0.3.0]` 为 2026-12-26 的待发布版本段（统一天气系统 W1–W9，尚未打 tag）；`[0.2.0]` 的条目已于 2026-12-25 定格（相对 tag `v0.1.0`）；`[0.1.0]` 的条目已于 2026-12-20 随 tag `v0.1.0` 定格。格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本（SemVer）。
 
 ## [Unreleased]
 
@@ -9,6 +9,10 @@
 ### Changed
 
 ### Fixed
+
+- **90 页 `pose=sse` 透传 SITL 桥的位置占位声明**：SITL 起飞后、飞控 EKF 原点尚未建立的最初几秒，桥报 lat=lon=0，`pos_ecef` / `pos_enu` 是离场景几千公里的离群值（`pos_ecef` = `[6378137, 0, 0]` 哨兵），桥用 `placeholder_fields` 点名了它们；页面此前只透传电池 / 风 / GNSS 的占位声明，把这两项当真值写进记录 → 帧契约「占位来源 ⇔ 列入 `placeholder_fields`」校验不过，下游（`cli judge` / 数据集）会把假坐标当真值用。修法：`patchWithSse` 在 `sse.placeholder_fields` 点名 `pos_ecef` / `pos_enu` 时，把帧内点路径 `action.pos_ecef` / `action.pos_enu` 写进 `rec.placeholder_fields`（位置向量没有 `source` 字段可标，列进即声明占位；桥的顶层简称不是帧内路径，不原样照抄）；sim-kernel 帧不点名，行为不变；mock 航线不变。真飞验证（SITL 时限档整架次，平台仓 `phase2-sitl-bridge` §17.7）：885 帧里 14 帧带位置占位声明，与 14 帧 EKF 预热帧一一对应，`validate-frame` PASS（126592 项），`cli judge` completed / pass / 100（占位帧豁免 14、起点偏差 0.00 m）；探针规则（高度下限 −1000 m）下带声明的原记录 pass / 100，抹掉这 14 帧声明的对照副本 fail / 50。`public/examples/90_sensorCam.html`。
+- **90 页 `pose=sse` 录制路径不再用 mock 兜底位姿（开录早于 SSE 首帧必录假帧的根治）**：`pose=sse` 且 SSE 首帧未到时，`poseAtSse` 会退回内置 mock 航线位姿（780 m / 电流 0 / 无 SSE 时间戳），此时 `start()` 或任何配不上 SSE 真值的采集会把 mock 位姿当帧录下、且不带任何占位声明（实测修前 `start()` 后 3 s 内录 5 帧 mock、整段 12 帧里 6 帧 mock 形态，`validate-frame` FAIL）。修法三道闸：① `start()` 首帧门——`POSE_SSE` 且 `sseLatest === null` 时只登记 `awaitingSse`（`running` 保持 true、状态栏提示「等待 SSE 首帧」），50 ms 轮询等到首帧才 `beginRecording()`，`stop()` 取消等待、收窗 0 帧且之后首帧到了也不迟到开录；② recorder 的 `poseAt` 包装——`POSE_SSE` 且返回值无 `sseFrame` 时抛错拒采，`SensorRecorder` 按丢帧计、不出帧；③ `onFrame`——配不上 SSE 真值的帧从 `recorder._frames` 末尾摘除并计数告警（`__POSE_DEBUG.sseUnpairedDropped`）。`poseAtSse` 的 mock 兜底只留给预览 / 主视角渲染；mock 航线（`POSE_SSE=false`）行为不变。验证：真浏览器红绿探针（CDP + 扣住首帧的 SSE 代理）修前 3 s 内 5 帧 mock → 修后 0 帧、放行后 6 帧全部对得上上游 SSE 帧流，`validate-frame` PASS（6 帧 / 867 项）；守卫 `tests/sensors/sensorcam-page-sse-truth.spec.ts`（新增，抽出页面源码执行）与 `sensorcam-page-record-statemachine.spec.ts` 新增 j–m，`sensorcam-page-tile-signal.spec.ts` 的 `status().running` 文本契约跟随源码；vitest 4 文件 69/69（对修前页面 5 条红）。
+- **90 页 `pose=sse` 录制中途断流即收窗，不再拿最后一帧旧位姿续录**：此前 `EventSource.onerror` 之后 `sseLatest` 一直留有最后一帧，录制中流断了、静默卡住或已结束，`poseAtSse` 仍把它当真值——每拍写入同一个 `sim_time_s` 与同一份位姿（真浏览器探针：录制中扣住后续帧 5 s 从不收窗，手动停后 15 帧里末帧重复 10 次；直接掐断连接同样不收窗、11 帧里末帧重复 6 次）。修法：页面顶部新增真值新鲜度状态 `sseState`（`lastFrameAt` / `broken` / `ended`，`SSE_STALE_MS = 1000`，正常帧间隔约 20 ms）；`done` 监听立即正常收窗，`onerror` 立即按断流收窗，100 ms 看门狗加 `hitStall` 兜底「没有报错也没有 done、只是不再来帧」的静默卡住；`poseAt` 包装在断流 / 已结束 / 超过 1 s 未更新时抛错拒采；等首帧期间断流或结束以 0 帧收窗；因断流收窗时在 `toJsonSafe(res)` 之前从尾部去掉沿用旧位姿采到的重复 `sim_time_s` 帧（`stats.nFrames` 同步；`done` / 时长 / 手动收尾不裁）；状态栏写明收窗原因与裁掉的帧数；重连后不自动重新开录，mock 航线不受影响。验证：探针修前 `FAIL（8/15）` → 修后 `PASS（15/15）`（静默卡住 1188 ms 收窗并裁 1 帧重复尾帧、连接断开 17 ms 收窗、等首帧期间断开 104 ms 以 0 帧收窗、短场景 `done` 2 ms 正常收窗）；守卫 `sensorcam-page-record-statemachine.spec.ts` 新增 n–u、`sensorcam-page-sse-truth.spec.ts` 新增 g–j，vitest 4 文件 81/81（对修前页面 10 条红）；真飞整架次复测 903 帧、`sim_time_s` 严格递增无重复、`validate-frame` PASS（129166 项）、`cli judge` completed / pass / 100，页面在桥发 `done` 当秒自行收窗。
 
 ## [0.3.0] - 2026-12-26
 
