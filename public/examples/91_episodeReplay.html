@@ -194,6 +194,7 @@
     // ── 回放状态 ──
     let ep = null;                // episode json 对象
     let hz = 5, duration = 0;
+    let wpCount = 0;              // 本次加载实际标注的航点数（scenario 快照，或事件推断的那一个；左栏「航点」行用）
     let playing = false, speed = 1, simT = 0;
     let lastTs = performance.now();
     let drawnFi = -1;             // 四宫格/高亮线节流标记
@@ -650,6 +651,7 @@
           label: { text: names.join('/'), font: '12px sans-serif', fillColor: new engine.Color(1, 0.93, 0.62, 1) },
         });
       }
+      wpCount = wps.length;
 
       // 3) 飞行器当前位置（红点）+ 航向指示短线
       head = addEntity({
@@ -896,6 +898,9 @@
         loadEpisode(JSON.parse(await f.text()));
         DemoUtils.toast(`已加载 ${f.name}（${ep.frames.length} 帧）`);
         updateResult(`数据源:     ${f.name}（用户文件）`);
+        // 左栏的 episode / 帧数 / 航点 三行跟着换成新 episode：updateResult 只按行首键替换，
+        // 只加「数据源」一行会把上一个 episode（默认 demo）的三行留在面板上
+        for (const line of epInfoLines()) updateResult(line);
       } catch (err) {
         DemoUtils.showError('episode 解析/加载失败', err);
       }
@@ -948,6 +953,16 @@
       result.textContent = lines.join('\n');
     }
 
+    /** 左栏里随 episode 变化的说明行（episode / 帧数 / 航点）：默认 demo 与用户文件加载共用同一口径，
+     *  换一份数据就整组重写，不残留上一份的数值。 */
+    function epInfoLines() {
+      return [
+        `episode:    ${ep.episode_id ?? '—'} / ${ep.scenario_id ?? '—'}`,
+        `帧数:       ${ep.frames.length} @ ${hz}Hz（时长 ${duration.toFixed(1)}s）`,
+        `航点:       ${wpCount} 个（同点合并标注）`,
+      ];
+    }
+
     // ── 示例主逻辑：引擎启动后加载默认 demo episode ──
     async function demo(viewer) {
       // 默认底图：gaode 在线卫星（startup 已挂载；程序纹理 1024×512 在 1 km 级
@@ -981,10 +996,11 @@
       };
 
       result.textContent = ''; // 清掉"初始化中…"占位行
-      updateResult(`episode:    ${ep.episode_id} / ${ep.scenario_id}`);
+      const [epLine, framesLine, wpLine] = epInfoLines();
+      updateResult(epLine);
       updateResult('底图:       gaode 在线卫星');
-      updateResult(`帧数:       ${ep.frames.length} @ ${hz}Hz（时长 ${duration.toFixed(1)}s）`);
-      updateResult(`航点:       ${(ep.scenario && ep.scenario.waypoints || []).length} 个（同点合并标注）`);
+      updateResult(framesLine);
+      updateResult(wpLine);
     }
 
     // ── 标准启动模板（异步 IIFE：ES module 顶层不允许 return）────────
