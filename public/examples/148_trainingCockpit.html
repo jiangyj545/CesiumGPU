@@ -64,6 +64,11 @@
     #timeline .tl.ctl { color: #9db4d0; }
     #timeline .tl b { color: #ffe29a; font-weight: 600; }
     #resultLine { margin-top: 8px; font: 12px/1.6 Consolas, Monaco, monospace; color: #ffe29a; }
+    #jointPanel, #invitePanel { margin-top: 8px; padding-top: 6px; border-top: 1px solid #2a3a4a; font: 12px/1.7 Consolas, Monaco, monospace; color: #9db4d0; }
+    #jointPanel b, #invitePanel b { color: #ffe29a; font-weight: 600; }
+    #jointState { color: #b5e3a8; }
+    #invitePanel a { color: #8ecafc; margin-right: 12px; text-decoration: none; }
+    #invitePanel a:hover { text-decoration: underline; }
   </style>
 </head>
 <body>
@@ -99,6 +104,13 @@
 手柄（Gamepad API，标准布局，第一个已连接手柄）：
   左摇杆 前后/左右平移 · 右摇杆 纵轴 升降 / 横轴 偏航 · A 接管 · B 交还 · X 续飞 · Y 指挥放行
 机体系 = FLU（vx 前、vy 左、vz 上）；均衡参数见 COCKPIT_TUNING（手感待调）。</div>
+    <!-- M5 多席位联练：加入页（?join=<会话>&seat=<席位>）显示本页席位 / 会话 / 订阅状态；驾驶页建会话后显示其它席位的加入链接 -->
+    <div id="jointPanel" style="display:none">
+      <div><b>联练加入</b> · <span id="jointState">—</span></div>
+      <div>本页席位 <b id="jointSeat">—</b> · 会话 <b id="jointSid">—</b></div>
+      <div>订阅进度 <span id="jointFrames">—</span></div>
+    </div>
+    <div id="invitePanel" style="display:none"></div>
   </div>
 
   <div class="panel" id="hudPanel">
@@ -126,14 +138,16 @@
   <script type="module">
     import * as engine from '/src/index.ts';
     import {
-      CockpitSession, COCKPIT_TUNING, KEY_AXES, GAMEPAD_MAP, PHASE_LABEL, MODE_LABEL,
-      axesFromKeys, axesFromGamepad, mergeAxes, attitudeFromQuat, normQuat, quatRotateVec,
+      CockpitSession, COCKPIT_TUNING, KEY_AXES, GAMEPAD_MAP, PHASE_LABEL, MODE_LABEL, ROLE_LABEL,
+      axesFromKeys, axesFromGamepad, mergeAxes, attitudeFromQuat, normQuat, quatRotateVec, parseSeatList, joinLink,
     } from './js/cockpit-session.js';
 
     // ═══════════════════════════════════════════════════════════════════
     // 148_trainingCockpit —— 低空训练平台 M4 操作席页（引擎仓只动示例页；渲染核心零改动）
     // 契约：平台仓 docs/任务阶段化与扣分制评分-设计.md §6.7 / §7 M4；会话 API 见 M3 cmd v2。
     // 逻辑层在 ./js/cockpit-session.js（纯函数 + CockpitSession，可被 vitest 直接执行）。
+    // M5 多席位联练：本页两种模式——驾驶页（缺省：建会话 + 20 Hz 步进，并给其它席位生成加入链接）与
+    // 联练加入页（?join=<会话 id>&seat=<席位 id>：只订阅 GET /session/:id/live 的实时流，同屏 HUD；指挥席可放行 / 续飞）。
     // ═══════════════════════════════════════════════════════════════════
 
     // ── URL 参数（与 90 / 137 页同风格）──
@@ -155,6 +169,14 @@
     const RECORD_CMD_LOG = urlQ.get('recordCmdLog') || '';
     const RECORD_EPISODE = urlQ.get('recordEpisode') || '';
     const AUTOSTART = urlQ.get('autostart') !== '0';
+    // ── M5 多席位联练 ──
+    // join=<会话 id>&seat=<席位 id>：本页以该席位「加入」已有会话——只订阅实时流（GET /session/:id/live?seat=…），
+    // 不建会话、不步进、不关会话；只有指挥席的加入页能发「指挥放行 / 续飞」，其余席位只读。
+    const JOIN_ID = urlQ.get('join') || '';
+    const JOIN_SEAT = urlQ.get('seat') || '';
+    const IS_JOIN = JOIN_ID.length > 0;
+    // 驾驶页声明的席位表：缺省 pilot + commander；seats=examiner,observer（或 id:role）追加，供联练邀请发给其它席位
+    const SEATS = parseSeatList(urlQ.get('seats') || '', [{ id: PILOT_SEAT, role: 'pilot' }, { id: COMMANDER_SEAT, role: 'commander' }]);
 
     const $ = (id) => document.getElementById(id);
     const fmtT = (v) => (typeof v === 'number' && Number.isFinite(v) ? `${Number(v.toFixed(2))}s` : '—');
@@ -214,6 +236,11 @@
     ];
     let dronePrims = [];
     let primCount = 0;
+    // ── M5 联练运行态 ──
+    let livePaintTimer = null;         // 加入页的视觉 / HUD 节流（100 Hz 帧流不逐帧重排 DOM）
+    const LIVE_PAINT_MS = 50;          // 20 Hz 刷新画面与 HUD（done / closed / error 立即刷新，不等节流）
+    let inviteLinks = [];              // 驾驶页给其它席位生成的加入链接 [{ seat, role, label, href }]
+    let originAnchored = false;        // 无 spec 时是否已由首帧 pos_ecef 反算 ENU 锚点
 
     function setStatus(text, isErr = false) {
       const el = $('statusText');
@@ -478,6 +505,161 @@
         }).join('');
       }
       function clsOf(st) { return { completed: 'completed', timed_out: 'timed_out', failed: 'failed', aborted: 'aborted', active: 'active', pending: 'pending' }[st] || 'pending'; }
+      if (IS_JOIN) applyJoinHud(snap, ready);
+    }
+
+    // ── M5 联练加入页：面板 / 只读角色文案 / 按钮按本页席位角色（只有指挥席可放行 / 续飞）──
+    const LIVE_STATE_TEXT = { connecting: '连接中…', live: '已连接 · 实时跟随驱动方', done: '本集已结束', closed: '会话已由驱动方释放', error: '实时流不可用' };
+    function applyJoinHud(snap, ready) {
+      const commander = snap.role === 'commander';
+      // 覆盖驾驶页口径：加入页只有指挥席的两个指令可点，其余（开始 / 接管 / 交还 / 恢复步进 / 释放会话）恒不可用且已隐藏
+      $('btnAck').disabled = !(ready && commander);
+      $('btnResume').disabled = !(ready && commander && snap.authority.awaiting_resume);
+      $('btnAck').style.display = commander ? '' : 'none';
+      $('btnResume').style.display = commander ? '' : 'none';
+      for (const id of ['btnStart', 'btnTakeover', 'btnRelease', 'btnResumeTick', 'btnClose']) $(id).disabled = true;
+      const roleTxt = ROLE_LABEL[snap.role] || snap.role || '—';
+      $('seatInfo').textContent = `本页席位 ${snap.seat}（${roleTxt}）· 联练加入`;
+      const stText = snap.liveReconnecting ? '连接中断，正在自动重连（重连后全量回放）…' : (LIVE_STATE_TEXT[snap.liveState] || String(snap.liveState || '—'));
+      $('jointState').textContent = snap.liveState === 'error' ? `${stText}：${snap.liveError || '—'}` : stText;
+      $('jointSeat').textContent = `${snap.seat}（${roleTxt}）`;
+      $('jointSid').textContent = snap.sessionId || JOIN_ID;
+      $('jointFrames').textContent = `${num(snap.frames)} 帧 · 步 ${num(snap.seq)} · 加入时 ${num(snap.expectedSeqAtHello)} 步${snap.hellos > 1 ? ` · 第 ${num(snap.hellos)} 次 hello 重建` : ''}`;
+      $('keyHint').textContent = commander
+        ? '联练加入页（指挥席）：本页只订阅实时流，不步进、不建会话、不关会话。门控停等时点「指挥放行」，交还待命时点「续飞」；飞行操控在飞手驾驶页。'
+        : `联练加入页（${roleTxt}席）：只读订阅实时流，不能发指令；飞行操控在飞手驾驶页。`;
+      $('hudFrames').textContent = `${num(snap.frames)} 帧（联练订阅）${snap.hellos > 1 ? ` · 重连重建 ${num(snap.hellos - 1)} 次` : ''}${snap.rejectedCommands ? ` · 被拒 ${num(snap.rejectedCommands)}` : ''}${snap.networkErrors ? ` · 网络异常 ${num(snap.networkErrors)}` : ''}`;
+      let txt = '';
+      if (snap.liveState === 'error') txt = `无法观看本集：${snap.liveError || '实时流不可用'}`;
+      else if (snap.liveState === 'closed') {
+        txt = `会话已由驱动方释放${snap.done ? ` · 本集结束：${snap.endReason || '—'}` : '（本集未正常结束，不能导出）'}`;
+        if (snap.done) {
+          txt += ` · mission_status=${snap.missionStatus || '—'}`;
+          if (snap.scorecard) txt += ` · 得分 ${num(snap.scorecard.final_points)}/${num(snap.scorecard.total_points)}（${snap.scorecard.verdict}，待人工 ${num(snap.scorecard.pending_manual)} 项）`;
+        }
+      }
+      else if (snap.done && snap.exportIntact === false) txt = `本集不完整：实时流帧序不连续（缺 ${num(snap.frameGapSteps)} 帧）—— 导出已禁用`;
+      else if (snap.done) {
+        txt = `已结束：${snap.endReason || '—'} · mission_status=${snap.missionStatus || '—'}`;
+        if (snap.scorecard) txt += ` · 得分 ${num(snap.scorecard.final_points)}/${num(snap.scorecard.total_points)}（${snap.scorecard.verdict}，待人工 ${num(snap.scorecard.pending_manual)} 项）`;
+        txt += ' —— 点「导出本集」（与飞手页导出逐字节相同）';
+      } else if (snap.liveState === 'live') txt = `联练中：跟随驱动方实时帧（${num(snap.frames)} 帧；本页不发 control、不步进）`;
+      else if (snap.liveReconnecting) txt = '实时流连接中断，正在自动重连…';
+      else if (snap.liveState === 'connecting') txt = `正在连接会话 ${JOIN_ID} 的实时流…`;
+      $('resultLine').textContent = txt;
+    }
+    /** 加入页首次接管界面：隐藏驾驶专用控件、显示联练面板（邀请面板只在驾驶页显示） */
+    function applyJoinChrome() {
+      for (const id of ['btnStart', 'btnTakeover', 'btnRelease', 'btnResumeTick', 'btnClose']) $(id).style.display = 'none';
+      $('jointPanel').style.display = '';
+      $('invitePanel').style.display = 'none';
+    }
+    /** 驾驶页：为每个非飞手的已声明席位生成加入链接（服务端确认的席位表为准；data: 的 spec 不进链接） */
+    function refreshInvites() {
+      const el = $('invitePanel');
+      if (!session || session.mode !== 'driver' || !session.sessionId) return;
+      const seats = Array.isArray(session.seatsAck) && session.seatsAck.length > 0 ? session.seatsAck : SEATS;
+      inviteLinks = seats.filter((s) => s && s.role !== 'pilot').map((s) => ({
+        seat: s.id,
+        role: s.role,
+        label: `${ROLE_LABEL[s.role] || s.role}席 ${s.id}`,
+        href: joinLink({
+          origin: (typeof location !== 'undefined' && location.origin) || '',
+          pathname: (typeof location !== 'undefined' && location.pathname) || '/examples/148_trainingCockpit.html',
+          sessionId: session.sessionId, seat: s.id, simUrl: SIM_URL, scenario: SCENARIO_PARAM, spec: SPEC_PARAM, cam: camMode,
+        }),
+      }));
+      if (inviteLinks.length === 0) { el.style.display = 'none'; el.innerHTML = ''; return; }
+      el.style.display = '';
+      el.innerHTML = `<div><b>联练邀请</b>（另开页面以指挥席 / 考官席 / 观察席加入同一会话 <b>${esc(String(session.sessionId).slice(0, 8))}…</b>）：</div>`
+        + inviteLinks.map((l) => `<a href="${esc(l.href)}" target="_blank" rel="noopener">${esc(l.label)} ↗</a>`).join('');
+    }
+    /** 无 spec 时由帧的米制 ECEF 反算 ENU 锚点（只影响 3D 画面位置；失败不影响 HUD 与会话） */
+    function anchorFromFrame(f) {
+      if (originAnchored || spec || !f || !Array.isArray(f.pos_ecef)) return;
+      originAnchored = true;
+      try {
+        const c = engine.Cartographic.fromCartesian(new engine.Cartesian3(f.pos_ecef[0], f.pos_ecef[1], f.pos_ecef[2]));
+        const hM = c.height * engine.Camera.EARTH_SCALE;
+        setOrigin({ lon: c.longitude * 180 / Math.PI, lat: c.latitude * 180 / Math.PI, alt: hM - (f.pos_enu ? f.pos_enu[2] : 0) });
+      } catch (e) {
+        console.warn('[148] 无 spec 帧锚点反算失败（沿用缺省锚点，不影响 HUD）：', e && e.message);
+      }
+    }
+    /** 加入页节流刷新：画面（无人机 + 相机）与 HUD 合在一条 50 ms 定时器里；结束 / 释放 / 出错时由 onLiveEvent 立即刷 */
+    function scheduleLivePaint() {
+      if (livePaintTimer !== null) return;
+      livePaintTimer = setTimeout(() => {
+        livePaintTimer = null;
+        const s = session;
+        if (!s) return;
+        const f = s.latest;
+        if (f) {
+          latest = f;
+          anchorFromFrame(f);
+          updateDrone(f);
+          applyCamera(f);
+        }
+        renderHud();
+      }, LIVE_PAINT_MS);
+    }
+    function flushLivePaint() {
+      if (livePaintTimer !== null) { clearTimeout(livePaintTimer); livePaintTimer = null; }
+      const s = session;
+      if (!s) return;
+      const f = s.latest;
+      if (f) {
+        latest = f;
+        anchorFromFrame(f);
+        updateDrone(f);
+        applyCamera(f);
+      }
+      renderHud();
+    }
+    /** CockpitSession 实时流回调（attachLive 的 onLiveEvent）：帧走节流刷新；hello / done / closed / error 立即刷新并写状态行 */
+    function onLiveEvent(kind, s) {
+      // 只认当前会话的实时流：CockpitSession 把发事件的会话作为第二参数传进来；重复加入 / 重新 attach 后被换掉的旧会话一律忽略
+      if (!s || s !== session) return;
+      if (kind === 'frame') { scheduleLivePaint(); return; }
+      flushLivePaint();
+      if (kind === 'connecting') return;
+      if (kind === 'hello') {
+        setStatus(`已加入联练：会话 ${s.sessionId} · 本页席位 ${s.liveSeat}（${ROLE_LABEL[s.liveRole] || s.liveRole || '—'}）· 收到 hello，回放 ${s.expectedSeqAtHello} 步${s.hellos > 1 ? '（重连后全量重建）' : ''}`);
+      } else if (kind === 'done') {
+        setStatus(`本集结束：${s.endReason || '—'}（可导出本集；文件与飞手页导出逐字节相同）`);
+      } else if (kind === 'closed') {
+        setStatus('会话已由驱动方释放');
+      } else if (kind === 'error') {
+        setStatus(`实时流不可用：${s.liveError || '—'}`, true);
+      } else if (kind === 'reconnecting') {
+        setStatus('实时流连接中断，正在自动重连…（重连成功后按服务端回放全量重建）');
+      }
+      renderHud();
+    }
+    /** 加入已有会话（联练加入页）：不建会话、不起节拍；本页席位来自 URL seat= */
+    function joinSession() {
+      lastOkVerb = null;
+      consecutiveErrors = 0;
+      if (livePaintTimer !== null) { clearTimeout(livePaintTimer); livePaintTimer = null; }
+      // 重复加入 / 再次 attach：先把上一条实时流断掉（旧会话的 _es 置空，它的迟到回调随之全部作废），再换新会话
+      if (session && session.mode === 'live') session.detachLive();
+      session = new CockpitSession({
+        simUrl: SIM_URL, scenarioPath: SCENARIO_PATH, controlHz: CONTROL_HZ, pilotSeat: PILOT_SEAT, commanderSeat: COMMANDER_SEAT,
+        eventSourceImpl: typeof EventSource === 'function' ? EventSource : null,   // 本页全局的 EventSource（harness 里可注入假件）
+        onLiveEvent: onLiveEvent,
+      });
+      session.setCriticalRules([...criticalRuleIds]);
+      applyJoinChrome();
+      setStatus(`正在以席位 ${JOIN_SEAT} 加入会话 ${JOIN_ID}…`);
+      try {
+        session.attachLive({ sessionId: JOIN_ID, seat: JOIN_SEAT });
+      } catch (e) {
+        setStatus(`加入联练失败：${e.message}`, true);
+        renderHud();
+        return session;
+      }
+      renderHud();
+      return session;
     }
 
     // ── 输入：键盘 + 手柄 + 探针注入 ──
@@ -515,6 +697,7 @@
     }
     if (typeof window !== 'undefined') {
       window.addEventListener('keydown', (ev) => {
+        if (IS_JOIN) return;   // 联练加入页不接收操控输入（飞行操控在驾驶页）
         const tag = ev.target && ev.target.tagName ? ev.target.tagName : '';
         if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
         if (KEY_AXES[ev.code]) {
@@ -533,8 +716,14 @@
       return `${verb}${rejected ? '被拒' : '失败（未拿到回执，控制权待确认，可重点一次）'}：${e.message}`;
     }
     let lastOkVerb = null;   // 最近一次成功的权属指令：连点时被幂等跳过的第二下不覆盖它的成功状态行
+    /** 联练加入页只读席位点驾驶控件（接管 / 交还）时的提示 */
+    function joinReadonlyText(verb) {
+      const roleTxt = session ? (ROLE_LABEL[session.liveRole] || session.liveRole || '角色未知') : '—';
+      return `联练加入页只读：本页席位 ${session ? session.liveSeat : JOIN_SEAT}（${roleTxt}）不能${verb}（飞行操控在飞手驾驶页）`;
+    }
     async function doTakeover() {
       if (!session) return null;
+      if (IS_JOIN) { setStatus(joinReadonlyText('接管'), true); renderHud(); return null; }
       if (!session.authorityStale && session.isPilotHolding()) { renderHud(); return null; }
       try {
         const ack = await session.takeover();
@@ -547,6 +736,7 @@
     }
     async function doRelease() {
       if (!session) return null;
+      if (IS_JOIN) { setStatus(joinReadonlyText('交还'), true); renderHud(); return null; }
       try {
         const ack = await session.release();
         if (ack && ack.skipped) { if (lastOkVerb !== 'release') setStatus('已是交还待命（无需重复交还）'); renderHud(); return ack; }
@@ -570,9 +760,10 @@
     async function doAck() {
       if (!session) return null;
       try {
-        const ack = await session.ack({ note: '指挥席放行（操作席页单页演示）' });
+        const ack = await session.ack({ note: IS_JOIN ? '指挥席放行（联练席位页）' : '指挥席放行（操作席页单页演示）' });
         lastOkVerb = 'ack';
-        setStatus(`指挥放行 ✓（席位 ${COMMANDER_SEAT}）`);
+        // 加入页写本页席位（URL seat=，由页面逻辑层的 liveSeat 给出）；驾驶页仍写缺省指挥席 COMMANDER_SEAT
+        setStatus(`指挥放行 ✓（席位 ${IS_JOIN && session ? session.liveSeat : COMMANDER_SEAT}）`);
         renderHud();
         return ack;
       } catch (e) { setStatus(cmdFailure('放行', e), true); renderHud(); return null; }
@@ -581,7 +772,14 @@
     /** 释放服务端会话（done / 结束回执丢失后自动做一次；失败时状态行写明原因，「释放会话」按钮可重试） */
     function closeSession(reason) {
       const s = session;
-      if (!s || s.closed) return Promise.resolve(true);
+      if (!s) return Promise.resolve(true);
+      if (s.mode === 'live') {
+        // M5 联练加入页：会话归建它的驾驶页（驱动方）释放——本页调 close 只是提醒，不发 /close、不把状态写成「已释放」
+        setStatus(s.closedByServer ? '会话已由驱动方释放（加入页不释放会话）' : '联练加入页不释放会话：会话由驾驶页（驱动方）释放');
+        renderHud();
+        return Promise.resolve(s.closedByServer === true);
+      }
+      if (s.closed) return Promise.resolve(true);
       return s.close().then(
         () => {
           // 正常结束的会话：告知已释放（落盘完成是导出与服务端逐字节一致的前提）；残集保留原来的错误状态行不覆盖
@@ -631,6 +829,7 @@
      */
     let consecutiveErrors = 0;
     async function loopBody() {
+      if (IS_JOIN) return null;   // 联练加入页不步进（步进只发生在驾驶页）
       if (ticking || !session || session.status !== 'ready' || session.done) return null;
       ticking = true;
       try {
@@ -654,6 +853,7 @@
       }
     }
     function setAuto(on) {
+      if (IS_JOIN) return;   // 联练加入页不跑步进节拍
       if (on) {
         if (loopTimer === null) loopTimer = setInterval(() => { void loopBody(); }, 1000 / CONTROL_HZ);
       } else if (loopTimer !== null) {
@@ -663,6 +863,7 @@
     }
 
     async function startSession() {
+      if (IS_JOIN) return session;   // 联练加入页不建会话（join= 指定的已有会话）
       if (session && session.status === 'ready') return session;
       if (session && !session.closed) {
         // 上一个会话已结束但没释放成功（如网络断）：开新会话前再兜底关一次，失败原因记在旧 session.closeError
@@ -677,6 +878,7 @@
         controlHz: CONTROL_HZ,
         pilotSeat: PILOT_SEAT,
         commanderSeat: COMMANDER_SEAT,
+        seats: SEATS,
         ...(RECORD_CMD_LOG ? { recordCmdLog: RECORD_CMD_LOG } : {}),
         ...(RECORD_EPISODE ? { recordEpisode: RECORD_EPISODE } : {}),
       });
@@ -696,7 +898,9 @@
         const c = engine.Cartographic.fromCartesian(new engine.Cartesian3(latest.pos_ecef[0], latest.pos_ecef[1], latest.pos_ecef[2]));
         const hM = c.height * engine.Camera.EARTH_SCALE;
         setOrigin({ lon: c.longitude * 180 / Math.PI, lat: c.latitude * 180 / Math.PI, alt: hM - (latest.pos_enu ? latest.pos_enu[2] : 0) });
+        originAnchored = true;
       }
+      refreshInvites();   // M5：给非飞手席位（指挥 / 考官 / 观察）生成联练加入链接
       updateDrone(latest);
       applyCamera(latest);
       setStatus(`会话已建立：seed=${created.seed ?? '—'} · 控制 ${CONTROL_HZ} Hz · 每步 ${session.substeps} 子步 · ${session.dtCtrlS} s`);
@@ -772,7 +976,9 @@
       }
       bindUi();
       renderHud();
-      if (AUTOSTART) {
+      if (IS_JOIN) {
+        await joinSession();   // M5 联练加入页：以 URL 的 seat 订阅已有会话的实时流（不建会话、不步进）
+      } else if (AUTOSTART) {
         try { await startSession(); } catch (e) { /* 状态行已写明原因；不抛到 DemoUtils.showError（无仿真服务只影响会话，不影响页面） */ }
       }
     }
@@ -808,7 +1014,10 @@
     // 失败原因记在 session.closeError 并 console.warn 留痕。keepalive 让请求在页面销毁后仍能送达。
     window.addEventListener('pagehide', () => {
       const s = session;
-      if (!s || s.closed) return;
+      if (!s) return;
+      // M5 联练加入页：只断开实时流订阅，绝不释放会话（会话归建它的驱动方释放）
+      if (s.mode === 'live') { s.detachLive(); return; }
+      if (s.closed) return;
       s.close().catch((e) => { console.warn('[148] pagehide 时释放会话失败：', e && e.message); });
     });
 
@@ -816,6 +1025,11 @@
     window.__M4_COCKPIT__ = {
       get ready() { return window.__DEMO_OK === true; },
       get cam() { return camMode; },
+      // M5 联练：本页模式（driver = 驾驶并步进；live = 以 join/seat 加入并只订阅实时流）、加入信息、驾驶页的邀请链接
+      get mode() { return IS_JOIN ? 'live' : 'driver'; },
+      get join() { return IS_JOIN ? { sessionId: JOIN_ID, seat: JOIN_SEAT } : null; },
+      get inviteLinks() { return inviteLinks.map((l) => ({ ...l })); },
+      attach() { return joinSession(); },
       get tuning() { return { ...COCKPIT_TUNING }; },
       get specLoaded() { return !!spec; },
       get stepping() { return loopTimer !== null; },
@@ -828,7 +1042,7 @@
       ack(payload) { return session ? session.ack(payload || { note: '指挥席放行（探针）' }).then((a) => { renderHud(); return a; }, (e) => { setStatus(cmdFailure('放行', e), true); renderHud(); return null; }) : null; },
       command(kind, payload, seat) { return session ? session.command(kind, payload, seat) : Promise.reject(new Error('会话尚未建立')); },
       close() { return closeSession('manual'); },
-      setInput(axes) { virtualAxes = axes ? { forward: Number(axes.forward) || 0, strafe: Number(axes.strafe) || 0, up: Number(axes.up) || 0, yaw: Number(axes.yaw) || 0 } : null; },
+      setInput(axes) { virtualAxes = (axes && !IS_JOIN) ? { forward: Number(axes.forward) || 0, strafe: Number(axes.strafe) || 0, up: Number(axes.up) || 0, yaw: Number(axes.yaw) || 0 } : null; },
       setAuto(on) { setAuto(!!on); renderHud(); },
       tick() { return loopBody(); },
       setCam(m) { if (window.__setCockpitCam) window.__setCockpitCam(m); },
@@ -855,6 +1069,8 @@
       } catch (err) {
         window.__DEMO_OK = false;
         window.__M4_COCKPIT_NOGL = true;
+        // M5：无 WebGPU 只是没有 3D 画面——联练加入页本来就只靠实时流 + HUD，照样加入（不建会话、不步进）
+        if (IS_JOIN && !session) await joinSession();
         return;   // 错误面板已由 DemoUtils 显示（无 WebGPU 环境属正常降级）
       }
       window.__VIEWER = v;

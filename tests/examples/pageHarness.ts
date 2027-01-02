@@ -208,7 +208,7 @@ export interface CockpitPage extends FakeDom {
  * setInterval / clearInterval 给假件（节拍开关只记状态，测试用钩子 tick() 逐拍驱动）。
  * 会话请求走页面逻辑层的缺省 fetch（globalThis.fetch）——调用方负责临时替换。
  */
-export function loadCockpitPage(opts: { search?: string; fetchImpl?: (...a: any[]) => Promise<any> } = {}): CockpitPage {
+export function loadCockpitPage(opts: { search?: string; fetchImpl?: (...a: any[]) => Promise<any>; eventSourceImpl?: any } = {}): CockpitPage {
   const code = stripImports(moduleScript(`public/examples/${COCKPIT_PAGE}`));
   const dom = makeDom();
   let running = 0;
@@ -218,9 +218,11 @@ export function loadCockpitPage(opts: { search?: string; fetchImpl?: (...a: any[
     ...(cockpit as any),
     DemoUtils: { startup: async () => { throw new Error('harness：无 WebGPU'); }, showError() {} },
     document: dom.document, window: dom.window, location: { search: opts.search || '' }, URLSearchParams, navigator: undefined,
+    // M5 联练加入模式：页面用全局 EventSource 订阅实时流；harness 里由测试注入假件（不给 = undefined，页面报「没有 EventSource」）
+    EventSource: opts.eventSourceImpl,
     setInterval: () => { running += 1; intervalLog.push('start'); return 1; },
     clearInterval: () => { running -= 1; intervalLog.push('stop'); },
-    setTimeout, requestAnimationFrame: (cb: any) => { cb(); return 1; },
+    setTimeout, clearTimeout, requestAnimationFrame: (cb: any) => { cb(); return 1; },
     fetch: opts.fetchImpl || (async () => { throw new Error('harness：未提供 fetchImpl'); }),
   };
   const names = Object.keys(values);

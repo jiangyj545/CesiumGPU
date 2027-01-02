@@ -18,6 +18,11 @@
  *     control_authority {seat, mode}：切换时另发。control 指令 20 Hz，时间轴里聚合成一行，不逐条刷屏。
  *   - 会话释放：服务端只在 POST /session/:id/close 时 sessions.delete + 落盘 cmd_log / episode——done 后必须 close，
  *     页面卸载（pagehide）时未结束的会话也要兜底 close（服务端写最小占位 manifest）。
+ *   - M5 多席位联练（加入页：CockpitSession.attachLive）—— 契约同平台仓 §6.7 M5 / server.ts liveManualSessionRoute：
+ *     GET {simUrl}/session/:id/live?seat=<席位>（SSE）`hello` → 从 frame0 起全量回放（迟到加入 / 掉线重连都以回放为准
+ *     整体重建、不叠加）→ `frame`（与驱动方 /step 收到的帧逐字节相同）→ `done`（核对帧数）→ `closed`（驱动方 /close 后服务端断流）。
+ *     回放的 d.frames 帧里权属事件早于 hello 的控制权快照，不拿它改本地视图；回放结束后的实时帧才按事件推进。
+ *     加入页不建会话、不步进、不关会话；只有指挥席的加入页能发 resume / ack，其余席位只读。
  *
  * 健壮性（2027-01-02 审查回修）：
  *   - 串行闸 _serial：一拍（control → step）与权属指令（takeover / release / resume / ack）互斥排队。交还点在拍中途时，
@@ -184,6 +189,56 @@ export function authorityLabel(auth, status, pilotSeat, stale = false) {
   return '自动';
 }
 
+// ═══════════════════════ M5 多席位联练：加入页（只订阅实时流）与驾驶页的联练邀请 ═══════════════════════
+/** 席位角色的中文名（联练面板 / 邀请链接文案） */
+export const ROLE_LABEL = Object.freeze({ pilot: '飞手', commander: '指挥', examiner: '考官', observer: '观察' });
+/**
+ * 联练加入页（GET /session/:id/live?seat=… 的订阅方）能发的指令，按本页席位角色：只有指挥席能 resume / ack。
+ * 飞手席的操控在驾驶页（建会话 + 步进的那一页），加入页一律只读；考官 / 观察席无指令（服务端同样 403）。
+ */
+export const LIVE_KINDS_BY_ROLE = Object.freeze({ commander: Object.freeze(['resume', 'ack']) });
+const SEAT_ROLES = new Set(['pilot', 'commander', 'examiner', 'observer']);
+
+/** 席位 id 规则——与平台仓 cmdlog.ts 的 SEAT_ID_RE 同一条正则：1–32 位、字母 / 数字开头、仅字母数字 _ . : - */
+const SEAT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,31}$/;
+/**
+ * 驾驶页声明的席位表：缺省（base，pilot + commander）+ URL `seats=` 追加的席位。
+ * 追加写法：逗号分隔，每项 `id` 或 `id:role`（按最后一个冒号切，id 里可以带冒号：`cmd:x:observer`）；
+ * 省略 role 时 id 本身得是四种角色名之一（`examiner,observer`）。
+ * id 必须过 SEAT_ID_RE、role 必须是四种角色之一，否则忽略——服务端 /session/create 对非法席位直接 400，
+ * 一个写错的参数不能让整页「会话建立失败」。已有声明的 id 不重复。返回新数组，不改 base。
+ */
+export function parseSeatList(param, base) {
+  const out = (Array.isArray(base) ? base : []).map((s) => ({ id: s.id, role: s.role }));
+  if (typeof param !== 'string' || param.trim().length === 0) return out;
+  for (const raw of param.split(',')) {
+    const tok = raw.trim();
+    if (tok.length === 0) continue;
+    const i = tok.lastIndexOf(':');
+    const id = (i < 0 ? tok : tok.slice(0, i)).trim();
+    const role = (i < 0 ? tok : tok.slice(i + 1)).trim();
+    if (!SEAT_ID_RE.test(id) || !SEAT_ROLES.has(role) || out.some((s) => s.id === id)) continue;
+    out.push({ id, role });
+  }
+  return out;
+}
+
+/**
+ * 联练加入链接（驾驶页给其它席位用）：`?join=<会话>&seat=<席位>&simUrl=…[&scenario=…][&spec=…][&cam=…]`。
+ * spec 只在不是 data: URL 且不超长时才带（探针用 data: 喂场景 JSON，几 KB 的 base64 拼进链接没法点）。
+ */
+export function joinLink({ origin, pathname, sessionId, seat, simUrl, scenario, spec, cam } = {}) {
+  const q = new URLSearchParams();
+  q.set('join', String(sessionId));
+  q.set('seat', String(seat));
+  q.set('simUrl', String(simUrl || ''));
+  if (scenario) q.set('scenario', String(scenario));
+  const sp = typeof spec === 'string' ? spec : '';
+  if (sp.length > 0 && !/^data:/i.test(sp) && sp.length <= 2000) q.set('spec', sp);
+  if (cam === 'onboard' || cam === 'chase') q.set('cam', cam);
+  return `${origin || ''}${pathname || '/examples/148_trainingCockpit.html'}?${q.toString()}`;
+}
+
 /** 扣分模式中文（与 91 页同口径） */
 export const MODE_LABEL = Object.freeze({ once: '首次即扣', per_occurrence: '按次', per_second: '按秒', manual: '人工' });
 /** 阶段状态中文（与 91 页同口径） */
@@ -197,6 +252,11 @@ const PHASE_STATUS_CLASS = Object.freeze({
 
 /** 权属类指令：改变 / 依赖控制权的 cmd（control 是持续摇杆量，不在此列） */
 const AUTHORITY_KINDS = new Set(['takeover', 'release', 'resume', 'ack', 'action']);
+/** 实时流回放帧的摄入选项：这类帧里的权属事件早于 hello 的控制权快照，不拿它推进本地控制权视图 */
+const REPLAY_FRAME = Object.freeze({ replay: true });
+/** 其中真正会改控制权的指令（平台仓 cmdlog.ts applyAuthority 只对这三类动手）：没拿到回执才把本地视图标成「待确认」；
+ *  ack / action 不改控制权，网络失败只记 networkErrors（否则加入页会显示「控制权待确认（点「接管」重新同步）」而接管按钮已隐藏） */
+const CONTROL_CHANGING_KINDS = new Set(['takeover', 'release', 'resume']);
 
 function withTimeout(fetchImpl, ms) {
   return (url, init) => {
@@ -263,6 +323,24 @@ export class CockpitSession {
     this.lastActivePhase = null;
     this.waypointsReached = 0;
     this.eventCounts = Object.create(null);
+
+    // ── M5 多席位联练（加入页）──
+    // mode='driver'：本页建会话并步进（飞手驾驶页，M4 行为逐位不变）；mode='live'：attachLive 后作为某一席位
+    // 订阅 GET /session/:id/live?seat=… 的 SSE 实时流（不建会话、不步进、不关会话）。
+    this.mode = 'driver';
+    this.eventSourceImpl = opts.eventSourceImpl !== undefined ? opts.eventSourceImpl : (typeof EventSource === 'function' ? EventSource : null);
+    this.onLiveEvent = typeof opts.onLiveEvent === 'function' ? opts.onLiveEvent : null;
+    this.liveSeat = null;             // 加入页的本页席位 id（来自 URL seat=）
+    this.liveRole = null;             // 该席位在席位表里的角色（hello 给出；指挥席可 resume / ack，其余只读）
+    this.liveState = null;            // null（驾驶页）| connecting | live | done | closed | error
+    this.liveError = null;
+    this.liveReconnecting = false;    // EventSource 自动重连中（CONNECTING：等下一条 hello 全量重建）
+    this.expectedSeqAtHello = null;   // 最近一次 hello 报的已完成控制步数
+    this.hellos = 0;                  // 收到 hello 的次数（>1 = 掉线重连后的全量重建）
+    this.closedByServer = false;
+    this.liveHelloFrames = null;      // hello 报的回放帧数（null = 旧服务端没给 / 非 live）
+    this._liveReplayLeft = null;      // 回放还剩几帧没收到（>0 = 期间不拿权属事件改本地控制权视图）
+    this._es = null;
   }
 
   _url(p) { return this.simUrl + p; }
@@ -308,6 +386,7 @@ export class CockpitSession {
 
   /** 建会话：POST /session/create；成功即收到 frame0（t=0） */
   async create() {
+    if (this.mode === 'live') throw new Error('联练加入页不建会话（join= 指定已有会话；要开新任务请用驾驶页）');
     if (!this.scenarioPath) throw new Error('缺少 scenario 路径（URL 参数 scenario）');
     const body = {
       scenario_path: this.scenarioPath,
@@ -364,8 +443,9 @@ export class CockpitSession {
     return d;
   }
 
-  /** 当前是否由本页飞手席持权（只有此时才发 control；权属指令在途 / 视图待确认时一律视为不持权） */
+  /** 当前是否由本页飞手席持权（只有此时才发 control；权属指令在途 / 视图待确认时一律视为不持权；联练加入页恒为假） */
   isPilotHolding() {
+    if (this.mode === 'live') return false;
     if (this.status !== 'ready' || this.authorityStale || this.authInFlight > 0) return false;
     return this.authority.mode === 'manual' && this.authority.seat === this.pilotSeat;
   }
@@ -380,6 +460,16 @@ export class CockpitSession {
   /** 发指令（cmd v2）。被拒（400/403/409）抛带 status 的 Error；被拒不进日志、不改控制权；网络失败计入 networkErrors */
   command(kind, payload, seat) {
     if (!this.sessionId) return Promise.reject(new Error('会话尚未建立'));
+    if (this.mode === 'live') {
+      // 联练加入页：只有指挥席能发 resume / ack，席位一律用本页 seat；其余席位页只读（本地就拒，不发请求）
+      if (!(LIVE_KINDS_BY_ROLE[this.liveRole] || []).includes(kind)) {
+        const err = new Error(`联练加入页只读：本页席位 ${this.liveSeat}（${ROLE_LABEL[this.liveRole] || this.liveRole || '角色未知'}）不能发 ${kind}（加入页仅指挥席可 resume / ack；飞行操控在驾驶页）`);
+        err.status = 403;
+        return Promise.reject(err);
+      }
+      if (this.status !== 'ready' || this.done) return Promise.reject(new Error('会话不在进行中，指令不收'));
+      return this._serial(() => this._command(kind, payload, this.liveSeat));
+    }
     return this._serial(() => this._command(kind, payload, seat));
   }
 
@@ -414,7 +504,7 @@ export class CockpitSession {
       return ack;
     } catch (e) {
       if (e && e.status) this.rejected += 1; else this.networkErrors += 1;
-      if (authority && !(e && e.status)) this.authorityStale = true;   // 权属指令没拿到回执：本地视图不可信，等带 authority 的回执（重新接管）再同步
+      if (CONTROL_CHANGING_KINDS.has(kind) && !(e && e.status)) this.authorityStale = true;   // 权属指令没拿到回执：本地视图不可信，等带 authority 的回执（重新接管）再同步
       if (kind === 'control' && e && e.status === 409) this.authorityStale = true;
       throw e;
     } finally {
@@ -431,6 +521,7 @@ export class CockpitSession {
   /** 推进一个控制步：POST /session/:id/step {seq}，收下全部子步帧并按序摄入 */
   stepOnce() {
     if (!this.sessionId) return Promise.reject(new Error('会话尚未建立'));
+    if (this.mode === 'live') return Promise.reject(new Error('联练加入页不步进：仿真由驱动方（飞手驾驶页）按墙钟推进，本页只订阅实时流'));
     return this._serial(() => this._stepOnce());
   }
 
@@ -492,6 +583,7 @@ export class CockpitSession {
 
   /** 一个控制节拍（页面 20 Hz 定时器与探针 tick() 共用）：持权时先发 control、再 step；慢了就跳拍由调用方负责 */
   tickOnce(axes) {
+    if (this.mode === 'live') return Promise.resolve(null);   // 联练加入页不步进
     if (this.status !== 'ready' || this.done) return Promise.resolve(null);
     return this._serial(async () => {
       if (this.status !== 'ready' || this.done) return null;
@@ -507,11 +599,235 @@ export class CockpitSession {
     });
   }
 
+  // ───────────────────────── M5 多席位联练：加入已有会话（订阅 SSE 实时流）─────────────────────────
+  /**
+   * 以 `seat` 席位加入已有会话：连 GET {simUrl}/session/:id/live?seat=<seat>（EventSource）。
+   * 服务端事件（平台仓 server.ts liveManualSessionRoute）：
+   *   hello → 整体重建本页状态（迟到加入 / 掉线重连都是「hello + 从 frame0 起全量回放」，以回放为准、不叠加）
+   *   frame → 摄入一帧（与驱动方 /step 收到的帧逐字节相同）；step 不连续记 frameGapSteps（本集不完整、禁导出）
+   *   done  → ended + manifest + 评分卡回填（critical / 终止帧扣分阶段）
+   *   closed→ 服务端已释放会话：closedByServer、主动关掉 EventSource（不让它重连去撞 404）
+   *   error → readyState=CONNECTING 是浏览器自动重连中（等新 hello 重建）；CLOSED 是终态失败（会话不存在 / 已释放）
+   * 返回实时流 URL。参数缺失 / 没有 EventSource / EventSource 构造抛错：抛出可读错误且不改模式与快照（首次加入失败仍是 driver）。
+   */
+  attachLive({ sessionId, seat } = {}) {
+    if (typeof sessionId !== 'string' || sessionId.length === 0) throw new Error('联练加入缺少会话 ID（URL 参数 join=）');
+    if (typeof seat !== 'string' || seat.length === 0) throw new Error('联练加入缺少席位 id（URL 参数 seat=）');
+    const ES = this.eventSourceImpl;
+    if (typeof ES !== 'function') throw new Error('当前环境没有 EventSource，无法加入联练实时流');
+    const url = `${this.simUrl}/session/${encodeURIComponent(sessionId)}/live?seat=${encodeURIComponent(seat)}`;
+    this.detachLive();   // 重复加入：先断掉上一条连接（旧连接的回调随之作废）
+    let es;
+    try {
+      es = new ES(url);   // 先构造：构造抛错时下面的模式 / 快照都还没动
+    } catch (e) {
+      const msg = `实时流创建失败：${e && e.message ? e.message : e}`;
+      if (this.mode === 'live') { this.liveState = 'error'; this.liveError = msg; this._notifyLive('error'); }
+      throw new Error(msg);
+    }
+    this.mode = 'live';
+    this.sessionId = sessionId;
+    this.liveSeat = seat;
+    this.liveRole = null;
+    this.liveState = 'connecting';
+    this.liveError = null;
+    this.liveReconnecting = false;
+    this.expectedSeqAtHello = null;
+    this.liveHelloFrames = null;
+    this.hellos = 0;
+    this.closedByServer = false;
+    this._liveReplayLeft = null;
+    this.status = 'idle';
+    this.frames = [];
+    this.latest = null;
+    this.done = false;
+    this.endReason = null;
+    this.manifest = null;
+    this._es = es;
+    const parse = (ev) => {
+      try { return JSON.parse(ev && typeof ev.data === 'string' ? ev.data : 'null'); } catch (e) { return null; }
+    };
+    const on = (type, fn) => {
+      if (typeof es.addEventListener === 'function') es.addEventListener(type, fn);
+      else es[`on${type}`] = fn;
+    };
+    // 连接身份守卫：只认「当前这条」EventSource——被 detachLive / 重新加入 / closed 换掉之后，旧连接上迟到的事件一律忽略
+    const cur = (fn) => (ev) => { if (this._es === es) fn(ev); };
+    on('hello', cur((ev) => { const d = parse(ev); if (d && typeof d === 'object') this._onLiveHello(d); }));
+    on('frame', cur((ev) => { const d = parse(ev); if (d && typeof d === 'object') this._onLiveFrame(d); }));
+    on('done', cur((ev) => { const d = parse(ev); if (d && typeof d === 'object') this._onLiveDone(d); }));
+    on('closed', cur((ev) => { const d = parse(ev); this._onLiveClosed(d && typeof d === 'object' ? d : {}); }));
+    on('error', cur(() => this._onLiveError(es)));
+    this._notifyLive('connecting');
+    return url;
+  }
+
+  /** 断开实时流订阅（页面卸载 / 重新加入前）；不碰服务端会话 */
+  detachLive() {
+    const es = this._es;
+    this._es = null;
+    this.liveReconnecting = false;
+    if (es) { try { es.close(); } catch (e) { /* 已关闭 */ } }
+  }
+
+  _notifyLive(kind) {
+    if (this.onLiveEvent === null) return;
+    this.onLiveEvent(kind, this);
+  }
+
+  /** 实时流进度 → 已完成控制步数（frame0 + 每步 substeps 帧） */
+  _liveSteps() {
+    const per = this.substeps > 0 ? this.substeps : 5;
+    return this.frames.length > 0 ? Math.max(0, Math.floor((this.frames.length - 1) / per)) : 0;
+  }
+
+  _onLiveHello(d) {
+    if (this.liveState === 'error' || this.liveState === 'closed') return;
+    if (d.session_id !== this.sessionId) {
+      this.liveState = 'error';
+      this.liveError = `实时流 hello 的会话不符（期望 ${this.sessionId}，收到 ${String(d.session_id)}）`;
+      this.detachLive();
+      this._notifyLive('error');
+      return;
+    }
+    this.seatsAck = Array.isArray(d.seats) ? d.seats : [];
+    this.substeps = Number(d.substeps) || 0;
+    this.dtCtrlS = Number(d.dt_ctrl_s) || 0;
+    if (Number(d.control_hz) > 0) this.controlHz = Number(d.control_hz);
+    this.liveRole = typeof d.role === 'string' ? d.role : null;
+    this.authority = d.authority && typeof d.authority === 'object' ? { ...d.authority } : { mode: 'auto', seat: null, awaiting_resume: false };
+    this.authorityStale = false;
+    this.expectedSeqAtHello = Number.isInteger(d.expected_seq) ? d.expected_seq : null;
+    // 回放阶段：hello 之后服务端把已有的 d.frames 帧从头回放一遍（迟到加入 / 重连）。这些旧帧里的权属事件都早于
+    // hello 的控制权快照——回放期间不拿它们改本地视图（否则飞手刚交还、release 事件还没写进帧时，一帧更早的
+    // takeover 会把「交还待命」冲成「人工」，指挥席的「续飞」就点不了）；回放结束后的第一条实时帧起才按事件推进。
+    // d.frames 不是整数（旧服务端）时无从区分，退回全部按事件推进。
+    this.liveHelloFrames = Number.isInteger(d.frames) && d.frames >= 0 ? d.frames : null;
+    this._liveReplayLeft = this.liveHelloFrames;
+    this.hellos += 1;
+    // 整体重建（重连 / 迟到都会再来一次 hello + 全量回放）：清掉上一次累积的帧与 HUD 聚合
+    this.frames = [];
+    this.latest = null;
+    this.done = false;
+    this.endReason = null;
+    this.manifest = null;
+    this.lostResponse = false;
+    this.lastError = null;
+    this.frameGapSteps = 0;
+    this.recoveries = [];
+    this.phases = [];
+    this.gates = [];
+    this.deductions = [];
+    this.timeline = [];
+    this._controlRow = null;
+    this.lastActivePhase = null;
+    this.waypointsReached = 0;
+    this.eventCounts = Object.create(null);
+    this.closedByServer = false;
+    this.liveError = null;
+    this.liveReconnecting = false;
+    this.status = 'ready';
+    this.liveState = 'live';
+    this._notifyLive('hello');
+  }
+
+  /**
+   * 控制权视图从帧内事件推进——与平台仓 cmdlog.ts applyAuthority 同语义：takeover → manual(seat)；release（ext_cmd 或
+   * control_authority{auto}）→ auto + 交还待命；resume → auto 且不再待命。
+   * 为什么要它（M5 联练）：别的席位发的指令（指挥席 resume / ack）没有 /cmd 回执给本页——联练加入页只有 hello + 帧，
+   * 驾驶页（飞手）也只拿得到自己指令的回执；两边的控制权视图都以帧内与权属有关的事件为准（服务端在生效边界写出）。
+   * 自己发的权属指令仍先由 /cmd 回执更新（更早），随后同语义的帧事件不会改变结果；帧里没有权属事件时（如纯 control 拍、
+   * 网络丢回执的 authorityStale 状态）不动 authorityStale / authority。
+   */
+  _applyAuthorityEvent(kind, p) {
+    if (kind === 'takeover') {
+      if (typeof p.seat === 'string') this.authority = { mode: 'manual', seat: p.seat, awaiting_resume: false };
+    } else if (kind === 'release') {
+      this.authority = { mode: 'auto', seat: typeof p.seat === 'string' ? p.seat : this.authority.seat, awaiting_resume: true };
+    } else if (kind === 'resume') {
+      this.authority = { mode: 'auto', seat: this.authority.seat ?? (typeof p.seat === 'string' ? p.seat : null), awaiting_resume: false };
+    }
+    this.authorityStale = false;
+  }
+
+  _onLiveFrame(f) {
+    if (this.liveState === 'error' || this.liveState === 'closed') return;
+    const expect = this.frames.length === 0 ? 0 : Number(this.frames[this.frames.length - 1].step) + 1;
+    const step = Number(f.step);
+    if (!Number.isInteger(step) || step !== expect) {
+      const gap = Number.isInteger(step) && step > expect ? step - expect : 1;
+      this.frameGapSteps += gap;
+      this.lastError = `实时流帧序不连续：期望 step ${expect}，收到 ${String(f.step)}（缺 ${gap} 帧）—— 本集不完整、禁止导出`;
+    }
+    const replay = this._liveReplayLeft !== null && this._liveReplayLeft > 0;
+    if (replay) this._liveReplayLeft -= 1;
+    this.frames.push(f);
+    this._ingest(f, replay ? REPLAY_FRAME : undefined);   // 回放帧：照常进 HUD / 时间轴 / 连续性检查，只是不拿权属事件改控制权
+    this._notifyLive('frame');
+  }
+
+  _onLiveDone(d) {
+    if (this.liveState === 'error' || this.liveState === 'closed' || this.liveState === 'done') return;
+    this.done = true;
+    this.endReason = typeof d.end_reason === 'string' ? d.end_reason : null;
+    this.manifest = d.manifest && typeof d.manifest === 'object' ? d.manifest : null;
+    // 核对帧数：done 报「已完成 seq 个控制步」，每步 substeps 帧（hello 没给时按 5）+ frame0 → 至多 seq×substeps+1 帧。
+    // 末步可能在子步中间就结束（mission_done 落在子步上：纯自动整跑实测 638 步 = 1 + 637×5 + 1 帧），所以只要求
+    // 末帧 step 落在末步范围内 [(seq−1)×substeps+1, seq×substeps]；连末步第一帧都没到、或帧数超出 → 本集不完整、禁止导出
+    // （丢回执 / 断流时帧连续性检查看不到「后面的帧」，只有 done 的步数能对出账）。seq 不是整数（旧服务端）时无从核对。
+    if (Number.isInteger(d.seq) && d.seq >= 0) {
+      const per = this.substeps > 0 ? this.substeps : 5;
+      const maxFrames = d.seq * per + 1;
+      const minLastStep = d.seq === 0 ? 0 : (d.seq - 1) * per + 1;
+      const lastStep = this.frames.length > 0 ? Number(this.frames[this.frames.length - 1].step) : -1;
+      if (this.frames.length > maxFrames || !(lastStep >= minLastStep && lastStep <= d.seq * per)) {
+        const missing = Math.max(1, this.frames.length > maxFrames ? this.frames.length - maxFrames : minLastStep - lastStep);
+        this.frameGapSteps += missing;
+        this.lastError = `实时流不完整：done 报完成 ${d.seq} 步，应收 ${d.seq === 0 ? 1 : `${minLastStep}–${maxFrames}`} 帧，实收 ${this.frames.length} 帧（末帧 step=${lastStep}）—— 差 ${missing} 帧，本集不完整、禁止导出`;
+      }
+    }
+    this.status = 'ended';
+    this.liveState = 'done';
+    this._applyScorecard();
+    this._notifyLive('done');
+  }
+
+  _onLiveClosed(_d) {
+    if (this.liveState === 'closed') return;
+    this.closedByServer = true;
+    this.liveState = 'closed';
+    this.liveReconnecting = false;
+    if (!this.done) { this.status = 'ended'; this.lastError = '会话已由驱动方释放（本集未正常结束，不能导出）'; }
+    // 服务端已结束这条 HTTP 流：自己 close 掉，别让 EventSource 自动重连去撞 404
+    const es = this._es;
+    this._es = null;
+    if (es) { try { es.close(); } catch (e) { /* 已关闭 */ } }
+    this._notifyLive('closed');
+  }
+
+  _onLiveError(es) {
+    if (this.liveState === 'closed' || this.liveState === 'error') return;
+    // EventSource.CLOSED === 2：不会再重连（会话不存在 / 席位未声明 / 已被释放）；CONNECTING(0)：浏览器正在自动重连
+    const rs = es && typeof es.readyState === 'number' ? es.readyState : 2;
+    if (rs === 2) {
+      this.liveState = 'error';
+      this.liveReconnecting = false;
+      this.liveError = '实时流已断开（会话不存在 / 未被声明为该席位，或已被驱动方释放）';
+      this._es = null;
+      this._notifyLive('error');
+      return;
+    }
+    this.liveReconnecting = true;
+    this._notifyLive('reconnecting');
+  }
+
   /**
    * 释放会话：POST /session/:id/close（keepalive，页面卸载时也能送达）。服务端据此 sessions.delete 并落盘 cmd_log / episode。
    * 幂等：已关直接返回；并发共用同一在途请求；404（服务端已无此会话）视为已释放；失败记 closeError 并抛出（可重试）。
    */
   close() {
+    // M5：联练加入页从不释放会话（只有建会话的驱动方 /close；服务端释放后本页经 closed 事件得知）
+    if (this.mode === 'live') return Promise.resolve({ closed: false, reason: 'live-readonly', closedByServer: this.closedByServer });
     if (!this.sessionId) return Promise.resolve({ closed: false, reason: 'no-session' });
     if (this.closed) return Promise.resolve({ closed: true, already: true });
     if (this._closing) return this._closing;
@@ -534,7 +850,7 @@ export class CockpitSession {
   }
 
   /** 帧摄入：裁决 / 门控 / 扣分 / 指令时间轴 / 航点计数（同一事件只摄入一次——按对象身份去重） */
-  _ingest(frame) {
+  _ingest(frame, opts = {}) {
     this.latest = frame;
     const evs = Array.isArray(frame.events) ? frame.events : [];
     // 所属阶段归属：裁决器在同一帧里先结算门控 / 阶段、再结算规则（平台仓 judge.ts judgeFrame ①②③④⑤）。
@@ -628,12 +944,14 @@ export class CockpitSession {
           } else {
             this._controlRow = null; // 别的指令插进来：之后再来的 control 另起一行（时间轴保持先后顺序）
             this.timeline.push({ kind, seat: p.seat ?? null, role: p.role ?? null, t, payload: p.payload || {} });
+            if (!(opts && opts.replay)) this._applyAuthorityEvent(kind, p);
           }
           break;
         }
         case 'control_authority':
           this._controlRow = null; // 控制权切换：上一段持权期的 control 行到此封口
           this.timeline.push({ kind: 'control_authority', seat: p.seat ?? null, mode: p.mode ?? null, t });
+          // 控制权视图由同一帧里的 ext_cmd（takeover / release / resume）推进：control_authority 总是与它们成对出现，不重复处理
           break;
         default:
           break;
@@ -674,9 +992,10 @@ export class CockpitSession {
     return {
       status: this.status,
       sessionId: this.sessionId,
+      seats: this.seatsAck.map((s) => ({ id: s.id, role: s.role })),   // 服务端确认的席位表（联练加入页 = hello 给的）
       simT: f ? Number(f.sim_t_s) : 0,
       step: f ? Number(f.step) : 0,
-      seq: this.seq,
+      seq: this.mode === 'live' ? Math.max(this.expectedSeqAtHello || 0, this._liveSteps()) : this.seq,   // 联练页：已完成步数（hello 进度与已收帧取大）
       pos_enu: Array.isArray(pos) ? pos.slice() : [0, 0, 0],
       alt: Number(pos[2]) || 0,
       speed: Math.hypot(vel[0] || 0, vel[1] || 0, vel[2] || 0),
@@ -691,7 +1010,7 @@ export class CockpitSession {
       timeline: this.timeline.map((r) => ({ ...r })),
       authority: { ...this.authority },
       authorityStale: this.authorityStale,
-      authorityLabel: authorityLabel(this.authority, this.status, this.pilotSeat, this.authorityStale),
+      authorityLabel: authorityLabel(this.authority, this.status, this.mode === 'live' ? this.liveSeat : this.pilotSeat, this.authorityStale),
       pilotHolding: this.isPilotHolding(),
       frames: this.frames.length,
       commandsSent: this.cmdCount,
@@ -709,6 +1028,18 @@ export class CockpitSession {
       missionStatus: this.manifest ? this.manifest.mission_status ?? null : null,
       scorecard: sc ? { final_points: sc.final_points, total_points: sc.total_points, verdict: sc.verdict, pending_manual: sc.pending_manual } : null,
       error: this.lastError,
+      // M5 联练：mode='driver'（本页建会话并步进）| 'live'（作为 seat 席位订阅实时流）；liveState 只在 live 模式有值
+      mode: this.mode,
+      seat: this.mode === 'live' ? this.liveSeat : this.pilotSeat,
+      role: this.mode === 'live' ? this.liveRole : 'pilot',
+      liveState: this.liveState,
+      liveError: this.liveError,
+      liveReconnecting: this.liveReconnecting === true,
+      expectedSeqAtHello: this.expectedSeqAtHello,
+      liveHelloFrames: this.liveHelloFrames,   // hello 报的回放帧数（null = 旧服务端没给）
+      liveReplayLeft: this._liveReplayLeft === null ? null : Math.max(0, this._liveReplayLeft),
+      hellos: this.hellos,
+      closedByServer: this.closedByServer,
     };
   }
 

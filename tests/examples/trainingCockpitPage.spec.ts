@@ -159,7 +159,7 @@ describe('148 操作席页 · 页面能力与契约接线（静态）', () => {
     expect(html).toContain("setStatus(`接管 ✓（席位 ${PILOT_SEAT}，边界 sim_step=${ack.sim_step}）`);\n        renderHud();\n        return ack;");
     expect(html).toContain("setStatus('交还 ✓（原地悬停待命，等 resume）');\n        renderHud();\n        return ack;");
     expect(html).toContain("setStatus('续飞 ✓（恢复自动航点跟随）');\n        renderHud();\n        return ack;");
-    expect(html).toContain("setStatus(`指挥放行 ✓（席位 ${COMMANDER_SEAT}）`);\n        renderHud();\n        return ack;");
+    expect(html).toContain("setStatus(`指挥放行 ✓（席位 ${IS_JOIN && session ? session.liveSeat : COMMANDER_SEAT}）`);\n        renderHud();\n        return ack;");
   });
 
   it('【后置条件】探针钩子 window.__M4_COCKPIT__ 键齐全（状态快照 / 发指令 / 步进 / 取帧 / 导出 / 输入 / 视角）', () => {
@@ -752,7 +752,7 @@ function simServer() {
     const path = String(url);
     const body = typeof init.body === 'string' ? JSON.parse(init.body) : undefined;
     calls.push({ path: path.replace(/^.*\/session\//, ''), body, keepalive: !!init.keepalive });
-    if (path.endsWith('/session/create')) return json(200, { session_id: 'S1', substeps: 5, dt_ctrl_s: 0.05, seed: '1', seats: [{ id: 'pilot', role: 'pilot' }, { id: 'commander', role: 'commander' }], authority: { ...s.auth }, frame: frame(0, 0) });
+    if (path.endsWith('/session/create')) return json(200, { session_id: 'S1', substeps: 5, dt_ctrl_s: 0.05, seed: '1', seats: Array.isArray(body?.seats) ? body.seats : [{ id: 'pilot', role: 'pilot' }, { id: 'commander', role: 'commander' }], authority: { ...s.auth }, frame: frame(0, 0) });
     if (path.endsWith('/close')) {
       if (s.closed) return json(404, { error: '未知会话: S1' });
       if (s.closeFail > 0) { s.closeFail -= 1; return json(500, { error: '落盘失败: EBUSY' }); }
@@ -1369,5 +1369,897 @@ describe('示例页 HTML 插值静态守卫（M4 两页：innerHTML 模板里带
     expect(rawHtmlInterpolations(bad)).toEqual(['m.rule_id', 'm.points', 'card.final_points', 'it.points_deducted', 'x.open ? "y" : "z"']);
     const good = 'el.innerHTML = `<div class="${esc(cls)}" title="${esc(k)}">${num(card.final_points)}${fmtT(gt.heldT)}${open ? \'a\' : \'b\'}${esc(PHASE_LABEL[p.status] || \'\')}</div>`; // `<b>${raw.thing}</b>` 注释里不算';
     expect(rawHtmlInterpolations(good)).toEqual([]);
+  });
+});
+
+
+// ═════════════ 2027-01-02 M5 多席位联练：联练加入模式（只订阅实时流）+ 驾驶页联练邀请 ═════════════
+
+/** 假 EventSource：记 URL、按事件名挂监听，测试手动 emit（事件名与平台仓 server.ts /session/:id/live 一致）；fail(terminal) 模拟断线 / 终态失败 */
+class FakeEventSource {
+  static instances: FakeEventSource[] = [];
+  static CONNECTING = 0;
+  static OPEN = 1;
+  static CLOSED = 2;
+  url: string;
+  readyState = 0;
+  closed = 0;
+  listeners = new Map<string, Array<(ev: any) => void>>();
+  constructor(url: string) {
+    this.url = url;
+    FakeEventSource.instances.push(this);
+  }
+  addEventListener(type: string, fn: (ev: any) => void) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type)!.push(fn);
+  }
+  emit(type: string, data: unknown) {
+    if (this.readyState === 2) return;   // close() 之后浏览器不再派发事件
+    this.readyState = 1;
+    for (const fn of this.listeners.get(type) || []) fn({ data: JSON.stringify(data) });
+  }
+  fail(terminal: boolean) {
+    this.readyState = terminal ? 2 : 0;
+    for (const fn of this.listeners.get('error') || []) fn({});
+  }
+  close() {
+    this.closed += 1;
+    this.readyState = 2;
+  }
+}
+const AUTH = (mode: string, seat: string | null = null, awaiting = false) => ({ mode, seat, awaiting_resume: awaiting });
+const SEATS4 = [{ id: 'pilot', role: 'pilot' }, { id: 'commander', role: 'commander' }, { id: 'examiner', role: 'examiner' }, { id: 'observer', role: 'observer' }];
+const liveFrame = (step: number, events: any[] = [], phase: any = 'p1'): any => ({
+  sim_t_s: Number((0.01 * step).toFixed(2)), step, seq: 0, pos_enu: [0, 0, 20], quat: [1, 0, 0, 0], vel_e: [0, 0, 0], events, phase,
+});
+/** 平台仓 liveManualSessionRoute 的 hello 载荷（字段逐个同口径） */
+const helloMsg = (over: any = {}): any => ({
+  session_id: 'S1', seat: 'commander', role: 'commander', scenario_id: 'mission-manual-multirotor', scenario_sha256: 'abc', seed: '1',
+  control_hz: 20, substeps: 5, dt_ctrl_s: 0.05, cmd_schema: 'cmdlog/v2', seats: SEATS4, expected_seq: 0, frames: 1, done: false,
+  end_reason: null, authority: AUTH('auto'), ...over,
+});
+function mkLive(seat = 'commander', script: FakeScript = {}) {
+  const srv = fakeServer(script);
+  const s: any = new (cockpit as any).CockpitSession({ fetchImpl: srv.fetchImpl, simUrl: 'http://sim.test', scenarioPath: 'D:/x/s.json', eventSourceImpl: FakeEventSource });
+  const url = s.attachLive({ sessionId: 'S1', seat });
+  const es = FakeEventSource.instances[FakeEventSource.instances.length - 1];
+  return { s, srv, es, url };
+}
+
+describe('148 操作席页 · M5 联练加入（cockpit-session.js：假 EventSource 驱动实时流）', () => {
+  it('【前置条件】attachLive：连 GET /session/:id/live?seat=…（URL 编码）、进入 connecting、不发任何 HTTP；缺会话 ID / 席位 / 无 EventSource 时明确报错且不改模式', () => {
+    const { s, srv, es, url } = mkLive('commander');
+    expect(es.url).toBe('http://sim.test/session/S1/live?seat=commander');
+    expect(url).toBe('http://sim.test/session/S1/live?seat=commander');
+    expect(s.snapshot()).toMatchObject({ mode: 'live', seat: 'commander', liveState: 'connecting', liveError: null, status: 'idle', pilotHolding: false, expectedSeqAtHello: null });
+    expect(srv.calls).toHaveLength(0);
+    expect(mkLive('cmd 2').es.url).toBe('http://sim.test/session/S1/live?seat=cmd%202');
+    const bare: any = new (cockpit as any).CockpitSession({ fetchImpl: async () => { throw new Error('不应联网'); }, simUrl: 'http://sim.test', eventSourceImpl: null });
+    expect(() => bare.attachLive({ sessionId: '', seat: 'commander' })).toThrow(/会话 ID/);
+    expect(() => bare.attachLive({ sessionId: 'S1', seat: '' })).toThrow(/席位/);
+    expect(() => bare.attachLive({ sessionId: 'S1', seat: 'commander' })).toThrow(/EventSource/);
+    expect(bare.snapshot()).toMatchObject({ mode: 'driver', liveState: null });
+  });
+
+  it('【转移】hello 整体重建本页状态（席位 / 角色 / 进度 / authority / 控制权标签）；掉线重连再来一次 hello + 全量回放以回放为准、不叠加', () => {
+    const { s, es } = mkLive('commander');
+    es.emit('hello', helloMsg({ expected_seq: 3, frames: 16, authority: AUTH('manual', 'pilot') }));
+    es.emit('frame', liveFrame(0));
+    es.emit('frame', liveFrame(1, [ev(0.01, 'phase_entered', { phase: 'p1' })]));
+    es.emit('frame', liveFrame(2));
+    expect(s.snapshot()).toMatchObject({
+      mode: 'live', seat: 'commander', role: 'commander', liveState: 'live', status: 'ready', expectedSeqAtHello: 3, hellos: 1, frames: 3, seq: 3,
+      authorityLabel: '人工 · 席位 pilot（他席持权）', pilotHolding: false, done: false, exportIntact: true,
+    });
+    expect(s.snapshot().phases).toEqual([{ id: 'p1', status: 'active', enteredT: 0.01, endedT: null, durationS: null, label: '进行中' }]);
+    // 掉线 → 浏览器自动重连中（CONNECTING）；随后新 hello + 从 frame0 起的全量回放（此刻驱动方已到第 7 步）
+    es.fail(false);
+    expect(s.snapshot()).toMatchObject({ liveState: 'live', liveReconnecting: true });
+    es.emit('hello', helloMsg({ expected_seq: 7, frames: 36, authority: AUTH('manual', 'pilot') }));
+    expect(s.snapshot()).toMatchObject({ liveState: 'live', liveReconnecting: false, expectedSeqAtHello: 7, hellos: 2, frames: 0, seq: 7 });
+    es.emit('frame', liveFrame(0));
+    es.emit('frame', liveFrame(1, [ev(0.01, 'phase_entered', { phase: 'p1' })]));
+    const snap = s.snapshot();
+    expect(snap).toMatchObject({ frames: 2, seq: 7, hellos: 2 });
+    expect(snap.phases).toHaveLength(1);              // 重建而非叠加
+    expect(snap.timeline).toEqual([]);
+    expect(s.exportEpisodeText()).toBeNull();         // 未结束不给导出
+    expect(s.done).toBe(false);
+  });
+
+  it('【后置条件】done：ended + manifest + 评分卡回填（critical / 终止帧扣分阶段）；导出 = frame0 + 全部帧 + manifest 逐字节', () => {
+    const { s, es } = mkLive('examiner');
+    const frames = [
+      liveFrame(0, [], null),
+      liveFrame(1, [ev(0.01, 'ext_cmd', { seat: 'pilot', role: 'pilot', kind: 'takeover' }), ev(0.01, 'control_authority', { seat: 'pilot', mode: 'manual' })], null),
+      liveFrame(2, [], null),
+      liveFrame(3, [ev(0.03, 'ext_cmd', { seat: 'pilot', role: 'pilot', kind: 'control', payload: { vx: 1, vy: 0, vz: 0, yaw_rate: 0 } })], null),
+      liveFrame(4, [], null),
+      liveFrame(5, [ev(0.05, 'rule_deducted', { rule: 'M04', mode: 'once', points: 100 })], null),
+    ];
+    const manifest = {
+      type: 'manifest', scenario_id: 'mission-manual-multirotor', mission_status: 'failed',
+      scorecard: {
+        schema: 'scorecard/v1', final_points: 0, total_points: 100, verdict: 'fail', pending_manual: 0,
+        items: [{ rule_id: 'M04', critical: true, points_deducted: 100 }],
+        deductions: [{ rule_id: 'M04', points: 100, t_s: 0.05, phase: 'p3' }],
+      },
+    };
+    es.emit('hello', helloMsg({ seat: 'examiner', role: 'examiner', done: true, frames: 6, expected_seq: 1, end_reason: 'mission_failed', authority: AUTH('manual', 'pilot') }));
+    for (const f of frames) es.emit('frame', f);
+    expect(s.exportEpisodeText()).toBeNull();         // 帧齐但 done 未到：manifest 还没有
+    expect(s.snapshot()).toMatchObject({ liveState: 'live', done: false });
+    es.emit('done', { seq: 1, end_reason: 'mission_failed', manifest });
+    expect(s.snapshot()).toMatchObject({ status: 'ended', done: true, endReason: 'mission_failed', missionStatus: 'failed', liveState: 'done', exportIntact: true, liveError: null });
+    // 终止帧上的 rule_deducted（帧内无 phase、无 phase_* 事件）：done 后以评分卡 deductions[].phase 回填、critical 取评分卡 items
+    expect(s.snapshot().deductions).toEqual([{ rule: 'M04', mode: 'once', points: 100, t: 0.05, tStart: undefined, tEnd: undefined, phase: 'p3', critical: true, modeLabel: '首次即扣' }]);
+    expect(s.snapshot().timeline.map((r: any) => r.kind)).toEqual(['takeover', 'control_authority', 'control']);
+    const text = s.exportEpisodeText();
+    expect(text).toBe([...frames.map((f: any) => JSON.stringify(f)), JSON.stringify(manifest)].join('\n') + '\n');
+    expect(text!.split('\n').filter((x) => x.length > 0)).toHaveLength(7);
+  });
+
+  it('【前置条件】实时流缺帧（step 跳号）→ 记 frameGapSteps、exportIntact=false；结束后也不给导出并写明原因', () => {
+    const { s, es } = mkLive('commander');
+    es.emit('hello', helloMsg());
+    es.emit('frame', liveFrame(0));
+    es.emit('frame', liveFrame(1));
+    es.emit('frame', liveFrame(4));                   // 2、3 没收到
+    es.emit('frame', liveFrame(5));
+    es.emit('done', { seq: 1, end_reason: 'mission_done', manifest: { type: 'manifest', scenario_id: 'm' } });
+    expect(s.snapshot()).toMatchObject({ done: true, frameGapSteps: 2, exportIntact: false, liveState: 'done' });
+    expect(s.exportEpisodeText()).toBeNull();
+    expect(s.snapshot().error).toMatch(/帧序不连续/);
+  });
+
+  it('【后置条件】closed：服务端释放会话 → closedByServer、主动 close() EventSource（不自动重连撞 404）、之后事件一律忽略；联练页从不 POST /close', async () => {
+    const { s, srv, es } = mkLive('commander');
+    es.emit('hello', helloMsg());
+    es.emit('frame', liveFrame(0));
+    expect(es.closed).toBe(0);
+    es.emit('closed', { closed: true, steps: 12, frames: 61, end_reason: 'mission_done' });
+    expect(s.snapshot()).toMatchObject({ liveState: 'closed', closedByServer: true, status: 'ended', done: false });
+    expect(es.closed).toBe(1);
+    for (const fn of es.listeners.get('frame') || []) fn({ data: JSON.stringify(liveFrame(1)) });
+    for (const fn of es.listeners.get('done') || []) fn({ data: JSON.stringify({ seq: 12, end_reason: 'mission_done', manifest: { type: 'manifest' } }) });
+    expect(s.frames.length).toBe(1);
+    expect(s.done).toBe(false);
+    expect(s.exportEpisodeText()).toBeNull();
+    expect(await s.close()).toEqual({ closed: false, reason: 'live-readonly', closedByServer: true });
+    s.detachLive();
+    await expect(s.tickOnce({ forward: 1 })).resolves.toBeNull();   // 不做任何事、也不会打断 ES 重连
+    expect(srv.calls).toHaveLength(0);                // 零 HTTP：联练页从不 /close、从不 /cmd、从不 /step
+  });
+
+  it('【不变量】角色门控：只有指挥席的加入页能发 resume / ack（席位 = 本页 seat）；飞手 / 考官 / 观察席的加入页任何指令都不发请求；联练页不步进不建会话', async () => {
+    const script: FakeScript = { cmd: (body) => ({ applied: true, seq: 1, sim_step: 3, sim_t_s: 0.15, authority: body.kind === 'resume' ? AUTH('auto', 'pilot', false) : AUTH('auto', 'pilot', true) }) };
+    const { s, srv, es } = mkLive('commander', script);
+    es.emit('hello', helloMsg({ authority: AUTH('auto', 'pilot', true) }));
+    const a = await s.ack({ note: '放行' });
+    expect(a.applied).toBe(true);
+    await s.resume();
+    const sent = () => srv.calls.filter((c) => c.kind === 'call');
+    expect(sent().map((c) => [c.path.replace(/^.*\/session\//, ''), c.body.seat, c.body.kind])).toEqual([['S1/cmd', 'commander', 'ack'], ['S1/cmd', 'commander', 'resume']]);
+    await s.resume();                                 // 已不在交还待命：幂等跳过，不发请求
+    expect(sent()).toHaveLength(2);
+    await expect(s.takeover()).rejects.toThrow(/只读/);
+    await expect(s.release()).rejects.toThrow(/只读/);
+    await expect(s.command('control', { vx: 1, vy: 0, vz: 0, yaw_rate: 0 })).rejects.toThrow(/只读/);
+    await expect(s.command('action', { name: 'photo' })).rejects.toThrow(/只读/);
+    expect(sent()).toHaveLength(2);
+    for (const seat of ['pilot', 'examiner', 'observer']) {
+      const x = mkLive(seat, script);
+      x.es.emit('hello', helloMsg({ seat, role: seat, authority: AUTH('manual', 'pilot') }));
+      for (const kind of ['takeover', 'release', 'resume', 'ack', 'control', 'action']) {
+        await expect(x.s.command(kind, kind === 'control' ? { vx: 0, vy: 0, vz: 0, yaw_rate: 0 } : undefined), `${seat} ${kind}`).rejects.toThrow(/只读/);
+      }
+      expect(x.s.isPilotHolding()).toBe(false);
+      expect(await x.s.tickOnce({ forward: 1 })).toBeNull();
+      await expect(x.s.stepOnce()).rejects.toThrow(/不步进/);
+      await expect(x.s.create()).rejects.toThrow(/不建会话/);
+      expect(x.srv.calls).toHaveLength(0);
+    }
+    // 指挥席换一个自定 id（cmd2）：ack / resume 仍用本页 seat，而不是参数里的缺省 commanderSeat
+    const alt = mkLive('cmd2', script);
+    alt.es.emit('hello', helloMsg({ seat: 'cmd2', role: 'commander', authority: AUTH('auto', 'pilot', false) }));
+    await alt.s.ack({ note: 'x' });
+    expect(alt.srv.calls.filter((c) => c.kind === 'call').map((c) => c.body)).toEqual([{ seat: 'cmd2', kind: 'ack', payload: { note: 'x' } }]);
+    // 会话结束后指挥席发指令：本地就拒（不进网络）
+    es.emit('done', { seq: 1, end_reason: 'mission_done', manifest: { type: 'manifest' } });
+    await expect(s.ack({})).rejects.toThrow(/不在进行中/);
+    expect(sent()).toHaveLength(2);
+  });
+
+  it('【转移】控制权视图从帧内事件推进：联练加入页（无 /cmd 回执）takeover → manual(pilot)「他席持权」；release → 交还待命；指挥席 resume → 自动；重连 hello 以服务端当时 authority 为准；驾驶页（飞手）同样跟帧内权属事件（他席 resume / 放行后同步）', async () => {
+    const { s, es } = mkLive('commander');
+    es.emit('hello', helloMsg({ authority: AUTH('auto') }));
+    es.emit('frame', liveFrame(0));
+    expect(s.snapshot()).toMatchObject({ authority: AUTH('auto'), authorityLabel: '自动', pilotHolding: false });
+    es.emit('frame', liveFrame(1, [ev(0.01, 'ext_cmd', { seat: 'pilot', role: 'pilot', kind: 'takeover' }), ev(0.01, 'control_authority', { seat: 'pilot', mode: 'manual' })]));
+    expect(s.snapshot()).toMatchObject({ authority: AUTH('manual', 'pilot', false), authorityLabel: '人工 · 席位 pilot（他席持权）' });
+    expect(s.snapshot().pilotHolding).toBe(false);
+    es.emit('frame', liveFrame(2, [ev(0.02, 'ext_cmd', { seat: 'pilot', role: 'pilot', kind: 'release' }), ev(0.02, 'control_authority', { seat: 'pilot', mode: 'auto' })]));
+    expect(s.snapshot()).toMatchObject({ authority: AUTH('auto', 'pilot', true), authorityLabel: '交还待命（原地悬停）' });
+    es.emit('frame', liveFrame(3, [ev(0.03, 'ext_cmd', { seat: 'commander', role: 'commander', kind: 'resume' })]));
+    expect(s.snapshot()).toMatchObject({ authority: AUTH('auto', 'pilot', false), authorityLabel: '自动' });
+    // 同席位幂等 takeover：只有 ext_cmd 没有 control_authority → 仍判为持权
+    es.emit('frame', liveFrame(4, [ev(0.04, 'ext_cmd', { seat: 'pilot', role: 'pilot', kind: 'takeover' }), ev(0.04, 'control_authority', { seat: 'pilot', mode: 'manual' })]));
+    es.emit('frame', liveFrame(5, [ev(0.05, 'ext_cmd', { seat: 'pilot', role: 'pilot', kind: 'takeover' })]));
+    expect(s.snapshot().authority).toEqual(AUTH('manual', 'pilot', false));
+    // 驾驶页（飞手）也跟帧内权属事件：自己 takeover 的回执语义相同；他席（指挥）resume → 飞手页的 awaiting_resume 跟着清掉
+    const d = mkSession();
+    await d.create();
+    expect(d.snapshot()).toMatchObject({ mode: 'driver', authority: AUTH('auto'), authorityLabel: '自动' });
+    d._ingest(liveFrame(1, [ev(0.01, 'ext_cmd', { seat: 'pilot', role: 'pilot', kind: 'takeover' }), ev(0.01, 'control_authority', { seat: 'pilot', mode: 'manual' })]));
+    expect(d.snapshot()).toMatchObject({ mode: 'driver', authority: AUTH('manual', 'pilot'), authorityLabel: '人工 · 席位 pilot（本页飞手）' });
+    d._ingest(liveFrame(2, [ev(0.02, 'ext_cmd', { seat: 'pilot', role: 'pilot', kind: 'release' }), ev(0.02, 'control_authority', { seat: 'pilot', mode: 'auto' })]));
+    expect(d.snapshot()).toMatchObject({ authority: AUTH('auto', 'pilot', true), authorityLabel: '交还待命（原地悬停）' });
+    d._ingest(liveFrame(3, [ev(0.03, 'ext_cmd', { seat: 'commander', role: 'commander', kind: 'resume' })]));
+    expect(d.snapshot()).toMatchObject({ authority: AUTH('auto', 'pilot', false), authorityLabel: '自动' });
+  });
+
+  it('【转移】EventSource 报错：终态失败（会话不存在 / 已被释放 → CLOSED）记 liveState=error 与原因、不再收事件；只是重连中（CONNECTING）则保持并等新 hello 重建', () => {
+    const { s, es } = mkLive('commander');
+    es.emit('hello', helloMsg());
+    es.fail(false);
+    expect(s.snapshot()).toMatchObject({ liveState: 'live', liveReconnecting: true, liveError: null });
+    es.emit('hello', helloMsg({ expected_seq: 2, frames: 11 }));
+    expect(s.snapshot()).toMatchObject({ liveReconnecting: false, expectedSeqAtHello: 2, hellos: 2 });
+    es.fail(true);
+    expect(s.snapshot()).toMatchObject({ liveState: 'error', liveReconnecting: false });
+    expect(s.snapshot().liveError).toMatch(/实时流已断开|释放|不存在/);
+    for (const fn of es.listeners.get('frame') || []) fn({ data: JSON.stringify(liveFrame(0)) });
+    for (const fn of es.listeners.get('hello') || []) fn({ data: JSON.stringify(helloMsg({ expected_seq: 9 })) });
+    expect(s.frames).toHaveLength(0);
+    expect(s.snapshot()).toMatchObject({ liveState: 'error', expectedSeqAtHello: 2 });   // 终态后不再被事件改写
+    const gone = mkLive('examiner');                  // 加入一个已被释放的会话：浏览器直接 CLOSED
+    gone.es.fail(true);
+    expect(gone.s.snapshot()).toMatchObject({ liveState: 'error', role: null });
+    expect(gone.s.snapshot().liveError).toMatch(/实时流已断开/);
+  });
+
+  it('【状态】hello 的会话不符即断开并报错；快照 seq 取实时进度；parseSeatList / joinLink（data: 的 spec 不拼进链接）', () => {
+    const wrong = mkLive('commander');
+    wrong.es.emit('hello', helloMsg({ session_id: 'OTHER' }));
+    expect(wrong.s.snapshot()).toMatchObject({ liveState: 'error' });
+    expect(wrong.s.snapshot().liveError).toMatch(/会话不符/);
+    expect(wrong.es.closed).toBe(1);
+    // seq：已收帧换算的完成步数 与 hello 进度取大
+    const { s, es } = mkLive('commander');
+    es.emit('hello', helloMsg({ expected_seq: 4, frames: 21 }));
+    expect(s.snapshot().seq).toBe(4);
+    for (let i = 0; i < 11; i++) es.emit('frame', liveFrame(i));
+    expect(s.snapshot().seq).toBe(4);                 // 11 帧 → 2 步 < 4：仍显示服务端进度 4
+    for (let i = 11; i < 31; i++) es.emit('frame', liveFrame(i));
+    expect(s.snapshot().seq).toBe(6);                 // 31 帧 → (31−1)/5 = 6 步
+    // parseSeatList：缺省原样；追加 id / id:role；重复与非法角色忽略
+    const base = [{ id: 'pilot', role: 'pilot' }, { id: 'commander', role: 'commander' }];
+    expect(cockpit.parseSeatList('', base)).toEqual(base);
+    expect(cockpit.parseSeatList(undefined, base)).toEqual(base);
+    expect(cockpit.parseSeatList('examiner, observer', base)).toEqual([...base, { id: 'examiner', role: 'examiner' }, { id: 'observer', role: 'observer' }]);
+    expect(cockpit.parseSeatList('examiner,observer,examiner,boss:commander,foo,bar:overlord,:pilot', base)).toEqual([...base, { id: 'examiner', role: 'examiner' }, { id: 'observer', role: 'observer' }, { id: 'boss', role: 'commander' }]);
+    expect(cockpit.parseSeatList('pilot', base)).toEqual(base);   // 已有同名席位不重复
+    expect(Object.isFrozen(cockpit.LIVE_KINDS_BY_ROLE.commander)).toBe(true);
+    expect(cockpit.LIVE_KINDS_BY_ROLE.examiner).toBeUndefined();
+    expect(cockpit.ROLE_LABEL).toMatchObject({ pilot: '飞手', commander: '指挥', examiner: '考官', observer: '观察' });
+    // joinLink：data: 的 spec（探针用）与超长 spec 都不进链接；http 的 spec 保留
+    const a = new URL(cockpit.joinLink({ origin: 'http://localhost:13011', pathname: '/examples/148_trainingCockpit.html', sessionId: 'S1', seat: 'commander', simUrl: 'http://127.0.0.1:8899', scenario: 'mission-manual-multirotor.json', spec: 'data:application/json;base64,AAAA', cam: 'chase' }));
+    expect(a.origin + a.pathname).toBe('http://localhost:13011/examples/148_trainingCockpit.html');
+    expect(a.searchParams.get('join')).toBe('S1');
+    expect(a.searchParams.get('seat')).toBe('commander');
+    expect(a.searchParams.get('simUrl')).toBe('http://127.0.0.1:8899');
+    expect(a.searchParams.get('scenario')).toBe('mission-manual-multirotor.json');
+    expect(a.searchParams.has('spec')).toBe(false);
+    expect(a.searchParams.get('cam')).toBe('chase');
+    const b = new URL(cockpit.joinLink({ origin: '', pathname: '', sessionId: 'S1', seat: 'observer', simUrl: 'http://s', spec: '/@fs/D:/x/s.json' }), 'http://h');
+    expect(b.pathname).toBe('/examples/148_trainingCockpit.html');
+    expect(b.searchParams.get('spec')).toBe('/@fs/D:/x/s.json');
+    expect(b.searchParams.has('cam')).toBe(false);
+    expect(new URL(cockpit.joinLink({ origin: 'http://h', sessionId: 'S1', seat: 'x', simUrl: 'http://s', spec: 'data:application/json;base64,' + 'A'.repeat(5000) })).searchParams.has('spec')).toBe(false);
+  });
+});
+
+describe('148 操作席页 · M5 联练加入模式与联练邀请（抽出内联脚本执行）', () => {
+  const JOIN = '?join=S1&seat=commander&simUrl=http://sim.test';
+  /** 只数会话 API 请求（create / S1/step / S1/cmd / S1/close）；页面取场景 spec 的 /@fs 请求不算（联练页不建会话、不发指令） */
+  const api = (srv: ReturnType<typeof simServer>) => srv.calls.filter((c) => c.path === 'create' || c.path.startsWith('S1/'));
+  const DRV = '?simUrl=http://sim.test&scenario=D:/x/s.json';
+
+  it('【状态】加入页不建会话、不起步进、只连实时流；驾驶控件隐藏、联练面板显示本页席位 / 会话 / 连接状态 / 帧数；HUD 与驾驶页同口径', async () => {
+    const srv = simServer();
+    await withFakeFetch(srv.fetchImpl, async () => {
+      const page = loadCockpitPage({ search: JOIN, fetchImpl: srv.fetchImpl, eventSourceImpl: FakeEventSource });
+      expect(page.hook.mode).toBe('live');
+      expect(page.hook.join).toEqual({ sessionId: 'S1', seat: 'commander' });
+      await page.hook.attach();
+      expect(srv.calls.some((c) => c.path === 'create')).toBe(false);
+      expect(page.intervals()).toBe(0);
+      expect(page.hook.stepping).toBe(false);
+      const es = FakeEventSource.instances[FakeEventSource.instances.length - 1];
+      expect(es.url).toBe('http://sim.test/session/S1/live?seat=commander');
+      for (const id of ['btnStart', 'btnTakeover', 'btnRelease', 'btnResumeTick', 'btnClose']) expect(page.el(id).style.display, id).toBe('none');
+      expect(page.el('jointPanel').style.display).toBe('');
+      expect(page.el('invitePanel').style.display).toBe('none');
+      expect(page.el('statusText').textContent).toContain('正在以席位 commander 加入');
+      expect(page.hook.state).toMatchObject({ mode: 'live', seat: 'commander', liveState: 'connecting' });
+      await page.hook.start();                                   // 加入页调 start 也不建会话、不步进
+      expect(api(srv)).toHaveLength(0);
+      expect(page.intervals()).toBe(0);
+      // hello + 回放 + 实时帧
+      es.emit('hello', helloMsg({ authority: AUTH('manual', 'pilot') }));
+      expect(page.el('statusText').textContent).toContain('已加入联练');
+      const evAt: Record<number, any[]> = {
+        1: [ev(0.01, 'phase_entered', { phase: 'p1' })],
+        3: [ev(0.03, 'ext_cmd', { seat: 'pilot', role: 'pilot', kind: 'takeover' }), ev(0.03, 'control_authority', { seat: 'pilot', mode: 'manual' })],
+        6: [ev(0.06, 'phase_completed', { phase: 'p1', duration_s: 0.05 }), ev(0.06, 'phase_entered', { phase: 'p2' })],
+      };
+      for (let i = 0; i < 12; i++) es.emit('frame', liveFrame(i, evAt[i] || []));
+      expect(page.hook.state).toMatchObject({ mode: 'live', seat: 'commander', role: 'commander', liveState: 'live', frames: 12, seq: 2, pilotHolding: false, status: 'ready' });
+      expect(await waitUntil(() => page.el('jointFrames').textContent.includes('12 帧'))).toBe(true);
+      expect(page.el('jointSeat').textContent).toBe('commander（指挥）');
+      expect(page.el('jointSid').textContent).toBe('S1');
+      expect(page.el('jointState').textContent).toContain('已连接');
+      expect(page.el('seatInfo').textContent).toContain('本页席位 commander（指挥）');
+      expect(page.el('authBadge').textContent).toBe('人工 · 席位 pilot（他席持权）');
+      expect(page.record['timeline']).toContain('ext_cmd takeover');
+      expect(page.record['timeline']).toContain('<b>control_authority</b> pilot → manual');
+      expect(page.record['phaseList']).toContain('p2');
+      expect(page.record['phaseList']).toContain('completed');
+      expect(page.el('resultLine').textContent).toContain('联练中');
+      expect(page.el('btnAck').disabled).toBe(false);            // 指挥席：门控停等时放行可点
+      expect(page.el('btnAck').style.display).toBe('');
+      expect(page.el('btnResume').disabled).toBe(true);          // 未交还待命：续飞置灰
+      // 联练页不允许起节拍、不允许建会话
+      page.hook.setAuto(true);
+      expect(page.intervals()).toBe(0);
+      page.hook.setInput({ forward: 1, strafe: 0, up: 0, yaw: 0 });
+      page.dispatch('keydown', { code: 'KeyW', target: null });
+      page.dispatch('blur', {});
+      expect(await page.hook.tick()).toBeNull();
+      await page.hook.start();
+      expect(api(srv)).toHaveLength(0);                        // 全程零会话请求：不 create / 不 step / 不 cmd
+    });
+  });
+
+  it('【转移】指挥席加入页：交还待命时点「续飞」、门控停等时点「指挥放行」→ POST /cmd（席位 commander、带本页席位）；HUD 随帧更新', async () => {
+    const srv = simServer();
+    await withFakeFetch(srv.fetchImpl, async () => {
+      const page = loadCockpitPage({ search: JOIN, fetchImpl: srv.fetchImpl, eventSourceImpl: FakeEventSource });
+      await page.hook.attach();
+      const es = FakeEventSource.instances[FakeEventSource.instances.length - 1];
+      srv.s.auth = { mode: 'auto', seat: 'pilot', awaiting_resume: true };
+      es.emit('hello', helloMsg({ authority: AUTH('auto', 'pilot', true) }));
+      es.emit('frame', liveFrame(0));
+      expect(await waitUntil(() => page.el('btnResume').disabled === false)).toBe(true);
+      expect(page.el('btnAck').disabled).toBe(false);
+      page.el('btnResume').click();
+      expect(await waitUntil(() => srv.calls.some((c) => c.path === 'S1/cmd') && page.el('statusText').textContent.includes('续飞 ✓'))).toBe(true);
+      expect(srv.calls.find((c) => c.path === 'S1/cmd').body).toEqual({ seat: 'commander', kind: 'resume' });
+      expect(page.el('btnResume').disabled).toBe(true);          // 回执 authority 已同步：不再待命
+      // 门控停等 → 指挥放行
+      es.emit('frame', liveFrame(1, [ev(0.01, 'gate_held', { phase: 'p3', waypoint: 3 })]));
+      expect(await waitUntil(() => page.record['gateState'].includes('停等中'))).toBe(true);
+      page.el('btnAck').click();
+      expect(await waitUntil(() => srv.calls.filter((c) => c.path === 'S1/cmd').length === 2)).toBe(true);
+      const ack = srv.calls.filter((c) => c.path === 'S1/cmd')[1].body;
+      expect(ack).toMatchObject({ seat: 'commander', kind: 'ack' });
+      expect(ack.payload.note).toContain('联练');
+      expect(ack.payload.note).not.toContain('单页演示');
+      expect(await waitUntil(() => page.el('statusText').textContent.includes('指挥放行 ✓'))).toBe(true);
+      // 驱动方的回帧带来 gate_opened / 扣分：HUD 同轴更新
+      es.emit('frame', liveFrame(2, [ev(0.02, 'gate_opened', { phase: 'p3', waited_s: 1.5 }), ev(0.02, 'rule_deducted', { rule: 'M01', mode: 'per_second', points: 1, t_start: 0.01, t_end: 0.02 })]));
+      expect(await waitUntil(() => page.record['gateState'].includes('已放行') && page.el('dedTotal').textContent === '1')).toBe(true);
+      expect(page.record['dedList']).toContain('M01');
+      expect(srv.calls.filter((c) => c.path === 'S1/cmd')).toHaveLength(2);   // 只有这两条指令来自本页
+    });
+  });
+
+  it('【不变量】飞手 / 考官 / 观察席的加入页只读：无可用指令按钮、键盘与注入输入不生效、钩子发指令也不发请求；pagehide 只断开订阅、不 POST /close', async () => {
+    for (const seat of ['observer', 'examiner', 'pilot']) {
+      const srv = simServer();
+      await withFakeFetch(srv.fetchImpl, async () => {
+        const page = loadCockpitPage({ search: `?join=S1&seat=${seat}&simUrl=http://sim.test`, fetchImpl: srv.fetchImpl, eventSourceImpl: FakeEventSource });
+        await page.hook.attach();
+        const es = FakeEventSource.instances[FakeEventSource.instances.length - 1];
+        for (const id of ['btnAck', 'btnResume']) expect(page.el(id).style.display, `${seat} ${id} 未知角色前隐藏`).toBe('none');
+        es.emit('hello', helloMsg({ seat, role: seat, authority: AUTH('auto', 'pilot', true) }));
+        es.emit('frame', liveFrame(0));
+        expect(await waitUntil(() => page.el('jointFrames').textContent.includes('1 帧'))).toBe(true);
+        for (const id of ['btnAck', 'btnResume', 'btnStart', 'btnTakeover', 'btnRelease', 'btnClose', 'btnResumeTick']) {
+          expect(page.el(id).style.display, `${seat} ${id}`).toBe('none');
+          expect(page.el(id).disabled, `${seat} ${id}`).toBe(true);
+        }
+        expect(page.el('keyHint').textContent).toContain('只读');
+        expect(page.el('jointSeat').textContent).toContain(seat);
+        page.dispatch('keydown', { code: 'KeyW', target: null });
+        page.hook.setInput({ forward: 1, strafe: 0, up: 0, yaw: 0 });
+        page.dispatch('blur', {});
+        page.hook.setAuto(true);
+        expect(await page.hook.tick()).toBeNull();
+        expect(await page.hook.takeover()).toBeNull();
+        expect(await page.hook.release()).toBeNull();
+        expect(await page.hook.resume()).toBeNull();
+        expect(await page.hook.ack()).toBeNull();
+        expect(page.el('statusText').textContent).toMatch(/只读/);
+        expect(api(srv)).toHaveLength(0);                       // 零会话请求：不发任何指令
+        expect(page.intervals()).toBe(0);
+        page.dispatch('pagehide');
+        expect(es.closed).toBeGreaterThanOrEqual(1);              // 只断开订阅
+        expect(api(srv)).toHaveLength(0);                       // 不 POST /close（会话归驱动方释放）
+        expect(page.hook.state.mode).toBe('live');
+      });
+    }
+  });
+
+  it('【后置条件】加入页收到 done：可导出且与驾驶页导出逐字节相同；驱动方释放（closed）后显示「会话已由驱动方释放」、指令按钮置灰、仍可导出', async () => {
+    const srv = simServer();
+    const seen: any[] = [];
+    let manifest: any = null;
+    const rec = async (url: string, init?: any) => {
+      const r = await srv.fetchImpl(url, init);
+      return {
+        ...r,
+        json: async () => {
+          const d = await r.json();
+          if (String(url).endsWith('/create') && d.frame) seen.push(d.frame);
+          if (d.frames_sub) seen.push(...d.frames_sub);
+          if (d.manifest) manifest = d.manifest;
+          return d;
+        },
+      };
+    };
+    await withFakeFetch(rec, async () => {
+      // 驾驶页（飞手）经假服务端跑两步到 done 并自行 release
+      const driver = loadCockpitPage({ search: DRV, fetchImpl: rec });
+      await driver.hook.start();
+      driver.hook.setAuto(false);
+      await driver.hook.tick();
+      srv.s.nextDone = true;
+      srv.s.manifest = { type: 'manifest', scenario_id: 'mission-manual-multirotor', mission_status: 'completed', scorecard: { schema: 'scorecard/v1', final_points: 100, total_points: 100, verdict: 'pass', pending_manual: 0 } };
+      await driver.hook.tick();
+      expect(await waitUntil(() => driver.hook.state.closed === true)).toBe(true);
+      const driverText = driver.hook.exportText();
+      expect(driverText).not.toBeNull();
+      expect(seen).toHaveLength(1 + 5 * 2);
+      // 指挥席加入页（终态后才加入：hello 已 done、全量回放 + done）
+      const cmdr = loadCockpitPage({ search: JOIN, fetchImpl: srv.fetchImpl, eventSourceImpl: FakeEventSource });
+      await cmdr.hook.attach();
+      const es = FakeEventSource.instances[FakeEventSource.instances.length - 1];
+      es.emit('hello', helloMsg({ done: true, frames: seen.length, expected_seq: 2, end_reason: 'mission_done', authority: AUTH('auto', 'pilot') }));
+      for (const f of seen) es.emit('frame', f);
+      es.emit('done', { seq: 2, end_reason: 'mission_done', manifest });
+      expect(cmdr.hook.exportText()).toBe(driverText);            // 逐字节相同
+      expect(cmdr.el('btnExport').disabled).toBe(false);
+      expect(cmdr.el('resultLine').textContent).toContain('已结束');
+      expect(cmdr.el('resultLine').textContent).toContain('100/100');
+      expect(cmdr.el('hudFrames').textContent).toContain(`${seen.length} 帧（联练订阅）`);
+      // 驾驶页 done 后自动 close → 指挥席页收到 closed
+      es.emit('closed', { closed: true, steps: 2, frames: seen.length, end_reason: 'mission_done' });
+      expect(cmdr.hook.state).toMatchObject({ liveState: 'closed', closedByServer: true });
+      expect(cmdr.el('statusText').textContent).toContain('会话已由驱动方释放');
+      expect(cmdr.el('jointState').textContent).toContain('会话已由驱动方释放');
+      expect(cmdr.el('btnAck').disabled).toBe(true);
+      expect(cmdr.el('btnExport').disabled).toBe(false);          // 帧已在本地：释放后仍可导出
+      expect(cmdr.hook.exportText()).toBe(driverText);
+      expect(es.closed).toBe(1);
+      expect(srv.calls.filter((c) => c.path === 'S1/close')).toHaveLength(1);   // 只有驾驶页关过会话
+    });
+  });
+
+  it('【后置条件】驾驶页建会话后给出联练邀请：每个非飞手的已声明席位一条链接（join / seat / simUrl / scenario；data: 的 spec 不拼进去）；seats= 可追加声明席位', async () => {
+    const srv = simServer();
+    await withFakeFetch(srv.fetchImpl, async () => {
+      const page = loadCockpitPage({ search: `${DRV}&spec=${encodeURIComponent('data:application/json;base64,e30=')}`, fetchImpl: srv.fetchImpl });
+      await page.hook.start();
+      page.hook.setAuto(false);
+      expect(page.hook.mode).toBe('driver');
+      const links = page.hook.inviteLinks;
+      expect(links.map((l: any) => [l.seat, l.role])).toEqual([['commander', 'commander']]);   // 缺省席位只有 pilot + commander：不给飞手席发邀请
+      const u = new URL(links[0].href, 'http://localhost');
+      expect(u.pathname).toBe('/examples/148_trainingCockpit.html');
+      expect(u.searchParams.get('join')).toBe('S1');
+      expect(u.searchParams.get('seat')).toBe('commander');
+      expect(u.searchParams.get('simUrl')).toBe('http://sim.test');
+      expect(u.searchParams.get('scenario')).toBe('D:/x/s.json');
+      expect(u.searchParams.has('spec')).toBe(false);              // data: 的 spec 不进链接
+      expect(page.record['invitePanel']).toContain('join=S1');
+      expect(page.record['invitePanel']).toContain('指挥席');
+      expect(page.record['invitePanel']).not.toContain('data:');
+      expect(page.record['invitePanel']).not.toContain('seat=pilot');
+      expect(page.el('invitePanel').style.display).toBe('');
+    });
+    const srv2 = simServer();
+    await withFakeFetch(srv2.fetchImpl, async () => {
+      const page = loadCockpitPage({ search: `${DRV}&seats=examiner,observer`, fetchImpl: srv2.fetchImpl });
+      await page.hook.start();
+      page.hook.setAuto(false);
+      expect(srv2.calls.find((c) => c.path === 'create').body.seats).toEqual(SEATS4);
+      expect(page.hook.inviteLinks.map((l: any) => [l.seat, l.role])).toEqual([['commander', 'commander'], ['examiner', 'examiner'], ['observer', 'observer']]);
+      expect(page.record['invitePanel']).toContain('seat=observer');
+      expect(page.record['invitePanel']).toContain('seat=examiner');
+    });
+  });
+
+  it('【状态】联练接线静态守卫：URL 参数 join / seat / seats、联练面板与邀请面板、钩子 mode / join / inviteLinks / attach、联练页 pagehide 不关会话、指令白名单只含指挥席 resume / ack', () => {
+    for (const p of ['join', 'seat', 'seats']) expect(html, `缺 URL 参数 ${p}`).toContain(`urlQ.get('${p}')`);
+    for (const id of ['jointPanel', 'jointState', 'jointSeat', 'jointSid', 'jointFrames', 'invitePanel']) expect(html, `缺 #${id}`).toContain(`id="${id}"`);
+    expect(html).toContain('get mode() { return IS_JOIN ? \'live\' : \'driver\'; },');
+    expect(html).toContain("if (s.mode === 'live') { s.detachLive(); return; }");
+    expect(html).toContain('if (IS_JOIN) applyJoinHud(snap, ready);');
+    expect(html).toContain('if (IS_JOIN) {\n        await joinSession();');
+    expect(html).toContain('for (const id of [\'btnStart\', \'btnTakeover\', \'btnRelease\', \'btnResumeTick\', \'btnClose\']) $(id).disabled = true;');
+    expect(logic).toContain("export const LIVE_KINDS_BY_ROLE = Object.freeze({ commander: Object.freeze(['resume', 'ack']) });");
+    expect(logic).toContain("if (this.mode === 'live') return Promise.resolve({ closed: false, reason: 'live-readonly', closedByServer: this.closedByServer });");
+    expect(rawHtmlInterpolations(moduleScript(`public/examples/${PAGE}`))).toEqual([]);
+  });
+});
+
+// ═════════════ 2027-01-02 M5 独立审查回修：回放期控制权 / 席位 id 白名单 / 网络失败口径 / 无 WebGPU / 重复加入 / close 文案 / done 帧数 ═════════════
+
+describe('148 操作席页 · M5 审查回修（逻辑层：假 EventSource / 假 fetch）', () => {
+  it('【转移】hello 的控制权视图不被回放旧帧覆盖：hello=交还待命 + 回放含旧 takeover → 仍「交还待命」；hello=人工 + 回放含旧 release → 仍人工；回放结束后的实时帧才按事件推进；回放期缺帧照记', () => {
+    // 场景：飞手刚点交还，release 事件还在内核 pending（随下一帧才写出），此刻指挥席加入 / 重连 —— hello 报的是服务端当前视图
+    const a = mkLive('commander');
+    a.es.emit('hello', helloMsg({ frames: 3, expected_seq: 0, authority: AUTH('auto', 'pilot', true) }));
+    a.es.emit('frame', liveFrame(0));
+    a.es.emit('frame', liveFrame(1, [ev(0.01, 'ext_cmd', { seat: 'pilot', role: 'pilot', kind: 'takeover' }), ev(0.01, 'control_authority', { seat: 'pilot', mode: 'manual' })]));
+    a.es.emit('frame', liveFrame(2));
+    expect(a.s.snapshot()).toMatchObject({ liveState: 'live', authority: AUTH('auto', 'pilot', true), authorityLabel: '交还待命（原地悬停）', frames: 3, liveHelloFrames: 3, liveReplayLeft: 0 });
+    expect(a.s.snapshot().timeline.map((r: any) => r.kind)).toEqual(['takeover', 'control_authority']);   // 时间轴照记旧事件，只是不拿它改控制权
+    // 回放结束：第一条实时帧没有权属事件 → 仍是 hello 的视图
+    a.es.emit('frame', liveFrame(3));
+    expect(a.s.snapshot()).toMatchObject({ authority: AUTH('auto', 'pilot', true), authorityLabel: '交还待命（原地悬停）', frames: 4 });
+    // 之后的实时帧带 resume（指挥席在另一条连接上续飞）→ 自动、不再待命
+    a.es.emit('frame', liveFrame(4, [ev(0.04, 'ext_cmd', { seat: 'commander', role: 'commander', kind: 'resume' })]));
+    expect(a.s.snapshot()).toMatchObject({ authority: AUTH('auto', 'pilot', false), authorityLabel: '自动', frames: 5 });
+    // hello=人工(pilot)：回放里有一帧更早的 release（飞手交还后又接管了）→ 仍人工
+    const b = mkLive('commander');
+    b.es.emit('hello', helloMsg({ frames: 2, authority: AUTH('manual', 'pilot') }));
+    b.es.emit('frame', liveFrame(0));
+    b.es.emit('frame', liveFrame(1, [ev(0.01, 'ext_cmd', { seat: 'pilot', role: 'pilot', kind: 'release' }), ev(0.01, 'control_authority', { seat: 'pilot', mode: 'auto' })]));
+    expect(b.s.snapshot()).toMatchObject({ authority: AUTH('manual', 'pilot'), authorityLabel: '人工 · 席位 pilot（他席持权）', frames: 2 });
+    // 再来一条实时帧 ext_cmd resume → 自动、不待命
+    b.es.emit('frame', liveFrame(2, [ev(0.02, 'ext_cmd', { seat: 'commander', role: 'commander', kind: 'resume' })]));
+    expect(b.s.snapshot()).toMatchObject({ authority: AUTH('auto', 'pilot', false), authorityLabel: '自动', frames: 3 });
+    // 回放期间缺帧照记（回放不豁免连续性检查），控制权仍以 hello 为准
+    const c = mkLive('commander');
+    c.es.emit('hello', helloMsg({ frames: 4, authority: AUTH('auto', 'pilot', true) }));
+    for (const k of [0, 1, 3, 4]) c.es.emit('frame', liveFrame(k));
+    expect(c.s.snapshot()).toMatchObject({ frameGapSteps: 1, exportIntact: false, authority: AUTH('auto', 'pilot', true), frames: 4, liveReplayLeft: 0 });
+    // hello 没给 frames（旧服务端）：无从区分回放 / 实时，退回「全部按事件推进」
+    const d = mkLive('commander');
+    d.es.emit('hello', helloMsg({ authority: AUTH('auto', 'pilot', true), frames: undefined }));   // JSON 里没有 frames 字段
+    expect(d.s.snapshot()).toMatchObject({ liveHelloFrames: null, liveReplayLeft: null });
+    d.es.emit('frame', liveFrame(0, [ev(0, 'ext_cmd', { seat: 'pilot', role: 'pilot', kind: 'takeover' })]));
+    expect(d.s.snapshot().authority).toEqual(AUTH('manual', 'pilot', false));
+  });
+
+  it('【前置条件】parseSeatList 按服务端席位 id 规则过滤（同 cmdlog.ts SEAT_ID_RE：1–32 位、字母数字开头、仅 A-Za-z0-9_.:-）：中文 / 空格 / 超长 / 非法开头一律忽略；合法带 . _ : - 的 id 保留', () => {
+    const base = [{ id: 'pilot', role: 'pilot' }, { id: 'commander', role: 'commander' }];
+    // `考官:examiner` 若不拦，会把非法席位发给 /session/create → 服务端 400 → 整页「会话建立失败」
+    expect(cockpit.parseSeatList('考官:examiner,observer', base)).toEqual([...base, { id: 'observer', role: 'observer' }]);
+    expect(cockpit.parseSeatList('a b:observer,x y', base)).toEqual(base);
+    expect(cockpit.parseSeatList('a'.repeat(33) + ':examiner', base)).toEqual(base);
+    expect(cockpit.parseSeatList('a'.repeat(32) + ':examiner', base)).toEqual([...base, { id: 'a'.repeat(32), role: 'examiner' }]);
+    expect(cockpit.parseSeatList('_bad:observer,-bad:observer,.bad:observer,:observer', base)).toEqual(base);
+    expect(cockpit.parseSeatList('cmd.2_a-b:commander,观测:observer', base)).toEqual([...base, { id: 'cmd.2_a-b', role: 'commander' }]);
+    expect(cockpit.parseSeatList('cmd_1,lead:observer', base)).toEqual([...base, { id: 'lead', role: 'observer' }]);   // 裸 id 不是角色名（cmd_1）→ 忽略
+    expect(cockpit.parseSeatList('observer', base)).toEqual([...base, { id: 'observer', role: 'observer' }]);
+    // 合法 id 可以带冒号：`cmd:x:observer` 按最后一个冒号切（id=cmd:x）
+    expect(cockpit.parseSeatList('cmd:x:observer', base)).toEqual([...base, { id: 'cmd:x', role: 'observer' }]);
+    expect(cockpit.parseSeatList('2fast:examiner', base)).toEqual([...base, { id: '2fast', role: 'examiner' }]);
+    expect(cockpit.parseSeatList('ok', base)).toEqual(base);                          // 不是角色名的裸 id（没有 role）忽略
+    // 与服务端同一条规则：能过 parseSeatList 的席位表，normalizeSeats 一定收
+    expect(['cmd.2_a-b', 'a'.repeat(32), 'cmd:x', '2fast', 'observer'].every((id) => /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,31}$/.test(id))).toBe(true);
+  });
+
+  it('【不变量】ack / action 的网络失败只记 networkErrors，不把控制权标成「待确认」；真正改控制权的 takeover / release / resume 没拿到回执才置 stale（加入页与驾驶页同口径）', async () => {
+    const srv = fakeServer();
+    const netFail = async (url: string, init?: any) => {
+      if (String(url).endsWith('/cmd')) throw new TypeError('Failed to fetch');
+      return srv.fetchImpl(url, init);
+    };
+    // 联练指挥席页：放行 / 续飞的回执丢了
+    const s: any = new (cockpit as any).CockpitSession({ fetchImpl: netFail, simUrl: 'http://sim.test', eventSourceImpl: FakeEventSource });
+    s.attachLive({ sessionId: 'S1', seat: 'commander' });
+    const es = FakeEventSource.instances[FakeEventSource.instances.length - 1];
+    es.emit('hello', helloMsg({ authority: AUTH('auto', 'pilot', true) }));
+    await expect(s.ack({ note: 'x' })).rejects.toThrow(/Failed to fetch/);
+    expect(s.snapshot()).toMatchObject({ networkErrors: 1, rejectedCommands: 0, authorityStale: false, authority: AUTH('auto', 'pilot', true), authorityLabel: '交还待命（原地悬停）' });
+    await expect(s.resume()).rejects.toThrow(/Failed to fetch/);   // resume 会改控制权：没拿到回执 → 待确认
+    expect(s.snapshot()).toMatchObject({ networkErrors: 2, rejectedCommands: 0, authorityStale: true });
+    expect(s.snapshot().authorityLabel).toBe('控制权待确认（点「接管」重新同步）');
+    // 驾驶页：ack / action 掉线不置 stale；takeover 掉线才置
+    const d: any = new (cockpit as any).CockpitSession({ fetchImpl: netFail, simUrl: 'http://sim.test', scenarioPath: 'D:/x/s.json' });
+    await d.create();
+    await expect(d.ack({})).rejects.toThrow(/Failed to fetch/);
+    expect(d.snapshot()).toMatchObject({ authorityStale: false, networkErrors: 1, authorityLabel: '自动' });
+    await expect(d.command('action', { name: 'photo' }, 'pilot')).rejects.toThrow(/Failed to fetch/);
+    expect(d.snapshot()).toMatchObject({ authorityStale: false, networkErrors: 2, authorityLabel: '自动' });
+    await expect(d.takeover()).rejects.toThrow(/Failed to fetch/);
+    expect(d.snapshot()).toMatchObject({ authorityStale: true, networkErrors: 3 });
+    expect(d.snapshot().authorityLabel).toBe('控制权待确认（点「接管」重新同步）');
+  });
+
+  it('【前置条件】联练指挥席发 ack / resume 被服务端拒（409 / 403）：抛带 status 的 Error、rejected +1、networkErrors 不变、控制权视图与 stale 不被改坏、流照常在线', async () => {
+    let reply: any = { __status: 409, error: '会话已结束（end_reason=mission_done），请调用 /close' };
+    const sent: any[] = [];
+    const gate = async (url: string, init?: any) => {
+      if (String(url).endsWith('/cmd')) {
+        sent.push(init && typeof init.body === 'string' ? JSON.parse(init.body) : undefined);
+        return reply && reply.__status ? resp(reply.__status, { error: reply.error }) : resp(200, reply);
+      }
+      throw new Error(`不应联网: ${url}`);
+    };
+    const s: any = new (cockpit as any).CockpitSession({ fetchImpl: gate, simUrl: 'http://sim.test', eventSourceImpl: FakeEventSource });
+    s.attachLive({ sessionId: 'S1', seat: 'commander' });
+    const es = FakeEventSource.instances[FakeEventSource.instances.length - 1];
+    es.emit('hello', helloMsg({ authority: AUTH('auto', 'pilot', true) }));
+    await expect(s.ack({ note: '放行' })).rejects.toMatchObject({ status: 409, message: expect.stringContaining('会话已结束') });
+    expect(s.snapshot()).toMatchObject({ rejectedCommands: 1, networkErrors: 0, authorityStale: false, authority: AUTH('auto', 'pilot', true), authorityLabel: '交还待命（原地悬停）', liveState: 'live', commandsSent: 0 });
+    reply = { __status: 403, error: '席位 "commander" 的角色 commander 无权发 takeover' };
+    await expect(s.command('takeover')).rejects.toMatchObject({ status: 403 });   // 本地就拒（只读白名单），没进网络
+    expect(sent.map((b) => b.kind)).toEqual(['ack']);
+    reply = { applied: true, seq: 1, sim_step: 3, sim_t_s: 0.15, authority: AUTH('auto', 'pilot', false) };
+    const ok = await s.resume();
+    expect(ok.applied).toBe(true);
+    expect(s.snapshot()).toMatchObject({ rejectedCommands: 1, networkErrors: 0, commandsSent: 1, authority: AUTH('auto', 'pilot', false), authorityLabel: '自动' });
+    es.emit('frame', liveFrame(0));
+    expect(s.snapshot()).toMatchObject({ liveState: 'live', frames: 1 });
+  });
+
+  it('【前置条件】done 核对帧数：实收帧必须覆盖到 done 报的已完成步数（末步可在子步中间截断）；缺末步帧 / 多出帧 → 记 frameGapSteps、禁导出、写明原因；正常路径不误报', () => {
+    const man = { type: 'manifest', scenario_id: 'm', mission_status: 'completed' };
+    const feed = (x: { es: FakeEventSource }, n: number) => { for (let i = 0; i < n; i++) x.es.emit('frame', liveFrame(i, [], null)); };
+    const started = (seat = 'examiner') => {
+      const x = mkLive(seat);
+      x.es.emit('hello', helloMsg({ seat, role: seat, frames: 0 }));   // 从头跟到尾的订阅方：hello 之后全是实时帧
+      return x;
+    };
+    // 592 步 → 2961 帧（1 + 592×5）：正常，不误报
+    const a = started();
+    feed(a, 1 + 592 * 5);
+    a.es.emit('done', { seq: 592, end_reason: 'mission_done', manifest: man });
+    expect(a.s.snapshot()).toMatchObject({ done: true, liveState: 'done', frameGapSteps: 0, exportIntact: true, frames: 2961 });
+    expect(a.s.exportEpisodeText()).not.toBeNull();
+    // 末步截断（mission_done 在子步中间：纯自动整跑 638 步 = 1 + 637×5 + 1 = 3187 帧）：仍属完整
+    const b = started();
+    feed(b, 1 + 637 * 5 + 1);
+    b.es.emit('done', { seq: 638, end_reason: 'mission_done', manifest: man });
+    expect(b.s.snapshot()).toMatchObject({ done: true, frameGapSteps: 0, exportIntact: true, frames: 3187 });
+    expect(b.s.exportEpisodeText()).not.toBeNull();
+    // 只有 frame0 就结束（0 步）：正常
+    const z = started();
+    feed(z, 1);
+    z.es.emit('done', { seq: 0, end_reason: 'mission_failed', manifest: man });
+    expect(z.s.snapshot()).toMatchObject({ done: true, frameGapSteps: 0, exportIntact: true });
+    // 3 步只收到 11 帧（末步一帧没到）：done 时补记缺帧 → 禁导出
+    const c = started();
+    feed(c, 11);
+    c.es.emit('done', { seq: 3, end_reason: 'mission_done', manifest: man });
+    expect(c.s.snapshot()).toMatchObject({ done: true, exportIntact: false });
+    expect(c.s.snapshot().frameGapSteps).toBeGreaterThanOrEqual(1);
+    expect(c.s.snapshot().error).toMatch(/不完整/);
+    expect(c.s.exportEpisodeText()).toBeNull();
+    // 3 步收到 12 帧（1 + 2×5 + 1：末步 3 只发出第 1 个子步帧就被 mission_done 截断）：与 638 步 / 3187 帧同形，合法截断不误报
+    const c2 = started();
+    feed(c2, 12);
+    c2.es.emit('done', { seq: 3, end_reason: 'mission_done', manifest: man });
+    expect(c2.s.snapshot()).toMatchObject({ done: true, frameGapSteps: 0, exportIntact: true, frames: 12 });
+    expect(c2.s.exportEpisodeText()).not.toBeNull();
+    // 帧比 done 报的还多（1 步却收到 12 帧）：流不一致 → 不完整
+    const d = started();
+    feed(d, 12);
+    d.es.emit('done', { seq: 1, end_reason: 'mission_done', manifest: man });
+    expect(d.s.snapshot()).toMatchObject({ done: true, exportIntact: false });
+    expect(d.s.exportEpisodeText()).toBeNull();
+    // 终态加入（全量回放 + done）同样核对：回放少了一帧 → 不完整
+    const e = started();
+    e.es.emit('done', { seq: 1, end_reason: 'mission_done', manifest: man });   // 只回放了 frame0（1 帧）就说完成了 1 步
+    expect(e.s.snapshot()).toMatchObject({ done: true, exportIntact: false });
+    // done 不带 seq（旧服务端）：无从核对，不误报
+    const f = started();
+    feed(f, 1);
+    f.es.emit('done', { end_reason: 'mission_done', manifest: man });
+    expect(f.s.snapshot()).toMatchObject({ done: true, frameGapSteps: 0, exportIntact: true });
+  });
+
+  it('【后置条件】done 之后再重连（又一轮 hello → 全量回放 → done）：状态整体重建、不叠加；导出文本与第一轮逐字节相同', () => {
+    const { s, es } = mkLive('examiner');
+    const man = { type: 'manifest', scenario_id: 'm', mission_status: 'completed', scorecard: { schema: 'scorecard/v1', final_points: 99, total_points: 100, verdict: 'pass', pending_manual: 0, items: [], deductions: [{ rule_id: 'R01', points: 1, t_s: 0.05, phase: 'p1' }] } };
+    const frames = [
+      liveFrame(0, [ev(0, 'phase_entered', { phase: 'p1' })], null),
+      liveFrame(1, [], null), liveFrame(2, [], null), liveFrame(3, [], null), liveFrame(4, [], null),
+      liveFrame(5, [ev(0.05, 'rule_deducted', { rule: 'R01', mode: 'once', points: 1 })], null),
+    ];
+    const feed = () => { for (const f of frames) es.emit('frame', f); es.emit('done', { seq: 1, end_reason: 'mission_done', manifest: man }); };
+    const h = () => helloMsg({ seat: 'examiner', role: 'examiner', done: true, frames: 6, expected_seq: 1, end_reason: 'mission_done', authority: AUTH('auto', 'pilot', false) });
+    es.emit('hello', h());
+    feed();
+    const t1 = s.exportEpisodeText();
+    const snap1 = s.snapshot();
+    expect(snap1).toMatchObject({ liveState: 'done', done: true, frames: 6, exportIntact: true, hellos: 1, deductedTotal: 1 });
+    expect(t1).not.toBeNull();
+    es.fail(false);                       // 连接抖动：浏览器自动重连 → 服务端从头再来一遍 hello + 回放 + done
+    es.emit('hello', h());
+    expect(s.snapshot()).toMatchObject({ liveState: 'live', done: false, frames: 0, hellos: 2, deductedTotal: 0 });
+    feed();
+    const snap2 = s.snapshot();
+    expect(snap2).toMatchObject({ liveState: 'done', done: true, frames: 6, exportIntact: true, hellos: 2, deductedTotal: 1, closedByServer: false });
+    for (const key of ['phases', 'deductions', 'timeline', 'gates']) expect(snap2[key as keyof typeof snap2], key).toEqual(snap1[key as keyof typeof snap1]);
+    expect(s.exportEpisodeText()).toBe(t1);
+    // 再来第三次也不会累加（done 事件重复到达不重复计）
+    es.emit('done', { seq: 1, end_reason: 'mission_done', manifest: man });
+    expect(s.snapshot()).toMatchObject({ liveState: 'done', deductedTotal: 1, frames: 6 });
+  });
+
+  it('【不变量】重复 attachLive：旧 EventSource 被 close、旧连接上迟到的事件（hello / frame / done / closed / error）一律忽略；EventSource 构造抛错不改模式', () => {
+    const s: any = new (cockpit as any).CockpitSession({ fetchImpl: async () => { throw new Error('不应联网'); }, simUrl: 'http://sim.test', eventSourceImpl: FakeEventSource });
+    s.attachLive({ sessionId: 'S1', seat: 'commander' });
+    const es1 = FakeEventSource.instances[FakeEventSource.instances.length - 1];
+    es1.emit('hello', helloMsg());
+    es1.emit('frame', liveFrame(0));
+    s.attachLive({ sessionId: 'S2', seat: 'observer' });
+    const es2 = FakeEventSource.instances[FakeEventSource.instances.length - 1];
+    expect(es2).not.toBe(es1);
+    expect(es1.closed).toBe(1);
+    expect(es2.url).toBe('http://sim.test/session/S2/live?seat=observer');
+    expect(s.snapshot()).toMatchObject({ sessionId: 'S2', seat: 'observer', role: null, liveState: 'connecting', frames: 0 });
+    // 硬调旧连接的监听（浏览器 close 后不会再派发；这里验证逻辑层的连接身份守卫）
+    for (const [type, data] of [['hello', helloMsg({ session_id: 'S1', expected_seq: 99 })], ['frame', liveFrame(7)], ['done', { seq: 9, end_reason: 'mission_done', manifest: { type: 'manifest' } }], ['closed', { closed: true }]] as [string, unknown][]) {
+      for (const fn of es1.listeners.get(type) || []) fn({ data: JSON.stringify(data) });
+    }
+    for (const fn of es1.listeners.get('error') || []) fn({});
+    expect(s.snapshot()).toMatchObject({ sessionId: 'S2', seat: 'observer', liveState: 'connecting', frames: 0, hellos: 0, liveError: null });
+    // 新连接照常
+    es2.emit('hello', helloMsg({ session_id: 'S2', seat: 'observer', role: 'observer', expected_seq: 4, frames: 21 }));
+    es2.emit('frame', liveFrame(0));
+    expect(s.snapshot()).toMatchObject({ sessionId: 'S2', seat: 'observer', role: 'observer', liveState: 'live', frames: 1, expectedSeqAtHello: 4 });
+    // EventSource 构造抛错：抛出可读错误；首次加入失败不改模式（仍是 driver），已是加入页的只标 error
+    const Boom = class { constructor() { throw new TypeError('bad url'); } };
+    const fresh: any = new (cockpit as any).CockpitSession({ fetchImpl: async () => { throw new Error('不应联网'); }, simUrl: 'http://sim.test', eventSourceImpl: Boom });
+    expect(() => fresh.attachLive({ sessionId: 'S1', seat: 'commander' })).toThrow(/实时流创建失败：bad url/);
+    expect(fresh.snapshot()).toMatchObject({ mode: 'driver', liveState: null, sessionId: null });
+    expect(fresh.mode).toBe('driver');
+  });
+});
+
+describe('148 操作席页 · M5 审查回修（抽出内联脚本执行）', () => {
+  const JOIN_M5 = '?join=S1&seat=commander&simUrl=http://sim.test';
+  /** 只数会话 API 请求（create / S1/step / S1/cmd / S1/close） */
+  const api = (srv: ReturnType<typeof simServer>) => srv.calls.filter((c) => c.path === 'create' || c.path.startsWith('S1/'));
+
+  it('【转移】飞手刚交还（release 事件还没写进帧）时指挥席加入：hello 的「交还待命」不被回放里的旧接管帧覆盖，「续飞」保持可点', async () => {
+    const srv = simServer();
+    await withFakeFetch(srv.fetchImpl, async () => {
+      const page = loadCockpitPage({ search: JOIN_M5, fetchImpl: srv.fetchImpl, eventSourceImpl: FakeEventSource });
+      await page.hook.attach();
+      const es = FakeEventSource.instances[FakeEventSource.instances.length - 1];
+      es.emit('hello', helloMsg({ frames: 3, authority: AUTH('auto', 'pilot', true) }));
+      es.emit('frame', liveFrame(0));
+      es.emit('frame', liveFrame(1, [ev(0.01, 'ext_cmd', { seat: 'pilot', role: 'pilot', kind: 'takeover' }), ev(0.01, 'control_authority', { seat: 'pilot', mode: 'manual' })]));
+      es.emit('frame', liveFrame(2));
+      expect(await waitUntil(() => page.el('jointFrames').textContent.includes('3 帧'))).toBe(true);
+      expect(page.hook.state).toMatchObject({ authority: AUTH('auto', 'pilot', true), authorityLabel: '交还待命（原地悬停）', frames: 3, liveHelloFrames: 3, liveReplayLeft: 0 });
+      expect(page.el('authBadge').textContent).toBe('交还待命（原地悬停）');
+      expect(page.el('btnResume').disabled).toBe(false);
+      expect(page.record['timeline']).toContain('ext_cmd takeover');
+    });
+  });
+
+  it('【转移】无 WebGPU（DemoUtils.startup 失败）时加入页仍然订阅实时流：自动进入联练加入、HUD 与联练面板照常刷新；不建会话、不发指令、不起节拍', async () => {
+    const srv = simServer();
+    await withFakeFetch(srv.fetchImpl, async () => {
+      const before = FakeEventSource.instances.length;
+      const page = loadCockpitPage({ search: JOIN_M5, fetchImpl: srv.fetchImpl, eventSourceImpl: FakeEventSource });
+      // harness 的 DemoUtils.startup 恒抛（= 无 WebGPU）：启动流程的 catch 里加入页要继续 joinSession()
+      expect(await waitUntil(() => FakeEventSource.instances.length > before)).toBe(true);
+      const es = FakeEventSource.instances[FakeEventSource.instances.length - 1];
+      expect(es.url).toBe('http://sim.test/session/S1/live?seat=commander');
+      expect(await waitUntil(() => page.hook.ready === false && page.hook.state.mode === 'live')).toBe(true);
+      expect(page.hook.mode).toBe('live');
+      expect(page.hook.state).toMatchObject({ liveState: 'connecting', seat: 'commander' });
+      for (const id of ['btnStart', 'btnTakeover', 'btnRelease', 'btnResumeTick', 'btnClose']) expect(page.el(id).style.display, id).toBe('none');
+      expect(page.el('jointPanel').style.display).toBe('');
+      es.emit('hello', helloMsg({ authority: AUTH('manual', 'pilot') }));
+      es.emit('frame', liveFrame(0));
+      es.emit('frame', liveFrame(1, [ev(0.01, 'phase_entered', { phase: 'p1' }), ev(0.01, 'ext_cmd', { seat: 'pilot', role: 'pilot', kind: 'takeover' }), ev(0.01, 'control_authority', { seat: 'pilot', mode: 'manual' })]));
+      expect(await waitUntil(() => page.el('jointFrames').textContent.includes('2 帧'))).toBe(true);
+      expect(page.el('jointState').textContent).toContain('已连接');
+      expect(page.el('authBadge').textContent).toBe('人工 · 席位 pilot（他席持权）');
+      expect(page.record['phaseList']).toContain('p1');
+      expect(page.record['timeline']).toContain('ext_cmd takeover');
+      expect(page.el('btnAck').disabled).toBe(false);
+      expect(page.intervals()).toBe(0);
+      expect(api(srv)).toHaveLength(0);
+      // 手动再 attach 一次也只换一条连接（不叠加）
+      await page.hook.attach();
+      expect(FakeEventSource.instances.length).toBe(before + 2);
+      expect(es.closed).toBe(1);
+    });
+  });
+
+  it('【转移】重复加入：旧 EventSource 被断开、旧连接回调不再改新会话的状态行；新连接照常', async () => {
+    const srv = simServer();
+    await withFakeFetch(srv.fetchImpl, async () => {
+      const page = loadCockpitPage({ search: JOIN_M5, fetchImpl: srv.fetchImpl, eventSourceImpl: FakeEventSource });
+      await page.hook.attach();
+      const es1 = FakeEventSource.instances[FakeEventSource.instances.length - 1];
+      es1.emit('hello', helloMsg());
+      await page.hook.attach();                                   // 第二次加入：换新 CockpitSession 与新连接
+      const es2 = FakeEventSource.instances[FakeEventSource.instances.length - 1];
+      expect(es2).not.toBe(es1);
+      expect(es1.closed).toBeGreaterThanOrEqual(1);
+      es2.emit('hello', helloMsg({ expected_seq: 5, frames: 26 }));
+      es2.emit('frame', liveFrame(25));
+      es2.emit('frame', liveFrame(26));
+      await waitUntil(() => page.el('jointFrames').textContent.includes('2 帧'));
+      const st2 = page.el('statusText').textContent;
+      expect(st2).toContain('已加入联练');
+      expect(page.el('jointSid').textContent).toBe('S1');
+      for (const fn of es1.listeners.get('closed') || []) fn({ data: JSON.stringify({ closed: true, steps: 1, frames: 1, end_reason: 'mission_done' }) });
+      for (const fn of es1.listeners.get('hello') || []) fn({ data: JSON.stringify(helloMsg({ session_id: 'S1', expected_seq: 99, frames: 1 })) });
+      for (const fn of es1.listeners.get('frame') || []) fn({ data: JSON.stringify(liveFrame(1)) });
+      for (const fn of es1.listeners.get('error') || []) fn({});
+      expect(page.el('statusText').textContent).toBe(st2);
+      expect(page.hook.state).toMatchObject({ liveState: 'live', hellos: 1, frames: 2, expectedSeqAtHello: 5 });
+      es2.emit('frame', liveFrame(27));
+      expect(await waitUntil(() => page.el('jointFrames').textContent.includes('3 帧'))).toBe(true);
+      expect(api(srv)).toHaveLength(0);
+    });
+  });
+
+  it('【后置条件】加入页调 close()：不 POST /close、不写「会话已释放（服务端已落盘…）」，写明加入页不释放会话；流不断、状态不变', async () => {
+    const srv = simServer();
+    await withFakeFetch(srv.fetchImpl, async () => {
+      const page = loadCockpitPage({ search: JOIN_M5, fetchImpl: srv.fetchImpl, eventSourceImpl: FakeEventSource });
+      await page.hook.attach();
+      const es = FakeEventSource.instances[FakeEventSource.instances.length - 1];
+      es.emit('hello', helloMsg());
+      es.emit('frame', liveFrame(0));
+      await waitUntil(() => page.el('jointFrames').textContent.includes('1 帧'));
+      expect(await page.hook.close()).toBe(false);
+      const st = page.el('statusText').textContent;
+      expect(st).toContain('不释放会话');
+      expect(st).not.toContain('已落盘');
+      expect(st).not.toMatch(/^会话已释放/);
+      expect(page.hook.state).toMatchObject({ liveState: 'live', closed: false, closedByServer: false });
+      expect(es.closed).toBe(0);
+      expect(api(srv)).toHaveLength(0);
+      es.emit('frame', liveFrame(1));
+      expect(await waitUntil(() => page.el('jointFrames').textContent.includes('2 帧'))).toBe(true);
+    });
+  });
+
+  it('【前置条件】指挥席加入页「指挥放行」被服务端拒（409）：状态行「放行被拒：…」、HUD 记「被拒 1」、本地 rejected +1 且不置 stale；会话仍 live、续飞仍可点；服务端恢复后重点成功且状态行写本页席位', async () => {
+    const srv = simServer();
+    let reject = true;
+    const gate = async (url: string, init?: any) => (String(url).endsWith('/cmd') && reject)
+      ? { ok: false, status: 409, json: async () => ({ error: '会话已结束（end_reason=mission_done），请调用 /close' }) }
+      : srv.fetchImpl(url, init);
+    await withFakeFetch(gate, async () => {
+      const page = loadCockpitPage({ search: `${JOIN_M5}&cmdSeat=the-boss`, fetchImpl: gate, eventSourceImpl: FakeEventSource });
+      await page.hook.attach();
+      const es = FakeEventSource.instances[FakeEventSource.instances.length - 1];
+      es.emit('hello', helloMsg({ authority: AUTH('auto', 'pilot', true) }));
+      es.emit('frame', liveFrame(0));
+      expect(await waitUntil(() => page.el('btnAck').disabled === false)).toBe(true);
+      // 标准启动模板在 fetchSpec 之后才 bindUi()（无 WebGPU 分支里 harness 不走 demo()），等按钮接线完成再点，避免「点了没反应」的假红
+      expect(await waitUntil(() => typeof page.el('btnAck').onclick === 'function')).toBe(true);
+      page.el('btnAck').click();
+      expect(await waitUntil(() => page.el('statusText').textContent.includes('放行被拒'))).toBe(true);
+      expect(page.el('statusText').textContent).toContain('会话已结束');
+      expect(page.hook.state).toMatchObject({ rejectedCommands: 1, networkErrors: 0, authorityStale: false, authority: AUTH('auto', 'pilot', true), liveState: 'live', status: 'ready' });
+      expect(page.el('authBadge').textContent).toBe('交还待命（原地悬停）');
+      expect(await waitUntil(() => page.el('hudFrames').textContent.includes('被拒 1'))).toBe(true);
+      expect(page.el('btnResume').disabled).toBe(false);
+      reject = false;
+      page.el('btnAck').click();
+      expect(await waitUntil(() => page.el('statusText').textContent.includes('指挥放行 ✓'))).toBe(true);
+      // 加入页的成功状态行写本页席位（URL seat=），不是驾驶页的缺省指挥席参数 cmdSeat=the-boss
+      expect(page.el('statusText').textContent).toContain('（席位 commander）');
+      expect(page.el('statusText').textContent).not.toContain('the-boss');
+      expect(page.hook.state).toMatchObject({ rejectedCommands: 1, commandsSent: 1, authorityStale: false });
+    });
   });
 });
