@@ -160,19 +160,29 @@ export function makeDom(): FakeDom {
   const mk = (id: string) => {
     const el: any = {
       id, textContent: '', className: '', disabled: false, onclick: null, value: '', style: {}, dataset: {}, title: '',
+      checked: false, type: '', tagName: '',
       offsetHeight: 80, innerText: '', files: null, _html: '',
+      _listeners: new Map<string, Array<(ev?: any) => void>>(),
       classList: { toggle() {}, add() {}, remove() {} },
       querySelectorAll() { return []; },
       querySelector() { return null; },
-      addEventListener() {},
+      addEventListener(type: string, fn: (ev?: any) => void) { if (!el._listeners.has(type)) el._listeners.set(type, []); el._listeners.get(type)!.push(fn); },
       remove() {},
       click() { if (el.onclick) el.onclick(); },
+      // 触发元素上的事件：on<type> 属性处理器 + addEventListener 注册的监听（滑杆 input / 复选框 change 等）；默认带 target = 自己
+      fire(type: string, ev?: any) {
+        const e = { target: el, preventDefault() {}, ...(ev || {}) };
+        const h = el['on' + type];
+        if (typeof h === 'function') h(e);
+        for (const fn of el._listeners.get(type) || []) fn(e);
+      },
     };
     Object.defineProperty(el, 'innerHTML', { get: () => el._html, set: (v: unknown) => { el._html = String(v); record[id] = el._html; } });
     return el;
   };
   const listeners = new Map<string, Array<(ev?: any) => void>>();
   const document = {
+    activeElement: null,   // 页面只在滑杆上比它（避免拖动时把 value 写回去）；没有聚焦元素 = null
     getElementById(id: string) { if (!els.has(id)) els.set(id, mk(id)); return els.get(id); },
     querySelectorAll() { return []; },
     querySelector() { return null; },
@@ -200,35 +210,50 @@ export function loadExaminerPage(search = ''): FakeDom & { hook: any } {
 // ───────────────────────────── 148 操作席页 ─────────────────────────────
 export interface CockpitPage extends FakeDom {
   hook: any;
-  intervals: () => number;          // 当前「在跑」的节拍定时器数（假 setInterval / clearInterval 计数）
-  intervalLog: string[];
+  intervals: () => number;          // 当前「在跑」的步进节拍定时器数（周期 < 100 ms 的假 setInterval；20 Hz 步进 = 50 ms；100 ms 的手柄自检读数不算）
+  intervalLog: string[];            // 步进节拍的起停记录（'start' / 'stop'；100 ms 自检定时器不记）
+  timers: () => Array<{ fn: Function; ms: number; on: boolean }>;   // 全部假定时器（含手柄自检 10 Hz）
+  runTimers: (ms: number) => number;                                // 手动跑一拍周期为 ms 的在跑定时器（测试里驱动 10 Hz 自检）
+  historyLog: string[];             // history.replaceState 的 url 参数记录（地址栏随动）
 }
 /**
  * 载入 148 页内联脚本：引擎给最小桩、DemoUtils.startup 直接抛（无 WebGPU 分支——页面本来就走「无画面、纯会话」），
  * setInterval / clearInterval 给假件（节拍开关只记状态，测试用钩子 tick() 逐拍驱动）。
  * 会话请求走页面逻辑层的缺省 fetch（globalThis.fetch）——调用方负责临时替换。
  */
-export function loadCockpitPage(opts: { search?: string; fetchImpl?: (...a: any[]) => Promise<any>; eventSourceImpl?: any } = {}): CockpitPage {
+export function loadCockpitPage(opts: { search?: string; fetchImpl?: (...a: any[]) => Promise<any>; eventSourceImpl?: any; navigator?: any; pathname?: string } = {}): CockpitPage {
   const code = stripImports(moduleScript(`public/examples/${COCKPIT_PAGE}`));
   const dom = makeDom();
-  let running = 0;
+  // 假定时器：步进节拍（20 Hz → 50 ms，周期 < 100 ms）记进 intervals() / intervalLog；100 ms 的手柄自检读数是另一个定时器，单独记在 timers() 里
+  const timers: Array<{ fn: Function; ms: number; on: boolean }> = [];
   const intervalLog: string[] = [];
+  const historyLog: string[] = [];
   const values: Record<string, unknown> = {
     engine: { Cartesian3: { EARTH_RADIUS: 6378137 }, Camera: { EARTH_SCALE: 6378137 }, Cartographic: { fromCartesian: () => ({ longitude: 0, latitude: 0, height: 0 }) } },
     ...(cockpit as any),
     DemoUtils: { startup: async () => { throw new Error('harness：无 WebGPU'); }, showError() {} },
-    document: dom.document, window: dom.window, location: { search: opts.search || '' }, URLSearchParams, navigator: undefined,
+    document: dom.document, window: dom.window,
+    location: { search: opts.search || '', pathname: opts.pathname || '/examples/148_trainingCockpit.html', hash: '' },
+    history: { replaceState(_state: unknown, _title: unknown, url: unknown) { historyLog.push(String(url)); } },
+    URLSearchParams,
+    // 手柄自检：navigator.getGamepads() 由测试注入假件（不给 = undefined，页面按「手柄未连接」处理）
+    navigator: opts.navigator,
     // M5 联练加入模式：页面用全局 EventSource 订阅实时流；harness 里由测试注入假件（不给 = undefined，页面报「没有 EventSource」）
     EventSource: opts.eventSourceImpl,
-    setInterval: () => { running += 1; intervalLog.push('start'); return 1; },
-    clearInterval: () => { running -= 1; intervalLog.push('stop'); },
+    setInterval: (fn: any, ms?: number) => { const t = { fn, ms: Number(ms) || 0, on: true }; timers.push(t); if (t.ms > 0 && t.ms < 100) intervalLog.push('start'); return timers.length; },
+    clearInterval: (id: any) => { const t = timers[Number(id) - 1]; if (t && t.on) { t.on = false; if (t.ms > 0 && t.ms < 100) intervalLog.push('stop'); } },
     setTimeout, clearTimeout, requestAnimationFrame: (cb: any) => { cb(); return 1; },
     fetch: opts.fetchImpl || (async () => { throw new Error('harness：未提供 fetchImpl'); }),
   };
   const names = Object.keys(values);
   const fn = new Function(...names, `${code}\n;return window.__M4_COCKPIT__;`);
   const hook = fn(...names.map((n) => values[n]));
-  return { ...dom, hook, intervals: () => running, intervalLog };
+  const runTimers = (ms: number) => {
+    let n = 0;
+    for (const t of timers) if (t.on && t.ms === ms) { t.fn(); n += 1; }
+    return n;
+  };
+  return { ...dom, hook, intervals: () => timers.filter((t) => t.on && t.ms > 0 && t.ms < 100).length, intervalLog, timers: () => timers.map((t) => ({ ...t })), runTimers, historyLog };
 }
 
 const realFetch = globalThis.fetch;

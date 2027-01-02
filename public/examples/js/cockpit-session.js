@@ -34,6 +34,10 @@
  *   - step 409 没带 expected_seq（服务端已结束 / 会话不存在，而本页没收到 done 回执）→ 判残集 ended + lostResponse。
  *   - 网络层失败（没拿到 HTTP 应答）不计入 rejected（「被拒」只数服务端明确回的 4xx/5xx）。
  *   - 重复的 takeover / release / resume 幂等跳过（不发请求、不写重复 ext_cmd、不撞 409）。
+ *
+ * 手感调参（2027-01-02，主人边飞边调）：TUNING_SPEC 一张表管「页面控件 / 归一化 / URL 紧凑串 tuning=」，CockpitSession.setTuning 运行期改、
+ *   下一拍 control 即生效。缺省值 = 行为与从前逐位相同：diagClamp='square' 不缩放、smoothTauS=0 直通（shapeCommand 原样返回 target）。
+ *   斜飞限圆 circle / 一阶指令平滑 τ 只改下发给内核的 control payload；步进节拍与请求超时不属于手感、运行期改不了。
  */
 
 /** 手感参数（集中一处；TODO(M4 手感调参)：偏航力矩修复后按实测响应再调 yaw/加速度手感） */
@@ -45,7 +49,26 @@ export const COCKPIT_TUNING = Object.freeze({
   stickDeadzone: 0.12,    // 手柄摇杆死区（|axis| 低于此值视为 0，超出后重新线性映射到 0..1）
   stickExpo: 1.0,         // 摇杆响应曲线指数（1 = 线性，>1 中心更细腻）
   requestTimeoutMs: 8000, // 单次 HTTP 请求超时
+  // ↓ 2027-01-02 手感调参新增的两个缺省值：square / 0 都等于「行为与从前逐位相同」
+  diagClamp: 'square',    // 斜飞限圆：square = 两轴各自到上限（方形）；circle = 水平合速度超上限时 vx / vy 同比例缩到上限
+  smoothTauS: 0,          // 页面侧一阶指令平滑时间常数（秒）；0 = 直通（不平滑）
 });
+
+/**
+ * 手感调参参数表（2027-01-02）：页面建控件、逻辑层归一化、URL 紧凑串（tuning=）三处共用同一张表。
+ *   数值项：min / max / step / def（def 即 COCKPIT_TUNING 的缺省值）；diagClamp 是枚举（values）；wide 只是排版提示（面板里占整行）。
+ *   顺序 = 面板顺序 = tuningToParam 的输出顺序。上限按服务端包线取（control 每轴 ≤ 10 m/s、yaw_rate ≤ 1.5 rad/s）。
+ *   controlHz / requestTimeoutMs 不是手感项：normalizeTuning 一律保持 base 的值，运行期改不了节拍与请求超时。
+ */
+export const TUNING_SPEC = Object.freeze([
+  Object.freeze({ key: 'vHorizMps', alias: 'vHoriz', label: '最大水平速度', unit: 'm/s', min: 0.5, max: 10, step: 0.1, def: COCKPIT_TUNING.vHorizMps }),
+  Object.freeze({ key: 'vVertMps', alias: 'vVert', label: '最大垂直速度', unit: 'm/s', min: 0.2, max: 5, step: 0.1, def: COCKPIT_TUNING.vVertMps }),
+  Object.freeze({ key: 'yawRateRadS', alias: 'yaw', label: '转向速率', unit: 'rad/s', min: 0.2, max: 1.5, step: 0.05, def: COCKPIT_TUNING.yawRateRadS }),
+  Object.freeze({ key: 'stickDeadzone', alias: 'dz', label: '摇杆死区', unit: '', min: 0, max: 0.4, step: 0.01, def: COCKPIT_TUNING.stickDeadzone }),
+  Object.freeze({ key: 'stickExpo', alias: 'expo', label: '摇杆曲线指数', unit: '', min: 0.5, max: 3, step: 0.05, def: COCKPIT_TUNING.stickExpo }),
+  Object.freeze({ key: 'smoothTauS', alias: 'tau', label: '指令平滑 τ', unit: 's', min: 0, max: 0.4, step: 0.02, def: COCKPIT_TUNING.smoothTauS, wide: true }),   // wide：面板里占整行（纯排版提示）
+  Object.freeze({ key: 'diagClamp', alias: 'diag', label: '斜飞限圆', unit: '', values: Object.freeze(['square', 'circle']), def: COCKPIT_TUNING.diagClamp }),
+]);
 
 /** 键盘映射：event.code → 输入轴（forward 前+/后−、strafe 左+/右−、up 上+/下−、yaw 逆时针+/顺时针−） */
 export const KEY_AXES = Object.freeze({
@@ -117,14 +140,147 @@ export function mergeAxes(...sources) {
   return out;
 }
 
-/** 输入轴 → 机体系速度指令（FLU；四元组全有限数，零 = 悬停） */
+/**
+ * 输入轴 → 机体系速度指令（FLU；四元组全有限数，零 = 悬停）。
+ * diagClamp='square'（缺省）：两轴各自乘上限——输出与引入调参前逐位相同。
+ * diagClamp='circle'：斜飞时水平合速度超过 vHorizMps 就把 vx / vy 同比例缩小到 hypot = vHorizMps（方向不变）；
+ *   只有一轴非零、或合速度没超上限时与 square 逐位相同。
+ */
 export function commandFromAxes(axes, tuning = COCKPIT_TUNING) {
   const a = axes || EMPTY_AXES;
+  let vx = clamp1(a.forward) * tuning.vHorizMps;
+  let vy = clamp1(a.strafe) * tuning.vHorizMps;
+  if (tuning.diagClamp === 'circle') {
+    const h = Math.hypot(vx, vy);
+    if (h > tuning.vHorizMps) { const k = tuning.vHorizMps / h; vx *= k; vy *= k; }
+  }
   return {
-    vx: r6(clamp1(a.forward) * tuning.vHorizMps),
-    vy: r6(clamp1(a.strafe) * tuning.vHorizMps),
+    vx: r6(vx),
+    vy: r6(vy),
     vz: r6(clamp1(a.up) * tuning.vVertMps),
     yaw_rate: r6(clamp1(a.yaw) * tuning.yawRateRadS),
+  };
+}
+
+// ───────────────────────── 手感调参：归一化 / URL 紧凑串 / 一阶指令平滑 / 手柄自检读数 ─────────────────────────
+const toNum = (v) => (typeof v === 'number' ? v : (typeof v === 'string' && v.trim().length > 0 ? Number(v) : NaN));
+const stepDecimals = (step) => { const s = String(step); const i = s.indexOf('.'); return i < 0 ? 0 : s.length - i - 1; };
+/** clamp 到范围、对齐到步长格点（min + k×step），再按步长的小数位取整（不留 0.30000000000000004 这类尾数：滑杆显示值 = 实际生效值） */
+function tuneNumber(spec, v) {
+  if (!Number.isFinite(v)) return spec.def;
+  const c = Math.max(spec.min, Math.min(spec.max, v));
+  const q = Number((spec.min + Math.round((c - spec.min) / spec.step) * spec.step).toFixed(stepDecimals(spec.step)));
+  return Math.max(spec.min, Math.min(spec.max, q));
+}
+
+/**
+ * 归一化手感：按 TUNING_SPEC 逐项——数值按步长取整并 clamp 到范围；非有限数 / 非法值回退 base（给了 base 就是 base 的当前值，不是缺省值）；
+ * diagClamp 只认 square / circle。controlHz / requestTimeoutMs 不是手感项：一律保持 base 的值。
+ * 返回新的普通对象（不改入参；base 缺省 = COCKPIT_TUNING）。
+ */
+export function normalizeTuning(src, base = COCKPIT_TUNING) {
+  const s = src && typeof src === 'object' ? src : {};
+  const b = base && typeof base === 'object' ? base : COCKPIT_TUNING;
+  const out = {};
+  for (const p of TUNING_SPEC) {
+    const bv = b[p.key];
+    const raw = s[p.key];
+    if (p.values) {
+      const fallback = p.values.includes(bv) ? bv : p.def;
+      out[p.key] = raw === undefined ? fallback : (p.values.includes(raw) ? raw : fallback);
+      continue;
+    }
+    const fallback = Number.isFinite(bv) ? tuneNumber(p, bv) : p.def;
+    const n = toNum(raw);
+    out[p.key] = raw === undefined || !Number.isFinite(n) ? fallback : tuneNumber(p, n);
+  }
+  const hz = Number(b.controlHz), tmo = Number(b.requestTimeoutMs);
+  out.controlHz = Number.isFinite(hz) && hz > 0 ? hz : COCKPIT_TUNING.controlHz;
+  out.requestTimeoutMs = Number.isFinite(tmo) && tmo > 0 ? tmo : COCKPIT_TUNING.requestTimeoutMs;
+  return out;
+}
+
+/**
+ * URL 紧凑串 → 手感：`vHoriz=5,vVert=2.5,yaw=1.2,dz=0.08,expo=1.5,tau=0.2,diag=circle`（别名与全名都认；逗号分隔，项两侧空白无所谓）。
+ * 返回 { tuning, applied, ignored }：tuning 是归一化后的手感（base 里没被写到的项沿用）；applied 是生效的键（规范键名，不重复）；
+ * ignored 是被丢弃的原样片段——未知键、非数字、空值、枚举外的值、想改 controlHz / requestTimeoutMs 的项。越界的数值 clamp 后照常生效。
+ * 空串 / 非字符串 = 缺省。非法项不会让整串失效：一条写错的链接不能让页面起不来。
+ */
+export function parseTuning(param, base = COCKPIT_TUNING) {
+  const out = { tuning: normalizeTuning({}, base), applied: [], ignored: [] };
+  if (typeof param !== 'string') return out;
+  for (const raw of param.split(',')) {
+    const tok = raw.trim();
+    if (tok.length === 0) continue;
+    const i = tok.indexOf('=');
+    const name = i < 0 ? '' : tok.slice(0, i).trim();
+    const val = i < 0 ? '' : tok.slice(i + 1).trim();
+    const p = TUNING_SPEC.find((x) => x.key === name || x.alias === name);
+    if (!p || val.length === 0) { out.ignored.push(tok); continue; }
+    if (p.values) {
+      if (!p.values.includes(val)) { out.ignored.push(tok); continue; }
+      out.tuning[p.key] = val;
+    } else {
+      const n = toNum(val);
+      if (!Number.isFinite(n)) { out.ignored.push(tok); continue; }
+      out.tuning[p.key] = tuneNumber(p, n);
+    }
+    if (!out.applied.includes(p.key)) out.applied.push(p.key);
+  }
+  return out;
+}
+
+/** 手感 → URL 紧凑串：只写与缺省不同的项（别名、按 TUNING_SPEC 顺序）；全是缺省 = 空串。parseTuning(tuningToParam(x)).tuning 深等于归一化后的 x */
+export function tuningToParam(tuning) {
+  const t = normalizeTuning(tuning);
+  return TUNING_SPEC.filter((p) => t[p.key] !== p.def).map((p) => `${p.alias}=${t[p.key]}`).join(',');
+}
+
+const COMMAND_CHANNELS = Object.freeze(['vx', 'vy', 'vz', 'yaw_rate']);
+const ZERO_COMMAND = Object.freeze({ vx: 0, vy: 0, vz: 0, yaw_rate: 0 });   // 平滑的起点：悬停指令（刚接管 / 重建会话）
+/**
+ * 页面侧一阶指令平滑（手感项 smoothTauS，秒）：每通道 out = r6(prev + (target − prev) × (1 − e^(−dtS / tauS)))。
+ *   tauS ≤ 0 / 非法、prev 为空、dtS 非法 → 原样返回 target（同一个对象：τ=0 时下发的 payload 与没有平滑时逐位相同）。
+   tickOnce 里 prev 一律传上一拍的下发值（刚接管 / 重建会话时传 ZERO_COMMAND = 从零起步，所以首拍 = target × α）。
+ *   取整到 1e-6 后若还停在 prev 上（离 target 只差一格、这一拍的增量不足半个格点），就朝 target 挪一格：
+ *   保证有限拍内精确贴齐 target，不会卡在 0.999999 / 0.000002 这样的残量上。输出夹在 prev 与 target 之间（不超调）；不改入参。
+ */
+export function shapeCommand(prev, target, dtS, tauS) {
+  if (!(tauS > 0) || !Number.isFinite(tauS) || !prev || typeof prev !== 'object') return target;
+  if (!(dtS > 0) || !Number.isFinite(dtS) || !target || typeof target !== 'object') return target;
+  const a = 1 - Math.exp(-dtS / tauS);
+  const out = {};
+  for (const ch of COMMAND_CHANNELS) {
+    const p = Number.isFinite(prev[ch]) ? prev[ch] : 0;
+    const t = Number.isFinite(target[ch]) ? target[ch] : 0;
+    let v = r6(p + (t - p) * a);
+    if (v === p && t !== p) v = r6(p + Math.sign(t - p) * 1e-6);
+    out[ch] = v;
+  }
+  return out;
+}
+
+/**
+ * 手柄自检读数（纯函数；tuning 用页面当前生效的手感）：第一个已连接手柄的原始轴、死区 / 曲线后的输入轴、即时指令 command
+ * （commandFromAxes），以及 shaped = 按 smoothTauS 从悬停起步、保持这个杆量时下一拍的平滑下发值（τ=0 时即 command）。
+ * 未连接 / 没有 axes：connected=false，其余 null。
+ */
+export function gamepadReadout(pad, tuning = COCKPIT_TUNING) {
+  const OFF = { connected: false, id: null, mapping: null, rawAxes: null, mapped: null, command: null, shaped: null };
+  if (!pad || pad.connected === false || !Array.isArray(pad.axes)) return { ...OFF };
+  const m = GAMEPAD_MAP;
+  const raw = (i) => { const v = Number(pad.axes[i]); return Number.isFinite(v) ? v : null; };
+  const mapped = axesFromGamepad(pad, tuning);
+  const command = commandFromAxes(mapped, tuning);
+  const hz = Number(tuning && tuning.controlHz);
+  return {
+    connected: true,
+    id: typeof pad.id === 'string' ? pad.id : '',
+    mapping: typeof pad.mapping === 'string' ? pad.mapping : '',
+    rawAxes: { lx: raw(m.strafeAxis), ly: raw(m.forwardAxis), rx: raw(m.yawAxis), ry: raw(m.upAxis) },
+    mapped,
+    command,
+    shaped: shapeCommand({ vx: 0, vy: 0, vz: 0, yaw_rate: 0 }, command, 1 / (hz > 0 ? hz : COCKPIT_TUNING.controlHz), tuning.smoothTauS),
   };
 }
 
@@ -278,7 +434,9 @@ export class CockpitSession {
     this.scenarioPath = String(opts.scenarioPath || '');
     this.seed = opts.seed === undefined || opts.seed === null || opts.seed === '' ? undefined : opts.seed;
     this.controlHz = Number(opts.controlHz) > 0 ? Number(opts.controlHz) : COCKPIT_TUNING.controlHz;
-    this.tuning = opts.tuning || COCKPIT_TUNING;
+    // 手感：构造时给的 tuning 也过一遍 normalizeTuning（base = 构造时给的那份 —— 测试可传更短的 requestTimeoutMs；运行期 setTuning 改不了它）
+    this.tuning = normalizeTuning(opts.tuning, opts.tuning || COCKPIT_TUNING);
+    this._shapedCmd = null;          // 一阶平滑的上一拍下发值（只在持权时存在；τ=0 时 = 上一拍 target；不持权 / 重建会话即清空）
     this.pilotSeat = opts.pilotSeat || 'pilot';
     this.commanderSeat = opts.commanderSeat || 'commander';
     this.seats = opts.seats || [
@@ -434,6 +592,7 @@ export class CockpitSession {
     this.closeError = null;
     this._closing = null;
     this._controlRow = null;
+    this._shapedCmd = null;          // 重建会话：平滑状态清空，下次接管从零起步
     this.lastActivePhase = null;
     this.status = 'ready';
     if (d.frame) {
@@ -501,11 +660,12 @@ export class CockpitSession {
       const ack = await this._post(`/session/${this.sessionId}/cmd`, body);
       this.cmdCount += 1;
       if (ack && ack.authority) { this.authority = ack.authority; this.authorityStale = false; }
+      if (kind === 'release') this._shapedCmd = null;   // 交还回执落地即清平滑状态：下次接管从零起步（不接着交还前的量）
       return ack;
     } catch (e) {
       if (e && e.status) this.rejected += 1; else this.networkErrors += 1;
       if (CONTROL_CHANGING_KINDS.has(kind) && !(e && e.status)) this.authorityStale = true;   // 权属指令没拿到回执：本地视图不可信，等带 authority 的回执（重新接管）再同步
-      if (kind === 'control' && e && e.status === 409) this.authorityStale = true;
+      if (kind === 'control' && e && e.status === 409) { this.authorityStale = true; this._shapedCmd = null; }
       throw e;
     } finally {
       if (authority) this.authInFlight -= 1;
@@ -517,6 +677,19 @@ export class CockpitSession {
   resume(seat) { return this.command('resume', undefined, seat || this.pilotSeat); }
   /** 指挥席放行（单页演示：同一页面替指挥席发 ack；多席位联练属 M5） */
   ack(payload) { return this.command('ack', payload || {}, this.commanderSeat); }
+
+  /**
+   * 运行期改手感（2027-01-02）：partial 只写要改的项，其余保持当前值；归一化规则同 normalizeTuning（步长取整 / clamp / 非法回退当前值；
+   * controlHz 与 requestTimeoutMs 改不了）。下一拍 tickOnce 的 control 就用新值。返回归一化后的全量副本。
+   * 联练加入页（live）不发 control：不应用任何手感，setTuning 无效、getTuning 恒为缺省值。
+   */
+  setTuning(partial) {
+    if (this.mode !== 'live') this.tuning = normalizeTuning(partial, this.tuning);
+    return this.getTuning();
+  }
+
+  /** 当前生效的手感副本（改它不影响会话）；live 模式恒为缺省值 */
+  getTuning() { return this.mode === 'live' ? normalizeTuning({}) : { ...this.tuning }; }
 
   /** 推进一个控制步：POST /session/:id/step {seq}，收下全部子步帧并按序摄入 */
   stepOnce() {
@@ -589,11 +762,17 @@ export class CockpitSession {
       if (this.status !== 'ready' || this.done) return null;
       if (this.isPilotHolding()) {
         try {
-          await this._command('control', commandFromAxes(axes || EMPTY_AXES, this.tuning), this.pilotSeat);
+          // 手感调参：先按当前手感把输入轴换成目标指令，再按 smoothTauS 做一阶平滑（τ=0 时 shapeCommand 原样返回 target → 逐位不变）
+          const target = commandFromAxes(axes || EMPTY_AXES, this.tuning);
+          const shaped = shapeCommand(this._shapedCmd || ZERO_COMMAND, target, this.dtCtrlS || 0.05, this.tuning.smoothTauS);
+          this._shapedCmd = shaped;
+          await this._command('control', shaped, this.pilotSeat);
         } catch (e) {
           if (!(e && e.status === 409)) throw e;
-          // 409：服务端认为本席已不持权（权属已在别处变化）→ _command 已标 authorityStale；本拍不发 control、照常 step，重新「接管」拿回执即恢复
+          // 409：服务端认为本席已不持权（权属已在别处变化）→ _command 已标 authorityStale / 清平滑状态；本拍不发 control、照常 step，重新「接管」拿回执即恢复
         }
+      } else {
+        this._shapedCmd = null;   // 不持权（自动 / 交还待命 / 别的席位持权 / 权属在途）：清平滑状态，下次接管从零起步
       }
       return this._stepOnce();
     });
@@ -637,6 +816,7 @@ export class CockpitSession {
     this.hellos = 0;
     this.closedByServer = false;
     this._liveReplayLeft = null;
+    this._shapedCmd = null;   // 加入页不发 control：顺手清掉平滑状态
     this.status = 'idle';
     this.frames = [];
     this.latest = null;
@@ -1040,6 +1220,9 @@ export class CockpitSession {
       liveReplayLeft: this._liveReplayLeft === null ? null : Math.max(0, this._liveReplayLeft),
       hellos: this.hellos,
       closedByServer: this.closedByServer,
+      // 手感调参（2027-01-02）：当前生效的手感（live 加入页恒为缺省值）；lastControl = 最近一拍实际发给内核的 control（平滑后的值；不持权 / 未发过为 null）
+      tuning: this.getTuning(),
+      lastControl: this._shapedCmd ? { ...this._shapedCmd } : null,
     };
   }
 

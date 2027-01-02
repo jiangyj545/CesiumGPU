@@ -69,6 +69,25 @@
     #jointState { color: #b5e3a8; }
     #invitePanel a { color: #8ecafc; margin-right: 12px; text-decoration: none; }
     #invitePanel a:hover { text-decoration: underline; }
+    /* 手感调参面板（2027-01-02）：左栏底部、可折叠、缺省展开；两列排布（τ 一项占整行）。
+       可视高度由 fitTunePanel() 按视口现算（整个左栏不超出视口；高度不够时只让面板内部滚动），下面的 max-height 只是脚本没跑到时的兜底 */
+    #tunePanel { margin-top: 8px; padding-top: 5px; border-top: 1px solid #2a3a4a; font: 12px/1.5 Consolas, Monaco, monospace; color: #9db4d0; }
+    #tunePanel summary { cursor: pointer; color: #8ecafc; font-weight: 600; user-select: none; }
+    #tunePanel summary #tuneBrief { font-weight: 400; color: #ffe29a; word-break: break-all; }
+    #tunePanel .tuneBody { max-height: 60vh; overflow-y: auto; margin-top: 4px; padding-right: 4px; }
+    #tunePanel .tuneGrid { display: grid; grid-template-columns: 1fr 1fr; gap: 3px 10px; }
+    #tunePanel .tuneCell { min-width: 0; }
+    #tunePanel .tuneCell.wide { grid-column: 1 / -1; }
+    #tunePanel .tuneHead { display: flex; justify-content: space-between; align-items: baseline; gap: 4px; line-height: 1.35; white-space: nowrap; }
+    #tunePanel .tuneHead label { color: #d8e8ff; cursor: pointer; overflow: hidden; text-overflow: ellipsis; }
+    #tunePanel .tuneHead b { color: #ffe29a; font-weight: 600; flex: none; }
+    #tunePanel input[type=range] { width: 100%; min-width: 0; height: 14px; margin: 0; accent-color: #4cc2ff; cursor: pointer; }
+    #tunePanel .tuneChk { display: flex; align-items: center; gap: 6px; height: 16px; color: #b5e3a8; cursor: pointer; }
+    #tunePanel .tuneBtns { display: flex; align-items: flex-start; gap: 8px; margin-top: 4px; }
+    #tuneStr { color: #b5e3a8; word-break: break-all; cursor: text; user-select: all; flex: 1; min-width: 0; padding-top: 4px; }
+    #tunePanel .tuneNote { font-size: 11px; line-height: 1.45; color: #9db4d0; margin-top: 2px; }
+    #tuneUrlNote { color: #ffb84c; }
+    #padReadout { margin-top: 4px; padding: 2px 6px; border: 1px dashed rgba(120, 180, 255, .25); border-radius: 5px; color: #b5e3a8; font-size: 11px; line-height: 1.45; white-space: pre-wrap; word-break: break-all; }
   </style>
 </head>
 <body>
@@ -103,7 +122,7 @@
   W/S 前进/后退 · A/D 左移/右移 · Q/E 逆时针/顺时针 · R(或空格) 上升 · F 下降
 手柄（Gamepad API，标准布局，第一个已连接手柄）：
   左摇杆 前后/左右平移 · 右摇杆 纵轴 升降 / 横轴 偏航 · A 接管 · B 交还 · X 续飞 · Y 指挥放行
-机体系 = FLU（vx 前、vy 左、vz 上）；均衡参数见 COCKPIT_TUNING（手感待调）。</div>
+机体系 = FLU（vx 前、vy 左、vz 上）；手感调参见左栏面板（缺省值集中在 COCKPIT_TUNING）。</div>
     <!-- M5 多席位联练：加入页（?join=<会话>&seat=<席位>）显示本页席位 / 会话 / 订阅状态；驾驶页建会话后显示其它席位的加入链接 -->
     <div id="jointPanel" style="display:none">
       <div><b>联练加入</b> · <span id="jointState">—</span></div>
@@ -111,6 +130,11 @@
       <div>订阅进度 <span id="jointFrames">—</span></div>
     </div>
     <div id="invitePanel" style="display:none"></div>
+    <!-- 手感调参（2027-01-02）：驾驶页专有（联练加入页由脚本隐藏且不应用 tuning）；滑杆 / 复选框 / 读数由 TUNING_SPEC 生成，见 buildTunePanel -->
+    <details id="tunePanel" open>
+      <summary>手感调参 <span id="tuneBrief">缺省</span></summary>
+      <div class="tuneBody" id="tuneBody"></div>
+    </details>
   </div>
 
   <div class="panel" id="hudPanel">
@@ -140,6 +164,7 @@
     import {
       CockpitSession, COCKPIT_TUNING, KEY_AXES, GAMEPAD_MAP, PHASE_LABEL, MODE_LABEL, ROLE_LABEL,
       axesFromKeys, axesFromGamepad, mergeAxes, attitudeFromQuat, normQuat, quatRotateVec, parseSeatList, joinLink,
+      TUNING_SPEC, normalizeTuning, parseTuning, tuningToParam, shapeCommand, gamepadReadout,
     } from './js/cockpit-session.js';
 
     // ═══════════════════════════════════════════════════════════════════
@@ -177,6 +202,12 @@
     const IS_JOIN = JOIN_ID.length > 0;
     // 驾驶页声明的席位表：缺省 pilot + commander；seats=examiner,observer（或 id:role）追加，供联练邀请发给其它席位
     const SEATS = parseSeatList(urlQ.get('seats') || '', [{ id: PILOT_SEAT, role: 'pilot' }, { id: COMMANDER_SEAT, role: 'commander' }]);
+    // ── 2027-01-02 手感调参（驾驶页专有）──
+    // tuning=<紧凑串>：vHoriz=5,vVert=2.5,yaw=1.2,dz=0.08,expo=1.5,tau=0.2,diag=circle（别名 / 全名都认；非法项忽略并在面板提示）。
+    // 启动即应用并回显滑杆；每次改动把 tuning= 写回地址栏（等于缺省时移除该参数，其它参数保留）。联练加入页不应用、不显示面板。
+    const TUNE_FROM_URL = parseTuning(urlQ.get('tuning') || '');
+    // 当前生效的手感（归一化后的全量）：建会话时交给 CockpitSession，运行期改动同步 session.setTuning。联练加入页不操控 → 一律缺省、不应用 URL tuning=
+    let pageTuning = IS_JOIN ? normalizeTuning({}) : TUNE_FROM_URL.tuning;
 
     const $ = (id) => document.getElementById(id);
     const fmtT = (v) => (typeof v === 'number' && Number.isFinite(v) ? `${Number(v.toFixed(2))}s` : '—');
@@ -553,6 +584,7 @@
       for (const id of ['btnStart', 'btnTakeover', 'btnRelease', 'btnResumeTick', 'btnClose']) $(id).style.display = 'none';
       $('jointPanel').style.display = '';
       $('invitePanel').style.display = 'none';
+      $('tunePanel').style.display = 'none';   // 手感调参只在驾驶页：加入页不操控、不显示
     }
     /** 驾驶页：为每个非飞手的已声明席位生成加入链接（服务端确认的席位表为准；data: 的 spec 不进链接） */
     function refreshInvites() {
@@ -662,6 +694,144 @@
       return session;
     }
 
+    // ── 手感调参面板（驾驶页专有）：滑杆 / 复选框拖动即改 session 手感（下一拍 control 生效），地址栏 tuning= 随动 ──
+    const PAD_READOUT_MS = 100;        // 手柄自检读数 ~10 Hz 刷新（独立定时器，不占 20 Hz 步进节拍）
+    const PAD_OFF_TEXT = '手柄未连接（插上并按任意键后出现）';
+    let padReadoutTimer = null;
+    let padReadoutText = null;
+    let tuneBuilt = false;
+    const tuneDecimals = (step) => (String(step).split('.')[1] || '').length;
+    function fmtTuneVal(p, v) {
+      if (p.values) return v === 'circle' ? '圆形' : '方形';
+      return Number(v).toFixed(tuneDecimals(p.step)) + (p.unit ? ` ${p.unit}` : '');
+    }
+    /** TUNING_SPEC 的一项 → 面板里的一个控件格（名称 / 当前值 在上，滑杆或复选框在下）；全部由常量表生成，页面不另起速度常量 */
+    function tuneCellHtml(p, wide) {
+      const id = `tune_${p.key}`;
+      const vid = `tuneVal_${p.key}`;
+      const label = p.key === 'smoothTauS' ? `${p.label}（0=直通）` : p.label;
+      const head = `<div class="tuneHead"><label for="${id}" title="${esc(p.label)}（${num(p.min)}–${num(p.max)}）">${esc(label)}</label><b id="${vid}">—</b></div>`;
+      if (p.values) {
+        return `<div class="tuneCell${wide ? ' wide' : ''}">${head}<span class="tuneChk"><input type="checkbox" id="${id}"> 开启（圆形）</span></div>`;
+      }
+      return `<div class="tuneCell${wide ? ' wide' : ''}">${head}<input type="range" id="${id}" min="${num(p.min)}" max="${num(p.max)}" step="${num(p.step)}"></div>`;
+    }
+    function buildTunePanel() {
+      if (tuneBuilt) return;
+      tuneBuilt = true;
+      // 两列排布：占整行的项（wide）排最后
+      const cells = [...TUNING_SPEC.filter((p) => !p.wide).map((p) => tuneCellHtml(p, false)), ...TUNING_SPEC.filter((p) => p.wide).map((p) => tuneCellHtml(p, true))];
+      $('tuneBody').innerHTML = '<div class="tuneGrid">' + cells.join('') + '</div>'
+        + '<div class="tuneBtns"><button class="btn" id="btnTuneReset">恢复缺省</button><code id="tuneStr" title="当前生效手感的紧凑串：点一下全选，可贴回网址的 tuning=">—</code></div>'
+        + '<div id="padReadout">手柄未连接（插上并按任意键后出现）</div>'
+        + '<div class="tuneNote">调参时操控用 W/A/S/D、Q/E、R/F；方向键留给滑杆</div>'
+        + '<div class="tuneNote">死区 / 曲线只影响手柄，键盘是满杆 ±1</div>'
+        + '<div class="tuneNote">转向发飘/回弹可试 0.16–0.20；越大越柔但更跟手迟</div>'
+        + '<div class="tuneNote" id="tuneUrlNote"></div>';
+      for (const p of TUNING_SPEC) {
+        const input = $(`tune_${p.key}`);
+        if (p.values) input.onchange = () => { applyTuning({ [p.key]: input.checked ? p.values[1] : p.values[0] }); };
+        else input.oninput = () => { applyTuning({ [p.key]: input.value }); };
+      }
+      $('btnTuneReset').onclick = () => { applyTuning(COCKPIT_TUNING); };
+      $('tuneStr').onclick = () => { selectNode($('tuneStr')); };
+    }
+    /** 面板可视高度按视口现算：左栏（含上面的席位 / 邀请内容）不超出视口；高度不够时只让手感面板内部滚动 */
+    function fitTunePanel() {
+      const panel = $('tunePanel');
+      if (typeof panel.getBoundingClientRect !== 'function' || !Number.isFinite(window.innerHeight)) return;
+      const sum = panel.querySelector('summary');
+      // 从折叠标题的底边往下还有：正文的 margin-top(4) + 左栏 padding-bottom(12) + 底边框(1) + 取整余量 → 一共留 19 px，seatPanel 的底边就落在视口内
+      const top = sum ? sum.getBoundingClientRect().bottom : panel.getBoundingClientRect().top + 24;
+      const px = `${Math.max(120, Math.floor(window.innerHeight - top - 19))}px`;
+      if ($('tuneBody').style.maxHeight !== px) $('tuneBody').style.maxHeight = px;   // 只在变了才写：ResizeObserver 回调不会自己触发自己
+    }
+    function selectNode(el) {
+      try {
+        const sel = window.getSelection ? window.getSelection() : null;
+        if (!sel || typeof document.createRange !== 'function') return;
+        const r = document.createRange();
+        r.selectNodeContents(el);
+        sel.removeAllRanges();
+        sel.addRange(r);
+      } catch (e) { /* 选不中不影响调参 */ }
+    }
+    /** 改手感（滑杆 input / 复选框 change / 恢复缺省 / 钩子 共用）：归一化 → 同步会话 → 回显控件 → 写回地址栏 → 立即刷新手柄读数。加入页无效 */
+    function applyTuning(partial) {
+      if (IS_JOIN) return { ...pageTuning };
+      pageTuning = normalizeTuning(partial, pageTuning);
+      if (session && session.mode === 'driver') session.setTuning(pageTuning);
+      renderTunePanel();
+      syncTuningUrl();
+      refreshPadReadout(true);
+      return { ...pageTuning };
+    }
+    /** 地址栏 tuning= 随动：写当前生效值的紧凑串（只写非缺省项）；等于缺省时移除该参数；其它参数原样保留 */
+    function syncTuningUrl() {
+      const str = tuningToParam(pageTuning);
+      if (str) urlQ.set('tuning', str); else urlQ.delete('tuning');
+      if (typeof history === 'undefined' || !history || typeof history.replaceState !== 'function') return;
+      const q = urlQ.toString();
+      const path = `${location.pathname || ''}${location.hash || ''}`;
+      try { history.replaceState(null, '', q ? `${path}?${q}` : path); } catch (e) { /* 个别环境不许改地址栏：不影响调参 */ }
+    }
+    function renderTunePanel() {
+      for (const p of TUNING_SPEC) {
+        const input = $(`tune_${p.key}`);
+        const v = pageTuning[p.key];
+        if (p.values) input.checked = v === p.values[1];
+        else if (document.activeElement !== input) input.value = String(v);   // 正在拖的滑杆不回写（不抢用户手里的值）
+        $(`tuneVal_${p.key}`).textContent = fmtTuneVal(p, v);
+      }
+      const str = tuningToParam(pageTuning);
+      $('tuneStr').textContent = str || '（全部缺省）';
+      $('tuneBrief').textContent = str || '缺省';
+    }
+    /** 手柄自检读数：原始轴 / 死区曲线后的轴 / 即时指令 / τ 平滑首拍（都按当前生效的 pageTuning 算）+ 持权时上一拍实际下发值 */
+    function padReadout() {
+      const r = gamepadReadout(readGamepad(), IS_JOIN ? COCKPIT_TUNING : pageTuning);
+      const sent = session && session.mode === 'driver' ? session.snapshot().lastControl : null;
+      return { ...r, sent: sent ? { ...sent } : null };
+    }
+    const fmtSigned = (v, d) => `${v >= 0 ? '+' : ''}${Number(v).toFixed(d)}`;
+    function refreshPadReadout(force = false) {
+      if (IS_JOIN) return;
+      const r = padReadout();
+      let txt = PAD_OFF_TEXT;
+      if (r.connected) {
+        const raw = r.rawAxes, m = r.mapped, c = r.command, s = r.shaped;
+        const id = r.id || '（未报告名称）';
+        // 每行都控制在面板宽度内不折行（名称截到 18 字；映射 / 首拍 / 上拍各占短行），这样手柄在线 + 持权时读数也整块可见、不被挤到滚动区外
+        const lines = [
+          `手柄：${id.length > 19 ? `${id.slice(0, 18)}…` : id} · mapping=${r.mapping || '（无）'}`,
+          `原始轴 L(x=${fmtSigned(raw.lx ?? 0, 2)}, y=${fmtSigned(raw.ly ?? 0, 2)}) R(x=${fmtSigned(raw.rx ?? 0, 2)}, y=${fmtSigned(raw.ry ?? 0, 2)})`,
+          `映射 fwd=${fmtSigned(m.forward, 3)} str=${fmtSigned(m.strafe, 3)} up=${fmtSigned(m.up, 3)} yaw=${fmtSigned(m.yaw, 3)}`,
+          `指令 vx=${fmtSigned(c.vx, 2)} vy=${fmtSigned(c.vy, 2)} vz=${fmtSigned(c.vz, 2)} yaw_rate=${fmtSigned(c.yaw_rate, 2)}`,
+        ];
+        if (pageTuning.smoothTauS > 0) {
+          lines.push(`τ=${pageTuning.smoothTauS.toFixed(2)} s 首拍下发（从悬停起步、保持此杆量）`);
+          lines.push(`  vx=${fmtSigned(s.vx, 3)} vy=${fmtSigned(s.vy, 3)} vz=${fmtSigned(s.vz, 3)} yaw=${fmtSigned(s.yaw_rate, 3)}`);
+        }
+        if (r.sent) lines.push(`上拍下发 vx=${fmtSigned(r.sent.vx, 2)} vy=${fmtSigned(r.sent.vy, 2)} vz=${fmtSigned(r.sent.vz, 2)} yaw=${fmtSigned(r.sent.yaw_rate, 2)}`);   // 两位小数才放得下一行
+        txt = lines.join('\n');
+      }
+      if (force || txt !== padReadoutText) { padReadoutText = txt; $('padReadout').textContent = txt; }   // 只在文字变了才写 DOM
+    }
+    function initTunePanel() {
+      buildTunePanel();
+      if (IS_JOIN) { $('tunePanel').style.display = 'none'; return; }   // 联练加入页不应用手感、不显示面板
+      // 左栏上面的内容变高变矮（状态行换行 / 联练邀请出现 / 窗口缩放）时重算面板可视高度
+      window.addEventListener('resize', fitTunePanel);
+      if (typeof ResizeObserver === 'function') new ResizeObserver(() => { fitTunePanel(); }).observe($('seatPanel'));
+      fitTunePanel();
+      $('tuneUrlNote').textContent = TUNE_FROM_URL.ignored.length > 0
+        ? `网址 tuning= 里有 ${TUNE_FROM_URL.ignored.length} 项已忽略（不认识或不合法）：${TUNE_FROM_URL.ignored.join('、')}`
+        : '';
+      renderTunePanel();
+      syncTuningUrl();
+      refreshPadReadout(true);
+    }
+
     // ── 输入：键盘 + 手柄 + 探针注入 ──
     let gamepadErrorReported = false;
     function readGamepad() {
@@ -679,7 +849,8 @@
       return null;
     }
     function currentAxes() {
-      return mergeAxes(axesFromKeys(keysDown), axesFromGamepad(readGamepad()), virtualAxes);
+      // 手柄按当前手感（死区 / 曲线）映射；键盘是满杆 ±1 不受死区曲线影响；虚拟注入原样
+      return mergeAxes(axesFromKeys(keysDown), axesFromGamepad(readGamepad(), pageTuning), virtualAxes);
     }
     function pollGamepadButtons() {
       const pad = readGamepad();
@@ -699,8 +870,12 @@
       window.addEventListener('keydown', (ev) => {
         if (IS_JOIN) return;   // 联练加入页不接收操控输入（飞行操控在驾驶页）
         const tag = ev.target && ev.target.tagName ? ev.target.tagName : '';
-        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+        const type = ev.target && typeof ev.target.type === 'string' ? ev.target.type.toLowerCase() : '';
+        // 只有文本类控件（文本框 / 数字框 / 文本域 / 下拉）不抢按键；手感滑杆（range）与复选框聚焦时 WASD / QE / RF 照常操控
+        if (tag === 'TEXTAREA' || tag === 'SELECT' || (tag === 'INPUT' && type !== 'range' && type !== 'checkbox')) return;
         if (KEY_AXES[ev.code]) {
+          // 方向键留给聚焦中的滑杆微调；复选框上的空格留给复选框勾选（其余按键照常是操控）
+          if ((type === 'range' && /^Arrow/.test(ev.code)) || (type === 'checkbox' && ev.code === 'Space')) return;
           keysDown.add(ev.code);
           ev.preventDefault();
         }
@@ -879,6 +1054,7 @@
         pilotSeat: PILOT_SEAT,
         commanderSeat: COMMANDER_SEAT,
         seats: SEATS,
+        tuning: pageTuning,   // 手感调参：当前生效的手感（URL tuning= / 面板拖动 / 恢复缺省），新会话沿用
         ...(RECORD_CMD_LOG ? { recordCmdLog: RECORD_CMD_LOG } : {}),
         ...(RECORD_EPISODE ? { recordEpisode: RECORD_EPISODE } : {}),
       });
@@ -1008,6 +1184,11 @@
       $('btnChase').onclick = () => window.__setCockpitCam('chase');
       $('btnOnboard').onclick = () => window.__setCockpitCam('onboard');
       setCamUi();
+      // 手柄自检读数：独立 10 Hz 定时器（100 ms），只在文字变了才写 DOM；只在驾驶页起，不占 20 Hz 步进节拍
+      if (!IS_JOIN && padReadoutTimer === null) {
+        padReadoutTimer = setInterval(() => { refreshPadReadout(); }, PAD_READOUT_MS);
+        refreshPadReadout(true);
+      }
     }
 
     // 页面卸载 / 进 bfcache：会话还没结束也要关（服务端据此释放内存并落盘最小占位 manifest）。此刻已无处显示错误：
@@ -1030,7 +1211,11 @@
       get join() { return IS_JOIN ? { sessionId: JOIN_ID, seat: JOIN_SEAT } : null; },
       get inviteLinks() { return inviteLinks.map((l) => ({ ...l })); },
       attach() { return joinSession(); },
-      get tuning() { return { ...COCKPIT_TUNING }; },
+      // 手感调参（2027-01-02）：tuning() = 当前生效值副本；setTuning(partial) / resetTuning() 与面板同一条路（加入页无效，恒缺省）；gamepad() = 手柄自检读数
+      tuning() { return { ...pageTuning }; },
+      setTuning(partial) { return applyTuning(partial); },
+      resetTuning() { return applyTuning(COCKPIT_TUNING); },
+      gamepad() { return padReadout(); },
       get specLoaded() { return !!spec; },
       get stepping() { return loopTimer !== null; },
       get summary() { return { scenarioPath: SCENARIO_PATH, simUrl: SIM_URL, controlHz: CONTROL_HZ, pilotSeat: PILOT_SEAT, commanderSeat: COMMANDER_SEAT, prims: primCount, criticalRules: [...criticalRuleIds] }; },
@@ -1049,6 +1234,9 @@
       exportText() { return session ? session.exportEpisodeText() : null; },
       exportEpisode() { return exportEpisode(); },
     };
+
+    // ── 手感调参面板：脚本一开始就建好并回显 URL tuning=（纯 DOM，不依赖 WebGPU / 会话）──
+    initTunePanel();
 
     // ── 标准启动模板（与 137 页同款：spec → DemoUtils.startup → demo）──
     (async () => {
