@@ -1,16 +1,22 @@
 # 更新日志
 
-版本条目按发布顺序排列：`[Unreleased]` 收纳已合入但尚未定格的改动（2027-01-01 登记：任务阶段展示 M2、91 回放页左栏信息残留修复，以及 90 页 SSE 占位 / 风真值 / `pose=sse` 录制路径五处修复）；`[0.3.0]` 为 2026-12-26 的待发布版本段（统一天气系统 W1–W9，尚未打 tag）；`[0.2.0]` 的条目已于 2026-12-25 定格（相对 tag `v0.1.0`）；`[0.1.0]` 的条目已于 2026-12-20 随 tag `v0.1.0` 定格。格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本（SemVer）。
+版本条目按发布顺序排列：`[Unreleased]` 是空模板，收纳下一版的改动（发布时移入新的版本段并定格）；`[0.4.0]` 为 2027-01-02 的待发布版本段（任务阶段展示 M2、低空训练 M4 两席页面与 90 / 91 页六处修复，已定格，尚未打 tag / 发布）；`[0.3.0]` 为 2026-12-26 的待发布版本段（统一天气系统 W1–W9，尚未打 tag）；`[0.2.0]` 的条目已于 2026-12-25 定格（相对 tag `v0.1.0`）；`[0.1.0]` 的条目已于 2026-12-20 随 tag `v0.1.0` 定格。格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本（SemVer）。
 
 ## [Unreleased]
+
+### Added
+
+### Changed
+
+### Fixed
+
+## [0.4.0] - 2027-01-02
 
 ### Added
 
 - **任务阶段展示 M2 —— 91 回放页阶段条 / 扣分标记跳转 / 评分卡侧栏 + 97 指挥大屏「任务阶段 · 实时扣分」**（平台仓「任务阶段化 + 扣分制评分」的引擎侧展示层，契约见平台仓 `docs/任务阶段化与扣分制评分-设计.md` §6.7、§12；只改示例页与引导页入口，`src/` 零改动；没有 mission 数据的场景两块面板都不显示，旧行为零变化）。`public/examples/91_episodeReplay.html`：① 时间轴面板下方新增阶段条（按 `scorecard.phases` 终态着色：完成 / 超时 / 中止；没有 scorecard 时由帧内 `phase_*` 事件推导）与扣分标记轨道（橙 = 自动扣分、红 = 致命项、紫 = 人工项）——点阶段段跳到该阶段进入时刻，点扣分标记暂停并定位到 `deductions[].t_s`、所属阶段段高亮、播放游标跟随，说明行列出未进入阶段与门控结果；② 右上四宫格下新增评分卡侧栏：结论徽标（合格 / 不合格 / 待评分）、总分与合格线、失败原因（与讲评报告同一套说法）、规则项表（致命标记）、待考官录入的人工项，没有 scorecard 时提示 `cli judge --emit` 补算；③ `hz` 读取补一个来源 `ep.hz`（农场 episode.json 顶层记的是采样率）；探针出口 `__REPLAY_STATE.mission` 与 `window.__REPLAY_MISSION`（jumpTo / simT / playing / model）。`public/examples/97_dashboard.html`：顶栏下新增「任务阶段 · 实时扣分」HUD——阶段链（进行中 / 完成 / 超时 / 失败 / 中止 / 未进入）、门控提示（停等 / 超时放行 / 准静止放行，保留最近一次结果直到下一次门控事件或切场景）、实时扣分累计与明细（按秒项显示违规段起止），`done` 事件的 manifest 收口最终结论 / 总分 / 待考官录入；数据只取 SSE 帧的 `phase`、帧内裁决事件与 `done` manifest，非 mission 场景整块不显示，离线演示编队下带 mission 的场景给出「需在线」提示；`scenario` 参数支持绝对路径（纯文件名行为不变），左栏场景清单加「任务 · 多旋翼巡检」「任务 · 六足两栖侦察」；告警条 `mission_failed` 红色，`rule_deducted` / `phase_timed_out` / `gate_timed_out` 橙色；诊断出口 `__DASH.mission`。`public/scenes/index.html`：指挥大屏卡片文案补任务评分说明 +「任务评分」chip。审查回填：97 断线即清零任务面板、长机帧 `sim_t_s` 倒退（重连后服务端从 t=0 重放）先清零再处理本帧事件、帧状态与实时扣分事件都只认长机帧（`vehicle_id 0`）、`done` manifest 无评分卡时仍在进行的阶段收尾（任务完成记完成，否则记中止）；91 `renderMissionUI` 纳入 `try`，畸形评分卡（如 `manual:[null]`）回落为「无 mission」，两块面板隐藏并清空。验证（平台仓回归车道 e2e-mission-ui 的探针：现场用 `cli run` / `cli judge --emit` 生成数据、期望值取自生成物、headless Chrome 开真页面逐项断言）：39/39 → 回填后 46/46（含真实 90 页农场录制；91 默认 demo 不显示面板 / 故障注入任务逐项对拍与跳转 / 六足任务待评分 / 官方多旋翼任务；97 两个在线场景与同场景 `cli run` 的内核结果逐字段相等、断线重连 0.4 s 内清零且不重复记账、无评分卡收口、离线模式零影响），回填三处先红后绿；本组提交 cherry-pick 到重写后主干（`d6f903c` / `cea353c` / `1a58afa`）后在推送树上复跑：平台探针 40/40（不带 `--real`）、vitest 5 文件 92/92（`pageCoordinateConventions` + 4 个 sensorcam 守卫）；`regression --full` 8/8；`tests/examples/pageCoordinateConventions.spec.ts` 11/11。
 
 - **低空训练 M4 · 操作席页（148）与考官席页（149）—— M3 人工操控通道的两席位单页演示**：新增 `public/examples/148_trainingCockpit.html`（操作席）与 `public/examples/149_examinerDebrief.html`（考官席，纯面板页不依赖 WebGPU），逻辑层拆到 `public/examples/js/cockpit-session.js` 与 `public/examples/js/examiner-debrief.js`（零依赖 ESM，vitest 可直接执行），`public/examples/config.js`「物理仿真」类目与 `public/scenes/index.html` 各登记两张卡；`src/` 零改动。① **操作席**：URL 参数 simUrl / scenario / spec / seed / controlHz / pilotSeat / cmdSeat / cam / droneScale / recordCmdLog / recordEpisode / autostart；墙钟 20 Hz、持权时先发 `/session/:id/cmd`（机体系 FLU 速度指令：vx 前 / vy 左 / vz 上 / yaw_rate 逆时针为正）再 `/session/:id/step`；键盘 WASD·方向键·Q/E 偏航·R/空格/F 升降与手柄（Gamepad API）经同一 `mergeAxes` 合并，手感参数集中在 `COCKPIT_TUNING`；接管 / 交还 / 续飞 / 指挥放行（commander 席 ack）四按钮 + 追拍 / 机载两档视角，HUD 同轴显示阶段清单、门控状态、实时扣分明细（致命项红标取自规则表 / 评分卡的 critical 标志，不写死规则号）与 ext_cmd · control_authority 时间轴，「导出本集」下载逐帧 + 末行 manifest 的 kernel jsonl。② **健壮性**：会话操作经串行闸排队（交还等一拍收尾、下一拍按交还回执的 authority 决定发不发 control），权属指令在途不发 control；step 的 seq 错位 409 按回执 expected_seq 重同步并留痕（丢回执缺帧 → 禁导出并写明原因）；出错停节拍后「恢复步进」接着跑，done / 结束回执丢失 / pagehide 自动 `/session/:id/close`（keepalive、幂等、失败可重试），网络失败不计入「被拒」。③ **考官席**：载入操作席导出的 kernel jsonl 或 91 页同款 FrameRecord episode JSON（`?episode=` 打开即载入），阶段条 / 扣分明细 / 评分卡侧栏与 91 页同口径（帧率声明认 meta.frame_rate_hz / meta.hz / 顶层 frame_rate_hz / 顶层 hz），无评分卡时给「待评分」视图（由 phase_* / rule_deducted 事件推导）与 `cli judge` 补算办法；按 `scorecard.manual[]` 录入人工项，导出 `manual-entries.json` 与合并后的评分卡——校验与合并是平台仓人工项合并实现的逐行等价镜像（不跨仓引用），与平台仓原实现逐字节一致；episode 字段进 innerHTML 前一律转义 / 数值化。④ **守卫**：`tests/examples/trainingCockpitPage.spec.ts`、`tests/examples/examinerDebriefPage.spec.ts` 与抽出内联脚本执行的底座 `tests/examples/pageHarness.ts`（交还竞态、seq 重同步、恢复步进、close、终止帧扣分归属、恶意 episode 转义、HTML 插值静态守卫、与平台仓原实现逐字节金标）。页号取 148 / 149（上游 5e51603 最大号 144；145–147 留给近景页）。
-
-### Changed
 
 ### Fixed
 
