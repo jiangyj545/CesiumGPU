@@ -35,23 +35,25 @@
  *   - 网络层失败（没拿到 HTTP 应答）不计入 rejected（「被拒」只数服务端明确回的 4xx/5xx）。
  *   - 重复的 takeover / release / resume 幂等跳过（不发请求、不写重复 ext_cmd、不撞 409）。
  *
- * 手感调参（2027-01-02，主人边飞边调）：TUNING_SPEC 一张表管「页面控件 / 归一化 / URL 紧凑串 tuning=」，CockpitSession.setTuning 运行期改、
- *   下一拍 control 即生效。缺省值 = 行为与从前逐位相同：diagClamp='square' 不缩放、smoothTauS=0 直通（shapeCommand 原样返回 target）。
- *   斜飞限圆 circle / 一阶指令平滑 τ 只改下发给内核的 control payload；步进节拍与请求超时不属于手感、运行期改不了。
+ * 手感调参（2027-01-02，主人边飞边调；同日按主人试飞拍板把缺省值定为 B 档）：TUNING_SPEC 一张表管「页面控件 / 归一化 / URL 紧凑串 tuning=」，
+ *   CockpitSession.setTuning 运行期改、下一拍 control 即生效。缺省值（COCKPIT_TUNING）= vHoriz 5 / vVert 2.5 / yaw 1.2 / dz 0.08 / expo 1.5 /
+ *   τ 0.16 / circle，等价于 tuning=vHoriz=5,vVert=2.5,yaw=1.2,dz=0.08,expo=1.5,tau=0.16,diag=circle。diagClamp='square' 与 smoothTauS=0
+ *   仍可经面板 / URL 选到（两者同时时下发的 control 与引入调参前逐位相同）。斜飞限圆 circle / 一阶指令平滑 τ 只改下发给内核的 control payload；
+ *   步进节拍与请求超时不属于手感、运行期改不了。
  */
 
-/** 手感参数（集中一处；TODO(M4 手感调参)：偏航力矩修复后按实测响应再调 yaw/加速度手感） */
+/** 手感参数（集中一处；缺省值 2027-01-02 主人试飞后拍板：vHoriz=5,vVert=2.5,yaw=1.2,dz=0.08,expo=1.5,tau=0.16,diag=circle） */
 export const COCKPIT_TUNING = Object.freeze({
   controlHz: 20,          // 步进节拍（与 /session/create 的 control_hz 一致）
-  vHorizMps: 3.0,         // 水平平移速度上限（m/s，机体系 FLU；vx = 前/后，vy = 左/右）
-  vVertMps: 1.5,          // 垂直速度上限（m/s，vz 上升为正）
-  yawRateRadS: 1.0,       // 摇杆 / 按键偏航速率上限（rad/s；sim-kernel 侧 control.yaw_rate 包线 1.5 rad/s）
-  stickDeadzone: 0.12,    // 手柄摇杆死区（|axis| 低于此值视为 0，超出后重新线性映射到 0..1）
-  stickExpo: 1.0,         // 摇杆响应曲线指数（1 = 线性，>1 中心更细腻）
+  vHorizMps: 5.0,         // 水平平移速度上限（m/s，机体系 FLU；vx = 前/后，vy = 左/右）
+  vVertMps: 2.5,          // 垂直速度上限（m/s，vz 上升为正）
+  yawRateRadS: 1.2,       // 摇杆 / 按键偏航速率上限（rad/s；sim-kernel 侧 control.yaw_rate 包线 1.5 rad/s）
+  stickDeadzone: 0.08,    // 手柄摇杆死区（|axis| 低于此值视为 0，超出后重新线性映射到 0..1）
+  stickExpo: 1.5,         // 摇杆响应曲线指数（1 = 线性，>1 中心更细腻）
   requestTimeoutMs: 8000, // 单次 HTTP 请求超时
-  // ↓ 2027-01-02 手感调参新增的两个缺省值：square / 0 都等于「行为与从前逐位相同」
-  diagClamp: 'square',    // 斜飞限圆：square = 两轴各自到上限（方形）；circle = 水平合速度超上限时 vx / vy 同比例缩到上限
-  smoothTauS: 0,          // 页面侧一阶指令平滑时间常数（秒）；0 = 直通（不平滑）
+  // ↓ 手感调参的两个缺省值（2027-01-02 主人拍板：circle 限圆 + τ 0.16 一阶平滑）；square / 0 仍可经面板 / URL 选到
+  diagClamp: 'circle',    // 斜飞限圆：circle = 水平合速度超上限时 vx / vy 同比例缩到上限；square = 两轴各自到上限（方形）
+  smoothTauS: 0.16,       // 页面侧一阶指令平滑时间常数（秒）；0 = 直通（不平滑）
 });
 
 /**

@@ -6,7 +6,7 @@
  *     window.__M4_COCKPIT__ 的键齐全；不引用 mock 兜底、不自造帧；
  *  2. 契约接线：每拍先 /session/:id/cmd（control）再 /session/:id/step；只有本页飞手席持权才发 control；
  *     导出本集 = 页面收到的全部帧逐行 JSON + 末行 manifest；
- *  3. 手感参数集中一处（COCKPIT_TUNING，注明待调）：页面不另起速度常量；
+ *  3. 手感参数集中一处（COCKPIT_TUNING，注明缺省由主人试飞后拍板）：页面不另起速度常量；
  *  4. 入口：config.js 登记两页（物理仿真类目、紧挨 137 之后、各只登记一次）；scenes/index.html 两张卡；
  *  5. 逻辑层 ./js/cockpit-session.js 抽出源码直接执行（喂假 fetch 的会话）：键盘 / 手柄映射 → 机体系 FLU
  *     四元组、控制权门控、指令顺序、HUD 聚合（阶段 / 门控 / 扣分 / 时间轴）、被拒不改状态、导出文本。
@@ -50,6 +50,16 @@ function loadCatalog(): CatalogCategory[] {
 /** 把页面内联 <script> 的源码按原样抽出（不转义、不改写），用于「页面确实调用了逻辑层」的接线断言。 */
 const html = readText(`public/examples/${PAGE}`);
 const logic = readText(LOGIC);
+
+// ───────────── 手感缺省：新缺省（2027-01-02 主人试飞后拍板 B 档）与引入手感调参前的旧缺省 ─────────────
+/** 新缺省 = `tuning=vHoriz=5,vVert=2.5,yaw=1.2,dz=0.08,expo=1.5,tau=0.16,diag=circle`（主人拍板的原话）；测试里写死一份独立期望，不从被测对象抄 */
+const DEFAULT_TUNING = Object.freeze({ controlHz: 20, vHorizMps: 5.0, vVertMps: 2.5, yawRateRadS: 1.2, stickDeadzone: 0.08, stickExpo: 1.5, requestTimeoutMs: 8000, diagClamp: 'circle', smoothTauS: 0.16 });
+/** 拍板时的紧凑串原样（在新缺省下等于「全部缺省」） */
+const DECIDED_PARAM = 'vHoriz=5,vVert=2.5,yaw=1.2,dz=0.08,expo=1.5,tau=0.16,diag=circle';
+/** 旧缺省（引入手感调参前：square + τ=0，3 / 1.5 / 1.0 / 0.12 / 1.0 / 0 / square）：显式传它，保留「与改动前逐位相同」的对拍覆盖 */
+const LEGACY_TUNING = Object.freeze({ controlHz: 20, vHorizMps: 3.0, vVertMps: 1.5, yawRateRadS: 1.0, stickDeadzone: 0.12, stickExpo: 1.0, requestTimeoutMs: 8000, diagClamp: 'square', smoothTauS: 0 });
+/** 旧缺省的紧凑串写法（新缺省下 6 项都非缺省；τ=0 也是非缺省项） */
+const LEGACY_PARAM = 'vHoriz=3,vVert=1.5,yaw=1,dz=0.12,expo=1,tau=0,diag=square';
 
 // ───────────────────────────── 假会话（fake fetch）─────────────────────────────
 type Call = { kind: 'call' | 'resolved'; path: string; body?: any };
@@ -195,10 +205,15 @@ describe('148 操作席页 · 页面能力与契约接线（静态）', () => {
     expect(logic).toContain('return this._stepOnce();');
   });
 
-  it('【不变量】手感参数集中一处并注明待调：COCKPIT_TUNING 只在逻辑层定义，页面不另起速度常量', () => {
+  it('【不变量】手感参数集中一处并注明缺省拍板：COCKPIT_TUNING 只在逻辑层定义，页面不另起速度常量', () => {
     expect(logic).toContain('export const COCKPIT_TUNING = Object.freeze({');
-    expect(logic).toContain('TODO(M4 手感调参)');
+    // 缺省值已由主人 2027-01-02 试飞后拍板（B 档），写在逻辑层这一处；「待调」的 TODO 随之摘掉
+    expect(logic).toContain('缺省值 2027-01-02 主人试飞后拍板：vHoriz=5,vVert=2.5,yaw=1.2,dz=0.08,expo=1.5,tau=0.16,diag=circle');
+    expect(logic).not.toContain('TODO(M4 手感调参)');
     expect(logic.match(/COCKPIT_TUNING\s*=/g)?.length).toBe(1);
+    // 缺省字面量只在逻辑层的 COCKPIT_TUNING 块里：页面一个都不写（滑杆范围 / 缺省全由 TUNING_SPEC 生成）
+    for (const lit of ['vHorizMps: 5.0,', 'vVertMps: 2.5,', 'yawRateRadS: 1.2,', 'stickDeadzone: 0.08,', 'stickExpo: 1.5,', 'diagClamp: \'circle\',', 'smoothTauS: 0.16,']) expect(logic, `逻辑层缺新缺省字面量「${lit}」`).toContain(lit);
+    expect(html).not.toMatch(/stickDeadzone\s*:|stickExpo\s*:|smoothTauS\s*:|diagClamp\s*:/);
     expect(html).toContain('CockpitSession, COCKPIT_TUNING, KEY_AXES, GAMEPAD_MAP, PHASE_LABEL, MODE_LABEL,');
     expect(html).not.toMatch(/vHorizMps\s*:/);
     expect(html).not.toMatch(/vVertMps\s*:/);
@@ -249,11 +264,16 @@ describe('148 操作席页 · 页面能力与契约接线（静态）', () => {
 });
 
 describe('148 操作席页 · 逻辑层 cockpit-session.js（抽出源码直接执行）', () => {
-  it('【状态】COCKPIT_TUNING 冻结、键集固定、缺省值不变（新增 diagClamp=square 与 smoothTauS=0；手感调参的唯一缺省入口）', () => {
+  it('【状态】COCKPIT_TUNING 冻结、键集固定、缺省值 = 主人 2027-01-02 试飞后拍板的 B 档（5 / 2.5 / 1.2 / 0.08 / 1.5 / circle / τ 0.16；手感调参的唯一缺省入口）', () => {
     const t = (cockpit as any).COCKPIT_TUNING;
     expect(Object.keys(t)).toEqual(['controlHz', 'vHorizMps', 'vVertMps', 'yawRateRadS', 'stickDeadzone', 'stickExpo', 'requestTimeoutMs', 'diagClamp', 'smoothTauS']);
     expect(Object.isFrozen(t)).toBe(true);
-    expect(t).toMatchObject({ controlHz: 20, vHorizMps: 3.0, vVertMps: 1.5, yawRateRadS: 1.0, stickDeadzone: 0.12, stickExpo: 1.0, requestTimeoutMs: 8000, diagClamp: 'square', smoothTauS: 0 });
+    // 与主人拍板的 B 档逐项相等（独立期望 DEFAULT_TUNING；节拍 20 Hz / 请求超时 8000 ms 不属手感项、不变）
+    expect(t).toEqual(DEFAULT_TUNING);
+    expect(t).toMatchObject({ controlHz: 20, vHorizMps: 5.0, vVertMps: 2.5, yawRateRadS: 1.2, stickDeadzone: 0.08, stickExpo: 1.5, requestTimeoutMs: 8000, diagClamp: 'circle', smoothTauS: 0.16 });
+    // 主人发来的那串紧凑串：7 项全部显式写出（applied 全 7 项）、结果就是缺省值本身；而缺省值的规范紧凑串是空串（全缺省）
+    expect((cockpit as any).parseTuning(DECIDED_PARAM)).toEqual({ tuning: DEFAULT_TUNING, applied: ['vHorizMps', 'vVertMps', 'yawRateRadS', 'stickDeadzone', 'stickExpo', 'smoothTauS', 'diagClamp'], ignored: [] });
+    expect((cockpit as any).tuningToParam(DEFAULT_TUNING)).toBe('');
     for (const k of ['controlHz', 'vHorizMps', 'vVertMps', 'yawRateRadS', 'stickDeadzone', 'stickExpo', 'requestTimeoutMs']) expect(Number.isFinite(t[k]) && t[k] > 0, `${k} 应为正数`).toBe(true);
     expect(t.stickDeadzone).toBeLessThan(1);
     expect((cockpit as any).EMPTY_AXES).toEqual({ forward: 0, strafe: 0, up: 0, yaw: 0 });
@@ -296,29 +316,45 @@ describe('148 操作席页 · 逻辑层 cockpit-session.js（抽出源码直接�
       buttons: { takeover: 0, release: 1, resume: 2, ack: 3 },
     });
     const z = { forward: 0, strafe: 0, up: 0, yaw: 0 };
-    // 左摇杆推满（axis1 = −1）→ 前进 +1；左摇杆横轴 −0.5 → 左移（死区后重映射）
+    // 缺省（2027-01-02 拍板）：dz=0.08、expo=1.5 —— 越死区后 ((|v|−dz)/(1−dz))^expo
+    const shaped = (mag: number, dz = 0.08, expo = 1.5) => Math.pow((mag - dz) / (1 - dz), expo);
+    expect((cockpit as any).COCKPIT_TUNING).toMatchObject({ stickDeadzone: 0.08, stickExpo: 1.5 });
+    // 左摇杆推满（axis1 = −1）→ 前进 +1；左摇杆横轴 −0.5 → 左移（死区后重映射 + 曲线）
     const a = axesFromGamepad({ axes: [-0.5, -1, 0, 0] });
     expect(a.forward).toBe(1);
-    expect(a.strafe).toBeCloseTo((0.5 - 0.12) / 0.88, 9);
+    expect(a.strafe).toBeCloseTo(shaped(0.5), 12);
+    expect(a.strafe).toBeCloseTo(0.308455, 6);              // ((0.5−0.08)/0.92)^1.5 ≈ 0.308455
     expect(a.up).toBe(0);
     expect(a.yaw).toBe(0);
     // 右摇杆：axis2 = +0.8 → 顺时针（负），axis3 = −0.8 → 上升（正）
     const b = axesFromGamepad({ axes: [0, 0, 0.8, -0.8] });
-    expect(b.yaw).toBeCloseTo(-((0.8 - 0.12) / 0.88), 9);
-    expect(b.up).toBeCloseTo((0.8 - 0.12) / 0.88, 9);
+    expect(b.yaw).toBeCloseTo(-shaped(0.8), 12);
+    expect(b.up).toBeCloseTo(shaped(0.8), 12);
+    expect(shaped(0.8)).toBeCloseTo(0.692336, 6);           // ((0.8−0.08)/0.92)^1.5
     expect(b.forward).toBe(0);
     expect(b.strafe).toBe(0);
-    // 死区内归零；无手柄 / 无 axes / 脏值 → 0；越界 → 限幅 ±1
-    expect(axesFromGamepad({ axes: [0.12, -0.1, 0.05, 0.12] })).toEqual(z);
+    // 死区内归零（缺省死区 0.08：0.08 恰在边界上算死区内；0.05 在内）；0.12 已越界（旧缺省 dz=0.12 时才归零）
+    expect(axesFromGamepad({ axes: [0.08, -0.08, 0.05, 0.08] })).toEqual(z);
+    const justOut = axesFromGamepad({ axes: [0.12, 0, 0, 0] }).strafe;
+    expect(justOut).toBeCloseTo(-shaped(0.12), 12);
+    expect(justOut).toBeCloseTo(-0.009066, 6);              // ((0.12−0.08)/0.92)^1.5 ≈ 0.009066
+    // 显式旧缺省（dz=0.12、expo=1.0、线性）：同样的杆量归零 / 线性重映射 —— 旧行为可经调参复现
+    expect(axesFromGamepad({ axes: [0.12, -0.1, 0.05, 0.12] }, LEGACY_TUNING)).toEqual(z);
+    expect(axesFromGamepad({ axes: [-0.5, -1, 0, 0] }, LEGACY_TUNING).strafe).toBeCloseTo((0.5 - 0.12) / 0.88, 12);
+    expect(axesFromGamepad({ axes: [0, 0, 0.8, -0.8] }, LEGACY_TUNING).up).toBeCloseTo((0.8 - 0.12) / 0.88, 12);
+    // 无手柄 / 无 axes / 脏值 → 0；越界 → 限幅 ±1
     expect(axesFromGamepad(null)).toEqual(z);
     expect(axesFromGamepad({})).toEqual(z);
     expect(axesFromGamepad({ axes: [NaN, 'x', undefined, 3] })).toEqual({ forward: 0, strafe: 0, up: -1, yaw: 0 });
     expect(axesFromGamepad({ axes: [0, -2, 0, 0] }).forward).toBe(1);
-    // expo：同一物理量在指数 2 下 = 线性值的平方（中心更细腻）
-    const lin = axesFromGamepad({ axes: [0, 0, 0, -0.56] }, (cockpit as any).COCKPIT_TUNING).up;
-    const expo = axesFromGamepad({ axes: [0, 0, 0, -0.56] }, { ...(cockpit as any).COCKPIT_TUNING, stickExpo: 2 }).up;
+    // expo：同一物理量在指数 2 下 = 线性值的平方（中心更细腻）——在线性重映射的旧缺省（dz=0.12、expo=1）上对拍 0.5 / 0.25
+    const lin = axesFromGamepad({ axes: [0, 0, 0, -0.56] }, LEGACY_TUNING).up;
+    const expo = axesFromGamepad({ axes: [0, 0, 0, -0.56] }, { ...LEGACY_TUNING, stickExpo: 2 }).up;
     expect(lin).toBeCloseTo(0.5, 9);
     expect(expo).toBeCloseTo(0.25, 9);
+    // 新缺省下同一杆量：dz=0.08、expo=1.5 → ((0.56−0.08)/0.92)^1.5 ≈ 0.376860
+    expect(axesFromGamepad({ axes: [0, 0, 0, -0.56] }).up).toBeCloseTo(shaped(0.56), 12);
+    expect(axesFromGamepad({ axes: [0, 0, 0, -0.56] }).up).toBeCloseTo(0.37686, 6);
   });
 
   it('【转移】mergeAxes：键盘 / 手柄 / 注入三路各轴取绝对值最大者（保方向），空源与缺键忽略', () => {
@@ -354,11 +390,13 @@ describe('148 操作席页 · 逻辑层 cockpit-session.js（抽出源码直接�
       expect(Math.abs(c.vz)).toBeLessThanOrEqual(T.vVertMps);
       expect(Math.abs(c.yaw_rate)).toBeLessThanOrEqual(T.yawRateRadS);
     }
-    // 全反向指令也不出现 −0（JSON 里会是 "0"，不是 "0"/"-0" 混用）
+    // 全反向指令：新缺省 diagClamp='circle' → 水平合速度限到 vHorizMps=5（两轴同缩 5/√2 = 3.535534，方向不变）；
+    // 垂直 / 偏航不受限圆影响，取新缺省 2.5 / 1.2；也不出现 −0（JSON 里是 "0"，不是 "0"/"-0" 混用）
     const back = commandFromAxes({ forward: -1, strafe: -1, up: -1, yaw: -1 });
-    expect(JSON.stringify(back)).toBe(JSON.stringify({ vx: -T.vHorizMps, vy: -T.vHorizMps, vz: -T.vVertMps, yaw_rate: -T.yawRateRadS }));
-    // 六位小数取整：0.1234567 × 3 = 0.3703701 → 0.37037
-    expect(commandFromAxes({ forward: 0.1234567 }).vx).toBe(0.37037);
+    expect(JSON.stringify(back)).toBe(JSON.stringify({ vx: -3.535534, vy: -3.535534, vz: -2.5, yaw_rate: -1.2 }));
+    expect(Math.hypot(back.vx, back.vy)).toBeCloseTo(T.vHorizMps, 6);
+    // 六位小数取整：0.1234567 × 3 = 0.3703701 → 0.37037（单轴、显式旧上限 3 m/s，与缺省无关）
+    expect(commandFromAxes({ forward: 0.1234567 }, { ...T, vHorizMps: 3 }).vx).toBe(0.37037);
   });
 
   it('【状态】attitudeFromQuat：机头朝向（自北顺时针）/ 俯仰 / 滚转；单位化；脏值兜底', () => {
@@ -463,7 +501,8 @@ describe('148 操作席页 · 逻辑层 cockpit-session.js（抽出源码直接�
   it('【转移 · 后置条件】控制权门控与指令顺序：自动态只 step；takeover 后每拍先 control 后 step（等 cmd 回来才 step）；交还后不发；续飞回自动', async () => {
     // 自动态：不发 control
     const srv = fakeServer({ cmdDelayMs: 5, cmd: authCmd() });
-    const s = mkSession({}, { fetchImpl: srv.fetchImpl });
+    // 显式旧缺省（square + τ=0）：本测只管权属门控与指令顺序，control payload 与改动前逐位对拍（不受新缺省 circle / τ=0.16 影响）
+    const s = mkSession({}, { fetchImpl: srv.fetchImpl, tuning: LEGACY_TUNING });
     await s.create();
     await s.tickOnce({ forward: 1, strafe: 1 });
     expect(paths(srv.calls)).toEqual(['create', 'step']);
@@ -2275,16 +2314,33 @@ describe('148 操作席页 · 手感调参（逻辑层：cockpit-session.js 直�
   const C = cockpit as any;
   const KEYS7 = ['vHorizMps', 'vVertMps', 'yawRateRadS', 'stickDeadzone', 'stickExpo', 'smoothTauS', 'diagClamp'];
   const r6 = (x: number) => Math.round(x * 1e6) / 1e6 + 0;
-  const DEF = { vHorizMps: 3, vVertMps: 1.5, yawRateRadS: 1, stickDeadzone: 0.12, stickExpo: 1, smoothTauS: 0, diagClamp: 'square', controlHz: 20, requestTimeoutMs: 8000 };
+  /** 新缺省（主人 2027-01-02 拍板 B 档）：归一化的基准；与模块级 DEFAULT_TUNING 同值、键序不同 */
+  const DEF = { vHorizMps: 5, vVertMps: 2.5, yawRateRadS: 1.2, stickDeadzone: 0.08, stickExpo: 1.5, smoothTauS: 0.16, diagClamp: 'circle', controlHz: 20, requestTimeoutMs: 8000 };
+  const ALPHA16 = 1 - Math.exp(-0.05 / 0.16);   // dt = 0.05 s、新缺省 τ = 0.16 s 的一阶系数 ≈ 0.268384
+  /** 镜像「输入轴 → 目标指令（含 circle 限圆）」：期望值独立算出，不从被测对象抄 */
+  const mirrorTarget = (a: any, t: any) => {
+    const c1 = (x: number) => (Number.isFinite(x) ? Math.max(-1, Math.min(1, x)) : 0);
+    let vx = c1(a.forward) * t.vHorizMps, vy = c1(a.strafe) * t.vHorizMps;
+    if (t.diagClamp === 'circle') { const h = Math.hypot(vx, vy); if (h > t.vHorizMps) { const k = t.vHorizMps / h; vx *= k; vy *= k; } }
+    return { vx: r6(vx), vy: r6(vy), vz: r6(c1(a.up) * t.vVertMps), yaw_rate: r6(c1(a.yaw) * t.yawRateRadS) };
+  };
+  /** 镜像一阶平滑（含「取整后停在原处就朝目标挪一格」）：期望值独立算出 */
+  const mirrorShape = (prev: any, target: any, alpha: number) => Object.fromEntries(CH.map((k) => {
+    const p = prev && Number.isFinite(prev[k]) ? prev[k] : 0, tg = target && Number.isFinite(target[k]) ? target[k] : 0;
+    let v = r6(p + (tg - p) * alpha);
+    if (v === p && tg !== p) v = r6(p + Math.sign(tg - p) * 1e-6);
+    return [k, v];
+  }));
   const ALPHA02 = 1 - Math.exp(-0.05 / 0.2);   // dt = 0.05 s、τ = 0.2 s 的一阶系数 ≈ 0.221199
   const CH = ['vx', 'vy', 'vz', 'yaw_rate'];
   const ctl = (srv: any) => srv.calls.filter((c: any) => c.kind === 'call' && /\/cmd$/.test(c.path) && c.body && c.body.kind === 'control').map((c: any) => c.body.payload);
   const ax = (o: Partial<{ forward: number; strafe: number; up: number; yaw: number }> = {}) => ({ forward: 0, strafe: 0, up: 0, yaw: 0, ...o });
 
-  it('【前置条件】TUNING_SPEC：7 个可调项（键 / 别名 / 范围 / 步长 / 缺省 / 单位）与 COCKPIT_TUNING 一致，上限不超服务端包线；缺省只新增 diagClamp=square 与 smoothTauS=0', () => {
+  it('【前置条件】TUNING_SPEC：7 个可调项（键 / 别名 / 范围 / 步长 / 缺省 / 单位）与 COCKPIT_TUNING 一致，上限不超服务端包线；缺省 = 主人 2027-01-02 拍板的 B 档（diagClamp=circle、smoothTauS=0.16）', () => {
     const T = C.COCKPIT_TUNING;
     expect(Object.keys(T)).toEqual(['controlHz', 'vHorizMps', 'vVertMps', 'yawRateRadS', 'stickDeadzone', 'stickExpo', 'requestTimeoutMs', 'diagClamp', 'smoothTauS']);
-    expect(T).toMatchObject({ controlHz: 20, vHorizMps: 3.0, vVertMps: 1.5, yawRateRadS: 1.0, stickDeadzone: 0.12, stickExpo: 1.0, requestTimeoutMs: 8000, diagClamp: 'square', smoothTauS: 0 });
+    expect(T).toEqual(DEFAULT_TUNING);                        // 缺省 = 主人拍板的 B 档（节拍 / 超时不变）
+    expect(T).toMatchObject({ controlHz: 20, vHorizMps: 5.0, vVertMps: 2.5, yawRateRadS: 1.2, stickDeadzone: 0.08, stickExpo: 1.5, requestTimeoutMs: 8000, diagClamp: 'circle', smoothTauS: 0.16 });
     expect(Object.isFrozen(T)).toBe(true);
     expect(Object.isFrozen(C.TUNING_SPEC)).toBe(true);
     const table: Record<string, any[]> = {
@@ -2318,6 +2374,9 @@ describe('148 操作席页 · 手感调参（逻辑层：cockpit-session.js 直�
     }
     expect(new Set(aliases).size).toBe(7);
     expect(aliases).toEqual(['vHoriz', 'vVert', 'yaw', 'dz', 'expo', 'tau', 'diag']);
+    // 7 项缺省逐一钉死 = vHoriz=5,vVert=2.5,yaw=1.2,dz=0.08,expo=1.5,tau=0.16,diag=circle；都落在步长格点上（上面已验）
+    expect(Object.fromEntries(C.TUNING_SPEC.map((p: any) => [p.key, p.def]))).toEqual({ vHorizMps: 5, vVertMps: 2.5, yawRateRadS: 1.2, stickDeadzone: 0.08, stickExpo: 1.5, smoothTauS: 0.16, diagClamp: 'circle' });
+    expect(C.tuningToParam(Object.fromEntries(C.TUNING_SPEC.map((p: any) => [p.key, p.def])))).toBe('');   // 全缺省 → 空串
     // 服务端包线：control 每轴 ≤ 10 m/s、yaw_rate ≤ 1.5 rad/s
     expect(C.TUNING_SPEC[0].max).toBeLessThanOrEqual(10);
     expect(C.TUNING_SPEC[1].max).toBeLessThanOrEqual(10);
@@ -2343,14 +2402,20 @@ describe('148 操作席页 · 手感调参（逻辑层：cockpit-session.js 直�
     // 非有限 / 非法 → 回退 base
     const base6 = { ...C.COCKPIT_TUNING, vHorizMps: 6, vVertMps: 3, stickExpo: 2, diagClamp: 'circle' };
     expect(n({ vHorizMps: NaN, vVertMps: Infinity, yawRateRadS: 'abc', stickDeadzone: undefined, stickExpo: null, smoothTauS: {}, diagClamp: 'round' }, base6)).toEqual({ ...DEF, vHorizMps: 6, vVertMps: 3, stickExpo: 2, diagClamp: 'circle' });
-    expect(n({ vHorizMps: NaN }).vHorizMps).toBe(3);
-    expect(n({ smoothTauS: -Infinity }).smoothTauS).toBe(0);
+    expect(n({ vHorizMps: NaN }).vHorizMps).toBe(5);                      // 回退缺省（新缺省 5）
+    expect(n({ smoothTauS: -Infinity }).smoothTauS).toBe(0.16);
     // 滑杆给的是字符串：认数字串，空串 / 空白 / 垃圾串回退
     expect(n({ vHorizMps: '4.5', smoothTauS: '0.2' })).toMatchObject({ vHorizMps: 4.5, smoothTauS: 0.2 });
-    expect(n({ vHorizMps: '', vVertMps: '  ', yawRateRadS: '5abc' })).toMatchObject({ vHorizMps: 3, vVertMps: 1.5, yawRateRadS: 1 });
-    // diagClamp 只认两个值
+    expect(n({ vHorizMps: '', vVertMps: '  ', yawRateRadS: '5abc' })).toMatchObject({ vHorizMps: 5, vVertMps: 2.5, yawRateRadS: 1.2 });
+    // diagClamp 只认两个值：合法值原样生效（square 在新缺省下是非缺省项，照样可选）；非法值回退 base（缺省 base = circle；显式 square 的 base 仍是 square）
     expect(n({ diagClamp: 'circle' }).diagClamp).toBe('circle');
-    for (const bad of ['CIRCLE', 'round', 1, true, null]) expect(n({ diagClamp: bad }).diagClamp).toBe('square');
+    expect(n({ diagClamp: 'square' }).diagClamp).toBe('square');
+    for (const bad of ['CIRCLE', 'round', 1, true, null]) {
+      expect(n({ diagClamp: bad }).diagClamp).toBe('circle');
+      expect(n({ diagClamp: bad }, { ...C.COCKPIT_TUNING, diagClamp: 'square' }).diagClamp).toBe('square');
+    }
+    // 旧缺省要逐项显式给才回得去（不再是「不给就是旧值」）
+    expect(n({ vHorizMps: 3, vVertMps: 1.5, yawRateRadS: 1, stickDeadzone: 0.12, stickExpo: 1, smoothTauS: 0, diagClamp: 'square' })).toEqual(LEGACY_TUNING);
     // controlHz / requestTimeoutMs 不接受运行期修改：保持 base
     expect(n({ controlHz: 50, requestTimeoutMs: 1, vHorizMps: 4 })).toEqual({ ...DEF, vHorizMps: 4 });
     expect(n({ controlHz: 50, requestTimeoutMs: 1 }, { ...C.COCKPIT_TUNING, controlHz: 10, requestTimeoutMs: 50 })).toEqual({ ...DEF, controlHz: 10, requestTimeoutMs: 50 });
@@ -2362,6 +2427,10 @@ describe('148 操作席页 · 手感调参（逻辑层：cockpit-session.js 直�
       tuning: { ...DEF, vHorizMps: 5, vVertMps: 2.5, yawRateRadS: 1.2, stickDeadzone: 0.08, stickExpo: 1.5, smoothTauS: 0.2, diagClamp: 'circle' },
       applied: KEYS7, ignored: [],
     });
+    // 主人拍板的原串：7 项写全且都等于新缺省 → tuning = DEF、applied 仍记全 7 项；空串 = 缺省
+    expect(p(DECIDED_PARAM)).toEqual({ tuning: DEF, applied: KEYS7, ignored: [] });
+    // 旧缺省的写法现在是「全非缺省」组合：逐项生效（含 tau=0）
+    expect(p(LEGACY_PARAM)).toEqual({ tuning: LEGACY_TUNING, applied: KEYS7, ignored: [] });
     expect(p('vHorizMps=4, vVertMps=2 , yawRateRadS=0.8,stickDeadzone=0.1,stickExpo=2,smoothTauS=0.1,diagClamp=circle')).toEqual({
       tuning: { ...DEF, vHorizMps: 4, vVertMps: 2, yawRateRadS: 0.8, stickDeadzone: 0.1, stickExpo: 2, smoothTauS: 0.1, diagClamp: 'circle' },
       applied: KEYS7, ignored: [],
@@ -2376,25 +2445,34 @@ describe('148 操作席页 · 手感调参（逻辑层：cockpit-session.js 直�
     // 混排：合法的生效、非法的回报；同一项后写的赢（applied 不重复）
     expect(p('vHoriz=2,foo=1,expo=1.5,vHoriz=4,bad')).toEqual({ tuning: { ...DEF, vHorizMps: 4, stickExpo: 1.5 }, applied: ['vHorizMps', 'stickExpo'], ignored: ['foo=1', 'bad'] });
     // base：没写到的项沿用 base
-    expect(p('vHoriz=4', { ...C.COCKPIT_TUNING, vVertMps: 2.5 }).tuning).toEqual({ ...DEF, vHorizMps: 4, vVertMps: 2.5 });
-    expect(p('vHoriz=4', { ...C.COCKPIT_TUNING, vVertMps: 2.5 }).applied).toEqual(['vHorizMps']);
+    // vVertMps=1.5 是旧缺省、现在不是缺省 —— 才分得清「沿用 base」与「回缺省」
+    expect(p('vHoriz=4', { ...C.COCKPIT_TUNING, vVertMps: 1.5 }).tuning).toEqual({ ...DEF, vHorizMps: 4, vVertMps: 1.5 });
+    expect(p('vHoriz=4', { ...C.COCKPIT_TUNING, vVertMps: 1.5 }).applied).toEqual(['vHorizMps']);
   });
 
-  it('【后置条件】tuningToParam：只写与缺省不同的项（别名、按 TUNING_SPEC 顺序）；往返 parse(tuningToParam(x)).tuning 深等于 x', () => {
+  it('【后置条件】tuningToParam：只写与缺省（B 档）不同的项（别名、按 TUNING_SPEC 顺序）；往返 parse(tuningToParam(x)).tuning 深等于 x', () => {
     const tp = C.tuningToParam;
     expect(tp(C.COCKPIT_TUNING)).toBe('');
     expect(tp(C.normalizeTuning({}))).toBe('');
-    expect(tp({ vHorizMps: 5 })).toBe('vHoriz=5');
-    expect(tp({ diagClamp: 'circle' })).toBe('diag=circle');
+    expect(tp({ vHorizMps: 3 })).toBe('vHoriz=3');                      // 旧缺省值现在是非缺省项
+    expect(tp({ diagClamp: 'square' })).toBe('diag=square');
     expect(tp({ smoothTauS: 0.2 })).toBe('tau=0.2');
-    const ALL = 'vHoriz=5,vVert=2.5,yaw=1.2,dz=0.08,expo=1.5,tau=0.2,diag=circle';
+    expect(tp({ smoothTauS: 0 })).toBe('tau=0');                        // τ=0（直通）也是非缺省项：要显式写出才选得到
+    // 与缺省（B 档）同值的项不写：单项不写、主人拍板的全串也不写
+    expect(tp({ vHorizMps: 5 })).toBe('');
+    expect(tp({ diagClamp: 'circle' })).toBe('');
+    expect(tp({ smoothTauS: 0.16 })).toBe('');
+    expect(tp(C.parseTuning(DECIDED_PARAM).tuning)).toBe('');
+    // 全部非缺省的串（旧缺省的写法）：往返原样
+    const ALL = LEGACY_PARAM;
     expect(tp(C.parseTuning(ALL).tuning)).toBe(ALL);
     // 乱序 / 全名 / 越界写法 → 规范成同一串（地址栏里只有这一种写法）
-    expect(tp(C.parseTuning('diag=circle,expo=1.5,vHorizMps=50,tau=0.2,yaw=1.2,dz=0.08,vVert=2.5').tuning)).toBe('vHoriz=10,vVert=2.5,yaw=1.2,dz=0.08,expo=1.5,tau=0.2,diag=circle');
+    expect(tp(C.parseTuning('diag=square,expo=1,vHorizMps=50,tau=0,yaw=1,dz=0.12,vVert=1.5').tuning)).toBe('vHoriz=10,vVert=1.5,yaw=1,dz=0.12,expo=1,tau=0,diag=square');
     // 往返：缺省、逐项单独改、全改、若干格点组合
     const samples: any[] = [{}];
-    for (const k of KEYS7) for (const v of (k === 'diagClamp' ? ['circle'] : [0.5, 1, 2.7, 9])) samples.push({ [k]: v });
-    samples.push({ vHorizMps: 7.3, vVertMps: 0.4, yawRateRadS: 0.85, stickDeadzone: 0.33, stickExpo: 2.35, smoothTauS: 0.36, diagClamp: 'circle' });
+    for (const k of KEYS7) for (const v of (k === 'diagClamp' ? ['square'] : [0.5, 1, 2.7, 9])) samples.push({ [k]: v });
+    samples.push({ vHorizMps: 7.3, vVertMps: 0.4, yawRateRadS: 0.85, stickDeadzone: 0.33, stickExpo: 2.35, smoothTauS: 0.36, diagClamp: 'square' });
+    samples.push(C.parseTuning(DECIDED_PARAM).tuning);                    // 全缺省：紧凑串是空串，parse('') 回来仍是它
     for (const s of samples) {
       const x = C.normalizeTuning(s);
       const str = tp(x);
@@ -2403,18 +2481,24 @@ describe('148 操作席页 · 手感调参（逻辑层：cockpit-session.js 直�
       expect(back.ignored, str).toEqual([]);
       expect(tp(back.tuning), str).toBe(str);
     }
-    expect(tp(C.parseTuning('vHoriz=10,vVert=5,yaw=1.5,dz=0.4,expo=3,tau=0.4,diag=circle').tuning)).toBe('vHoriz=10,vVert=5,yaw=1.5,dz=0.4,expo=3,tau=0.4,diag=circle');
+    expect(tp(C.parseTuning('vHoriz=10,vVert=5,yaw=1.5,dz=0.4,expo=3,tau=0.4,diag=square').tuning)).toBe('vHoriz=10,vVert=5,yaw=1.5,dz=0.4,expo=3,tau=0.4,diag=square');   // 七项全非缺省才七项都写
     // 输入未归一化：先归一化再写（不会写出越界值 / 非法枚举）
     expect(tp({ vHorizMps: 99, diagClamp: 'x' })).toBe('vHoriz=10');
   });
 
-  it('【后置条件】commandFromAxes：缺省 square 输出与改动前逐位相同（与旧算式逐位对拍）；circle 在合速度超上限时 vx / vy 同比例缩到 hypot = vHorizMps（方向不变）；单轴与 square 相同', () => {
+  it('【后置条件】commandFromAxes：显式 square 输出与改动前逐位相同（旧缺省 / 新缺省只把限圆改回 square；与旧算式逐位对拍）；circle 在合速度超上限时 vx / vy 同比例缩到 hypot = vHorizMps（方向不变）；单轴与 square 相同；新缺省即 circle', () => {
     const legacy = (a: any, t: any) => {
       const c1 = (x: number) => (Number.isFinite(x) ? Math.max(-1, Math.min(1, x)) : 0);
       return { vx: r6(c1(a.forward) * t.vHorizMps), vy: r6(c1(a.strafe) * t.vHorizMps), vz: r6(c1(a.up) * t.vVertMps), yaw_rate: r6(c1(a.yaw) * t.yawRateRadS) };
     };
     const grid = [0, 0.25, 0.6, 1, -1, -0.3, 1e-9, NaN, Infinity, undefined, 7];
-    const tunings = [C.COCKPIT_TUNING, C.normalizeTuning({}), C.normalizeTuning({ vHorizMps: 5, vVertMps: 4, yawRateRadS: 1.5, smoothTauS: 0.2 }), { vHorizMps: 7, vVertMps: 2, yawRateRadS: 0.9 }, { ...C.normalizeTuning({ vHorizMps: 6 }), diagClamp: undefined }];
+    // square 不再是缺省：逐个显式给 diagClamp='square'（旧缺省 / 新缺省只改限圆 / 另给上限 / 脏枚举值）
+    const SQ = { diagClamp: 'square' };
+    const tunings = [
+      LEGACY_TUNING, { ...C.COCKPIT_TUNING, ...SQ }, C.normalizeTuning(SQ),
+      C.normalizeTuning({ ...SQ, vHorizMps: 5, vVertMps: 4, yawRateRadS: 1.5, smoothTauS: 0.2 }), { ...SQ, vHorizMps: 7, vVertMps: 2, yawRateRadS: 0.9 },
+      { ...C.normalizeTuning({ vHorizMps: 6 }), diagClamp: undefined },
+    ];
     let n = 0;
     for (const t of tunings) for (const f of grid) for (const s of grid) for (const u of [0, 1, -0.5]) for (const y of [0, 1, -1]) {
       const got = C.commandFromAxes({ forward: f, strafe: s, up: u, yaw: y }, t);
@@ -2423,8 +2507,19 @@ describe('148 操作席页 · 手感调参（逻辑层：cockpit-session.js 直�
       n += 1;
     }
     expect(n).toBeGreaterThan(5000);
-    // circle：满杆斜飞 → 合速度恰为上限、两轴同比例、方向不变
-    const cir = C.normalizeTuning({ diagClamp: 'circle' });
+    // 新缺省（2027-01-02 拍板）就是 circle：满杆斜飞 W+D（带 R 升、Q 转向）被限到合速度 vHorizMps=5、方向不变；单轴满杆不受限圆影响
+    expect(C.COCKPIT_TUNING.diagClamp).toBe('circle');
+    const D0 = C.commandFromAxes(ax({ forward: 1, strafe: -1, up: 1, yaw: 1 }));
+    expect(D0).toEqual({ vx: 3.535534, vy: -3.535534, vz: 2.5, yaw_rate: 1.2 });
+    expect(Math.hypot(D0.vx, D0.vy)).toBeCloseTo(5, 6);
+    expect(D0.vx / D0.vy).toBe(-1);
+    expect(C.commandFromAxes(ax({ forward: 1 }))).toEqual({ vx: 5, vy: 0, vz: 0, yaw_rate: 0 });
+    expect(C.commandFromAxes(ax({ strafe: -0.5, up: -1 }))).toEqual({ vx: 0, vy: -2.5, vz: -2.5, yaw_rate: 0 });
+    // 同一杆量在限圆改回 square 时是 (5, −5) —— 限圆确实生效
+    expect(C.commandFromAxes(ax({ forward: 1, strafe: -1, up: 1, yaw: 1 }), { ...C.COCKPIT_TUNING, ...SQ })).toEqual({ vx: 5, vy: -5, vz: 2.5, yaw_rate: 1.2 });
+    expect(D0).toEqual(C.commandFromAxes(ax({ forward: 1, strafe: -1, up: 1, yaw: 1 }), { ...LEGACY_TUNING, diagClamp: 'circle', vHorizMps: 5, vVertMps: 2.5, yawRateRadS: 1.2 }));
+    // circle：满杆斜飞 → 合速度恰为上限、两轴同比例、方向不变（上限显式取旧缺省 3 m/s：下面的数值按 3 写）
+    const cir = { ...LEGACY_TUNING, diagClamp: 'circle' };
     const d = C.commandFromAxes(ax({ forward: 1, strafe: 1 }), cir);
     expect(d).toEqual({ vx: 2.12132, vy: 2.12132, vz: 0, yaw_rate: 0 });
     expect(Math.hypot(d.vx, d.vy)).toBeLessThanOrEqual(3);
@@ -2433,9 +2528,9 @@ describe('148 操作席页 · 手感调参（逻辑层：cockpit-session.js 直�
     expect(C.commandFromAxes(ax({ forward: 0.8, strafe: 0.8 }), cir)).toEqual({ vx: 2.12132, vy: 2.12132, vz: 0, yaw_rate: 0 });
     // 0.6 / 0.6：方形合速度 2.546 未超上限 3 → 不缩放，与 square 逐位相同
     expect(C.commandFromAxes(ax({ forward: 0.6, strafe: 0.6 }), cir)).toEqual({ vx: 1.8, vy: 1.8, vz: 0, yaw_rate: 0 });
-    expect(C.commandFromAxes(ax({ forward: 0.6, strafe: 0.6 }), cir)).toEqual(C.commandFromAxes(ax({ forward: 0.6, strafe: 0.6 }), C.COCKPIT_TUNING));
+    expect(C.commandFromAxes(ax({ forward: 0.6, strafe: 0.6 }), cir)).toEqual(C.commandFromAxes(ax({ forward: 0.6, strafe: 0.6 }), { ...cir, diagClamp: 'square' }));
     // 反向斜飞、其它上限：方向保持（比值不变）、合速度 ≤ 上限
-    const d5 = C.commandFromAxes(ax({ forward: 1, strafe: -1 }), C.normalizeTuning({ diagClamp: 'circle', vHorizMps: 5 }));
+    const d5 = C.commandFromAxes(ax({ forward: 1, strafe: -1 }), { ...cir, vHorizMps: 5 });
     expect(d5).toEqual({ vx: 3.535534, vy: -3.535534, vz: 0, yaw_rate: 0 });
     expect(Math.hypot(d5.vx, d5.vy)).toBeLessThanOrEqual(5 + 1e-6);
     const d9 = C.commandFromAxes(ax({ forward: 0.5, strafe: -0.9 }), cir);
@@ -2460,9 +2555,10 @@ describe('148 操作席页 · 手感调参（逻辑层：cockpit-session.js 直�
   });
 
   it('【状态】手柄映射：raw 0.5 在 dz=0.12、expo 1 / 1.5 / 2 下的值 = ((0.5−dz)/(1−dz))^expo；改死区 / 曲线只影响手柄，键盘仍是满杆 ±1', () => {
+    // 旧缺省死区 0.12 显式给（新缺省是 0.08）：同一 raw 0.5 在 expo 1 / 1.5 / 2 下
     const re = (0.5 - 0.12) / (1 - 0.12);
     for (const [expo, want] of [[1, re], [1.5, Math.pow(re, 1.5)], [2, re * re]] as Array<[number, number]>) {
-      const t = C.normalizeTuning({ stickExpo: expo });
+      const t = C.normalizeTuning({ stickDeadzone: 0.12, stickExpo: expo });
       const a = C.axesFromGamepad({ axes: [-0.5, -0.5, -0.5, -0.5] }, t);
       for (const k of ['forward', 'strafe', 'up', 'yaw']) expect(a[k], `expo=${expo} ${k}`).toBeCloseTo(want, 12);
       expect(C.axesFromGamepad({ axes: [0.5, 0.5, 0.5, 0.5] }, t).forward, `expo=${expo} 反推`).toBeCloseTo(-want, 12);
@@ -2470,49 +2566,83 @@ describe('148 操作席页 · 手感调参（逻辑层：cockpit-session.js 直�
     expect(Math.pow(re, 1.5)).toBeCloseTo(0.28376, 5);
     expect(re * re).toBeCloseTo(0.186467, 5);
     expect(re).toBeCloseTo(0.431818, 6);
+    // 新缺省（dz=0.08、expo=1.5）：raw 0.5 → ((0.5−0.08)/0.92)^1.5 ≈ 0.308455；四轴同值、反推同值反号
+    const reNew = Math.pow((0.5 - 0.08) / (1 - 0.08), 1.5);
+    for (const k of ['forward', 'strafe', 'up', 'yaw']) {
+      expect(C.axesFromGamepad({ axes: [-0.5, -0.5, -0.5, -0.5] })[k], `新缺省 ${k}`).toBeCloseTo(reNew, 12);
+      expect(C.axesFromGamepad({ axes: [0.5, 0.5, 0.5, 0.5] })[k], `新缺省反推 ${k}`).toBeCloseTo(-reNew, 12);
+    }
+    expect(reNew).toBeCloseTo(0.308455, 6);
     // 死区内的量归零；死区外的重新映射到 0..1
-    const dz2 = C.normalizeTuning({ stickDeadzone: 0.2 });
+    const dz2 = C.normalizeTuning({ stickDeadzone: 0.2, stickExpo: 1 });   // 死区 0.2 + 线性（新缺省 expo 是 1.5，显式改回 1 才是线性重映射）
     expect(C.axesFromGamepad({ axes: [-0.5, 0, 0, 0] }, dz2).strafe).toBeCloseTo((0.5 - 0.2) / 0.8, 12);
     expect(C.axesFromGamepad({ axes: [-0.2, 0, 0, 0] }, dz2).strafe).toBe(0);
     // 键盘不受死区 / 曲线影响：满杆
-    const t2 = C.normalizeTuning({ stickDeadzone: 0.4, stickExpo: 3, vHorizMps: 5 });
+    const t2 = C.normalizeTuning({ stickDeadzone: 0.4, stickExpo: 3, vHorizMps: 5, vVertMps: 1.5, yawRateRadS: 1, diagClamp: 'square' });   // 限圆 / 上限显式给
     expect(C.axesFromKeys(['KeyW'])).toEqual({ forward: 1, strafe: 0, up: 0, yaw: 0 });
     expect(C.commandFromAxes(C.axesFromKeys(['KeyW', 'KeyD', 'KeyR', 'KeyQ']), t2)).toEqual({ vx: 5, vy: -5, vz: 1.5, yaw_rate: 1 });
+    // 键盘满杆在新缺省下 = circle + 新上限：W+D+R+Q → (5/√2, −5/√2, 2.5, 1.2)
+    expect(C.commandFromAxes(C.axesFromKeys(['KeyW', 'KeyD', 'KeyR', 'KeyQ']))).toEqual({ vx: 3.535534, vy: -3.535534, vz: 2.5, yaw_rate: 1.2 });
   });
 
-  it('【转移】setTuning：运行期改 → 下一拍 control payload 即按新值（速度 / 转向 / 斜飞限圆）；未给的键保持当前值、非法值不动；getTuning / 快照 tuning 同步', async () => {
+  it('【转移】setTuning：运行期改 → 下一拍 control payload 即按新值（速度 / 转向 / 斜飞限圆；缺省 τ=0.16 下是朝新目标走一步，τ=0 下即直通）；未给的键保持当前值、非法值不动；getTuning / 快照 tuning 同步', async () => {
     const srv = fakeServer({ cmd: authCmd() });
-    const s = mkSession({}, { fetchImpl: srv.fetchImpl });
+    const s = mkSession({}, { fetchImpl: srv.fetchImpl });          // 新缺省：circle + τ=0.16
     await s.create();
     expect(s.getTuning()).toEqual(DEF);
     expect(s.snapshot().tuning).toEqual(DEF);
     expect(s.getTuning()).not.toBe(s.getTuning());           // 每次给副本：外部改不进来
     s.getTuning().vHorizMps = 99;
-    expect(s.getTuning().vHorizMps).toBe(3);
+    expect(s.getTuning().vHorizMps).toBe(5);
+    // 缺省自带 τ=0.16 平滑：持权首拍 = 目标 × α16（≈ 0.268384）；运行期改上限 → 下一拍的目标跟着变，下发值 = 上一拍朝新目标走一步
     await s.takeover();
+    await s.tickOnce(ax({ forward: 1 }));
+    const q1 = ctl(srv).at(-1);
+    expect(q1).toEqual(mirrorShape(null, { vx: 5, vy: 0, vz: 0, yaw_rate: 0 }, ALPHA16));
+    expect(q1).toEqual({ vx: 1.341922, vy: 0, vz: 0, yaw_rate: 0 });
+    s.setTuning({ vHorizMps: 6 });
+    expect(s.getTuning()).toEqual({ ...DEF, vHorizMps: 6 });
+    await s.tickOnce(ax({ forward: 1 }));
+    expect(ctl(srv).at(-1)).toEqual(mirrorShape(q1, { vx: 6, vy: 0, vz: 0, yaw_rate: 0 }, ALPHA16));
+    expect(ctl(srv).at(-1).vx).toBeGreaterThan(q1.vx);
+    // 显式关掉平滑、换回方形：下面逐步验「改哪项、下一拍 payload 就按哪项」——数值一眼可核
+    s.setTuning({ vHorizMps: 3, vVertMps: 1.5, yawRateRadS: 1, stickDeadzone: 0.12, stickExpo: 1, smoothTauS: 0, diagClamp: 'square' });
+    expect(s.getTuning()).toEqual(LEGACY_TUNING);            // 7 项全给：运行期也回得到旧缺省
     await s.tickOnce(ax({ forward: 1, strafe: 0.5 }));
     expect(ctl(srv).at(-1)).toEqual({ vx: 3, vy: 1.5, vz: 0, yaw_rate: 0 });
-    s.setTuning({ vHorizMps: 5, vVertMps: 2.5, yawRateRadS: 1.2 });
-    expect(s.getTuning()).toEqual({ ...DEF, vHorizMps: 5, vVertMps: 2.5, yawRateRadS: 1.2 });
-    expect(s.snapshot().tuning).toEqual({ ...DEF, vHorizMps: 5, vVertMps: 2.5, yawRateRadS: 1.2 });
+    s.setTuning({ vHorizMps: 5, vVertMps: 2.5, yawRateRadS: 1.2, stickDeadzone: 0.08, stickExpo: 1.5 });
+    expect(s.getTuning()).toEqual({ ...DEF, smoothTauS: 0, diagClamp: 'square' });   // 速度 / 转向 / 死区 / 曲线回新缺省，τ 与限圆保持显式给的旧值
+    expect(s.snapshot().tuning).toEqual({ ...DEF, smoothTauS: 0, diagClamp: 'square' });
     await s.tickOnce(ax({ forward: 1, strafe: 0.5, up: -1, yaw: 1 }));
     expect(ctl(srv).at(-1)).toEqual({ vx: 5, vy: 2.5, vz: -2.5, yaw_rate: 1.2 });
-    // 斜飞限圆：满杆斜飞合速度 = 上限 5
+    // 斜飞限圆：换成 circle → 满杆斜飞合速度 = 上限 5
     s.setTuning({ diagClamp: 'circle' });
     await s.tickOnce(ax({ forward: 1, strafe: -1 }));
     expect(ctl(srv).at(-1)).toEqual({ vx: 3.535534, vy: -3.535534, vz: 0, yaw_rate: 0 });
     // 只改一项：其余保持
-    s.setTuning({ stickExpo: 1.5 });
-    expect(s.getTuning()).toEqual({ ...DEF, vHorizMps: 5, vVertMps: 2.5, yawRateRadS: 1.2, stickExpo: 1.5, diagClamp: 'circle' });
+    s.setTuning({ stickExpo: 2 });
+    expect(s.getTuning()).toEqual({ ...DEF, stickExpo: 2, smoothTauS: 0 });
     // 非法回退当前值、越界 clamp、想改节拍与超时无效
     s.setTuning({ vHorizMps: 'abc', vVertMps: 99, controlHz: 50, requestTimeoutMs: 1 });
-    expect(s.getTuning()).toEqual({ ...DEF, vHorizMps: 5, vVertMps: 5, yawRateRadS: 1.2, stickExpo: 1.5, diagClamp: 'circle' });
+    expect(s.getTuning()).toEqual({ ...DEF, vVertMps: 5, stickExpo: 2, smoothTauS: 0 });
     s.setTuning(undefined);
     expect(s.getTuning().vHorizMps).toBe(5);
+    // 运行期把 τ 调回缺省 0.16：下一拍重新从当前下发值平滑起步（朝新目标走一步，不跳变）
+    s.setTuning({ smoothTauS: 0.16 });
+    expect(s.getTuning()).toEqual({ ...DEF, vVertMps: 5, stickExpo: 2 });   // 垂直上限仍是上一步 clamp 出来的 5、曲线仍是 2：没给的项保持当前值
+    const qPrev = ctl(srv).at(-1);
+    await s.tickOnce(ax({ forward: 1 }));
+    const q2 = ctl(srv).at(-1);
+    expect(q2).toEqual(mirrorShape(qPrev, { vx: 5, vy: 0, vz: 0, yaw_rate: 0 }, ALPHA16));
+    expect(q2.vx).toBeGreaterThan(qPrev.vx);
+    expect(Math.abs(q2.vy)).toBeLessThan(Math.abs(qPrev.vy));
     // 构造时给 tuning：同样归一化
-    const s2 = mkSession({}, { tuning: { vHorizMps: 4, diagClamp: 'circle', yawRateRadS: 99, smoothTauS: 0.2 } });
-    expect(s2.getTuning()).toEqual({ ...DEF, vHorizMps: 4, yawRateRadS: 1.5, diagClamp: 'circle', smoothTauS: 0.2 });
+    const s2 = mkSession({}, { tuning: { vHorizMps: 4, diagClamp: 'square', yawRateRadS: 99, smoothTauS: 0.2 } });
+    expect(s2.getTuning()).toEqual({ ...DEF, vHorizMps: 4, yawRateRadS: 1.5, diagClamp: 'square', smoothTauS: 0.2 });
     expect(s2.snapshot().tuning).toEqual(s2.getTuning());
+    // 构造时给旧缺省的紧凑串：逐项回得去（旧行为仍可选）
+    const s3 = mkSession({}, { tuning: C.parseTuning(LEGACY_PARAM).tuning });
+    expect(s3.getTuning()).toEqual(LEGACY_TUNING);
   });
 
   it('【不变量】shapeCommand：τ≤0 或 prev 为空 → 原样返回 target（同一对象）；τ>0 每通道 r6(prev + (target−prev)×(1−e^(−dt/τ)))、夹在 prev 与 target 之间不超调、从零起步首拍 = target×α、有限拍内精确贴齐', () => {
@@ -2585,12 +2715,14 @@ describe('148 操作席页 · 手感调参（逻辑层：cockpit-session.js 直�
     expect(backTicks).toBeLessThan(90);
   });
 
-  it('【转移】tickOnce 一阶平滑：τ=0.2 时持权连续几拍 control.yaw_rate 逐拍递增、首拍 = target×α、有限拍内到 1.0 且不超调；松杆逐拍衰减到 0；快照 lastControl = 实际下发值；τ=0（缺省）payload 与直通逐位相同', async () => {
+  it('【转移】tickOnce 一阶平滑：τ=0.2 时持权连续几拍 control.yaw_rate 逐拍递增、首拍 = target×α、有限拍内到 1.0 且不超调；松杆逐拍衰减到 0；快照 lastControl = 实际下发值；τ=0 + square（显式旧缺省）payload 与直通逐位相同；新缺省 τ=0.16 首拍 = 目标 × α16 且有限拍内精确贴齐', async () => {
     const srv = fakeServer({ cmd: authCmd() });
     const s = mkSession({}, { fetchImpl: srv.fetchImpl });
     await s.create();
     await s.takeover();
-    s.setTuning({ smoothTauS: 0.2 });
+    // 显式 τ=0.2、转向上限取旧缺省 1.0 rad/s：下面的数值期望按 target = 1.0 写（首拍 0.221199）
+    s.setTuning({ smoothTauS: 0.2, yawRateRadS: 1 });
+    expect(s.getTuning()).toEqual({ ...DEF, smoothTauS: 0.2, yawRateRadS: 1 });
     const ys: number[] = [];
     for (let i = 0; i < 80; i++) {
       await s.tickOnce(ax({ yaw: 1 }));
@@ -2621,11 +2753,12 @@ describe('148 操作席页 · 手感调参（逻辑层：cockpit-session.js 直�
     expect(s.snapshot().lastControl).toEqual({ vx: 0, vy: 0, vz: 0, yaw_rate: 0 });
     // 平滑只改 control 的 payload：每拍照常 step
     expect(paths(srv.calls).filter((x) => x === 'step')).toHaveLength(160);
-    // τ=0（缺省）：直通，payload 与改动前逐位相同；松杆当拍即 0
+    // τ=0 + square（显式旧缺省，不再是缺省）：直通，payload 与改动前逐位相同；松杆当拍即 0
     const srv0 = fakeServer({ cmd: authCmd() });
-    const b = mkSession({}, { fetchImpl: srv0.fetchImpl });
+    const b = mkSession({}, { fetchImpl: srv0.fetchImpl, tuning: LEGACY_TUNING });
     await b.create();
     await b.takeover();
+    expect(b.snapshot().tuning).toEqual(LEGACY_TUNING);
     expect(b.snapshot().tuning.smoothTauS).toBe(0);
     expect(b.snapshot().lastControl).toBeNull();
     await b.tickOnce(ax({ forward: 1, strafe: -0.5, up: 0.25, yaw: 1 }));
@@ -2633,10 +2766,43 @@ describe('148 操作席页 · 手感调参（逻辑层：cockpit-session.js 直�
     expect(b.snapshot().lastControl).toEqual({ vx: 3, vy: -1.5, vz: 0.375, yaw_rate: 1 });
     await b.tickOnce(ax({}));
     expect(ctl(srv0).at(-1)).toEqual({ vx: 0, vy: 0, vz: 0, yaw_rate: 0 });
-    // 运行期把 τ 调回 0：下一拍就直通
+    // 新缺省（主人 2027-01-02 拍板：τ=0.16、circle、vH 5 / vV 2.5 / yaw 1.2）：持权首拍 = 目标 × α16（α16 = 1 − e^(−0.05/0.16) ≈ 0.268384），
+    // 之后每拍同一递推、单调不超调，有限拍内精确贴齐；松杆逐拍衰减到精确 0；平滑只改 control 的 payload，每拍照常 step
+    const srvD = fakeServer({ cmd: authCmd() });
+    const d = mkSession({}, { fetchImpl: srvD.fetchImpl });
+    await d.create();
+    await d.takeover();
+    expect(d.snapshot().tuning).toEqual(DEF);
+    expect(d.dtCtrlS).toBe(0.05);                                 // 平滑步长 = 服务端 create 回的 dt_ctrl_s
+    const tgt = { vx: 5, vy: 0, vz: 2.5, yaw_rate: 1.2 };
+    const up: any[] = [];
+    for (let i = 0; i < 120; i++) { await d.tickOnce(ax({ forward: 1, up: 1, yaw: 1 })); up.push(ctl(srvD).at(-1)); }
+    expect(up[0]).toEqual({ vx: r6(5 * ALPHA16), vy: 0, vz: r6(2.5 * ALPHA16), yaw_rate: r6(1.2 * ALPHA16) });
+    expect(up[0]).toEqual({ vx: 1.341922, vy: 0, vz: 0.670961, yaw_rate: 0.322061 });
+    for (let i = 1; i < 40; i++) expect(up[i], `第 ${i} 拍`).toEqual(mirrorShape(up[i - 1], tgt, ALPHA16));
+    for (let i = 1; i < up.length; i++) for (const k of CH) {
+      expect(up[i][k], `上升第 ${i} 拍 ${k}`).toBeGreaterThanOrEqual(up[i - 1][k]);
+      expect(up[i][k], `上升第 ${i} 拍 ${k}`).toBeLessThanOrEqual(tgt[k]);
+    }
+    const reachD = up.findIndex((p) => p.vx === 5);
+    expect(reachD).toBeGreaterThan(30);                           // 约 2.5 s（50 拍上下）才精确到 5：τ=0.16 比 τ=0.2 快
+    expect(reachD).toBeLessThan(70);
+    expect(up.at(-1)).toEqual(tgt);
+    expect(d.snapshot().lastControl).toEqual(tgt);
+    const downD: any[] = [];
+    for (let i = 0; i < 120; i++) { await d.tickOnce(ax({})); downD.push(ctl(srvD).at(-1)); }
+    expect(downD[0]).toEqual({ vx: r6(5 * (1 - ALPHA16)), vy: 0, vz: r6(2.5 * (1 - ALPHA16)), yaw_rate: r6(1.2 * (1 - ALPHA16)) });
+    for (let i = 1; i < downD.length; i++) for (const k of CH) {
+      expect(downD[i][k], `松杆第 ${i} 拍 ${k}`).toBeLessThanOrEqual(downD[i - 1][k]);
+      expect(downD[i][k], `松杆第 ${i} 拍 ${k}`).toBeGreaterThanOrEqual(0);
+    }
+    expect(downD.at(-1)).toEqual({ vx: 0, vy: 0, vz: 0, yaw_rate: 0 });
+    expect(d.snapshot().lastControl).toEqual({ vx: 0, vy: 0, vz: 0, yaw_rate: 0 });
+    expect(paths(srvD.calls).filter((x) => x === 'step')).toHaveLength(240);
+    // 运行期把 τ 调回 0：下一拍就直通（速度上限仍是缺省 5）
     s.setTuning({ smoothTauS: 0 });
     await s.tickOnce(ax({ forward: 1 }));
-    expect(ctl(srv).at(-1)).toEqual({ vx: 3, vy: 0, vz: 0, yaw_rate: 0 });
+    expect(ctl(srv).at(-1)).toEqual({ vx: 5, vy: 0, vz: 0, yaw_rate: 0 });
   });
 
   it('【后置条件】松控制权后清零：release 回执即清 _shapedCmd / lastControl；交还待命的拍不发 control 且保持清零；再接管从零起步（首拍 = target×α）；重建会话也清零', async () => {
@@ -2644,7 +2810,7 @@ describe('148 操作席页 · 手感调参（逻辑层：cockpit-session.js 直�
     const s = mkSession({}, { fetchImpl: srv.fetchImpl });
     await s.create();
     await s.takeover();
-    s.setTuning({ smoothTauS: 0.2 });
+    s.setTuning({ smoothTauS: 0.2, yawRateRadS: 1 });       // 首拍 = target × α 的数值按 target = 1.0 写
     await s.tickOnce(ax({ yaw: 1 }));
     await s.tickOnce(ax({ yaw: 1 }));
     const y2 = ctl(srv).at(-1).yaw_rate;
@@ -2705,19 +2871,34 @@ describe('148 操作席页 · 手感调参（逻辑层：cockpit-session.js 直�
     expect(gr(undefined)).toEqual(OFF);
     expect(gr({ connected: false, id: 'x', axes: [0, 0, 0, 0] })).toEqual(OFF);
     const pad = { connected: true, id: 'Xbox 360 Controller (XInput STANDARD GAMEPAD)', mapping: 'standard', axes: [-0.5, -0.6, 0, 0.3] };
-    const r = gr(pad, C.normalizeTuning({}));
+    // 旧缺省（dz=0.12、expo=1、vH 3 / vV 1.5、square、τ=0）显式传：线性重映射、指令不缩、首拍 = 指令（τ=0 直通）
+    const r0 = gr(pad, LEGACY_TUNING);
+    const lin = (mag: number) => (mag - 0.12) / 0.88;
+    expect(r0.connected).toBe(true);
+    expect(r0.mapped.forward).toBeCloseTo(lin(0.6), 12);
+    expect(r0.mapped.strafe).toBeCloseTo(lin(0.5), 12);
+    expect(r0.mapped.up).toBeCloseTo(-lin(0.3), 12);
+    expect(r0.command).toEqual({ vx: r6(lin(0.6) * 3), vy: r6(lin(0.5) * 3), vz: r6(-lin(0.3) * 1.5), yaw_rate: 0 });
+    expect(r0.command).toEqual({ vx: 1.636364, vy: 1.295455, vz: -0.306818, yaw_rate: 0 });
+    expect(r0.shaped).toEqual(r0.command);                // τ=0 直通
+    // 新缺省（2027-01-02 拍板：dz=0.08、expo=1.5、vH 5 / vV 2.5、circle、τ=0.16）：不传 tuning 也是它
+    const r = gr(pad);
+    expect(gr(pad, C.normalizeTuning({}))).toEqual(r);
     expect(r.connected).toBe(true);
     expect(r.id).toBe(pad.id);
     expect(r.mapping).toBe('standard');
     expect(r.rawAxes).toEqual({ lx: -0.5, ly: -0.6, rx: 0, ry: 0.3 });
-    const lin = (mag: number) => (mag - 0.12) / 0.88;
-    expect(r.mapped.forward).toBeCloseTo(lin(0.6), 12);
-    expect(r.mapped.strafe).toBeCloseTo(lin(0.5), 12);
-    expect(r.mapped.up).toBeCloseTo(-lin(0.3), 12);
+    const shp = (mag: number) => Math.pow((mag - 0.08) / 0.92, 1.5);   // ((|v|−dz)/(1−dz))^expo
+    expect(r.mapped.forward).toBeCloseTo(shp(0.6), 12);
+    expect(r.mapped.strafe).toBeCloseTo(shp(0.5), 12);
+    expect(r.mapped.up).toBeCloseTo(-shp(0.3), 12);
     expect(r.mapped.yaw).toBe(0);
-    expect(r.command).toEqual({ vx: r6(lin(0.6) * 3), vy: r6(lin(0.5) * 3), vz: r6(-lin(0.3) * 1.5), yaw_rate: 0 });
-    expect(r.command).toEqual({ vx: 1.636364, vy: 1.295455, vz: -0.306818, yaw_rate: 0 });
-    expect(r.shaped).toEqual(r.command);                  // τ=0 直通
+    expect(Math.hypot(shp(0.6) * 5, shp(0.5) * 5)).toBeLessThan(5);     // 合速度 2.63 < 5：circle 不缩
+    expect(r.command).toEqual({ vx: r6(shp(0.6) * 5), vy: r6(shp(0.5) * 5), vz: r6(-shp(0.3) * 2.5), yaw_rate: 0 });
+    expect(r.command).toEqual({ vx: 2.124679, vy: 1.542276, vz: -0.292343, yaw_rate: 0 });
+    // shaped = 从悬停起步、按会话节拍（20 Hz → dt 0.05）与新缺省 τ=0.16 的首拍 = 指令 × α16
+    expect(r.shaped).toEqual(mirrorShape({ vx: 0, vy: 0, vz: 0, yaw_rate: 0 }, r.command, ALPHA16));
+    expect(r.shaped).toEqual({ vx: 0.570231, vy: 0.413923, vz: -0.07846, yaw_rate: 0 });
     // 当前 tuning：死区 0.2、曲线 expo=2、vH=5、vV=1、τ=0.2 → 轴与指令跟着变，首拍 = command × α
     const t2 = C.normalizeTuning({ stickDeadzone: 0.2, stickExpo: 2, vHorizMps: 5, vVertMps: 1, smoothTauS: 0.2 });
     const r2 = gr(pad, t2);
@@ -2746,9 +2927,12 @@ describe('148 操作席页 · 手感调参（逻辑层：cockpit-session.js 直�
 describe('148 操作席页 · 手感调参面板（抽出内联脚本执行）', () => {
   const C = cockpit as any;
   const SEARCH0 = '?simUrl=http://sim.test&scenario=D:/x/s.json';
+  // 7 项全写的 URL：相对新缺省（B 档）只有 tau=0.2 不是缺省 → 面板紧凑串 / 地址栏只写 tau=0.2
   const TUNE_ALL = 'vHoriz=5,vVert=2.5,yaw=1.2,dz=0.08,expo=1.5,tau=0.2,diag=circle';
   const r6 = (x: number) => Math.round(x * 1e6) / 1e6 + 0;
   const ALPHA02 = 1 - Math.exp(-0.05 / 0.2);
+  const ALPHA16 = 1 - Math.exp(-0.05 / 0.16);   // 新缺省 τ = 0.16 的一阶系数 ≈ 0.268384
+  const CH = ['vx', 'vy', 'vz', 'yaw_rate'];
   const DEF = () => C.normalizeTuning({});
   const urlOf = (page: any) => new URL(page.historyLog.at(-1), 'http://localhost');
   const tuneOf = (page: any) => urlOf(page).searchParams.get('tuning');
@@ -2756,7 +2940,7 @@ describe('148 操作席页 · 手感调参面板（抽出内联脚本执行）',
   const api = (srv: ReturnType<typeof simServer>) => srv.calls.filter((c) => c.path === 'create' || c.path.startsWith('S1/'));
   const waitReadoutTimer = (page: any) => waitUntil(() => page.timers().some((t: any) => t.on && t.ms === 100));   // bindUi 之后手柄自检 10 Hz 定时器在跑
 
-  it('【转移】URL tuning= 启动即生效并回显：6 个滑杆 + 复选框 / 数值 / 紧凑串与快照一致；地址栏按规范写回且保留其它参数；真拍的 control 用新手感', async () => {
+  it('【转移】URL tuning= 启动即生效并回显：6 个滑杆 + 复选框 / 数值 / 紧凑串与快照一致（新缺省下 7 项里只有 tau=0.2 不是缺省 → 紧凑串只写它）；地址栏按规范写回且保留其它参数；真拍的 control 用新手感', async () => {
     const srv = simServer();
     await withFakeFetch(srv.fetchImpl, async () => {
       const page = loadCockpitPage({ search: `${SEARCH0}&tuning=${TUNE_ALL}`, fetchImpl: srv.fetchImpl });
@@ -2770,14 +2954,16 @@ describe('148 操作席页 · 手感调参面板（抽出内联脚本执行）',
       expect(page.el('tuneVal_stickExpo').textContent).toBe('1.50');
       expect(page.el('tuneVal_smoothTauS').textContent).toBe('0.20 s');
       expect(page.el('tuneVal_diagClamp').textContent).toBe('圆形');
-      expect(page.el('tuneStr').textContent).toBe(TUNE_ALL);
-      expect(page.el('tuneBrief').textContent).toBe(TUNE_ALL);
+      // 紧凑串只写非缺省项：URL 里这 7 项只有 tau=0.2 与新缺省（τ=0.16）不同
+      expect(page.el('tuneStr').textContent).toBe('tau=0.2');
+      expect(page.el('tuneBrief').textContent).toBe('tau=0.2');
       expect(page.el('tuneUrlNote').textContent).toBe('');
-      expect(page.hook.tuning()).toEqual({ ...DEF(), vHorizMps: 5, vVertMps: 2.5, yawRateRadS: 1.2, stickDeadzone: 0.08, stickExpo: 1.5, smoothTauS: 0.2, diagClamp: 'circle' });
-      // 地址栏：启动即按生效值写回，其它参数原样保留、顺序不变
+      expect(page.hook.tuning()).toEqual({ ...DEFAULT_TUNING, smoothTauS: 0.2 });
+      expect(page.hook.tuning()).toEqual({ vHorizMps: 5, vVertMps: 2.5, yawRateRadS: 1.2, stickDeadzone: 0.08, stickExpo: 1.5, smoothTauS: 0.2, diagClamp: 'circle', controlHz: 20, requestTimeoutMs: 8000 });
+      // 地址栏：启动即按生效值的规范紧凑串写回（只留 tau=0.2），其它参数原样保留、顺序不变
       const u = urlOf(page);
       expect(u.pathname).toBe('/examples/148_trainingCockpit.html');
-      expect(u.searchParams.get('tuning')).toBe(TUNE_ALL);
+      expect(u.searchParams.get('tuning')).toBe('tau=0.2');
       expect(u.searchParams.get('simUrl')).toBe('http://sim.test');
       expect(u.searchParams.get('scenario')).toBe('D:/x/s.json');
       expect([...u.searchParams.keys()]).toEqual(['simUrl', 'scenario', 'tuning']);
@@ -2796,13 +2982,19 @@ describe('148 操作席页 · 手感调参面板（抽出内联脚本执行）',
       for (const k of ['vx', 'vz', 'yaw_rate']) expect(second[k], k).toBeGreaterThan(0);
       expect(second.vx).toBeGreaterThan(1.105996);
       expect(second.vx).toBeLessThan(5);
-      // 滑杆把 τ 拖回 0：下一拍直通，紧凑串 / 地址栏同步去掉 tau
+      // 滑杆把 τ 拖到 0（直通；新缺省下 τ=0 是非缺省项）：下一拍就是满杆目标值，紧凑串 / 地址栏从 tau=0.2 变成 tau=0
       const tau = page.el('tune_smoothTauS');
       tau.value = '0'; tau.fire('input');
       await page.hook.tick();
       expect(controlPayloads(srv).at(-1)).toEqual({ vx: 5, vy: 0, vz: 2.5, yaw_rate: 1.2 });
-      expect(tuneOf(page)).toBe('vHoriz=5,vVert=2.5,yaw=1.2,dz=0.08,expo=1.5,diag=circle');
-      expect(page.el('tuneStr').textContent).toBe('vHoriz=5,vVert=2.5,yaw=1.2,dz=0.08,expo=1.5,diag=circle');
+      expect(tuneOf(page)).toBe('tau=0');
+      expect(page.el('tuneStr').textContent).toBe('tau=0');
+      expect(page.el('tuneBrief').textContent).toBe('tau=0');
+      // 滑杆把 τ 拖回缺省 0.16：7 项全是缺省，紧凑串 / 地址栏不再带 tuning
+      tau.value = '0.16'; tau.fire('input');
+      expect(page.hook.tuning()).toEqual(DEFAULT_TUNING);
+      expect(tuneOf(page)).toBeNull();
+      expect(page.el('tuneStr').textContent).toBe('（全部缺省）');
     });
   });
 
@@ -2810,9 +3002,13 @@ describe('148 操作席页 · 手感调参面板（抽出内联脚本执行）',
     const srv = simServer();
     await withFakeFetch(srv.fetchImpl, async () => {
       const page = loadCockpitPage({ search: SEARCH0, fetchImpl: srv.fetchImpl });
-      // 缺省：面板回显缺省值、地址栏不带 tuning 参数
-      for (const [id, v] of [['tune_vHorizMps', '3'], ['tune_vVertMps', '1.5'], ['tune_yawRateRadS', '1'], ['tune_stickDeadzone', '0.12'], ['tune_stickExpo', '1'], ['tune_smoothTauS', '0']] as Array<[string, string]>) expect(page.el(id).value, id).toBe(v);
-      expect(page.el('tune_diagClamp').checked).toBe(false);
+      // 缺省（主人 2027-01-02 拍板的 B 档）：面板回显 5 / 2.5 / 1.2 / 0.08 / 1.5 / 0.16、限圆已勾选，地址栏不带 tuning 参数
+      expect(page.hook.tuning()).toEqual(DEFAULT_TUNING);
+      for (const [id, v] of [['tune_vHorizMps', '5'], ['tune_vVertMps', '2.5'], ['tune_yawRateRadS', '1.2'], ['tune_stickDeadzone', '0.08'], ['tune_stickExpo', '1.5'], ['tune_smoothTauS', '0.16']] as Array<[string, string]>) expect(page.el(id).value, id).toBe(v);
+      expect(page.el('tune_diagClamp').checked).toBe(true);
+      expect(page.el('tuneVal_vHorizMps').textContent).toBe('5.0 m/s');
+      expect(page.el('tuneVal_yawRateRadS').textContent).toBe('1.20 rad/s');
+      expect(page.el('tuneVal_smoothTauS').textContent).toBe('0.16 s');
       expect(page.el('tuneStr').textContent).toBe('（全部缺省）');
       expect(page.el('tuneBrief').textContent).toBe('缺省');
       expect(tuneOf(page)).toBeNull();
@@ -2824,7 +3020,7 @@ describe('148 操作席页 · 手感调参面板（抽出内联脚本执行）',
       const sl = page.el('tune_vHorizMps');
       sl.value = '2'; sl.fire('input');
       expect(page.hook.tuning().vHorizMps).toBe(2);
-      expect(page.hook.state.tuning).toMatchObject({ vHorizMps: 2, vVertMps: 1.5, yawRateRadS: 1, diagClamp: 'square', smoothTauS: 0 });
+      expect(page.hook.state.tuning).toMatchObject({ vHorizMps: 2, vVertMps: 2.5, yawRateRadS: 1.2, stickDeadzone: 0.08, stickExpo: 1.5, diagClamp: 'circle', smoothTauS: 0.16 });   // 只动了这一项
       expect(page.el('tuneVal_vHorizMps').textContent).toBe('2.0 m/s');
       expect(page.el('tuneStr').textContent).toBe('vHoriz=2');
       expect(page.el('tuneBrief').textContent).toBe('vHoriz=2');
@@ -2833,15 +3029,25 @@ describe('148 操作席页 · 手感调参面板（抽出内联脚本执行）',
       expect(urlOf(page).searchParams.get('simUrl')).toBe('http://sim.test');
       page.hook.setInput({ forward: 1 });
       await page.hook.tick();
+      // 缺省自带 τ=0.16 平滑：第一拍 = 目标 × α16（目标 2 m/s → 0.536769），不跳到满值
+      expect(controlPayloads(srv).at(-1)).toEqual({ vx: r6(2 * ALPHA16), vy: 0, vz: 0, yaw_rate: 0 });
+      expect(controlPayloads(srv).at(-1)).toEqual({ vx: 0.536769, vy: 0, vz: 0, yaw_rate: 0 });
+      // 按住不放：逐拍逼近，有限拍内精确到目标 2（下面限圆那一拍的「上一拍」就是它）
+      for (let i = 0; i < 200 && controlPayloads(srv).at(-1).vx !== 2; i++) await page.hook.tick();
       expect(controlPayloads(srv).at(-1)).toEqual({ vx: 2, vy: 0, vz: 0, yaw_rate: 0 });
-      // 再拖 yaw → 1.5、tau → 0.4，勾上「斜飞限圆」
+      // 再拖 yaw → 1.5、tau → 0.4；限圆缺省已勾选 —— 先勾掉（square 在新缺省下是非缺省项，进紧凑串）再勾回来（circle 是缺省，不写）
       const y = page.el('tune_yawRateRadS'); y.value = '1.5'; y.fire('input');
       const tau = page.el('tune_smoothTauS'); tau.value = '0.4'; tau.fire('input');
-      const chk = page.el('tune_diagClamp'); chk.checked = true; chk.fire('change');
-      expect(page.hook.tuning()).toEqual({ ...DEF(), vHorizMps: 2, yawRateRadS: 1.5, smoothTauS: 0.4, diagClamp: 'circle' });
-      expect(page.el('tuneStr').textContent).toBe('vHoriz=2,yaw=1.5,tau=0.4,diag=circle');
-      expect(page.el('tuneBrief').textContent).toBe('vHoriz=2,yaw=1.5,tau=0.4,diag=circle');
-      expect(tuneOf(page)).toBe('vHoriz=2,yaw=1.5,tau=0.4,diag=circle');
+      const chk = page.el('tune_diagClamp');
+      chk.checked = false; chk.fire('change');
+      expect(page.hook.tuning()).toEqual({ ...DEF(), vHorizMps: 2, yawRateRadS: 1.5, smoothTauS: 0.4, diagClamp: 'square' });
+      expect(page.el('tuneVal_diagClamp').textContent).toBe('方形');
+      expect(tuneOf(page)).toBe('vHoriz=2,yaw=1.5,tau=0.4,diag=square');
+      chk.checked = true; chk.fire('change');
+      expect(page.hook.tuning()).toEqual({ ...DEF(), vHorizMps: 2, yawRateRadS: 1.5, smoothTauS: 0.4 });
+      expect(page.el('tuneStr').textContent).toBe('vHoriz=2,yaw=1.5,tau=0.4');
+      expect(page.el('tuneBrief').textContent).toBe('vHoriz=2,yaw=1.5,tau=0.4');
+      expect(tuneOf(page)).toBe('vHoriz=2,yaw=1.5,tau=0.4');
       expect(page.el('tuneVal_diagClamp').textContent).toBe('圆形');
       expect(page.el('tuneVal_smoothTauS').textContent).toBe('0.40 s');
       expect(page.hook.state.tuning).toEqual(page.hook.tuning());
@@ -2860,17 +3066,17 @@ describe('148 操作席页 · 手感调参面板（抽出内联脚本执行）',
       const p2 = controlPayloads(srv).at(-1);
       expect(p2).toEqual({ vx: r6(p1.vx + (2 - p1.vx) * a4), vy: r6(p1.vy + (0 - p1.vy) * a4), vz: 0, yaw_rate: 0 });
       expect(p2.vx).toBeGreaterThan(p1.vx); expect(p2.vy).toBeGreaterThan(p1.vy); expect(p2.vy).toBeLessThan(0);
-      // 勾掉复选框 → 回 square
+      // 勾掉复选框 → 回 square（非缺省项：写进紧凑串与地址栏）
       chk.checked = false; chk.fire('change');
       expect(page.hook.tuning().diagClamp).toBe('square');
       expect(page.el('tuneVal_diagClamp').textContent).toBe('方形');
-      expect(tuneOf(page)).toBe('vHoriz=2,yaw=1.5,tau=0.4');
+      expect(tuneOf(page)).toBe('vHoriz=2,yaw=1.5,tau=0.4,diag=square');
       // 钩子调参与面板同一条路：返回值 = 归一化后的全量；面板控件跟着回显
-      expect(page.hook.setTuning({ vVertMps: 3, stickDeadzone: 0.2 })).toEqual({ ...DEF(), vHorizMps: 2, vVertMps: 3, yawRateRadS: 1.5, stickDeadzone: 0.2, smoothTauS: 0.4 });
+      expect(page.hook.setTuning({ vVertMps: 3, stickDeadzone: 0.2 })).toEqual({ ...DEF(), vHorizMps: 2, vVertMps: 3, yawRateRadS: 1.5, stickDeadzone: 0.2, smoothTauS: 0.4, diagClamp: 'square' });
       expect(page.el('tune_vVertMps').value).toBe('3');
       expect(page.el('tuneVal_vVertMps').textContent).toBe('3.0 m/s');
       expect(page.el('tuneVal_stickDeadzone').textContent).toBe('0.20');
-      expect(tuneOf(page)).toBe('vHoriz=2,vVert=3,yaw=1.5,dz=0.2,tau=0.4');
+      expect(tuneOf(page)).toBe('vHoriz=2,vVert=3,yaw=1.5,dz=0.2,tau=0.4,diag=square');
       // 垃圾值 / 想改节拍：不动当前值
       page.hook.setTuning({ vHorizMps: 'abc', controlHz: 60, requestTimeoutMs: 1 });
       expect(page.hook.tuning()).toMatchObject({ vHorizMps: 2, controlHz: 20, requestTimeoutMs: 8000 });
@@ -2878,7 +3084,7 @@ describe('148 操作席页 · 手感调参面板（抽出内联脚本执行）',
     });
   });
 
-  it('【后置条件】「恢复缺省」：7 项回 COCKPIT_TUNING、控件回显、地址栏移除 tuning=（其它参数保留）、下一拍 control 回缺省方形值；URL 里的非法项只在面板提示、地址栏只留生效值', async () => {
+  it('【后置条件】「恢复缺省」：7 项回 COCKPIT_TUNING（B 档）、控件回显、地址栏移除 tuning=（其它参数保留）、下一拍 control 按缺省圆形限幅 + τ 0.16 平滑起步并贴齐缺省目标；URL 里的非法项只在面板提示、地址栏只留生效值', async () => {
     const srv = simServer();
     await withFakeFetch(srv.fetchImpl, async () => {
       const page = loadCockpitPage({ search: `${SEARCH0}&tuning=${TUNE_ALL}`, fetchImpl: srv.fetchImpl });
@@ -2888,24 +3094,32 @@ describe('148 操作席页 · 手感调参面板（抽出内联脚本执行）',
       page.el('btnTuneReset').click();
       expect(page.hook.tuning()).toEqual(DEF());
       expect(page.hook.state.tuning).toEqual(DEF());
-      for (const [id, v] of [['tune_vHorizMps', '3'], ['tune_vVertMps', '1.5'], ['tune_yawRateRadS', '1'], ['tune_stickDeadzone', '0.12'], ['tune_stickExpo', '1'], ['tune_smoothTauS', '0']] as Array<[string, string]>) expect(page.el(id).value, id).toBe(v);
-      expect(page.el('tune_diagClamp').checked).toBe(false);
-      expect(page.el('tuneVal_diagClamp').textContent).toBe('方形');
-      expect(page.el('tuneVal_vHorizMps').textContent).toBe('3.0 m/s');
+      expect(page.hook.tuning()).toEqual(DEFAULT_TUNING);          // B 档：5 / 2.5 / 1.2 / 0.08 / 1.5 / τ 0.16 / circle
+      for (const [id, v] of [['tune_vHorizMps', '5'], ['tune_vVertMps', '2.5'], ['tune_yawRateRadS', '1.2'], ['tune_stickDeadzone', '0.08'], ['tune_stickExpo', '1.5'], ['tune_smoothTauS', '0.16']] as Array<[string, string]>) expect(page.el(id).value, id).toBe(v);
+      expect(page.el('tune_diagClamp').checked).toBe(true);
+      expect(page.el('tuneVal_diagClamp').textContent).toBe('圆形');
+      expect(page.el('tuneVal_vHorizMps').textContent).toBe('5.0 m/s');
+      expect(page.el('tuneVal_yawRateRadS').textContent).toBe('1.20 rad/s');
+      expect(page.el('tuneVal_smoothTauS').textContent).toBe('0.16 s');
       expect(page.el('tuneStr').textContent).toBe('（全部缺省）');
       expect(page.el('tuneBrief').textContent).toBe('缺省');
       expect(tuneOf(page)).toBeNull();
       expect(urlOf(page).search).toBe(`?${new URLSearchParams({ simUrl: 'http://sim.test', scenario: 'D:/x/s.json' }).toString()}`);
-      // 下一拍：缺省方形（斜飞不缩、不滤波）
+      // 下一拍：缺省是圆形限幅 + τ 0.16 平滑 —— 满杆 W+D+R+Q 的目标 = (5/√2, −5/√2, 2.5, 1.2)，从悬停起步首拍 = 目标 × α16
       page.hook.setInput({ forward: 1, strafe: -1, up: 1, yaw: 1 });
       await page.hook.tick();
-      expect(controlPayloads(srv).at(-1)).toEqual({ vx: 3, vy: -3, vz: 1.5, yaw_rate: 1 });
+      expect(controlPayloads(srv).at(-1)).toEqual({ vx: r6(3.535534 * ALPHA16), vy: -r6(3.535534 * ALPHA16), vz: r6(2.5 * ALPHA16), yaw_rate: r6(1.2 * ALPHA16) });
+      // 按住不放：逐拍逼近，有限拍内精确贴齐缺省目标（斜飞合速度 = 5）
+      const tgt0 = { vx: 3.535534, vy: -3.535534, vz: 2.5, yaw_rate: 1.2 };
+      for (let i = 0; i < 200 && !CH.every((k) => controlPayloads(srv).at(-1)[k] === tgt0[k]); i++) await page.hook.tick();
+      expect(controlPayloads(srv).at(-1)).toEqual(tgt0);
+      expect(Math.hypot(controlPayloads(srv).at(-1).vx, controlPayloads(srv).at(-1).vy)).toBeCloseTo(5, 6);
       // 钩子 resetTuning 同效；默认值对象不被改
-      page.hook.setTuning({ vHorizMps: 9, diagClamp: 'circle', smoothTauS: 0.2 });
+      page.hook.setTuning({ vHorizMps: 9, diagClamp: 'square', smoothTauS: 0.2 });
       page.hook.resetTuning();
       expect(page.hook.tuning()).toEqual(DEF());
       expect(tuneOf(page)).toBeNull();
-      expect(C.COCKPIT_TUNING).toMatchObject({ vHorizMps: 3, diagClamp: 'square', smoothTauS: 0 });
+      expect(C.COCKPIT_TUNING).toEqual(DEFAULT_TUNING);
       // 地址栏原本只有 tuning= 一个参数：恢复缺省后连 ? 一起没有，只剩路径
       const bare = loadCockpitPage({ search: '?tuning=vHoriz=4', fetchImpl: srv.fetchImpl });
       expect(tuneOf(bare)).toBe('vHoriz=4');
@@ -2914,7 +3128,7 @@ describe('148 操作席页 · 手感调参面板（抽出内联脚本执行）',
       expect(bare.historyLog.at(-1)).toBe('/examples/148_trainingCockpit.html');
       // 链接里带非法项：合法的生效（越界 clamp），非法的写进面板提示；地址栏只留生效值
       const messy = loadCockpitPage({ search: `${SEARCH0}&tuning=vHoriz=99,foo=1,tau=abc,controlHz=50`, fetchImpl: srv.fetchImpl });
-      expect(messy.hook.tuning()).toMatchObject({ vHorizMps: 10, smoothTauS: 0, controlHz: 20 });
+      expect(messy.hook.tuning()).toMatchObject({ vHorizMps: 10, smoothTauS: 0.16, controlHz: 20, requestTimeoutMs: 8000 });   // 没写到的项 = 缺省
       expect(messy.el('tune_vHorizMps').value).toBe('10');
       expect(messy.el('tuneStr').textContent).toBe('vHoriz=10');
       expect(tuneOf(messy)).toBe('vHoriz=10');
@@ -2969,25 +3183,34 @@ describe('148 操作席页 · 手感调参面板（抽出内联脚本执行）',
       expect(txt).not.toContain(longId);                             // 名称截断显示
       expect(txt).toContain('mapping=standard');
       expect(txt).toContain('原始轴 L(x=-0.50, y=-0.60) R(x=+0.00, y=+0.30)');
-      expect(txt).toContain('映射 fwd=+0.545 str=+0.432 up=-0.205 yaw=+0.000');           // 一行放下，不折行
-      expect(txt).toContain('指令 vx=+1.64 vy=+1.30 vz=-0.31 yaw_rate=+0.00');
-      expect(txt).not.toContain('首拍下发');                         // τ=0 不显示平滑行
+      // 缺省（B 档）：dz=0.08、expo=1.5 → fwd=((0.6−0.08)/0.92)^1.5=0.425、str=0.308、up=−0.117；指令 ×5 / ×2.5（合速度 2.63 < 5，限圆不缩）
+      expect(txt).toContain('映射 fwd=+0.425 str=+0.308 up=-0.117 yaw=+0.000');           // 一行放下，不折行
+      expect(txt).toContain('指令 vx=+2.12 vy=+1.54 vz=-0.29 yaw_rate=+0.00');
+      // 缺省自带 τ=0.16：平滑行出现，首拍下发 = 指令 × α16
+      expect(txt).toContain('τ=0.16 s 首拍下发（从悬停起步、保持此杆量）');
+      expect(txt).toContain('vx=+0.570 vy=+0.414 vz=-0.078 yaw=+0.000');
       const g = page.hook.gamepad();
       expect(g).toMatchObject({ connected: true, id: longId, mapping: 'standard', rawAxes: { lx: -0.5, ly: -0.6, rx: 0, ry: 0.3 }, sent: null });
-      expect(g.command).toEqual({ vx: 1.636364, vy: 1.295455, vz: -0.306818, yaw_rate: 0 });
-      expect(g.shaped).toEqual(g.command);
+      const shpD = (mag: number) => Math.pow((mag - 0.08) / 0.92, 1.5);
+      expect(g.mapped).toEqual({ forward: shpD(0.6), strafe: shpD(0.5), up: -shpD(0.3), yaw: 0 });
+      expect(g.command).toEqual({ vx: r6(shpD(0.6) * 5), vy: r6(shpD(0.5) * 5), vz: r6(-shpD(0.3) * 2.5), yaw_rate: 0 });
+      expect(g.command).toEqual({ vx: 2.124679, vy: 1.542276, vz: -0.292343, yaw_rate: 0 });
+      expect(g.shaped).toEqual({ vx: r6(g.command.vx * ALPHA16), vy: r6(g.command.vy * ALPHA16), vz: r6(g.command.vz * ALPHA16), yaw_rate: 0 });
+      expect(g.shaped).toEqual({ vx: 0.570231, vy: 0.413923, vz: -0.07846, yaw_rate: 0 });
       // 拖动死区 → 0.2、曲线 → 2、τ → 0.2：读数立即按当前生效手感重算
       for (const [id, v] of [['tune_stickDeadzone', '0.2'], ['tune_stickExpo', '2'], ['tune_smoothTauS', '0.2']] as Array<[string, string]>) { const el = page.el(id); el.value = v; el.fire('input'); }
       const t2 = page.el('padReadout').textContent;
       expect(t2).toContain('映射 fwd=+0.250 str=+0.141 up=-0.016 yaw=+0.000');
-      expect(t2).toContain('指令 vx=+0.75 vy=+0.42 vz=-0.02 yaw_rate=+0.00');
+      // 死区 / 曲线改了，速度上限仍是缺省 5 / 2.5：指令 = (0.25×5, 0.140625×5, −0.015625×2.5)
+      expect(t2).toContain('指令 vx=+1.25 vy=+0.70 vz=-0.04 yaw_rate=+0.00');
       expect(t2).toContain('τ=0.20 s 首拍下发（从悬停起步、保持此杆量）');
-      expect(t2).toContain(`vx=+${(0.75 * ALPHA02).toFixed(3)}`);
+      expect(t2).toContain(`vx=+${(1.25 * ALPHA02).toFixed(3)}`);
       const g2 = page.hook.gamepad();
       expect(g2.mapped.forward).toBeCloseTo(0.25, 12);
       expect(g2.mapped.strafe).toBeCloseTo(0.140625, 12);
       expect(g2.mapped.up).toBeCloseTo(-0.015625, 12);
-      expect(g2.command).toEqual({ vx: 0.75, vy: r6(0.140625 * 3), vz: r6(-0.015625 * 1.5), yaw_rate: 0 });
+      expect(g2.command).toEqual({ vx: 1.25, vy: r6(0.140625 * 5), vz: r6(-0.015625 * 2.5), yaw_rate: 0 });
+      expect(g2.command).toEqual({ vx: 1.25, vy: 0.703125, vz: -0.039062, yaw_rate: 0 });
       expect(g2.shaped).toEqual({ vx: r6(g2.command.vx * ALPHA02), vy: r6(g2.command.vy * ALPHA02), vz: r6(g2.command.vz * ALPHA02), yaw_rate: 0 });
       // 10 Hz 刷新不改数值：再跑一拍文本不变
       page.runTimers(100);
@@ -2998,14 +3221,16 @@ describe('148 操作席页 · 手感调参面板（抽出内联脚本执行）',
       await page.hook.takeover();
       await page.hook.tick();
       const padSent = controlPayloads(srv).at(-1);
-      expect(padSent).toEqual(g2.shaped);                         // { vx: 0.75 × α, vy: 0.421875 × α, vz: −0.023437 × α, yaw_rate: 0 }
-      expect(padSent).toEqual({ vx: r6(0.75 * ALPHA02), vy: r6(0.421875 * ALPHA02), vz: r6(-0.023437 * ALPHA02), yaw_rate: 0 });
+      expect(padSent).toEqual(g2.shaped);                         // { vx: 1.25 × α, vy: 0.703125 × α, vz: −0.039062 × α, yaw_rate: 0 }
+      expect(padSent).toEqual({ vx: r6(1.25 * ALPHA02), vy: r6(0.703125 * ALPHA02), vz: r6(-0.039062 * ALPHA02), yaw_rate: 0 });
       // sent = 上一拍实际下发的 control（平滑后的），面板显示「上拍实际下发」
       page.hook.setInput({ forward: 1 });
       await page.hook.tick();
       const sent1 = controlPayloads(srv).at(-1);
-      // 前进取键盘 / 注入的满杆 1（手柄的 0.25 输了），横移 / 升降仍来自手柄；平滑从上一拍（padSent）继续逼近
-      const tgt1 = { vx: 3, vy: g2.command.vy, vz: g2.command.vz, yaw_rate: 0 };
+      // 前进取键盘 / 注入的满杆 1（手柄的 0.25 输了），横移 / 升降仍来自手柄；限圆仍是缺省 circle：(5, 0.703125) 合速度 5.049 > 5
+      // → 同比例缩到 (4.951283, 0.696274)；平滑从上一拍（padSent）继续逼近
+      expect(Math.hypot(5, g2.command.vy)).toBeGreaterThan(5);
+      const tgt1 = { vx: 4.951283, vy: 0.696274, vz: g2.command.vz, yaw_rate: 0 };
       expect(sent1).toEqual({ vx: r6(padSent.vx + (tgt1.vx - padSent.vx) * ALPHA02), vy: r6(padSent.vy + (tgt1.vy - padSent.vy) * ALPHA02), vz: r6(padSent.vz + (tgt1.vz - padSent.vz) * ALPHA02), yaw_rate: 0 });
       expect(sent1.vx).toBeGreaterThan(padSent.vx);
       expect(page.hook.gamepad().sent).toEqual(sent1);
@@ -3032,42 +3257,53 @@ describe('148 操作席页 · 手感调参面板（抽出内联脚本执行）',
       const key = (code: string, target: any) => page.dispatch('keydown', { code, target, preventDefault() { prevented += 1; } });
       const up = (code: string) => page.dispatch('keyup', { code });
       const payloadOf = async () => { await page.hook.tick(); return controlPayloads(srv).at(-1); };
-      // 滑杆聚焦 + W：照常前进（并拦掉 W 在滑杆上的缺省行为）
+      // 缺省自带 τ=0.16 平滑：按住不放时下发值逐拍逼近目标。settleTo = 一拍一拍推到与目标逐位相同（防停滞挪格保证有限拍内贴齐；200 拍封顶防死循环）
+      const settleTo = async (want: any) => {
+        let p: any = null;
+        for (let i = 0; i < 200; i++) { p = await payloadOf(); if (CH.every((k) => p[k] === want[k])) return p; }
+        expect.fail(`200 拍内没贴齐目标 ${JSON.stringify(want)}：末拍 ${JSON.stringify(p)}`);
+      };
+      const ZERO = { vx: 0, vy: 0, vz: 0, yaw_rate: 0 };
+      // 滑杆聚焦 + W：照常前进（第一拍已是平滑起步的非零值 = 5 × α16，不是没响应；按住后精确到缺省上限 5），并拦掉 W 在滑杆上的缺省行为
       key('KeyW', range);
-      expect(await payloadOf()).toEqual({ vx: 3, vy: 0, vz: 0, yaw_rate: 0 });
+      expect(await payloadOf()).toEqual({ vx: r6(5 * ALPHA16), vy: 0, vz: 0, yaw_rate: 0 });
+      expect(controlPayloads(srv).at(-1).vx).toBe(1.341922);
+      expect(await settleTo({ vx: 5, vy: 0, vz: 0, yaw_rate: 0 })).toEqual({ vx: 5, vy: 0, vz: 0, yaw_rate: 0 });
       up('KeyW');
       key('KeyD', range); key('KeyQ', range); key('KeyR', range);
-      expect(await payloadOf()).toEqual({ vx: 0, vy: -3, vz: 1.5, yaw_rate: 1 });
+      // 左移 / 逆时针转向 / 上升都进了指令，并各自到缺省上限 5 / 1.2 / 2.5
+      expect(await settleTo({ vx: 0, vy: -5, vz: 2.5, yaw_rate: 1.2 })).toEqual({ vx: 0, vy: -5, vz: 2.5, yaw_rate: 1.2 });
       up('KeyD'); up('KeyQ'); up('KeyR');
-      expect(await payloadOf()).toEqual({ vx: 0, vy: 0, vz: 0, yaw_rate: 0 });
+      expect(await settleTo(ZERO)).toEqual(ZERO);
       expect(prevented).toBe(4);
-      // 方向键在滑杆上：不当成飞行输入，也不拦（留给滑杆微调）
+      // 方向键在滑杆上：不当成飞行输入，也不拦（留给滑杆微调）——下发值保持全零
       key('ArrowUp', range); key('ArrowLeft', range); key('ArrowDown', range); key('ArrowRight', range);
       expect(prevented).toBe(4);
-      expect(await payloadOf()).toEqual({ vx: 0, vy: 0, vz: 0, yaw_rate: 0 });
+      expect(await payloadOf()).toEqual(ZERO);
+      expect(await settleTo(ZERO)).toEqual(ZERO);
       for (const c of ['ArrowUp', 'ArrowLeft', 'ArrowDown', 'ArrowRight']) up(c);
       // 焦点不在滑杆上：方向键照常是飞行输入
       key('ArrowUp', null);
-      expect(await payloadOf()).toEqual({ vx: 3, vy: 0, vz: 0, yaw_rate: 0 });
+      expect(await settleTo({ vx: 5, vy: 0, vz: 0, yaw_rate: 0 })).toEqual({ vx: 5, vy: 0, vz: 0, yaw_rate: 0 });
       up('ArrowUp');
-      // 文本类控件：仍然不抢按键
+      // 文本类控件：仍然不抢按键（松杆后逐拍衰减回精确 0）
       key('KeyW', { tagName: 'INPUT', type: 'text' });
       key('KeyS', { tagName: 'TEXTAREA' });
       key('KeyR', { tagName: 'SELECT' });
       key('KeyQ', { tagName: 'INPUT', type: 'number' });
-      expect(await payloadOf()).toEqual({ vx: 0, vy: 0, vz: 0, yaw_rate: 0 });
+      expect(await settleTo(ZERO)).toEqual(ZERO);
       expect(prevented).toBe(5);
-      // 复选框聚焦：R 照常上升；空格留给复选框（不当成上升，也不拦缺省的勾选）
+      // 复选框聚焦：空格留给复选框（不当成上升，也不拦缺省的勾选）；R 照常上升
       const chk = { tagName: 'INPUT', type: 'checkbox' };
       key('Space', chk);
       expect(prevented).toBe(5);
-      expect(await payloadOf()).toEqual({ vx: 0, vy: 0, vz: 0, yaw_rate: 0 });
+      expect(await payloadOf()).toEqual(ZERO);
       key('KeyR', chk);
-      expect(await payloadOf()).toEqual({ vx: 0, vy: 0, vz: 1.5, yaw_rate: 0 });
+      expect(await settleTo({ vx: 0, vy: 0, vz: 2.5, yaw_rate: 0 })).toEqual({ vx: 0, vy: 0, vz: 2.5, yaw_rate: 0 });
       up('KeyR');
       // 复选框之外空格仍是上升
       key('Space', null);
-      expect(await payloadOf()).toEqual({ vx: 0, vy: 0, vz: 1.5, yaw_rate: 0 });
+      expect(await settleTo({ vx: 0, vy: 0, vz: 2.5, yaw_rate: 0 })).toEqual({ vx: 0, vy: 0, vz: 2.5, yaw_rate: 0 });
       up('Space');
       // 节拍定时器仍只算 20 Hz 那一个（50 ms）；手柄自检是独立的 100 ms 定时器，不拖进步进节拍的账
       page.hook.setAuto(true);
@@ -3116,15 +3352,20 @@ describe('148 操作席页 · 手感调参面板（抽出内联脚本执行）',
       expect(html, `页面应从逻辑层引入 ${name}`).toContain(name);
       expect(logic, `逻辑层应导出 ${name}`).toContain(`export ${name === 'TUNING_SPEC' ? 'const TUNING_SPEC' : `function ${name}`}`);
     }
-    // 逻辑层：平滑只在持权发 control 那一步、按会话 dtCtrlS 做；τ 缺省 0 → shapeCommand 原样返回 target（逐位不变）
+    // 逻辑层：平滑只在持权发 control 那一步、按会话 dtCtrlS 做；缺省 τ=0.16 / circle（2027-01-02 主人试飞后拍板），τ=0 → shapeCommand 原样返回 target（仍可选的旧行为，逐位不变）
     for (const str of [
       'const target = commandFromAxes(axes || EMPTY_AXES, this.tuning);',
       'const shaped = shapeCommand(this._shapedCmd || ZERO_COMMAND, target, this.dtCtrlS || 0.05, this.tuning.smoothTauS);',
       "await this._command('control', shaped, this.pilotSeat);",
       'if (kind === \'release\') this._shapedCmd = null;',
       'this._shapedCmd = null;   // 不持权（自动 / 交还待命 / 别的席位持权 / 权属在途）：清平滑状态，下次接管从零起步',
-      'smoothTauS: 0,',
-      "diagClamp: 'square',",
+      'smoothTauS: 0.16,',
+      "diagClamp: 'circle',",
+      'vHorizMps: 5.0,',
+      'vVertMps: 2.5,',
+      'yawRateRadS: 1.2,',
+      'stickDeadzone: 0.08,',
+      'stickExpo: 1.5,',
       'tuning: this.getTuning(),',
       'lastControl: this._shapedCmd ? { ...this._shapedCmd } : null,',
     ]) expect(logic, `逻辑层缺「${str}」`).toContain(str);
