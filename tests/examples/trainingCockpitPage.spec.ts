@@ -1,0 +1,1373 @@
+/**
+ * 148_trainingCockpit 示例页（低空训练 M4 操作席）守卫：静态约束 + 逻辑层行为测试（纯 CPU：不碰 GPU / 不联网）。
+ *
+ * 守的是「页面看着能点、坏了却没人报错」的事：
+ *  1. 页面能力：标准启动模板（DemoUtils.startup / __DEMO_OK）、URL 参数、操作席控件与关键文案、探针钩子
+ *     window.__M4_COCKPIT__ 的键齐全；不引用 mock 兜底、不自造帧；
+ *  2. 契约接线：每拍先 /session/:id/cmd（control）再 /session/:id/step；只有本页飞手席持权才发 control；
+ *     导出本集 = 页面收到的全部帧逐行 JSON + 末行 manifest；
+ *  3. 手感参数集中一处（COCKPIT_TUNING，注明待调）：页面不另起速度常量；
+ *  4. 入口：config.js 登记两页（物理仿真类目、紧挨 137 之后、各只登记一次）；scenes/index.html 两张卡；
+ *  5. 逻辑层 ./js/cockpit-session.js 抽出源码直接执行（喂假 fetch 的会话）：键盘 / 手柄映射 → 机体系 FLU
+ *     四元组、控制权门控、指令顺序、HUD 聚合（阶段 / 门控 / 扣分 / 时间轴）、被拒不改状态、导出文本。
+ *
+ * 为什么要行为测试而不只盯文本：文本契约测试会把错误写法钉成契约（平台仓 M4 批次前的教训），
+ * 所以「先 cmd 后 step」「交还后不发 control」这类顺序 / 状态约束都在这里用假会话实跑。
+ * 契约：平台仓 docs/任务阶段化与扣分制评分-设计.md §6.7（M3 人工操控通道 cmd v2 / M4 两席位页）。
+ */
+import { describe, expect, it } from 'vitest';
+// @ts-ignore -- 本仓 devDependencies 不含 @types/node（tsconfig 的 types 只有 @webgpu/types）
+import { readFileSync } from 'node:fs';
+// @ts-ignore -- 同上
+import { join } from 'node:path';
+// @ts-ignore -- 示例页逻辑层是纯 JS ESM（不在 tsconfig include 内；这里抽出源码直接执行）
+import * as cockpit from '../../public/examples/js/cockpit-session.js';
+// @ts-ignore -- 内联脚本「抽出源码执行」底座（非 spec：文件名不带 .spec）
+import { COCKPIT_PAGE, EXAMINER_PAGE, loadCockpitPage, rawHtmlInterpolations, rawLeaks, moduleScript, withFakeFetch } from './pageHarness';
+
+declare const __dirname: string;
+
+const ROOT = join(__dirname, '../..');
+const PAGE = '148_trainingCockpit.html';
+const PAGE2 = '149_examinerDebrief.html';
+const LOGIC = 'public/examples/js/cockpit-session.js';
+
+interface CatalogItem { name: string; fileName: string }
+interface CatalogCategory { name: string; items: CatalogItem[] }
+
+function readText(rel: string): string {
+  return readFileSync(join(ROOT, rel), 'utf8');
+}
+function loadCatalog(): CatalogCategory[] {
+  const fakeWindow: { EXAMPLES_CONFIG?: { categories: CatalogCategory[] } } = {};
+  // eslint-disable-next-line @typescript-eslint/no-implied-eval -- 被测对象就是门户目录脚本本身
+  new Function('window', readText('public/examples/config.js'))(fakeWindow);
+  const config = fakeWindow.EXAMPLES_CONFIG;
+  if (!config) throw new Error('config.js 没有给 window.EXAMPLES_CONFIG 赋值');
+  return config.categories;
+}
+
+/** 把页面内联 <script> 的源码按原样抽出（不转义、不改写），用于「页面确实调用了逻辑层」的接线断言。 */
+const html = readText(`public/examples/${PAGE}`);
+const logic = readText(LOGIC);
+
+// ───────────────────────────── 假会话（fake fetch）─────────────────────────────
+type Call = { kind: 'call' | 'resolved'; path: string; body?: any };
+const resp = (status: number, data: unknown): any => ({ ok: status >= 200 && status < 300, status, json: async () => data });
+const AUTH_AUTO = { mode: 'auto', seat: null, awaiting_resume: false };
+
+interface FakeScript {
+  create?: (body: any) => any;
+  cmd?: (body: any) => any;                 // 返回应答对象；返回 {__status, error} 表示被拒
+  step?: (body: any, n: number) => any;     // 第 n 次 step（0 起）的应答
+  cmdDelayMs?: number;                      // cmd 应答延迟（验「先等 cmd 回来再 step」）
+}
+function fakeServer(script: FakeScript = {}) {
+  const calls: Call[] = [];
+  let stepN = 0;
+  const fetchImpl = async (url: string, init: any): Promise<any> => {
+    const path = String(url);
+    const body = init && typeof init.body === 'string' ? JSON.parse(init.body) : undefined;
+    calls.push({ kind: 'call', path, body });
+    let out: any;
+    if (path.endsWith('/session/create')) {
+      const r = script.create ? script.create(body) : {
+        session_id: 'S1', sim_t_s: 0, dt_ctrl_s: 0.05, substeps: 5, seed: '640921000001', cmd_schema: 'cmdlog/v2',
+        seats: [{ id: 'pilot', role: 'pilot' }, { id: 'commander', role: 'commander' }], authority: AUTH_AUTO, frame: frame0(),
+      };
+      out = r && r.__status ? resp(r.__status, { error: r.error }) : resp(200, r);
+    } else if (/\/session\/[^/]+\/cmd$/.test(path)) {
+      if (script.cmdDelayMs) await new Promise((r) => setTimeout(r, script.cmdDelayMs));
+      const r = script.cmd ? script.cmd(body) : { applied: true, seq: 1, sim_step: 0, sim_t_s: 0, authority: AUTH_MANUAL };
+      out = r && r.__status ? resp(r.__status, { error: r.error }) : resp(200, r);
+    } else if (/\/session\/[^/]+\/step$/.test(path)) {
+      const r = script.step ? script.step(body, stepN++) : { seq: 0, sim_t_s: 0, frame: frame0(), frames_sub: [], done: false, end_reason: null };
+      out = r && r.__status ? resp(r.__status, { error: r.error }) : resp(200, r);
+    } else {
+      out = resp(404, { error: 'no route' });
+    }
+    calls.push({ kind: 'resolved', path });
+    return out;
+  };
+  return { calls, fetchImpl };
+}
+const frame0 = (): any => ({ sim_t_s: 0, step: 0, seq: 0, pos_enu: [0, 0, 3], quat: [1, 0, 0, 0], vel_e: [0, 0, 0], events: [], phase: 'p1' });
+const ev = (t: number, type: string, payload: any = {}): any => ({ t, type, payload });
+const fr = (t: number, step: number, events: any[] = [], phase = 'p1'): any => ({
+  sim_t_s: t, step, seq: 0, pos_enu: [1, 2, 3], quat: [1, 0, 0, 0], vel_e: [3, 4, 0], events, phase,
+});
+const paths = (calls: Call[]) => calls.filter((c) => c.kind === 'call').map((c) => c.path.replace(/^.*\/session\/[^/]+\//, '').replace(/^.*\/session\//, ''));
+const mkSession = (script: FakeScript = {}, opts: any = {}) => new (cockpit as any).CockpitSession({ fetchImpl: fakeServer(script).fetchImpl, simUrl: 'http://sim.test', scenarioPath: 'D:/x/s.json', ...opts });
+/** 跟着指令走的控制权假模型（takeover → manual；release → auto + awaiting；resume → auto）——与平台仓 cmdlog.ts applyAuthority 同语义 */
+function authCmd() {
+  let auth: any = { ...AUTH_AUTO };
+  const cmd = (body: any): any => {
+    if (body.kind === 'takeover') auth = { mode: 'manual', seat: body.seat, awaiting_resume: false };
+    else if (body.kind === 'release') auth = { mode: 'auto', seat: body.seat, awaiting_resume: true };
+    else if (body.kind === 'resume') auth = { mode: 'auto', seat: auth.seat, awaiting_resume: false };
+    return { applied: true, seq: 1, sim_step: 0, sim_t_s: 0, authority: { ...auth } };
+  };
+  return cmd;
+}
+
+describe('148 操作席页 · 页面能力与契约接线（静态）', () => {
+  it('【前置条件】页面存在、接标准启动模板、引入逻辑层、置 __DEMO_OK', () => {
+    expect(html).toContain("import * as engine from '/src/index.ts';");
+    expect(html).toContain("from './js/cockpit-session.js';");
+    expect(html).toContain('DemoUtils.startup({');
+    expect(html).toContain('window.__DEMO_OK = true;');
+    expect(html).toContain('window.__DEMO_OK = false;');
+    expect(html).toContain('<script src="./js/demo-utils.js"></script>');
+    expect(html).toContain('id="cesiumContainer"');
+  });
+
+  it('【状态】URL 参数齐全：simUrl / scenario / seed / controlHz / pilotSeat / cmdSeat / cam / droneScale / recordCmdLog / recordEpisode / autostart', () => {
+    for (const p of ['simUrl', 'scenario', 'spec', 'seed', 'controlHz', 'pilotSeat', 'cmdSeat', 'cam', 'droneScale', 'recordCmdLog', 'recordEpisode', 'autostart']) {
+      expect(html, `缺 URL 参数 ${p}`).toContain(`urlQ.get('${p}')`);
+    }
+    expect(html).toContain("const SIM_URL = urlQ.get('simUrl') || 'http://localhost:8895';");
+    expect(html).toContain("const SCENARIO_PARAM = urlQ.get('scenario') || 'mission-manual-multirotor.json';");
+    expect(html).toContain("const CAM0 = urlQ.get('cam') === 'onboard' ? 'onboard' : 'chase';");
+  });
+
+  it('【状态】操作席控件与关键文案：开始 / 接管 / 交还 / 续飞 / 指挥放行 / 导出本集 / 两档视角 / HUD 四区 / 控制权徽章', () => {
+    for (const [id, label] of [['btnStart', '开始任务'], ['btnTakeover', '接管'], ['btnRelease', '交还'], ['btnResume', '续飞'], ['btnAck', '指挥放行'], ['btnExport', '导出本集'], ['btnChase', '追拍视角'], ['btnOnboard', '机载视角']]) {
+      expect(html, `缺按钮 ${id}`).toMatch(new RegExp(`id="${id}"[^>]*>${label}`));
+    }
+    for (const id of ['authBadge', 'seatInfo', 'statusText', 'hudTime', 'hudAlt', 'hudSpeed', 'hudPhase', 'phaseList', 'gateState', 'dedList', 'dedTotal', 'timeline']) {
+      expect(html, `缺 HUD 元素 #${id}`).toContain(`id="${id}"`);
+    }
+    for (const text of ['阶段清单', '门控状态', '实时扣分', '指令 / 回执时间轴', 'ext_cmd', 'control_authority', 'FLU', '控制权', 'Gamepad API']) {
+      expect(html, `缺文案「${text}」`).toContain(text);
+    }
+    // 控制权三态可见：自动 / 人工(席位) / 交还待命（authorityLabel 的三种标签都出现在逻辑层）
+    expect(logic).toContain("return '自动';");
+    expect(logic).toContain('`人工 · 席位 ${auth.seat}`');
+    expect(logic).toContain("return '交还待命（原地悬停）';");
+  });
+
+  it('【状态】按钮可用性门控（页面 renderHud）：开始仅无进行中会话；接管仅自动态 / 控制权待确认；交还仅本页飞手持权；续飞仅交还待命；导出仅完整结束；恢复步进仅「会话在、节拍停」', () => {
+    expect(html).toContain("$('btnStart').disabled = snap.status === 'ready';");
+    expect(html).toContain("$('btnTakeover').disabled = !(ready && (snap.authority.mode === 'auto' || snap.authorityStale === true));");
+    expect(html).toContain("$('btnRelease').disabled = !(ready && snap.pilotHolding);");
+    expect(html).toContain("$('btnResume').disabled = !(ready && snap.authority.awaiting_resume);");
+    expect(html).toContain("$('btnAck').disabled = !ready;");
+    expect(html).toContain("$('btnExport').disabled = !(snap.done && snap.status === 'ended' && snap.exportIntact !== false && snap.lostResponse !== true);");
+    expect(html).toContain("$('btnResumeTick').disabled = !(ready && !stepping);");
+    expect(html).toContain("$('btnClose').disabled = !(session && !snap.closed && snap.status !== 'idle');");
+    // 指令回执后立刻按新控制权重绘（不等下一拍）：接管 / 交还 / 续飞 / 放行 四处都有 renderHud()
+    expect(html).toContain("setStatus(`接管 ✓（席位 ${PILOT_SEAT}，边界 sim_step=${ack.sim_step}）`);\n        renderHud();\n        return ack;");
+    expect(html).toContain("setStatus('交还 ✓（原地悬停待命，等 resume）');\n        renderHud();\n        return ack;");
+    expect(html).toContain("setStatus('续飞 ✓（恢复自动航点跟随）');\n        renderHud();\n        return ack;");
+    expect(html).toContain("setStatus(`指挥放行 ✓（席位 ${COMMANDER_SEAT}）`);\n        renderHud();\n        return ack;");
+  });
+
+  it('【后置条件】探针钩子 window.__M4_COCKPIT__ 键齐全（状态快照 / 发指令 / 步进 / 取帧 / 导出 / 输入 / 视角）', () => {
+    expect(html).toContain('window.__M4_COCKPIT__ = {');
+    for (const key of ['get ready()', 'get state()', 'start()', 'takeover()', 'release()', 'resume()', 'ack(payload)', 'command(kind, payload, seat)', 'setInput(axes)', 'setAuto(on)', 'tick()', 'setCam(m)', 'exportText()', 'exportEpisode()']) {
+      expect(html, `__M4_COCKPIT__ 缺少 ${key}`).toContain(key);
+    }
+    // 快照走逻辑层（页面不自造状态）；取累计帧数 = session.frames.length
+    expect(html).toContain('get state() { return session ? session.snapshot() : { status: \'idle\' }; }');
+    expect(html).toContain("get cam() { return camMode; },");
+    expect(html).toContain('get tuning() { return { ...COCKPIT_TUNING }; },');
+  });
+
+  it('【不变量】不引用 mock 兜底、不自造帧、不拿占位数据冒充真值', () => {
+    expect(html).not.toMatch(/mock/i);
+    expect(logic).not.toMatch(/mock/i);
+    expect(html).not.toMatch(/fakeFrame|demoFrame|placeholderFrame|makeFrame/);
+    expect(logic).not.toMatch(/fakeFrame|demoFrame|placeholderFrame|makeFrame/);
+  });
+
+  it('【转移】每拍先 /cmd 再 /step：页面循环节拍走 session.tickOnce(currentAxes())，在途就跳拍', () => {
+    expect(html).toContain('const resp = await session.tickOnce(currentAxes());');
+    expect(html).toContain('if (ticking || !session || session.status !== \'ready\' || session.done) return null;');
+    expect(html).toContain('loopTimer = setInterval(() => { void loopBody(); }, 1000 / CONTROL_HZ);');
+    expect(html).toContain('return mergeAxes(axesFromKeys(keysDown), axesFromGamepad(readGamepad()), virtualAxes);');
+    expect(logic).toContain("if (this.isPilotHolding()) {");
+    expect(logic).toContain("await this._command('control', commandFromAxes(axes || EMPTY_AXES, this.tuning), this.pilotSeat);");
+    expect(logic).toContain('return this._stepOnce();');
+  });
+
+  it('【不变量】手感参数集中一处并注明待调：COCKPIT_TUNING 只在逻辑层定义，页面不另起速度常量', () => {
+    expect(logic).toContain('export const COCKPIT_TUNING = Object.freeze({');
+    expect(logic).toContain('TODO(M4 手感调参)');
+    expect(logic.match(/COCKPIT_TUNING\s*=/g)?.length).toBe(1);
+    expect(html).toContain('CockpitSession, COCKPIT_TUNING, KEY_AXES, GAMEPAD_MAP, PHASE_LABEL, MODE_LABEL,');
+    expect(html).not.toMatch(/vHorizMps\s*:/);
+    expect(html).not.toMatch(/vVertMps\s*:/);
+    expect(html).not.toMatch(/yawRateRadS\s*:/);
+    expect(html).toContain('COCKPIT_TUNING（手感待调）');
+  });
+
+  it('【后置条件】导出本集走 session.exportEpisodeText()：逐帧 + 末行 manifest；未结束不给导出', () => {
+    expect(html).toContain('const text = session ? session.exportEpisodeText() : null;');
+    expect(html).toContain("if (!text) {");
+    expect(html).toContain('downloadText(`episode-${sid}.jsonl`');
+    expect(html).toContain('session.frames.length} 帧 + manifest');
+    expect(html).toContain("$('btnExport').disabled = !(snap.done && snap.status === 'ended' && snap.exportIntact !== false && snap.lostResponse !== true);");
+    // 未结束不给导出；结束但缺帧 / 丢结束回执同样不给，并在状态行写明原因
+    expect(html).toContain(": session && session.lostResponse ? '结束回执丢失：本集不完整，无法导出'");
+    expect(html).toContain('本集缺 ${session.frameGapSteps} 步帧（步进回执丢失）、不完整，不能导出');
+  });
+
+  it('【前置条件】config.js 登记两页（物理仿真类目、紧挨 137 之后、全目录各只登记一次）', () => {
+    const categories = loadCatalog();
+    const category = categories.find((c) => c.name === '物理仿真');
+    expect(category, 'config.js 里没有「物理仿真」分类').toBeDefined();
+    if (!category) return;
+    const names = category.items.map((it) => it.fileName);
+    expect(names.indexOf(PAGE)).toBe(names.indexOf('137_groundcar.html') + 1);
+    expect(names.indexOf(PAGE2)).toBe(names.indexOf(PAGE) + 1);
+    for (const page of [PAGE, PAGE2]) {
+      const all = categories.flatMap((c) => c.items).filter((it) => it.fileName === page);
+      expect(all, `${page} 应全目录只登记一次`).toHaveLength(1);
+      expect(all[0].name.length).toBeGreaterThan(4);
+    }
+    // 登记的文件真实存在
+    for (const page of [PAGE, PAGE2]) expect(() => readText(`public/examples/${page}`)).not.toThrow();
+  });
+
+  it('【前置条件】scenes/index.html 引导页两张卡：与 91 / 97 卡片同款写法，链接带 simUrl + 场景', () => {
+    const scenes = readText('public/scenes/index.html');
+    expect(scenes).toContain('<span class="badge">操作席</span>');
+    expect(scenes).toContain('<h3>低空训练 · 操作席</h3>');
+    expect(scenes).toContain('<span class="badge">考官席</span>');
+    expect(scenes).toContain('<h3>低空训练 · 考官席</h3>');
+    expect(scenes).toContain("'/examples/148_trainingCockpit.html?simUrl=' +");
+    expect(scenes).toContain("encodeURIComponent(BASE + 'mission-manual-multirotor.json')");
+    expect(scenes).toContain("window.open('/examples/149_examinerDebrief.html', '_blank')");
+    for (const s of ['<div class="desc">', '<div class="meta">', '<div class="go">', "card.className = 'card';"]) expect(scenes).toContain(s);
+    expect((scenes.match(/card\.className = 'card';/g) ?? []).length).toBeGreaterThanOrEqual(3);
+  });
+});
+
+describe('148 操作席页 · 逻辑层 cockpit-session.js（抽出源码直接执行）', () => {
+  it('【状态】COCKPIT_TUNING 冻结、键集固定、各值为正（手感待调的唯一入口）', () => {
+    const t = (cockpit as any).COCKPIT_TUNING;
+    expect(Object.keys(t)).toEqual(['controlHz', 'vHorizMps', 'vVertMps', 'yawRateRadS', 'stickDeadzone', 'stickExpo', 'requestTimeoutMs']);
+    expect(Object.isFrozen(t)).toBe(true);
+    expect(t.controlHz).toBe(20);
+    for (const k of Object.keys(t)) expect(Number.isFinite(t[k]) && t[k] > 0, `${k} 应为正数`).toBe(true);
+    expect(t.stickDeadzone).toBeLessThan(1);
+    expect((cockpit as any).EMPTY_AXES).toEqual({ forward: 0, strafe: 0, up: 0, yaw: 0 });
+  });
+
+  it('【状态】键盘映射：WASD / 方向键 / QE 偏航 / R·空格升 / F 降（FLU：左与逆时针为正）', () => {
+    const axesFromKeys = (cockpit as any).axesFromKeys;
+    const KEYS = (cockpit as any).KEY_AXES;
+    const z = { forward: 0, strafe: 0, up: 0, yaw: 0 };
+    const cases: Array<[string, string, number]> = [
+      ['KeyW', 'forward', 1], ['ArrowUp', 'forward', 1], ['KeyS', 'forward', -1], ['ArrowDown', 'forward', -1],
+      ['KeyA', 'strafe', 1], ['ArrowLeft', 'strafe', 1], ['KeyD', 'strafe', -1], ['ArrowRight', 'strafe', -1],
+      ['KeyR', 'up', 1], ['Space', 'up', 1], ['KeyF', 'up', -1],
+      ['KeyQ', 'yaw', 1], ['KeyE', 'yaw', -1],
+    ];
+    for (const [code, axis, sign] of cases) {
+      expect(KEYS[code], `${code} 未映射`).toEqual([axis, sign]);
+      const out = axesFromKeys([code]);
+      expect(out[axis], `${code} → ${axis}`).toBe(sign);
+      expect({ ...out, [axis]: 0 }).toEqual(z);
+    }
+    expect(Object.keys(KEYS).length).toBe(cases.length); // 表里没有用例之外的键
+    for (const v of Object.values(KEYS) as any[]) {
+      expect(['forward', 'strafe', 'up', 'yaw']).toContain(v[0]);
+      expect([1, -1]).toContain(v[1]);
+    }
+    // 对冲相消、同向不叠加超限、未知键忽略
+    expect(axesFromKeys(['KeyW', 'KeyS'])).toEqual(z);
+    expect(axesFromKeys(['KeyW', 'ArrowUp']).forward).toBe(1);
+    expect(axesFromKeys(['KeyQ', 'KeyE'])).toEqual(z);
+    expect(axesFromKeys(['KeyZ', 'ShiftLeft'])).toEqual(z);
+    expect(axesFromKeys([])).toEqual(z);
+  });
+
+  it('【状态】手柄映射（标准布局）：左摇杆平移、右摇杆升降 / 偏航；死区 + expo；越界 / 脏值限幅；键位表', () => {
+    const axesFromGamepad = (cockpit as any).axesFromGamepad;
+    const MAP = (cockpit as any).GAMEPAD_MAP;
+    expect(MAP).toEqual({
+      forwardAxis: 1, forwardSign: -1, strafeAxis: 0, strafeSign: -1, yawAxis: 2, yawSign: -1, upAxis: 3, upSign: -1,
+      buttons: { takeover: 0, release: 1, resume: 2, ack: 3 },
+    });
+    const z = { forward: 0, strafe: 0, up: 0, yaw: 0 };
+    // 左摇杆推满（axis1 = −1）→ 前进 +1；左摇杆横轴 −0.5 → 左移（死区后重映射）
+    const a = axesFromGamepad({ axes: [-0.5, -1, 0, 0] });
+    expect(a.forward).toBe(1);
+    expect(a.strafe).toBeCloseTo((0.5 - 0.12) / 0.88, 9);
+    expect(a.up).toBe(0);
+    expect(a.yaw).toBe(0);
+    // 右摇杆：axis2 = +0.8 → 顺时针（负），axis3 = −0.8 → 上升（正）
+    const b = axesFromGamepad({ axes: [0, 0, 0.8, -0.8] });
+    expect(b.yaw).toBeCloseTo(-((0.8 - 0.12) / 0.88), 9);
+    expect(b.up).toBeCloseTo((0.8 - 0.12) / 0.88, 9);
+    expect(b.forward).toBe(0);
+    expect(b.strafe).toBe(0);
+    // 死区内归零；无手柄 / 无 axes / 脏值 → 0；越界 → 限幅 ±1
+    expect(axesFromGamepad({ axes: [0.12, -0.1, 0.05, 0.12] })).toEqual(z);
+    expect(axesFromGamepad(null)).toEqual(z);
+    expect(axesFromGamepad({})).toEqual(z);
+    expect(axesFromGamepad({ axes: [NaN, 'x', undefined, 3] })).toEqual({ forward: 0, strafe: 0, up: -1, yaw: 0 });
+    expect(axesFromGamepad({ axes: [0, -2, 0, 0] }).forward).toBe(1);
+    // expo：同一物理量在指数 2 下 = 线性值的平方（中心更细腻）
+    const lin = axesFromGamepad({ axes: [0, 0, 0, -0.56] }, (cockpit as any).COCKPIT_TUNING).up;
+    const expo = axesFromGamepad({ axes: [0, 0, 0, -0.56] }, { ...(cockpit as any).COCKPIT_TUNING, stickExpo: 2 }).up;
+    expect(lin).toBeCloseTo(0.5, 9);
+    expect(expo).toBeCloseTo(0.25, 9);
+  });
+
+  it('【转移】mergeAxes：键盘 / 手柄 / 注入三路各轴取绝对值最大者（保方向），空源与缺键忽略', () => {
+    const mergeAxes = (cockpit as any).mergeAxes;
+    expect(mergeAxes({ forward: 1 }, { forward: -0.4 })).toEqual({ forward: 1, strafe: 0, up: 0, yaw: 0 });
+    expect(mergeAxes({ forward: 0.3 }, { forward: -0.9 }).forward).toBe(-0.9);
+    expect(mergeAxes({ yaw: -1 }, { yaw: 1 }).yaw).toBe(-1); // 同幅：先到者保持（不翻转）
+    expect(mergeAxes(null, undefined, { strafe: 0.25 }, { strafe: 0 }).strafe).toBe(0.25);
+    expect(mergeAxes({ forward: NaN }, { forward: 7 }).forward).toBe(1);
+    expect(mergeAxes({})).toEqual({ forward: 0, strafe: 0, up: 0, yaw: 0 });
+    expect(mergeAxes()).toEqual({ forward: 0, strafe: 0, up: 0, yaw: 0 });
+  });
+
+  it('【后置条件】commandFromAxes：机体系 FLU 四元组（vx 前 / vy 左 / vz 上 / yaw_rate 逆时针为正），全有限数、无 −0', () => {
+    const commandFromAxes = (cockpit as any).commandFromAxes;
+    const T = (cockpit as any).COCKPIT_TUNING;
+    expect(commandFromAxes({ forward: 1, strafe: 0, up: 0, yaw: 0 })).toEqual({ vx: T.vHorizMps, vy: 0, vz: 0, yaw_rate: 0 });
+    expect(commandFromAxes({ forward: 0, strafe: 1, up: 0, yaw: 0 })).toEqual({ vx: 0, vy: T.vHorizMps, vz: 0, yaw_rate: 0 });
+    expect(commandFromAxes({ forward: 0, strafe: 0, up: 1, yaw: 0 })).toEqual({ vx: 0, vy: 0, vz: T.vVertMps, yaw_rate: 0 });
+    expect(commandFromAxes({ forward: 0, strafe: 0, up: 0, yaw: 1 })).toEqual({ vx: 0, vy: 0, vz: 0, yaw_rate: T.yawRateRadS });
+    expect(commandFromAxes({ forward: -0.5, strafe: 0, up: -1, yaw: -0.25 })).toEqual({ vx: -T.vHorizMps / 2, vy: 0, vz: -T.vVertMps, yaw_rate: -(T.yawRateRadS / 4) });
+    // 调参立即生效：改上限 → 指令跟着变（不改映射代码）
+    expect(commandFromAxes({ forward: 1 }, { ...T, vHorizMps: 6 }).vx).toBe(6);
+    // 脏输入：NaN / 越界 / 缺键 / 空参都不产生非有限数
+    for (const input of [{ forward: NaN, strafe: Infinity, up: undefined, yaw: 'x' }, { forward: 5, strafe: -9, up: 0.5, yaw: 2 }, {}, undefined, null]) {
+      const c = commandFromAxes(input);
+      for (const k of ['vx', 'vy', 'vz', 'yaw_rate']) {
+        expect(Number.isFinite(c[k]), `${JSON.stringify(input)} ${k} 应为有限数`).toBe(true);
+        expect(Object.is(c[k], -0), `${JSON.stringify(input)} ${k} 不得为 −0`).toBe(false);
+      }
+      expect(Math.abs(c.vx)).toBeLessThanOrEqual(T.vHorizMps);
+      expect(Math.abs(c.vy)).toBeLessThanOrEqual(T.vHorizMps);
+      expect(Math.abs(c.vz)).toBeLessThanOrEqual(T.vVertMps);
+      expect(Math.abs(c.yaw_rate)).toBeLessThanOrEqual(T.yawRateRadS);
+    }
+    // 全反向指令也不出现 −0（JSON 里会是 "0"，不是 "0"/"-0" 混用）
+    const back = commandFromAxes({ forward: -1, strafe: -1, up: -1, yaw: -1 });
+    expect(JSON.stringify(back)).toBe(JSON.stringify({ vx: -T.vHorizMps, vy: -T.vHorizMps, vz: -T.vVertMps, yaw_rate: -T.yawRateRadS }));
+    // 六位小数取整：0.1234567 × 3 = 0.3703701 → 0.37037
+    expect(commandFromAxes({ forward: 0.1234567 }).vx).toBe(0.37037);
+  });
+
+  it('【状态】attitudeFromQuat：机头朝向（自北顺时针）/ 俯仰 / 滚转；单位化；脏值兜底', () => {
+    const attitudeFromQuat = (cockpit as any).attitudeFromQuat;
+    const a0 = attitudeFromQuat([1, 0, 0, 0]);
+    expect(a0.headingRad).toBeCloseTo(Math.PI / 2, 12); // 机头朝东
+    expect(a0.pitchRad).toBeCloseTo(0, 12);
+    expect(a0.rollRad).toBeCloseTo(0, 12);
+    // 绕天顶轴逆时针 90°：东 → 北，heading = 0
+    const s = Math.sin(Math.PI / 4);
+    const a1 = attitudeFromQuat([Math.cos(Math.PI / 4), 0, 0, s]);
+    expect(a1.headingRad).toBeCloseTo(0, 12);
+    expect(a1.pitchRad).toBeCloseTo(0, 12);
+    expect(a1.rollRad).toBeCloseTo(0, 12);
+    // 非单位四元数先归一：同姿态放大 3 倍结果不变
+    const a2 = attitudeFromQuat([3 * Math.cos(Math.PI / 4), 0, 0, 3 * s]);
+    expect(a2.headingRad).toBeCloseTo(a1.headingRad, 12);
+    // 机头抬高 30°（绕机体 y 左轴转 −30°，右手系正角是低头）：pitch = +30°；反过来就是低头 −30°
+    const a3 = attitudeFromQuat([Math.cos(Math.PI / 12), 0, -Math.sin(Math.PI / 12), 0]);
+    expect(a3.pitchRad).toBeCloseTo(Math.PI / 6, 12);
+    expect(a3.headingRad).toBeCloseTo(Math.PI / 2, 12);
+    const a4 = attitudeFromQuat([Math.cos(Math.PI / 12), 0, Math.sin(Math.PI / 12), 0]);
+    expect(a4.pitchRad).toBeCloseTo(-Math.PI / 6, 12);
+    // 纯滚转不改变机头方向与俯仰
+    const a5 = attitudeFromQuat([Math.cos(Math.PI / 8), Math.sin(Math.PI / 8), 0, 0]);
+    expect(a5.headingRad).toBeCloseTo(Math.PI / 2, 12);
+    expect(a5.pitchRad).toBeCloseTo(0, 12);
+    // 脏值：按单位四元数兜底，输出仍为有限数
+    for (const bad of [undefined, null, [], [1, 0, 0], [NaN, 0, 0, 1], 'x']) {
+      const a = attitudeFromQuat(bad);
+      expect(a.headingRad).toBeCloseTo(Math.PI / 2, 12);
+      expect(Number.isFinite(a.pitchRad) && Number.isFinite(a.rollRad)).toBe(true);
+    }
+  });
+
+  it('【状态】authorityLabel：未开始 / 自动 / 人工（本页飞手 / 他席）/ 交还待命 / 已结束', () => {
+    const authorityLabel = (cockpit as any).authorityLabel;
+    const auto = { mode: 'auto', seat: null, awaiting_resume: false };
+    expect(authorityLabel(auto, 'idle', 'pilot')).toBe('未开始');
+    expect(authorityLabel(auto, 'ready', 'pilot')).toBe('自动');
+    expect(authorityLabel({ mode: 'manual', seat: 'pilot', awaiting_resume: false }, 'ready', 'pilot')).toBe('人工 · 席位 pilot（本页飞手）');
+    expect(authorityLabel({ mode: 'manual', seat: 'pilot-2', awaiting_resume: false }, 'ready', 'pilot')).toBe('人工 · 席位 pilot-2（他席持权）');
+    expect(authorityLabel({ mode: 'auto', seat: 'pilot', awaiting_resume: true }, 'ready', 'pilot')).toBe('交还待命（原地悬停）');
+    expect(authorityLabel({ mode: 'manual', seat: 'pilot', awaiting_resume: false }, 'ended', 'pilot')).toBe('已结束');
+    expect(authorityLabel(null, 'ready', 'pilot')).toBe('—');
+  });
+
+  it('【转移】create：POST /session/create（scenario_path / control_hz / seats；seed 与录制开关只在给了时才带）并收下首帧', async () => {
+    const srv = fakeServer();
+    const s = new (cockpit as any).CockpitSession({ fetchImpl: srv.fetchImpl, simUrl: 'http://sim.test///', scenarioPath: 'D:/x/s.json' });
+    const d = await s.create();
+    expect(srv.calls.filter((c) => c.kind === 'call')).toEqual([
+      { kind: 'call', path: 'http://sim.test/session/create', body: {
+        scenario_path: 'D:/x/s.json', control_hz: 20, seats: [{ id: 'pilot', role: 'pilot' }, { id: 'commander', role: 'commander' }],
+      } },
+    ]);
+    expect(d.session_id).toBe('S1');
+    expect(s.status).toBe('ready');
+    expect(s.sessionId).toBe('S1');
+    expect(s.substeps).toBe(5);
+    expect(s.dtCtrlS).toBe(0.05);
+    expect(s.frames).toHaveLength(1);
+    expect(s.frames[0]).toEqual(frame0());
+    const snap = s.snapshot();
+    expect(snap).toMatchObject({ status: 'ready', sessionId: 'S1', simT: 0, seq: 0, frames: 1, alt: 3, speed: 0, phase: 'p1', authorityLabel: '自动', pilotHolding: false, done: false, rejectedCommands: 0 });
+    expect(snap.authority).toEqual(AUTH_AUTO);
+    // seed / 席位名 / 录制开关透传
+    const srv2 = fakeServer();
+    const s2 = new (cockpit as any).CockpitSession({
+      fetchImpl: srv2.fetchImpl, simUrl: 'http://sim.test', scenarioPath: 'D:/x/s.json', seed: '42', controlHz: 10,
+      pilotSeat: 'feishou', commanderSeat: 'zhihui', recordCmdLog: 'D:/o/cmd.jsonl', recordEpisode: 'D:/o/ep.jsonl',
+    });
+    await s2.create();
+    expect(srv2.calls[0].body).toEqual({
+      scenario_path: 'D:/x/s.json', control_hz: 10, seats: [{ id: 'feishou', role: 'pilot' }, { id: 'zhihui', role: 'commander' }],
+      seed: '42', record_cmd_log: 'D:/o/cmd.jsonl', record_episode: 'D:/o/ep.jsonl',
+    });
+    expect(s2.controlHz).toBe(10);
+    // 空 seed 不传；缺 scenario 直接拒（不发请求）
+    const srv3 = fakeServer();
+    const s3 = new (cockpit as any).CockpitSession({ fetchImpl: srv3.fetchImpl, scenarioPath: '', seed: '' });
+    await expect(s3.create()).rejects.toThrow('缺少 scenario 路径');
+    expect(srv3.calls).toHaveLength(0);
+    // 建会话失败：status=error、lastError 留痕、原样抛出
+    const srv4 = fakeServer({ create: () => ({ __status: 400, error: 'control_hz 应为正 number' }) });
+    const s4 = new (cockpit as any).CockpitSession({ fetchImpl: srv4.fetchImpl, scenarioPath: 'D:/x/s.json' });
+    await expect(s4.create()).rejects.toThrow('control_hz 应为正 number');
+    expect(s4.status).toBe('error');
+    expect(s4.lastError).toBe('control_hz 应为正 number');
+    expect(s4.snapshot().authorityLabel).toBe('自动');
+    // 建会话应答缺 session_id / 首帧：不能当成功（否则后续请求打到 /session/undefined）
+    for (const [bad, msg] of [[{}, '会话应答缺少 session_id'], [{ session_id: '' }, '会话应答缺少 session_id'], [{ session_id: 'S9' }, '会话应答缺少首帧 frame']] as Array<[any, string]>) {
+      const srvBad = fakeServer({ create: () => bad });
+      const sb = new (cockpit as any).CockpitSession({ fetchImpl: srvBad.fetchImpl, scenarioPath: 'D:/x/s.json' });
+      await expect(sb.create()).rejects.toThrow(msg);
+      expect(sb.status).toBe('error');
+      expect(sb.lastError).toBe(msg);
+      expect(sb.sessionId).toBeNull();
+    }
+  });
+
+  it('【转移 · 后置条件】控制权门控与指令顺序：自动态只 step；takeover 后每拍先 control 后 step（等 cmd 回来才 step）；交还后不发；续飞回自动', async () => {
+    // 自动态：不发 control
+    const srv = fakeServer({ cmdDelayMs: 5, cmd: authCmd() });
+    const s = mkSession({}, { fetchImpl: srv.fetchImpl });
+    await s.create();
+    await s.tickOnce({ forward: 1, strafe: 1 });
+    expect(paths(srv.calls)).toEqual(['create', 'step']);
+    expect(srv.calls.filter((c) => c.kind === 'call').at(-1)!.body).toEqual({ seq: 0 });
+    expect(s.seq).toBe(1);
+    expect(s.isPilotHolding()).toBe(false);
+
+    // takeover（飞手席）
+    const ack = await s.takeover();
+    expect(ack.authority).toEqual({ mode: 'manual', seat: 'pilot', awaiting_resume: false });
+    expect(srv.calls.at(-2)!.body).toEqual({ seat: 'pilot', kind: 'takeover' });
+    expect(s.isPilotHolding()).toBe(true);
+    expect(s.snapshot().authorityLabel).toBe('人工 · 席位 pilot（本页飞手）');
+
+    // 持权一拍：先 cmd control（FLU 四元组）→ 等 cmd 应答 → 再 step；seq 递增
+    const before = srv.calls.length;
+    await s.tickOnce({ forward: 1, strafe: 0.5 });
+    const seqCalls = srv.calls.slice(before).map((c) => `${c.kind}:${c.path.replace(/^.*\/session\/[^/]+\//, '')}`);
+    expect(seqCalls).toEqual(['call:cmd', 'resolved:cmd', 'call:step', 'resolved:step']);
+    expect(srv.calls[before]!.body).toEqual({ seat: 'pilot', kind: 'control', payload: { vx: 3, vy: 1.5, vz: 0, yaw_rate: 0 } });
+    expect(srv.calls[before + 2]!.body).toEqual({ seq: 1 });
+    expect(s.cmdCount).toBe(2);   // takeover + 1 条 control
+
+    // 交还：进入交还待命（对外 auto + awaiting_resume），不再发 control
+    await s.release();
+    expect(s.authority).toEqual({ mode: 'auto', seat: 'pilot', awaiting_resume: true });
+    expect(s.isPilotHolding()).toBe(false);
+    expect(s.snapshot().authorityLabel).toBe('交还待命（原地悬停）');
+    const b2 = srv.calls.length;
+    await s.tickOnce({ forward: 1 });
+    expect(paths(srv.calls.slice(b2))).toEqual(['step']);
+
+    // 续飞（飞手席自己发）：回自动
+    await s.resume();
+    expect(s.authority).toEqual({ mode: 'auto', seat: 'pilot', awaiting_resume: false });
+    expect(s.snapshot().authorityLabel).toBe('自动');
+    const b3 = srv.calls.length;
+    await s.tickOnce({ forward: 1 });
+    expect(paths(srv.calls.slice(b3))).toEqual(['step']);
+
+    // 指挥席放行：ack 从指挥席发出（不是飞手席）
+    const a2 = await s.ack({ note: '同意放行' });
+    expect(a2.applied).toBe(true);
+    expect(srv.calls.at(-2)!.body).toEqual({ seat: 'commander', kind: 'ack', payload: { note: '同意放行' } });
+    // 非持权席位的指令被 409 拒：抛带 status 的错、计入 rejected、控制权不变
+    const rejectedSrv = fakeServer({ cmd: () => ({ __status: 409, error: '未持有控制权，control 指令不生效（需先 takeover）' }) });
+    const s2 = mkSession({}, { fetchImpl: rejectedSrv.fetchImpl });
+    await s2.create();
+    await expect(s2.command('control', { vx: 1, vy: 0, vz: 0, yaw_rate: 0 }, 'commander')).rejects.toMatchObject({ status: 409 });
+    expect(s2.rejected).toBe(1);
+    expect(s2.cmdCount).toBe(0);
+    expect(s2.authority).toEqual(AUTH_AUTO);
+    // 未建会话就发指令：直接拒（不发网络请求）
+    const s3 = new (cockpit as any).CockpitSession({ fetchImpl: async () => resp(500, {}), scenarioPath: 'D:/x/s.json' });
+    await expect(s3.command('takeover')).rejects.toThrow('会话尚未建立');
+  });
+
+  it('【后置条件】指令时间轴：ext_cmd 与 control_authority 同一轴按帧序进入 timeline；20 Hz 的 control 聚合成一行，权属一变就另起一行', async () => {
+    const ctl = (t: number, vx: number): any => ev(t, 'ext_cmd', { seat: 'pilot', role: 'pilot', kind: 'control', payload: { vx, vy: 0, vz: 0, yaw_rate: 0 } });
+    const take = (t: number): any[] => [
+      ev(t, 'ext_cmd', { seat: 'pilot', role: 'pilot', kind: 'takeover', payload: {} }),
+      ev(t, 'control_authority', { seat: 'pilot', mode: 'manual' }),
+    ];
+    const steps: any[][] = [
+      [...take(0.05), ctl(0.05, 0)],
+      [ctl(0.1, 3)],
+      [ctl(0.15, 3)],
+      [ev(0.2, 'ext_cmd', { seat: 'commander', role: 'commander', kind: 'ack', payload: { note: '放行' } }), ctl(0.2, 1.5)],
+      [ev(0.25, 'ext_cmd', { seat: 'pilot', role: 'pilot', kind: 'release', payload: {} }), ev(0.25, 'control_authority', { seat: 'pilot', mode: 'auto' })],
+      [...take(0.3), ctl(0.3, 0)],
+      [ctl(0.35, -3)],
+    ];
+    const s = mkSession({
+      cmd: authCmd(),
+      step: (_b: any, n: number) => ({ seq: n, sim_t_s: 0.05 * (n + 1), frame: null, frames_sub: [fr(0.05 * (n + 1), n + 1, steps[n])], done: n === steps.length - 1, end_reason: n === steps.length - 1 ? 'mission_done' : null, ...(n === steps.length - 1 ? { manifest: { type: 'manifest', scenario_id: 'x' } } : {}) }),
+    });
+    await s.create();
+    await s.takeover();
+    for (let i = 0; i < 3; i++) await s.tickOnce({ forward: 1 });   // 步 0 / 1 / 2
+    await s.ack({ note: '放行' });
+    await s.tickOnce({ forward: 0.5 });                             // 步 3：指挥放行帧 + control(1.5)
+    await s.release();
+    await s.stepOnce();                                             // 步 4：release + control_authority(auto)
+    await s.takeover();
+    await s.tickOnce({});                                           // 步 5：再次接管帧 + control(0)
+    await s.tickOnce({ forward: -1 });                              // 步 6：control(−3)，末拍 done
+    expect(s.done).toBe(true);
+    const tl = s.snapshot().timeline;
+    expect(tl.map((r: any) => r.kind)).toEqual([
+      'takeover', 'control_authority', 'control', 'ack', 'control', 'release', 'control_authority', 'takeover', 'control_authority', 'control',
+    ]);
+    expect(tl[0]).toEqual({ kind: 'takeover', seat: 'pilot', role: 'pilot', t: 0.05, payload: {} });
+    expect(tl[1]).toEqual({ kind: 'control_authority', seat: 'pilot', mode: 'manual', t: 0.05 });
+    expect(tl[2]).toMatchObject({ kind: 'control', seat: 'pilot', role: 'pilot', count: 3, lastT: 0.15 });
+    expect(tl[2].payload).toEqual({ vx: 3, vy: 0, vz: 0, yaw_rate: 0 });
+    expect(tl[3]).toEqual({ kind: 'ack', seat: 'commander', role: 'commander', t: 0.2, payload: { note: '放行' } });
+    expect(tl[4]).toMatchObject({ kind: 'control', count: 1, lastT: 0.2 });
+    expect(tl[4].payload.vx).toBe(1.5);
+    expect(tl[5]).toEqual({ kind: 'release', seat: 'pilot', role: 'pilot', t: 0.25, payload: {} });
+    expect(tl[6]).toEqual({ kind: 'control_authority', seat: 'pilot', mode: 'auto', t: 0.25 });
+    expect(tl[9]).toMatchObject({ kind: 'control', seat: 'pilot', role: 'pilot', count: 2, lastT: 0.35 });
+    expect(tl[9].payload).toEqual({ vx: -3, vy: 0, vz: 0, yaw_rate: 0 });
+    // 快照是拷贝：改快照不影响会话内部状态
+    tl[2].count = 999;
+    expect(s.snapshot().timeline[2].count).toBe(3);
+  });
+
+  it('【后置条件】HUD 聚合：阶段 / 门控 / 扣分 / 航点随帧事件更新；扣分合计与中文标签；事件之外不自造状态', async () => {
+    const steps: any[][] = [
+      [fr(0.01, 1, [ev(0.01, 'phase_entered', { phase: 'p1' })])],
+      [fr(3.42, 342, [ev(3.42, 'phase_completed', { phase: 'p1', duration_s: 3.41 }), ev(3.42, 'phase_entered', { phase: 'p2' })])],
+      [fr(5, 500, [ev(5, 'rule_deducted', { rule: 'M02', mode: 'once', points: 4 })], 'p2')],
+      [fr(9, 900, [ev(9, 'phase_completed', { phase: 'p2', duration_s: 5.58 }), ev(9, 'phase_entered', { phase: 'p3' })], 'p3')],
+      [fr(10, 1000, [ev(10, 'gate_held', { phase: 'p3', waypoint: 3 })], 'p3')],
+      [fr(13.21, 1321, [ev(13.21, 'gate_opened', { phase: 'p3', waited_s: 3.21 }), ev(13.21, 'rule_deducted', { rule: 'M01', mode: 'per_second', points: 5, t_start: 10, t_end: 13.21 })], 'p3')],
+      [fr(14, 1400, [ev(14, 'waypoint_reached', { index: 3 })], 'p3'), fr(14.01, 1401, [ev(14.01, 'waypoint_reached', { index: 4 }), { t: 14.01, type: 'future_event', payload: { x: 1 } }, null, 'garbage'], 'p3')],
+    ];
+    const s = mkSession({ step: (_b, n) => ({ seq: n, frame: null, frames_sub: steps[n], done: false, end_reason: null }) });
+    await s.create();
+    // 首帧没有阶段事件：阶段 / 门控 / 扣分 / 时间轴都是空的（不拿默认值冒充状态）
+    expect(s.snapshot()).toMatchObject({ phases: [], gates: [], deductions: [], timeline: [], deductedTotal: 0, waypointsReached: 0, phase: 'p1' });
+    for (let i = 0; i < steps.length; i++) await s.stepOnce();
+    const snap = s.snapshot();
+    expect(snap.phases).toEqual([
+      { id: 'p1', status: 'completed', enteredT: 0.01, endedT: 3.42, durationS: 3.41, label: '完成' },
+      { id: 'p2', status: 'completed', enteredT: 3.42, endedT: 9, durationS: 5.58, label: '完成' },
+      { id: 'p3', status: 'active', enteredT: 9, endedT: null, durationS: null, label: '进行中' },
+    ]);
+    expect(snap.gates).toEqual([{ phase: 'p3', waypoint: 3, heldT: 10, openedT: 13.21, waitedS: 3.21, status: 'opened' }]);
+    expect(snap.deductions).toEqual([
+      { rule: 'M02', mode: 'once', points: 4, t: 5, tStart: undefined, tEnd: undefined, phase: 'p2', critical: false, modeLabel: '首次即扣' },
+      { rule: 'M01', mode: 'per_second', points: 5, t: 13.21, tStart: 10, tEnd: 13.21, phase: 'p3', critical: false, modeLabel: '按秒' },
+    ]);
+    expect(snap.deductedTotal).toBe(9);
+    expect(snap.waypointsReached).toBe(2);
+    expect(snap.phase).toBe('p3');
+    expect(snap.simT).toBe(14.01);
+    expect(snap.alt).toBe(3);
+    expect(snap.speed).toBe(5);
+    expect(snap.step).toBe(1401);
+    expect(s.eventCounts.future_event).toBe(1);   // 未知事件只计数
+    expect(s.eventCounts.phase_entered).toBe(3);
+    // 门控超时放行 / 阶段超时 / 任务失败
+    const s2 = mkSession({ step: (_b: any, n: number) => ({ frames_sub: [
+      [fr(1, 100, [ev(1, 'phase_entered', { phase: 'p3' }), ev(1, 'gate_held', { phase: 'p3', waypoint: 3 })])],
+      [fr(2, 200, [ev(2, 'gate_timed_out', { phase: 'p3', waited_s: 1 }), ev(2, 'phase_timed_out', { phase: 'p3', elapsed_s: 1, timeout_s: 1 }), ev(2, 'mission_failed', { phase: 'p3', reason: 'timeout' })])],
+    ][n] }) });
+    await s2.create();
+    await s2.stepOnce();
+    expect(s2.snapshot().gates[0].status).toBe('held');
+    expect(s2.snapshot().gates[0].openedT).toBeNull();
+    await s2.stepOnce();
+    expect(s2.snapshot().gates).toEqual([{ phase: 'p3', waypoint: 3, heldT: 1, openedT: 2, waitedS: 1, status: 'timed_out' }]);
+    expect(s2.snapshot().phases[0]).toMatchObject({ id: 'p3', status: 'failed', endedT: 2, label: '失败' });
+  });
+
+  it('【后置条件】阶段闭合帧上的 rule_deducted：frame.phase 已清零时归到本帧刚闭合的阶段（与 judge.ts phaseNow 同口径）', async () => {
+    // 实跑（probe-run1 C26）见过的那一帧：指挥 ack → gate_opened → phase_completed p3 → rule_deducted M01（按秒段闭合）
+    // 同一帧，frame.phase 为 null —— 若只看 frame.phase，HUD 扣分行会显示不出阶段。
+    const s = mkSession({ step: (body: any) => ({ seq: body.seq, frame: null, done: false, end_reason: null, frames_sub: [
+      fr(1, 100, [ev(1, 'phase_entered', { phase: 'p3' }), ev(1, 'gate_held', { phase: 'p3', waypoint: 3 })], 'p3'),
+      fr(2, 200, [ev(2, 'gate_opened', { phase: 'p3', waited_s: 1 }), ev(2, 'phase_completed', { phase: 'p3', duration_s: 1 }), ev(2, 'rule_deducted', { rule: 'M01', mode: 'per_second', points: 5, t_start: 1, t_end: 2 })], null as any),
+    ] }) });
+    await s.create();
+    await s.stepOnce();
+    const snap = s.snapshot();
+    expect(snap.deductions).toEqual([{ rule: 'M01', mode: 'per_second', points: 5, t: 2, tStart: 1, tEnd: 2, phase: 'p3', critical: false, modeLabel: '按秒' }]);
+    expect(snap.phases[0]).toMatchObject({ id: 'p3', status: 'completed', endedT: 2 });
+    expect(snap.deductedTotal).toBe(5);
+    expect(snap.gates[0]).toMatchObject({ status: 'opened', openedT: 2 });
+    // 不在闭合帧上的 rule_deducted 仍按 frame.phase 归属（p2 进行中触发 M02 那类）
+    const s2 = mkSession({ step: () => ({ frames_sub: [fr(3, 300, [ev(3, 'rule_deducted', { rule: 'M02', mode: 'once', points: 4 })], 'p2')] }) });
+    await s2.create();
+    await s2.stepOnce();
+    expect(s2.snapshot().deductions[0].phase).toBe('p2');
+  });
+
+  it('【前置条件】被拒不改状态：非 2xx 抛带 status 的 Error 并计数；网络失败 / 非 JSON 应答抛错留痕；seq 与帧不动', async () => {
+    // cmd 409
+    const s = mkSession({ cmd: () => ({ __status: 409, error: '控制权由席位 "p2" 持有，席位 "pilot" 不能接管（须持权者先 release）' }) });
+    await s.create();
+    await expect(s.takeover()).rejects.toMatchObject({ status: 409, message: '控制权由席位 "p2" 持有，席位 "pilot" 不能接管（须持权者先 release）' });
+    expect(s.rejected).toBe(1);
+    expect(s.cmdCount).toBe(0);
+    expect(s.authority).toEqual(AUTH_AUTO);
+    expect(s.snapshot().rejectedCommands).toBe(1);
+    // step 被服务端拒（非终态 4xx，例如 400 seq 非法）：seq / 帧数不变、status 仍 ready、lastError 留痕；终态 409 见「丢 done 回执」用例
+    const s2 = mkSession({ step: () => ({ __status: 400, error: 'seq 应为非负整数' }) });
+    await s2.create();
+    await expect(s2.stepOnce()).rejects.toMatchObject({ status: 400 });
+    expect(s2.seq).toBe(0);
+    expect(s2.frames).toHaveLength(1);
+    expect(s2.status).toBe('ready');
+    expect(s2.lostResponse).toBe(false);
+    expect(s2.snapshot().error).toBe('seq 应为非负整数');
+    // 网络失败
+    const s3 = new (cockpit as any).CockpitSession({ fetchImpl: async () => { throw new Error('ECONNREFUSED'); }, scenarioPath: 'D:/x/s.json' });
+    await expect(s3.create()).rejects.toThrow('请求 /session/create 失败: ECONNREFUSED');
+    // 2xx 但响应体不是 JSON 对象
+    const s4 = new (cockpit as any).CockpitSession({ fetchImpl: async () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError('Unexpected token <'); } }), scenarioPath: 'D:/x/s.json' });
+    await expect(s4.create()).rejects.toThrow('请求 /session/create 成功但响应不是 JSON 对象（HTTP 200）');
+    const s5 = new (cockpit as any).CockpitSession({ fetchImpl: async () => resp(200, null), scenarioPath: 'D:/x/s.json' });
+    await expect(s5.create()).rejects.toThrow('响应不是 JSON 对象');
+    // 非 2xx 且响应体非 JSON：错误信息退回 HTTP 状态码
+    const s6 = new (cockpit as any).CockpitSession({ fetchImpl: async () => ({ ok: false, status: 503, json: async () => { throw new Error('bad json'); } }), scenarioPath: 'D:/x/s.json' });
+    await expect(s6.create()).rejects.toMatchObject({ status: 503, message: 'HTTP 503' });
+  });
+
+  it('【后置条件】导出本集：未结束返回 null；结束后 = 页面收到的全部帧逐行 JSON + 末行 manifest（与 frames_sub 逐帧一致）', async () => {
+    let k = 0;
+    const manifest = { type: 'manifest', scenario_id: 'mission-manual-multirotor', seed: '7', end_reason: 'mission_done', mission_status: 'completed',
+      scorecard: { schema: 'scorecard/v1', total_points: 100, final_points: 95, verdict: 'pass', pending_manual: 1 } };
+    const srv = fakeServer({ step: (_b, n) => ({
+      seq: n, sim_t_s: 0.05 * (n + 1), frame: fr(0.05 * (n + 1), n + 1),
+      frames_sub: Array.from({ length: 5 }, () => fr(0.01 * ++k, k, [ev(0.01 * k, 'ext_cmd', { seat: 'pilot', role: 'pilot', kind: 'control', payload: { vx: 1, vy: 0, vz: 0, yaw_rate: 0 } })])),
+      done: n === 2, end_reason: n === 2 ? 'mission_done' : null, ...(n === 2 ? { manifest } : {}),
+    }) });
+    const s = mkSession({}, { fetchImpl: srv.fetchImpl });
+    expect(s.exportEpisodeText()).toBeNull();   // 未建会话
+    await s.create();
+    expect(s.exportEpisodeText()).toBeNull();   // 刚建会话、没结束
+    await s.stepOnce();
+    await s.stepOnce();
+    expect(s.exportEpisodeText()).toBeNull();   // 跑了两拍还没 done
+    const r = await s.stepOnce();
+    expect(r.done).toBe(true);
+    const text = s.exportEpisodeText();
+    expect(typeof text).toBe('string');
+    const lines = (text as string).split('\n');
+    expect(lines[lines.length - 1]).toBe('');                       // 末尾换行
+    lines.pop();
+    expect(lines).toHaveLength(17);                                  // frame0 + 3 步 × 5 子步帧 = 16 行 + manifest
+    expect(s.frames).toHaveLength(16);
+    lines.slice(0, -1).forEach((ln, i) => expect(JSON.parse(ln), `第 ${i + 1} 行应等于收到的第 ${i} 帧`).toEqual(s.frames[i]));
+    expect(JSON.parse(lines[lines.length - 1])).toEqual(manifest);
+    expect(text).toBe([...s.frames.map((f: any) => JSON.stringify(f)), JSON.stringify(manifest)].join('\n') + '\n');
+    // 首行是 create 收到的 frame0，其后是每步 frames_sub 的原顺序
+    expect(JSON.parse(lines[0]).sim_t_s).toBe(0);
+    expect(JSON.parse(lines[1]).step).toBe(1);
+    expect(JSON.parse(lines[15]).step).toBe(15);
+    // 结束态快照
+    expect(s.snapshot()).toMatchObject({
+      status: 'ended', done: true, endReason: 'mission_done', missionStatus: 'completed', seq: 3, frames: 16, authorityLabel: '已结束',
+      scorecard: { final_points: 95, total_points: 100, verdict: 'pass', pending_manual: 1 },
+    });
+    // 结束后再 step / tick 不发请求
+    const n0 = srv.calls.length;
+    expect(await s.stepOnce()).toBeNull();
+    expect(await s.tickOnce({ forward: 1 })).toBeNull();
+    expect(srv.calls.length).toBe(n0);
+    // done 但没有 manifest：不能导出（残集不给考官席评分）
+    const s2 = mkSession({ step: () => ({ frames_sub: [fr(0.01, 1)], done: true, end_reason: 'duration' }) });
+    await s2.create();
+    await s2.stepOnce();
+    expect(s2.done).toBe(true);
+    expect(s2.exportEpisodeText()).toBeNull();
+  });
+
+  it('【前置条件】tickOnce 在未建会话 / 非 ready 时不发任何请求', async () => {
+    let n = 0;
+    const s = new (cockpit as any).CockpitSession({ fetchImpl: async () => { n += 1; return resp(500, {}); }, scenarioPath: 'D:/x/s.json' });
+    expect(await s.tickOnce({ forward: 1 })).toBeNull();
+    expect(n).toBe(0);
+    s.status = 'error';
+    expect(await s.tickOnce({ forward: 1 })).toBeNull();
+    expect(n).toBe(0);
+  });
+});
+
+// ═════════════ 2027-01-02 审查回修：交还竞态 / seq 重同步 / 恢复入口 / close / 终止帧归属 / 致命项 / 转义 ═════════════
+
+const tickSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const waitUntil = async (cond: () => boolean, timeoutMs = 2000): Promise<boolean> => {
+  const t0 = Date.now();
+  for (;;) { if (cond()) return true; if (Date.now() - t0 > timeoutMs) return false; await tickSleep(10); }
+};
+
+/** 带状态的仿真服务假件：字段 / 状态机与平台仓 server.ts 同口径（authority、409 带 expected_seq、/close 后 404「未知会话」），可编排在途、丢回执、5xx、终态 */
+function simServer() {
+  const calls: Array<{ path: string; body?: any; keepalive?: boolean }> = [];
+  const s = {
+    auth: { mode: 'auto', seat: null as string | null, awaiting_resume: false },
+    expectedSeq: 0, done: false, closed: false, nextDone: false, manifest: null as any,
+    releaseGate: null as Promise<void> | null, releaseApplied: null as Promise<void> | null, controlGate: null as Promise<void> | null,
+    loseNextStepResponse: false, stepFail: 0, stepNetFail: 0, terminalStep: false, closeFail: 0, cmdNetFail: 0,
+    frameEvents: [] as any[], framePhase: 'p1' as any,
+  };
+  const json = (status: number, data: unknown): any => ({ ok: status >= 200 && status < 300, status, json: async () => data });
+  const frame = (t: number, step: number, events: any[] = [], phase: any = s.framePhase) => ({ sim_t_s: t, step, seq: 0, pos_enu: [0, 0, 20], quat: [1, 0, 0, 0], vel_e: [0, 0, 0], events, phase });
+  const fetchImpl = async (url: string, init: any = {}) => {
+    const path = String(url);
+    const body = typeof init.body === 'string' ? JSON.parse(init.body) : undefined;
+    calls.push({ path: path.replace(/^.*\/session\//, ''), body, keepalive: !!init.keepalive });
+    if (path.endsWith('/session/create')) return json(200, { session_id: 'S1', substeps: 5, dt_ctrl_s: 0.05, seed: '1', seats: [{ id: 'pilot', role: 'pilot' }, { id: 'commander', role: 'commander' }], authority: { ...s.auth }, frame: frame(0, 0) });
+    if (path.endsWith('/close')) {
+      if (s.closed) return json(404, { error: '未知会话: S1' });
+      if (s.closeFail > 0) { s.closeFail -= 1; return json(500, { error: '落盘失败: EBUSY' }); }
+      s.closed = true;
+      return json(200, { closed: true, steps: s.expectedSeq, frames: 1 + 5 * s.expectedSeq, end_reason: s.done ? 'mission_done' : null });
+    }
+    if (s.closed) return json(404, { error: '未知会话: S1' });
+    if (path.endsWith('/cmd')) {
+      if (s.cmdNetFail > 0) { s.cmdNetFail -= 1; throw new TypeError('Failed to fetch'); }
+      if (body.kind === 'release' && s.releaseGate) await s.releaseGate;
+      if (body.kind === 'control' && s.controlGate) await s.controlGate;     // control 回执慢（一拍在途）
+      if (body.kind === 'control' && s.releaseApplied) await s.releaseApplied;   // 让在途的 release 先落地（复现审查报的竞态）
+      if (body.kind === 'takeover') s.auth = { mode: 'manual', seat: body.seat, awaiting_resume: false };
+      else if (body.kind === 'release') {
+        if (s.auth.mode !== 'manual') return json(409, { error: '未持有控制权，无需交还（release 仅在 takeover 之后有效）' });
+        s.auth = { mode: 'auto', seat: body.seat, awaiting_resume: true };
+      } else if (body.kind === 'resume') {
+        if (!s.auth.awaiting_resume) return json(409, { error: '当前为自动模式且未处于交还待命，无需 resume' });
+        s.auth = { ...s.auth, awaiting_resume: false };
+      } else if (body.kind === 'control' && s.auth.mode !== 'manual') {
+        return json(409, { error: `席位 "${body.seat}" 未持有控制权，control 指令不生效（需先 takeover）` });
+      }
+      return json(200, { applied: true, seq: 1, sim_step: s.expectedSeq, sim_t_s: 0, authority: { ...s.auth } });
+    }
+    if (path.endsWith('/step')) {
+      if (s.terminalStep) return json(409, { error: '会话已结束（end_reason=mission_done），请调用 /close' });
+      if (s.stepNetFail > 0) { s.stepNetFail -= 1; throw new TypeError('Failed to fetch'); }
+      if (s.stepFail > 0) { s.stepFail -= 1; return json(500, { error: '内部错误: boom' }); }
+      if (body.seq !== s.expectedSeq) return json(409, { error: `seq 不匹配：期望 ${s.expectedSeq}，实际 ${body.seq}`, expected_seq: s.expectedSeq });
+      s.expectedSeq += 1;
+      const n = s.expectedSeq;
+      const evs = s.frameEvents.splice(0);
+      const sub = Array.from({ length: 5 }, (_, k) => frame(Number((0.01 * (5 * n - 4 + k)).toFixed(2)), 5 * n - 4 + k, k === 0 ? evs : []));
+      const resp: any = { seq: body.seq, sim_t_s: 0.05 * n, frame: null, frames_sub: sub, done: s.nextDone, end_reason: s.nextDone ? 'mission_done' : null };
+      if (s.nextDone && s.manifest) { resp.manifest = s.manifest; s.done = true; }
+      if (s.loseNextStepResponse) { s.loseNextStepResponse = false; throw new TypeError('Failed to fetch'); }
+      return json(200, resp);
+    }
+    return json(404, { error: 'not found' });
+  };
+  return { s, calls, fetchImpl };
+}
+
+describe('148 操作席页 · 会话健壮性（cockpit-session.js 直接执行）', () => {
+  it('【后置条件】close()：keepalive、幂等（重复 / 并发只发一次）、404 视为已释放、失败留 closeError 可重试；快照暴露 closed / closeError', async () => {
+    const srv = simServer();
+    const s = mkSession({}, { fetchImpl: srv.fetchImpl });
+    await s.create();
+    expect(s.snapshot()).toMatchObject({ closed: false, closeError: null });
+    srv.s.closeFail = 1;
+    await expect(s.close()).rejects.toMatchObject({ status: 500 });
+    expect(s.closed).toBe(false);
+    expect(s.snapshot()).toMatchObject({ closed: false, closeError: '落盘失败: EBUSY' });
+    await s.close();
+    expect(s.closed).toBe(true);
+    expect(s.closeError).toBeNull();
+    expect(s.snapshot()).toMatchObject({ closed: true, closeError: null });
+    const closeCalls = srv.calls.filter((c) => c.path === 'S1/close');
+    expect(closeCalls).toHaveLength(2);
+    expect(closeCalls.every((c) => c.keepalive === true)).toBe(true);
+    expect(closeCalls.every((c) => c.body && c.body.seq === undefined)).toBe(true);
+    await s.close();
+    await s.close();
+    expect(srv.calls.filter((c) => c.path === 'S1/close')).toHaveLength(2);   // 幂等：已关不再发
+    // 并发两次：共用同一在途请求
+    const srv2 = simServer();
+    const s2 = mkSession({}, { fetchImpl: srv2.fetchImpl });
+    await s2.create();
+    const [a, b] = await Promise.all([s2.close(), s2.close()]);
+    expect(a).toEqual(b);
+    expect(srv2.calls.filter((c) => c.path === 'S1/close')).toHaveLength(1);
+    expect(s2.snapshot().closed).toBe(true);
+    // 服务端已无此会话（404）：视为已释放，不算失败
+    const srv3 = simServer();
+    const s3 = mkSession({}, { fetchImpl: srv3.fetchImpl });
+    await s3.create();
+    srv3.s.closed = true;
+    await s3.close();
+    expect(s3.snapshot()).toMatchObject({ closed: true, closeError: null });
+    // 未建会话：直接返回结构化结果，不发请求
+    const s4 = new (cockpit as any).CockpitSession({ fetchImpl: async () => { throw new Error('不该发请求'); }, scenarioPath: 'D:/x/s.json' });
+    await expect(s4.close()).resolves.toMatchObject({ closed: false, reason: 'no-session' });
+  });
+
+  it('【前置条件】网络失败不计入 rejected（HUD 不把掉线说成被拒）；没拿到回执的权属指令把本地控制权标为待确认，再次接管拿到回执后恢复', async () => {
+    const srv = simServer();
+    const s = mkSession({}, { fetchImpl: srv.fetchImpl });
+    await s.create();
+    srv.s.cmdNetFail = 1;
+    await expect(s.takeover()).rejects.toThrow('请求 /session/S1/cmd 失败: Failed to fetch');
+    expect(s.rejected).toBe(0);
+    expect(s.networkErrors).toBe(1);
+    expect(s.snapshot()).toMatchObject({ rejectedCommands: 0, networkErrors: 1, authorityStale: true, pilotHolding: false });
+    expect(s.snapshot().authorityLabel).toContain('控制权待确认');
+    const ack = await s.takeover();   // 恢复：重发接管，回执带回 authority
+    expect(ack.authority).toEqual({ mode: 'manual', seat: 'pilot', awaiting_resume: false });
+    expect(s.snapshot()).toMatchObject({ authorityStale: false, pilotHolding: true, rejectedCommands: 0, networkErrors: 1 });
+    expect(s.snapshot().authorityLabel).toBe('人工 · 席位 pilot（本页飞手）');
+    // 被服务端拒绝（有状态码）才计入 rejected
+    const srv2 = mkSession({ cmd: () => ({ __status: 409, error: '控制权由席位 "p2" 持有' }) });
+    await srv2.create();
+    await expect(srv2.takeover()).rejects.toMatchObject({ status: 409 });
+    expect(srv2.rejected).toBe(1);
+    expect(srv2.networkErrors).toBe(0);
+  });
+
+  it('【前置条件】控制权指令幂等跳过：已持权再 takeover / 已待命再 release / 未待命 resume 都不发请求（不往时间轴写重复 ext_cmd、不撞 409）', async () => {
+    const srv = simServer();
+    const s = mkSession({}, { fetchImpl: srv.fetchImpl });
+    await s.create();
+    await s.takeover();
+    const n1 = srv.calls.length;
+    const again = await s.takeover();
+    expect(again).toMatchObject({ skipped: 'already-holding', applied: false });
+    expect(srv.calls.length).toBe(n1);
+    await s.release();
+    const n2 = srv.calls.length;
+    const rel2 = await s.release();
+    expect(rel2).toMatchObject({ skipped: 'already-awaiting', applied: false });
+    expect(srv.calls.length).toBe(n2);
+    expect(s.authority.awaiting_resume).toBe(true);
+    await s.resume();
+    const n3 = srv.calls.length;
+    const res2 = await s.resume();
+    expect(res2).toMatchObject({ skipped: 'not-awaiting', applied: false });
+    expect(srv.calls.length).toBe(n3);
+    expect(srv.calls.filter((c) => c.path === 'S1/cmd').map((c) => c.body.kind)).toEqual(['takeover', 'release', 'resume']);
+    expect(s.rejected).toBe(0);
+  });
+
+  it('【转移】交还在途时该拍不发 control（等回执 authority 为准）；服务端说已不持权（control 409）时标 stale、照常步进，不把节拍打死', async () => {
+    const srv = simServer();
+    const s = mkSession({}, { fetchImpl: srv.fetchImpl });
+    await s.create();
+    await s.takeover();
+    let openGate: any; let applied: any;
+    srv.s.releaseGate = new Promise<void>((r) => { openGate = r; });
+    srv.s.releaseApplied = new Promise<void>((r) => { applied = r; });
+    const n0 = srv.calls.length;
+    const rel = s.release();
+    await tickSleep(5);
+    expect(s.snapshot().pilotHolding).toBe(false);        // 在途：不再认为自己是持权飞手
+    const tick = s.tickOnce({ forward: 1 });
+    await tickSleep(5);
+    openGate(); applied();
+    await rel; await tick;
+    const between = srv.calls.slice(n0);
+    expect(between.filter((c) => c.path === 'S1/cmd' && c.body.kind === 'control')).toEqual([]);
+    expect(s.rejected).toBe(0);
+    expect(s.seq).toBe(1);
+    expect(s.authority).toEqual({ mode: 'auto', seat: 'pilot', awaiting_resume: true });
+    // control 409（别处改了控制权）：不致命 —— 标 stale、本拍仍 step；重新接管拿回执后恢复发 control
+    const srv2 = simServer();
+    const s2 = mkSession({}, { fetchImpl: srv2.fetchImpl });
+    await s2.create();
+    await s2.takeover();
+    srv2.s.auth = { mode: 'auto', seat: 'pilot', awaiting_resume: true };   // 服务端已不归本席
+    const r = await s2.tickOnce({ forward: 1 });
+    expect(r.seq).toBe(0);
+    expect(s2.seq).toBe(1);
+    expect(s2.rejected).toBe(1);
+    expect(s2.snapshot()).toMatchObject({ authorityStale: true, pilotHolding: false, status: 'ready' });
+    expect(s2.snapshot().authorityLabel).toContain('控制权待确认');
+    await s2.takeover();
+    expect(s2.snapshot()).toMatchObject({ authorityStale: false, pilotHolding: true });
+    const n = srv2.calls.length;
+    await s2.tickOnce({ forward: 1 });
+    expect(srv2.calls.slice(n).filter((c) => c.path === 'S1/cmd' && c.body.kind === 'control')).toHaveLength(1);
+  });
+
+  it('【转移 · 竞态】一拍在途（control 还没回）时点「交还」：交还排在这一拍之后才发，全程零 409、时间轴顺序 control → release', async () => {
+    const srv = simServer();
+    const s = mkSession({}, { fetchImpl: srv.fetchImpl });
+    await s.create();
+    await s.takeover();
+    let ctlGate: any;
+    srv.s.controlGate = new Promise<void>((r) => { ctlGate = r; });
+    const tick = s.tickOnce({ forward: 1 });                    // control 在途
+    await tickSleep(5);
+    const n0 = srv.calls.length;
+    const rel = s.release();                                     // 此时点「交还」
+    await tickSleep(10);
+    expect(srv.calls.slice(n0).filter((c) => c.path === 'S1/cmd' && c.body.kind === 'release')).toHaveLength(0);   // 串行闸：还没轮到它
+    ctlGate();                                                   // control 回来、这一拍 step 完
+    await tick;
+    await rel;
+    expect(s.rejected).toBe(0);
+    expect(s.networkErrors).toBe(0);
+    expect(s.authority).toEqual({ mode: 'auto', seat: 'pilot', awaiting_resume: true });
+    expect(s.seq).toBe(1);
+    expect(srv.calls.filter((c) => c.path === 'S1/cmd').map((c) => c.body.kind)).toEqual(['takeover', 'control', 'release']);
+    // 同理：交还在途时步进排在它之后（不会出现「step 先到、control 按旧 authority 后到」）
+    await s.takeover();
+    let relGate: any;
+    srv.s.releaseGate = new Promise<void>((r) => { relGate = r; });
+    const rel2 = s.release();
+    await tickSleep(5);
+    const t2 = s.stepOnce();
+    await tickSleep(10);
+    expect(srv.calls.filter((c) => c.path === 'S1/step')).toHaveLength(1);   // 上一拍的 step 之外没有新 step
+    relGate();
+    await rel2;
+    await t2;
+    expect(s.seq).toBe(2);
+    expect(s.rejected).toBe(0);
+  });
+
+  it('【转移】step 回执丢失后的 seq 错位 409：按回执 expected_seq 重同步并继续；缺帧留痕（recoveries / frameGapSteps）、残集不给导出', async () => {
+    const srv = simServer();
+    const s = mkSession({}, { fetchImpl: srv.fetchImpl });
+    await s.create();
+    srv.s.loseNextStepResponse = true;
+    await expect(s.stepOnce()).rejects.toThrow('请求 /session/S1/step 失败: Failed to fetch');
+    expect(s.seq).toBe(0);
+    expect(s.status).toBe('ready');
+    expect(s.snapshot()).toMatchObject({ networkErrors: 1, rejectedCommands: 0 });
+    srv.s.frameEvents = [{ t: 0.06, type: 'ext_cmd', payload: { seat: 'pilot', role: 'pilot', kind: 'control', payload: { vx: 1, vy: 0, vz: 0, yaw_rate: 0 } } }];
+    const resp2 = await s.stepOnce();                      // 409 expected_seq=1 → 重同步 → 重发 seq=1
+    expect(resp2.seq).toBe(1);
+    expect(s.seq).toBe(2);
+    expect(s.recoveries).toEqual([{ kind: 'seq_resync', from: 0, to: 1, simT: 0 }]);
+    expect(s.snapshot()).toMatchObject({ frameGapSteps: 1, exportIntact: false, frames: 6, status: 'ready' });
+    expect(srv.calls.filter((c) => c.path === 'S1/step').map((c) => c.body.seq)).toEqual([0, 0, 1]);
+    expect(s.rejected).toBe(0);                            // 409 是协议层重同步，不是「被拒指令」
+    // 结束：缺帧的集不完整 —— done 仍到达，但拒绝导出并写明原因（不静默吞错）
+    srv.s.nextDone = true;
+    srv.s.manifest = { type: 'manifest', scenario_id: 'x', mission_status: 'completed' };
+    await s.stepOnce();
+    expect(s.done).toBe(true);
+    expect(s.exportEpisodeText()).toBeNull();
+    expect(s.snapshot().exportIntact).toBe(false);
+    expect(s.lastError).toMatch(/缺 1 步/);
+    // 409 但 expected_seq 等于本地 seq（重发也救不了）→ 原样抛出，不死循环
+    const sBad = new (cockpit as any).CockpitSession({ fetchImpl: async (url: string) => (String(url).endsWith('/create') ? resp(200, { session_id: 'S1', frame: frame0(), authority: AUTH_AUTO }) : resp(409, { error: 'seq 不匹配：期望 0，实际 0', expected_seq: 0 })), scenarioPath: 'D:/x/s.json' });
+    await sBad.create();
+    await expect(sBad.stepOnce()).rejects.toMatchObject({ status: 409 });
+    expect(sBad.recoveries).toEqual([]);
+    expect(sBad.seq).toBe(0);
+  });
+
+  it('【转移】step 409 且无 expected_seq（服务端已结束 / 会话不存在）+ 本页没收到 done 回执 → 判残集：ended、lostResponse、不可导出、留错误信息', async () => {
+    const srv = simServer();
+    const s = mkSession({}, { fetchImpl: srv.fetchImpl });
+    await s.create();
+    srv.s.terminalStep = true;
+    expect(await s.stepOnce()).toBeNull();
+    expect(s.snapshot()).toMatchObject({ status: 'ended', done: false, lostResponse: true, endReason: 'lost_response', exportIntact: true });
+    expect(s.manifest).toBeNull();
+    expect(s.exportEpisodeText()).toBeNull();
+    expect(s.lastError).toContain('会话已结束');
+    expect(s.seq).toBe(0);
+    // 已结束态：tickOnce 不再发请求
+    const n = srv.calls.length;
+    expect(await s.tickOnce({ forward: 1 })).toBeNull();
+    expect(srv.calls.length).toBe(n);
+  });
+
+  it('【后置条件】终止帧上 judge.finish() 闭合的按秒违规段：无 phase_* 甚至无 frame.phase 时归到「最后活跃阶段」，done 后以评分卡 deductions[].phase 回填；critical 取自规则 / 评分卡 items', async () => {
+    const card = { schema: 'scorecard/v1', items: [{ rule_id: 'M01', critical: false }, { rule_id: 'K9', critical: true }], deductions: [{ seq: 1, rule_id: 'M01', t_s: 1, t_start: 1, t_end: 2, points: 5, mode: 'per_second', phase: 'p3', evidence: {} }] };
+    // 会话甲：p3 活跃 → 终止帧（frame.phase 为 null + 无 phase_* 事件）上发 rule_deducted → 归 p3；这一步不带 manifest（评分卡还没到）
+    const stepsA: any[] = [
+      { frames: [fr(1, 100, [ev(1, 'phase_entered', { phase: 'p3' })], 'p3')], done: false },
+      { frames: [fr(2, 200, [ev(2, 'rule_deducted', { rule: 'M01', mode: 'per_second', points: 5, t_start: 1, t_end: 2 }), ev(2, 'rule_deducted', { rule: 'K9', mode: 'once', points: 100 })], null as any)], done: true },
+    ];
+    const a = mkSession({ step: (_b: any, n: number) => ({ seq: n, frames_sub: stepsA[n].frames, done: stepsA[n].done, end_reason: stepsA[n].done ? 'duration_cap' : null }) });
+    await a.create();
+    await a.stepOnce();
+    await a.stepOnce();
+    expect(a.latest.phase).toBeNull();
+    let d = a.snapshot().deductions;
+    expect(d.map((x: any) => [x.rule, x.phase, x.critical])).toEqual([['M01', 'p3', false], ['K9', 'p3', false]]);
+    a.manifest = { type: 'manifest', scorecard: card };
+    a._applyScorecard();
+    d = a.snapshot().deductions;
+    expect(d.map((x: any) => [x.rule, x.phase, x.critical])).toEqual([['M01', 'p3', false], ['K9', 'p3', true]]);
+    // 会话乙：首帧就没有 phase、一上来就是终止帧（duration_cap）→ 事件侧 phase:null，done 时由评分卡 deductions[].phase 回填为 p3
+    const b = mkSession({
+      create: () => ({ session_id: 'S1', substeps: 5, dt_ctrl_s: 0.05, authority: AUTH_AUTO, frame: { ...frame0(), phase: null } }),
+      step: () => ({ seq: 0, frames_sub: [fr(2, 200, [ev(2, 'rule_deducted', { rule: 'M01', mode: 'per_second', points: 5, t_start: 1, t_end: 2 })], null as any)], done: true, end_reason: 'duration_cap', manifest: { type: 'manifest', scenario_id: 'x', scorecard: card } }),
+    });
+    await b.create();
+    await b.stepOnce();
+    expect(b.snapshot().deductions).toEqual([{ rule: 'M01', mode: 'per_second', points: 5, t: 2, tStart: 1, tEnd: 2, phase: 'p3', critical: false, modeLabel: '按秒' }]);
+    // 对照：同样一帧但评分卡里对不上（规则号不同）→ 不乱认阶段，留 null
+    const c0 = mkSession({
+      create: () => ({ session_id: 'S1', substeps: 5, dt_ctrl_s: 0.05, authority: AUTH_AUTO, frame: { ...frame0(), phase: null } }),
+      step: () => ({ seq: 0, frames_sub: [fr(2, 200, [ev(2, 'rule_deducted', { rule: 'ZZZ', mode: 'per_second', points: 5, t_start: 1, t_end: 2 })], null as any)], done: true, end_reason: 'duration_cap', manifest: { type: 'manifest', scenario_id: 'x', scorecard: card } }),
+    });
+    await c0.create();
+    await c0.stepOnce();
+    expect(c0.snapshot().deductions[0].phase).toBeNull();
+    // 规则先行注入（页面读到 rubric 后 setCriticalRules）：扣分一出现就带 critical
+    const c = mkSession({ step: () => ({ seq: 0, frames_sub: [fr(2, 200, [ev(2, 'rule_deducted', { rule: 'K9', mode: 'once', points: 100 })], 'p2')], done: false }) });
+    await c.create();
+    c.setCriticalRules(['K9', 42, null]);
+    await c.stepOnce();
+    expect(c.snapshot().deductions[0]).toMatchObject({ rule: 'K9', critical: true, phase: 'p2' });
+  });
+});
+
+describe('148 操作席页 · 页面节拍 / 恢复入口 / 关会话 / 渲染转义（抽出内联脚本执行）', () => {
+  const SEARCH = '?simUrl=http://sim.test&scenario=D:/x/s.json';
+
+  it('【转移 · 竞态】持权中点「交还」、release 在途时同拍节拍不发 control → 不撞 409、节拍不停、步进照常、控制权以回执为准', async () => {
+    const srv = simServer();
+    await withFakeFetch(srv.fetchImpl, async () => {
+      const page = loadCockpitPage({ search: SEARCH, fetchImpl: srv.fetchImpl });
+      await page.hook.start();
+      page.hook.setAuto(false);
+      expect(page.intervals()).toBe(0);
+      await page.hook.takeover();
+      expect(page.hook.state.pilotHolding).toBe(true);
+      let openGate: any; let applied: any;
+      srv.s.releaseGate = new Promise<void>((r) => { openGate = r; });
+      srv.s.releaseApplied = new Promise<void>((r) => { applied = r; });
+      const n0 = srv.calls.length;
+      const rel = page.hook.release();
+      const tick = page.hook.tick();
+      await tickSleep(25);
+      openGate(); applied();
+      await rel; await tick;
+      const between = srv.calls.slice(n0);
+      expect(between.filter((c) => c.path === 'S1/cmd' && c.body.kind === 'control')).toEqual([]);
+      const st = page.hook.state;
+      expect(st.rejectedCommands).toBe(0);
+      expect(st.status).toBe('ready');
+      expect(st.done).toBe(false);
+      expect(st.seq).toBe(1);                                   // step 仍推进
+      expect(st.frames).toBe(6);
+      expect(st.authority).toEqual({ mode: 'auto', seat: 'pilot', awaiting_resume: true });
+      expect(st.authorityLabel).toBe('交还待命（原地悬停）');
+      expect(page.el('statusText').textContent).toContain('交还 ✓');
+      expect(page.el('statusText').classList.err).toBeUndefined();
+      expect(page.intervalLog).toEqual(['start', 'stop']);      // 节拍没有被错误停掉：只有测试自己 stop 的一次
+    });
+  });
+
+  it('【转移 · 恢复】step 回执丢失 → seq 错位 409 → 按 expected_seq 重同步续跑；缺帧留痕并在结束态禁导出、写明原因', async () => {
+    const srv = simServer();
+    await withFakeFetch(srv.fetchImpl, async () => {
+      const page = loadCockpitPage({ search: SEARCH, fetchImpl: srv.fetchImpl });
+      await page.hook.start();
+      page.hook.setAuto(false);
+      srv.s.loseNextStepResponse = true;
+      const r1 = await page.hook.tick();
+      expect(r1).toBeNull();
+      let st = page.hook.state;
+      expect(st.status).toBe('ready');
+      expect(st.seq).toBe(0);
+      expect(st.rejectedCommands).toBe(0);
+      expect(page.el('statusText').textContent).toContain('失败');
+      expect(page.intervalLog).toEqual(['start', 'stop']);      // 网络错 1 次：不擅自停节拍
+      const r2 = await page.hook.tick();
+      expect(r2).not.toBeNull();
+      st = page.hook.state;
+      expect(st.seq).toBe(2);
+      expect(st.recoveries).toEqual([{ kind: 'seq_resync', from: 0, to: 1, simT: 0 }]);
+      expect(st.frameGapSteps).toBe(1);
+      expect(st.frames).toBe(6);
+      expect(st.exportIntact).toBe(false);
+      expect(srv.calls.filter((c) => c.path === 'S1/step').map((c) => c.body.seq)).toEqual([0, 0, 1]);
+      srv.s.nextDone = true;
+      srv.s.manifest = { type: 'manifest', scenario_id: 'x', mission_status: 'completed', scorecard: { schema: 'scorecard/v1', final_points: 100, total_points: 100, verdict: 'pass', pending_manual: 0 } };
+      await page.hook.tick();
+      st = page.hook.state;
+      expect(st.done).toBe(true);
+      expect(await waitUntil(() => page.hook.state.closed === true)).toBe(true);   // done 后自动 close（异步）
+      expect(page.hook.state.exportIntact).toBe(false);
+      expect(page.hook.exportText()).toBeNull();                // 缺帧残集不给考官席
+      expect(page.el('btnExport').disabled).toBe(true);
+      expect(page.el('statusText').textContent).toMatch(/缺 1 步|未收到/);
+      expect(page.el('resultLine').textContent).toMatch(/不完整|缺 1 步/);
+    });
+  });
+
+  it('【转移 · 恢复】服务端 500 立即停节拍照常留会话；「恢复步进」按钮把节拍续上；网络错连续 3 次才停；恢复后按钮置灰', async () => {
+    const srv = simServer();
+    await withFakeFetch(srv.fetchImpl, async () => {
+      const page = loadCockpitPage({ search: SEARCH, fetchImpl: srv.fetchImpl });
+      await page.hook.start();
+      expect(page.intervals()).toBe(1);
+      srv.s.stepFail = 1;
+      await page.hook.tick();
+      expect(page.intervals()).toBe(0);
+      expect(page.hook.state.status).toBe('ready');
+      expect(page.el('btnResumeTick').disabled).toBe(false);
+      expect(page.el('statusText').textContent).toContain('恢复步进');
+      page.el('btnResumeTick').click();
+      expect(page.intervals()).toBe(1);
+      expect(page.el('btnResumeTick').disabled).toBe(true);
+      expect(page.el('statusText').textContent).toContain('已恢复');
+      await page.hook.tick();
+      expect(page.hook.state.seq).toBe(1);
+      await page.hook.tick();
+      expect(page.hook.state.seq).toBe(2);
+      // 网络错：1、2 次不停；第 3 次停
+      srv.s.stepNetFail = 3;
+      await page.hook.tick();
+      expect(page.intervals()).toBe(1);
+      await page.hook.tick();
+      expect(page.intervals()).toBe(1);
+      await page.hook.tick();
+      expect(page.intervals()).toBe(0);
+      expect(page.el('btnResumeTick').disabled).toBe(false);
+      expect(page.hook.state.status).toBe('ready');
+      page.el('btnResumeTick').click();
+      expect(page.intervals()).toBe(1);
+      await page.hook.tick();
+      expect(page.hook.state.seq).toBe(3);
+    });
+  });
+
+  it('【后置条件】done 后页面自行 POST /session/:id/close（keepalive、只发一次、state.closed=true）；「开始任务」重新可用并能开新会话', async () => {
+    const srv = simServer();
+    await withFakeFetch(srv.fetchImpl, async () => {
+      const page = loadCockpitPage({ search: SEARCH, fetchImpl: srv.fetchImpl });
+      await page.hook.start();
+      expect(page.el('btnStart').disabled).toBe(true);
+      srv.s.nextDone = true;
+      srv.s.manifest = { type: 'manifest', scenario_id: 'm', mission_status: 'completed', scorecard: { schema: 'scorecard/v1', final_points: 100, total_points: 100, verdict: 'pass', pending_manual: 0 } };
+      await page.hook.tick();
+      expect(await waitUntil(() => page.hook.state.closed === true)).toBe(true);
+      const closes = srv.calls.filter((c) => c.path === 'S1/close');
+      expect(closes).toHaveLength(1);
+      expect(closes[0].keepalive).toBe(true);
+      expect(page.hook.state).toMatchObject({ done: true, closed: true, closeError: null, status: 'ended' });
+      expect(page.intervals()).toBe(0);
+      expect(page.hook.exportText()).not.toBeNull();
+      expect(page.el('btnExport').disabled).toBe(false);
+      await page.hook.close();                                  // 幂等：已关不再发
+      expect(srv.calls.filter((c) => c.path === 'S1/close')).toHaveLength(1);
+      // 结束并释放后：开始按钮重新可用，可开新会话并续上新节拍
+      expect(page.el('btnStart').disabled).toBe(false);
+      const s2 = await page.hook.start();
+      expect(srv.calls.filter((c) => c.path === 'create')).toHaveLength(2);
+      expect(s2.sessionId).toBe('S1');
+      expect(page.intervals()).toBe(1);
+      expect(page.hook.state.done).toBe(false);
+      page.hook.setAuto(false);
+    });
+  });
+
+  it('【后置条件】pagehide 兜底 close（未结束的会话也关、keepalive）；close 失败留 closeError 且可重试', async () => {
+    const srv = simServer();
+    await withFakeFetch(srv.fetchImpl, async () => {
+      const page = loadCockpitPage({ search: SEARCH, fetchImpl: srv.fetchImpl });
+      await page.hook.start();
+      page.hook.setAuto(false);
+      expect(srv.calls.some((c) => c.path === 'S1/close')).toBe(false);
+      page.dispatch('pagehide');
+      expect(await waitUntil(() => page.hook.state.closed === true)).toBe(true);
+      const closes = srv.calls.filter((c) => c.path === 'S1/close');
+      expect(closes).toHaveLength(1);
+      expect(closes[0].keepalive).toBe(true);
+      expect(srv.s.closed).toBe(true);                          // 服务端 sessions.delete：再 close 404
+      expect(await page.hook.close()).toBe(true);              // 幂等：已释放，直接返回 true 不再发请求
+      expect(srv.calls.filter((c) => c.path === 'S1/close')).toHaveLength(1);
+    });
+    // close 失败：不假装已释放，写明原因；重试成功
+    const srv2 = simServer();
+    await withFakeFetch(srv2.fetchImpl, async () => {
+      const page = loadCockpitPage({ search: SEARCH, fetchImpl: srv2.fetchImpl });
+      await page.hook.start();
+      page.hook.setAuto(false);
+      srv2.s.nextDone = true;
+      srv2.s.manifest = { type: 'manifest', scenario_id: 'm' };
+      srv2.s.closeFail = 1;
+      await page.hook.tick();
+      expect(await waitUntil(() => page.hook.state.closeError !== null)).toBe(true);
+      expect(page.hook.state).toMatchObject({ done: true, closed: false, closeError: '落盘失败: EBUSY' });
+      expect(page.el('statusText').textContent).toContain('会话释放失败');
+      expect(page.el('statusText').textContent).toContain('重试');
+      expect(page.el('btnClose').disabled).toBe(false);       // 失败后「释放会话」可点重试
+      await page.hook.close();
+      expect(page.hook.state).toMatchObject({ closed: true, closeError: null });
+      expect(srv2.calls.filter((c) => c.path === 'S1/close')).toHaveLength(2);
+      expect(page.el('statusText').textContent).toContain('会话已释放');
+    });
+  });
+
+  it('【转移】step 409 无 expected_seq（服务端已结束，回执丢失）：页面判残集、停节拍、写明原因、不导出，并释放会话', async () => {
+    const srv = simServer();
+    await withFakeFetch(srv.fetchImpl, async () => {
+      const page = loadCockpitPage({ search: SEARCH, fetchImpl: srv.fetchImpl });
+      await page.hook.start();
+      srv.s.terminalStep = true;
+      await page.hook.tick();
+      expect(page.intervals()).toBe(0);
+      expect(page.hook.state).toMatchObject({ status: 'ended', done: false, lostResponse: true });
+      expect(page.el('statusText').textContent).toMatch(/结束回执|无法导出|不完整/);
+      expect(page.hook.exportText()).toBeNull();
+      expect(page.el('btnExport').disabled).toBe(true);
+      expect(await waitUntil(() => page.hook.state.closed === true)).toBe(true);
+      expect(srv.calls.filter((c) => c.path === 'S1/close')).toHaveLength(1);
+      expect(page.el('btnStart').disabled).toBe(false);
+    });
+  });
+
+  it('【转移】连点「交还」/「接管」：第二下不发请求、不撞 409、不覆盖状态行；HUD 不把网络失败算成「被拒」', async () => {
+    const srv = simServer();
+    await withFakeFetch(srv.fetchImpl, async () => {
+      const page = loadCockpitPage({ search: SEARCH, fetchImpl: srv.fetchImpl });
+      await page.hook.start();
+      page.hook.setAuto(false);
+      // 网络失败：不计入「被拒」，HUD 不显示被拒；标控制权待确认，再点接管恢复
+      srv.s.cmdNetFail = 1;
+      await page.hook.takeover();
+      expect(page.hook.state.rejectedCommands).toBe(0);
+      expect(page.hook.state.networkErrors).toBe(1);
+      expect(page.hook.state.authorityStale).toBe(true);
+      expect(page.el('hudFrames').textContent).not.toContain('被拒');
+      expect(page.el('statusText').textContent).toContain('未拿到回执');
+      await page.hook.takeover();                               // 恢复
+      expect(page.hook.state).toMatchObject({ authorityStale: false, pilotHolding: true });
+      expect(page.hook.state.rejectedCommands).toBe(0);
+      // 连点交还：两下并发，只发一次 release
+      const n0 = srv.calls.length;
+      const [a, b] = await Promise.all([page.hook.release(), page.hook.release()]);
+      expect(srv.calls.slice(n0).filter((c) => c.path === 'S1/cmd' && c.body.kind === 'release')).toHaveLength(1);
+      expect(a).toBeTruthy(); expect(b).toBeTruthy();
+      expect(page.hook.state.rejectedCommands).toBe(0);
+      expect(page.el('statusText').textContent).toContain('交还 ✓');
+      expect(page.el('statusText').textContent).not.toContain('交还被拒');
+      expect(page.el('statusText').classList.err).toBeUndefined();
+      expect(page.hook.state.authority.awaiting_resume).toBe(true);
+      const n1 = srv.calls.length;
+      await page.hook.release();                                // 已待命再点：直接跳过
+      expect(srv.calls.length).toBe(n1);
+    });
+  });
+
+  it('【后置条件】渲染转义：服务端事件 / 帧里的恶意字符串经 HUD 各 innerHTML 后全部实体化（无原样标签 / 事件属性）', async () => {
+    const EVIL = '<img src=x onerror=alert(1)>';
+    const EVIL2 = '"><svg onload=alert(1)>';
+    const srv = simServer();
+    srv.s.framePhase = EVIL;
+    srv.s.frameEvents = [
+      { t: 0.05, type: 'phase_entered', payload: { phase: EVIL } },
+      { t: 0.05, type: 'rule_deducted', payload: { rule: EVIL, mode: EVIL2, points: 4 } },
+      { t: 0.05, type: 'gate_held', payload: { phase: 'p3', waypoint: EVIL2 } },
+      { t: 0.05, type: 'gate_opened', payload: { phase: 'p3', waited_s: EVIL2 } },
+      { t: 0.05, type: 'ext_cmd', payload: { seat: EVIL, role: 'pilot', kind: 'control', payload: { vx: EVIL, vy: EVIL2, vz: 0, yaw_rate: 0 } } },
+      { t: 0.05, type: 'ext_cmd', payload: { seat: EVIL, role: 'pilot', kind: EVIL2, payload: { note: EVIL } } },
+    ];
+    await withFakeFetch(srv.fetchImpl, async () => {
+      const page = loadCockpitPage({ search: SEARCH, fetchImpl: srv.fetchImpl });
+      await page.hook.start();
+      page.hook.setAuto(false);
+      await page.hook.tick();
+      for (const id of ['phaseList', 'gateState', 'dedList', 'timeline', 'resultLine']) {
+        expect(rawLeaks(page.record[id] || ''), `#${id} 出现未转义内容：${(page.record[id] || '').slice(0, 160)}`).toEqual([]);
+      }
+      // 内容确实上了屏（不是靠不渲染来「通过」）
+      expect(page.record.phaseList).toContain('&lt;img src=x onerror=alert(1)&gt;');
+      expect(page.record.dedList).toContain('&lt;img');
+      expect(page.record.timeline).toContain('ext_cmd');
+    });
+  });
+
+  it('【状态】致命项红标不写死规则号：取自规则里的 critical（spec 的 rubric_ref 规则 / done 后评分卡 items 回填）', async () => {
+    const specUrl = 'http://spec.test/scn/examples/mission.json';
+    const rubricUrl = 'http://spec.test/scn/examples/rubrics/r.json';
+    const srv = simServer();
+    const fetchImpl = async (url: string, init: any) => {
+      const u = String(url);
+      if (u === specUrl) return { ok: true, status: 200, json: async () => ({ scenario_id: 'x', origin: { lon: 114.39, lat: 30.5, alt_m: 35 }, waypoints: [], mission: { mission_id: 'm', phases: [{ id: 'p1', title: '一' }] }, rubric_ref: 'rubrics/r.json' }) };
+      if (u === rubricUrl) return { ok: true, status: 200, json: async () => ({ schema: 'rubric/v1', items: [{ id: 'K7', critical: true }, { id: 'M02' }] }) };
+      return srv.fetchImpl(u, init);
+    };
+    await withFakeFetch(srv.fetchImpl, async () => {
+      const page = loadCockpitPage({ search: `${SEARCH}&spec=${encodeURIComponent(specUrl)}`, fetchImpl });
+      await tickSleep(10);                                      // 等启动模板的 fetchSpec / 规则表两次异步读完（真页面里它们在 autostart 之前完成）
+      await page.hook.start();
+      page.hook.setAuto(false);
+      srv.s.frameEvents = [
+        { t: 0.05, type: 'rule_deducted', payload: { rule: 'K7', mode: 'once', points: 100 } },
+        { t: 0.05, type: 'rule_deducted', payload: { rule: 'M04', mode: 'once', points: 1 } },
+      ];
+      await page.hook.tick();
+      expect(page.hook.state.deductions.map((d: any) => [d.rule, d.critical])).toEqual([['K7', true], ['M04', false]]);
+      expect(page.record.dedList).toContain('class="ded crit">K7');
+      expect(page.record.dedList).toContain('class="ded">M04');
+    });
+    // 没有 rubric（如 spec 走 data: URL）时：done 后以 manifest.scorecard.items 的 critical 回填
+    const srv2 = simServer();
+    await withFakeFetch(srv2.fetchImpl, async () => {
+      const page = loadCockpitPage({ search: SEARCH, fetchImpl: srv2.fetchImpl });
+      await page.hook.start();
+      page.hook.setAuto(false);
+      srv2.s.frameEvents = [{ t: 0.05, type: 'rule_deducted', payload: { rule: 'K7', mode: 'once', points: 100 } }];
+      await page.hook.tick();
+      expect(page.record.dedList).toContain('class="ded">K7');
+      srv2.s.nextDone = true;
+      srv2.s.manifest = { type: 'manifest', scenario_id: 'x', scorecard: { schema: 'scorecard/v1', items: [{ rule_id: 'K7', critical: true }], deductions: [{ rule_id: 'K7', t_s: 0.05, points: 100, mode: 'once', phase: 'p1' }], phases: [], manual: [] } };
+      await page.hook.tick();
+      expect(page.hook.state.deductions[0]).toMatchObject({ rule: 'K7', critical: true, phase: 'p1' });
+      expect(page.record.dedList).toContain('class="ded crit">K7');
+    });
+    // 页面源码里不再有写死的规则号判断
+    expect(html).not.toMatch(/rule\s*===\s*['"]M\d+['"]/);
+    expect(html).toContain("const cls = d.critical ? ' crit' : '';");
+  });
+});
+
+describe('示例页 HTML 插值静态守卫（M4 两页：innerHTML 模板里带「对象.字段」的插值必须整体包 esc()/num()/fmtT()/numOr()）', () => {
+  it('148 操作席页：无未转义的字段插值', () => {
+    expect(rawHtmlInterpolations(moduleScript(`public/examples/${COCKPIT_PAGE}`))).toEqual([]);
+  });
+  it('149 考官席页：无未转义的字段插值', () => {
+    expect(rawHtmlInterpolations(moduleScript(`public/examples/${EXAMINER_PAGE}`))).toEqual([]);
+  });
+  it('自检：守卫能抓住直插字段 / 属性逃逸，放行 esc()/num()/fmtT()/字面量', () => {
+    const bad = 'el.innerHTML = `<div class="mcard" data-p="${m.rule_id}"><input max="${m.points}"><b>${card.final_points}</b><td>${it.points_deducted}</td><td>${x.open ? "y" : "z"}</td></div>`;';
+    expect(rawHtmlInterpolations(bad)).toEqual(['m.rule_id', 'm.points', 'card.final_points', 'it.points_deducted', 'x.open ? "y" : "z"']);
+    const good = 'el.innerHTML = `<div class="${esc(cls)}" title="${esc(k)}">${num(card.final_points)}${fmtT(gt.heldT)}${open ? \'a\' : \'b\'}${esc(PHASE_LABEL[p.status] || \'\')}</div>`; // `<b>${raw.thing}</b>` 注释里不算';
+    expect(rawHtmlInterpolations(good)).toEqual([]);
+  });
+});

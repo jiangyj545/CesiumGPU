@@ -129,6 +129,8 @@ window.EXAMPLES_CONFIG = {
         { name: '火箭发射弹道（推力—重力—阻力）', fileName: '130_rocketLaunch.html' },
         { name: '施工机械 RigidBodyWorld 组合（塔吊 / 挖掘机 / 盾构 / 车队过桥）', fileName: '133_machineryRigidBody.html' },
         { name: '麦轮小车城市场景与合成数据采集（追尾 / 车载机位）', fileName: '137_groundcar.html' },
+        { name: '低空训练操作席：接管 / 交还 / 续飞 / 指挥放行（M3 人工操控通道 cmd v2）', fileName: '148_trainingCockpit.html' },
+        { name: '低空训练考官席：episode 讲评 · 人工项录入与评分卡合并', fileName: '149_examinerDebrief.html' },
       ],
     },
     {

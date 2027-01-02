@@ -1,0 +1,679 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 149：低空训练 · 考官席（讲评与人工项录入） - CesiumGPU</title>
+  <link rel="icon" href="data:," /><!-- 抑制 favicon.ico 404 -->
+  <style>
+    * { box-sizing: border-box; }
+    :root {
+      --bg: #060a10; --panel: #0d1622; --panel2: #101c2c; --line: rgba(120, 180, 255, .22);
+      --text: #d8e8ff; --dim: #8ea6c4; --accent: #8ecafc; --ok: #3ddc84; --warn: #ffb84c; --bad: #ff5c6a; --violet: #c9b0ff;
+    }
+    html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+      font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif; font-size: 13px; line-height: 1.6; }
+    body { display: flex; flex-direction: column; overflow: hidden; }
+    header { flex: none; display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+      padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line); }
+    header h1 { font-size: 15px; font-weight: 600; color: var(--accent); margin: 0; white-space: nowrap; }
+    header h1 small { font-weight: 400; color: var(--dim); margin-left: 6px; }
+    .btn { background: #16233a; color: var(--text); border: 1px solid rgba(120, 180, 255, .35); border-radius: 5px;
+      padding: 5px 11px; cursor: pointer; font: 12px/1.4 Consolas, Monaco, monospace; white-space: nowrap; }
+    .btn:hover:not(:disabled) { background: #1f3152; }
+    .btn:disabled { opacity: .38; cursor: not-allowed; }
+    .btn.primary { background: #1f4d7a; border-color: #4cc2ff; }
+    .btn.ok { background: #1d5233; border-color: #3ddc84; }
+    .btn.sm { padding: 2px 8px; font-size: 11px; }
+    #loadStatus { font: 12px/1.5 Consolas, Monaco, monospace; color: #b5e3a8; flex: 1; min-width: 200px; }
+    #loadStatus.err { color: #ff8d97; }
+    main { flex: 1; display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 0; overflow: hidden; }
+    section { overflow: auto; padding: 14px 16px 40px; }
+    #leftCol { border-right: 1px solid var(--line); }
+    .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; }
+    .card h2 { font-size: 12.5px; font-weight: 600; color: var(--accent); margin: 0 0 6px; letter-spacing: .4px; }
+    .muted { color: var(--dim); }
+    .mono { font-family: Consolas, Monaco, monospace; }
+    .kv { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 14px; font: 12px/1.65 Consolas, Monaco, monospace; }
+    .kv div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .kv b { color: var(--dim); font-weight: 400; margin-right: 4px; }
+    /* 阶段条（与 91 页 phaseStrip 同一套状态名与配色） */
+    #phaseStrip { display: flex; gap: 6px; margin: 4px 0 8px; }
+    #phaseStrip .seg { flex: 1 1 0; min-width: 0; border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; background: var(--panel2);
+      border-left-width: 4px; }
+    #phaseStrip .seg .pid { font: 600 12px/1.4 Consolas, Monaco, monospace; }
+    #phaseStrip .seg .pname { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    #phaseStrip .seg .pmeta { font: 11px/1.5 Consolas, Monaco, monospace; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    #phaseStrip .seg.completed { border-left-color: var(--ok); }
+    #phaseStrip .seg.completed .pid { color: var(--ok); }
+    #phaseStrip .seg.timed_out { border-left-color: var(--warn); }
+    #phaseStrip .seg.timed_out .pid { color: var(--warn); }
+    #phaseStrip .seg.failed { border-left-color: var(--bad); background: rgba(255, 92, 106, .12); }
+    #phaseStrip .seg.failed .pid { color: var(--bad); }
+    #phaseStrip .seg.aborted { border-left-color: #ff8d97; }
+    #phaseStrip .seg.aborted .pid { color: #ff8d97; }
+    #phaseStrip .seg.active { border-left-color: #4cc2ff; }
+    #phaseStrip .seg.active .pid { color: #4cc2ff; }
+    #phaseStrip .seg.pending { border-left-color: #56677a; }
+    #phaseStrip .seg.pending .pid, #phaseStrip .seg.pending .pname { color: #6f8197; }
+    #gateList { font: 11.5px/1.7 Consolas, Monaco, monospace; color: var(--violet); }
+    /* 扣分轨 */
+    #dedTrack { position: relative; height: 30px; margin: 4px 6px 2px; border-bottom: 1px solid var(--line); }
+    #dedTrack .mk { position: absolute; bottom: 0; width: 2px; height: 14px; background: var(--warn); transform: translateX(-1px); }
+    #dedTrack .mk.critical { background: var(--bad); height: 22px; width: 3px; }
+    #dedTrack .mk.manual { background: var(--violet); }
+    #dedTrack .tick { position: absolute; bottom: -17px; font: 10px/1 Consolas, Monaco, monospace; color: var(--dim); transform: translateX(-50%); }
+    #dedList { margin-top: 18px; }
+    .dedRow { display: block; width: 100%; text-align: left; background: transparent; border: 0; border-radius: 4px; color: #ffd9a8;
+      font: 12px/1.7 Consolas, Monaco, monospace; padding: 1px 4px; cursor: pointer; }
+    .dedRow:hover { background: rgba(76, 194, 255, .12); }
+    .dedRow.critical { color: #ff8d97; }
+    .dedRow.manual { color: var(--violet); }
+    .dedRow small { color: var(--dim); }
+    #frameReadout { margin-top: 6px; font: 11.5px/1.6 Consolas, Monaco, monospace; color: #b5e3a8; min-height: 18px; }
+    table.items { width: 100%; border-collapse: collapse; font: 11.5px/1.6 Consolas, Monaco, monospace; }
+    table.items th { text-align: left; color: var(--dim); font-weight: 400; border-bottom: 1px solid var(--line); padding: 2px 4px; }
+    table.items td { padding: 2px 4px; border-bottom: 1px dashed rgba(120, 180, 255, .1); }
+    table.items td.num, table.items th.num { text-align: right; }
+    .tag { display: inline-block; padding: 0 7px; border-radius: 9px; font: 600 11px/1.7 Consolas, Monaco, monospace; }
+    .tag.pass { background: rgba(61, 220, 132, .18); color: var(--ok); }
+    .tag.fail { background: rgba(255, 92, 106, .2); color: var(--bad); }
+    .tag.warn { background: rgba(255, 184, 76, .18); color: var(--warn); }
+    .tag.pending { background: rgba(122, 138, 156, .25); color: var(--dim); }
+    .tag.manual { background: rgba(201, 176, 255, .18); color: var(--violet); }
+    .scoreGrid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin-bottom: 6px; }
+    .scoreGrid .cell { background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
+    .scoreGrid .cell b { display: block; font: 600 16px/1.4 Consolas, Monaco, monospace; color: #ffe29a; }
+    .scoreGrid .cell span { font-size: 11px; color: var(--dim); }
+    #failReasons { color: #ff8d97; font: 11.5px/1.6 Consolas, Monaco, monospace; }
+    #noCard { border-color: rgba(255, 184, 76, .5); background: rgba(90, 58, 23, .35); }
+    #noCard h2 { color: var(--warn); }
+    #noCard code, .hintBox code { background: #060b12; border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px;
+      font: 11.5px/1.5 Consolas, Monaco, monospace; color: #ffe29a; word-break: break-all; }
+    #noCard ol { margin: 4px 0 0; padding-left: 18px; }
+    #noCard li { margin: 3px 0; }
+    .hintBox { font-size: 12px; color: var(--dim); background: var(--panel2); border: 1px dashed var(--line); border-radius: 6px; padding: 6px 9px; margin-top: 6px; }
+    /* 人工项录入 */
+    .mcard { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px; margin-bottom: 9px; }
+    .mcard .mhead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .mcard .mhead .rid { font: 600 12px/1.4 Consolas, Monaco, monospace; color: #ffe29a; }
+    .mcard .mhead .mtitle { font-weight: 600; flex: 1; }
+    .mcard .mhint { color: var(--dim); font-size: 12px; margin: 2px 0 6px; }
+    .mcard .mrow { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; }
+    .mcard label { display: flex; flex-direction: column; gap: 2px; font: 11px/1.4 Consolas, Monaco, monospace; color: var(--dim); }
+    .mcard input { background: #0d1420; border: 1px solid var(--line); color: var(--text); border-radius: 5px; padding: 4px 7px;
+      font: 12px/1.4 Consolas, Monaco, monospace; }
+    .mcard input:focus { outline: none; border-color: var(--accent); }
+    .mcard input:disabled { opacity: .45; }
+    .mcard input.pts { width: 76px; } .mcard input.seat { width: 96px; } .mcard input.ts { width: 86px; } .mcard input.note { width: 190px; }
+    .mcard.done { opacity: .72; }
+    #entryMsg { font: 12px/1.6 Consolas, Monaco, monospace; min-height: 20px; color: #ff8d97; margin: 4px 0; }
+    #entryMsg.ok { color: #b5e3a8; }
+    #entryList .erow { display: flex; align-items: center; gap: 8px; font: 11.5px/1.7 Consolas, Monaco, monospace; padding: 2px 4px;
+      border-left: 3px solid var(--violet); background: rgba(201, 176, 255, .07); margin: 2px 0; }
+    #entryList .erow .txt { flex: 1; word-break: break-all; }
+    #mergeState { font: 11.5px/1.6 Consolas, Monaco, monospace; color: var(--dim); margin-top: 6px; white-space: pre-wrap; word-break: break-all; }
+    .rowBtns { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 6px 0; }
+    .empty { color: var(--dim); font-size: 12.5px; padding: 4px 0; }
+    #dropVeil { position: fixed; inset: 0; z-index: 50; display: none; align-items: center; justify-content: center;
+      background: rgba(6, 10, 16, .82); border: 2px dashed var(--accent); font-size: 16px; color: var(--accent); pointer-events: none; }
+    #dropVeil.on { display: flex; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>149 低空训练 · 考官席<small>examinerDebrief</small></h1>
+    <button class="btn primary" id="btnLoad">载入 episode…</button>
+    <input type="file" id="fileIn" accept=".jsonl,.ndjson,.json,.txt" style="display:none" />
+    <span id="loadStatus">尚未载入 episode —— 点「载入 episode…」选择操作席「导出本集」得到的 jsonl（或 91 页吃的 FrameRecord episode JSON）；也可把文件拖到本页，或用 URL 参数 <code>?episode=…</code>。</span>
+  </header>
+
+  <main>
+    <section id="leftCol">
+      <div class="card" id="infoCard">
+        <h2>本集信息</h2>
+        <div class="kv" id="infoGrid"><div class="muted">尚未载入 episode</div></div>
+      </div>
+
+      <div class="card" id="noCard" style="display:none">
+        <h2>本集没有评分卡（scorecard/v1）</h2>
+        <div>下面的阶段条 / 扣分明细是按帧内裁决事件（<code>phase_entered / phase_completed / phase_timed_out / mission_failed / rule_deducted</code>）推导的<b>「待评分」视图</b>：没有总分、没有结论、不能录入人工项。</div>
+        <ol>
+          <li>在平台仓 <code>sim-kernel</code> 目录用离线裁决补算评分卡（与在线同一裁决器）：<br />
+            <code>npx tsx src/cli.ts judge &lt;本 episode 文件&gt; --scenario D:\work\仿真\scenario\examples\mission-manual-multirotor.json --out scorecard.json</code></li>
+          <li>要直接拿到考官席可用的评分卡副本（带顶层 mission + scorecard）：加 <code>--emit scored-episode.json</code>，或直接用 <code>--out</code> 写出的评分卡；<br />
+            操作席导出的是 kernel jsonl（逐帧 + 末行 manifest），评分卡在 <code>manifest.scorecard</code>；本集不含，说明录制会话没走带 mission + rubric_ref 的场景或未在线裁决。</li>
+          <li>补算后再把 <code>scored-episode.json</code> 或带 <code>scorecard</code> 的 episode 载入本页即可评分与录入人工项。</li>
+        </ol>
+      </div>
+
+      <div class="card" id="cardCard">
+        <h2>任务阶段 <span id="cardTag" class="tag pending" style="margin-left:6px">未载入</span></h2>
+        <div id="phaseStrip"></div>
+        <div id="gateList"></div>
+      </div>
+
+      <div class="card">
+        <h2>扣分明细</h2>
+        <div id="dedTrack"></div>
+        <div id="dedList"><div class="empty">尚未载入 episode</div></div>
+        <div id="frameReadout"></div>
+      </div>
+
+      <div class="card">
+        <h2>评分卡</h2>
+        <div id="scoreSummary"><div class="empty">尚未载入 episode</div></div>
+        <table class="items" id="itemTable" style="display:none">
+          <thead><tr><th>规则</th><th>标题</th><th>模式</th><th>致命</th><th class="num">扣分</th><th class="num">次数</th></tr></thead>
+          <tbody id="itemBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="rightCol">
+      <div class="card">
+        <h2>人工项录入 <span class="muted" style="font-weight:400">（格式 manual-entries/v1；校验与合并算法与平台仓 dataset-tools/scorecard-manual.mjs 等价）</span></h2>
+        <div id="manualCards"><div class="empty">尚未载入 episode</div></div>
+        <div id="entryMsg"></div>
+        <h2 style="margin-top:10px">待导出录入清单 <span class="muted" id="entryCount" style="font-weight:400"></span></h2>
+        <div id="entryList"><div class="empty">— 暂无人工项 —</div></div>
+        <div class="rowBtns">
+          <button class="btn" id="btnExportEntries" disabled>导出 manual-entries.json</button>
+          <button class="btn ok" id="btnMerge" disabled>合并导出评分卡</button>
+          <button class="btn sm" id="btnClear" disabled>清空录入</button>
+        </div>
+        <div id="mergeState"></div>
+        <div class="hintBox">流程：载入 episode → 在人工项里填扣分（0 = 不扣但记为已录入）→「导出 manual-entries.json」（可交 <code>cli judge --apply-manual</code> 离线合并）→「合并导出评分卡」得到合并后的 scorecard/v1（deductions 按 t_s 重排 seq、重算 deducted/final/verdict/fail_reasons/pending_manual）。</div>
+      </div>
+    </section>
+  </main>
+
+  <div id="dropVeil">松开鼠标载入 episode 文件</div>
+
+  <script type="module">
+    import {
+      MANUAL_ENTRIES_SCHEMA, PHASE_LABEL, PHASE_CLASS, MODE_LABEL,
+      validateManualEntries, applyManual, manualEntriesText, parseEpisodeText, buildMissionModel, deductionText,
+    } from './js/examiner-debrief.js';
+
+    // ═══════════════════════════════════════════════════════════════════
+    // 149_examinerDebrief —— 低空训练平台 M4 考官席页（纯面板，不依赖 WebGPU）
+    // 逻辑层在 ./js/examiner-debrief.js（可被 vitest 直接 import；manual-entries 校验/合并与平台仓逐行等价）。
+    // URL 参数：episode=<http(s) URL 或站内 /@fs 路径>（可选，打开即载入）。
+    // ═══════════════════════════════════════════════════════════════════
+    const urlQ = new URLSearchParams(location.search);
+    const EPISODE_URL = urlQ.get('episode') || '';
+    const $ = (id) => document.getElementById(id);
+    const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    const fmtT = (v) => (typeof v === 'number' && Number.isFinite(v) ? `${Number(v.toFixed(2))}s` : '—');
+    // episode / 评分卡来自外部文件（可能是别人递来的恶意 JSON）：进 innerHTML / 属性前，数值字段先过 num()（只认有限 number，其余显示 —），
+    // 文本字段一律 esc()。模板里带「对象.字段」的插值必须整体包在 esc()/num()/fmtT() 里（tests/examples/pageHarness.ts 静态守卫 + 恶意 episode 实跑）。
+
+    const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? String(v) : '—');
+
+    let EP = null;        // parseEpisodeText 结果
+    let MODEL = null;     // buildMissionModel(EP)
+    let ENTRIES = [];     // 已录入待导出的人工项（已规范化 manual-entries/v1 条目）
+    let CURSOR = null;    // 时刻游标（t 秒；点扣分行或「用游标 t」用）
+    let LAST_EXPORT = null; // {entriesText?, mergedText?} 最近一次导出文本（探针用）
+
+    function setLoadStatus(text, isErr = false) {
+      const el = $('loadStatus');
+      el.textContent = text;
+      el.classList.toggle('err', !!isErr);
+    }
+    function setEntryMsg(text, ok = false) {
+      const el = $('entryMsg');
+      el.textContent = text || '';
+      el.classList.toggle('ok', !!ok);
+    }
+    function baseCard() { return EP && EP.scorecard ? EP.scorecard : null; }
+    function entriesFile() { return { schema: MANUAL_ENTRIES_SCHEMA, entries: ENTRIES.map((e) => ({ ...e })) }; }
+
+    /** 合并预览：有评分卡且有录入 → 试算 applyManual；失败给出原因（不抛） */
+    function preview() {
+      const card = baseCard();
+      if (!card || ENTRIES.length === 0) return { card, merged: null, error: null };
+      try { return { card, merged: applyManual(card, entriesFile()), error: null }; }
+      catch (e) { return { card, merged: null, error: e.message }; }
+    }
+
+    function summary() {
+      const pv = preview();
+      return {
+        ok: true,
+        format: EP ? EP.format : null,
+        scenarioId: EP ? EP.scenarioId : null,
+        episodeId: EP ? EP.episodeId : null,
+        endReason: EP ? EP.endReason : null,
+        frames: EP ? EP.frames.length : 0,
+        frameHz: EP ? EP.frameHz : null,
+        lastT: MODEL ? MODEL.lastT : null,
+        hasScorecard: !!(EP && EP.scorecard),
+        hasMission: !!(EP && EP.mission),
+        phases: MODEL ? MODEL.phases.map((p) => ({ id: p.id, title: p.title, status: p.status, enterT: p.enterT, endT: p.endT, points: p.points })) : [],
+        gates: MODEL ? MODEL.gates : [],
+        deductions: MODEL ? MODEL.deductions.map((d) => ({ rule: d.rule, mode: d.mode, points: d.points, t: d.t, phase: d.phase, critical: d.critical, title: d.title })) : [],
+        manual: pv.card ? pv.card.manual || [] : [],
+        pendingManual: pv.card ? pv.card.pending_manual : null,
+        entries: ENTRIES.map((e) => ({ ...e })),
+        displayCard: pv.merged || pv.card || null,
+        mergedIsPreview: !!pv.merged,
+        mergeError: pv.error,
+        exportedMerged: !!(LAST_EXPORT && LAST_EXPORT.mergedText),
+      };
+    }
+
+    // ── 渲染 ──
+    function renderInfo() {
+      const g = $('infoGrid');
+      if (!EP) { g.innerHTML = '<div class="muted">尚未载入 episode</div>'; return; }
+      const fmtLabel = EP.format === 'kernel-jsonl' ? 'kernel jsonl（逐帧 + 末行 manifest）' : 'FrameRecord episode JSON（91 页同款）';
+      const rows = [
+        ['来源格式', fmtLabel],
+        ['scenario_id', EP.scenarioId || '—'],
+        ['episode_id', EP.episodeId || '—'],
+        ['帧数', `${EP.frames.length} 帧${EP.frameHz ? ` · 声明 ${EP.frameHz} Hz` : ' · 帧率未声明'}`],
+        ['时长', `${fmtT(MODEL ? MODEL.lastT : null)}（末帧时刻）`],
+        ['结束原因', EP.endReason || '—'],
+        ['评分卡', EP.scorecard ? `有（scorecard/v1 · ${EP.scorecard.verdict}）` : '无（见上方黄色提示与补算办法）'],
+        ['mission 快照', EP.mission ? `有（${EP.mission.mission_id || EP.mission.phases.length + ' 阶段'}）` : '无'],
+      ];
+      g.innerHTML = rows.map(([k, v]) => `<div title="${esc(k)}: ${esc(v)}"><b>${esc(k)}</b>${esc(v)}</div>`).join('');
+    }
+
+    function renderPhases() {
+      const strip = $('phaseStrip'), gates = $('gateList'), tag = $('cardTag');
+      if (!MODEL) {
+        strip.innerHTML = '<div class="empty" style="flex:1">' + (EP ? '本集没有任何阶段事件或 mission / scorecard 数据' : '尚未载入 episode') + '</div>';
+        gates.innerHTML = '';
+        tag.className = 'tag pending'; tag.textContent = EP ? '无任务数据' : '未载入';
+        return;
+      }
+      const card = baseCard();
+      if (card) {
+        tag.className = `tag ${card.verdict === 'pass' ? 'pass' : 'fail'}`;
+        tag.textContent = `评分卡 · ${card.verdict}`;
+      } else {
+        tag.className = 'tag warn';
+        tag.textContent = '待评分（无评分卡 · 由事件推导）';
+      }
+      strip.innerHTML = MODEL.phases.map((p) => {
+        const cls = PHASE_CLASS[p.status] || 'pending';
+        const endTxt = p.endT !== null && p.endT !== undefined ? fmtT(p.endT) : '…';
+        const span = p.enterT !== null && p.enterT !== undefined ? ` · ${fmtT(p.enterT)}–${endTxt}` : '';
+        const pts = typeof p.points === 'number' && Number.isFinite(p.points) ? ` · 扣 ${num(p.points)}` : '';
+        const tagCls = cls === 'pending' ? 'pending' : cls === 'completed' ? 'pass' : cls === 'failed' ? 'fail' : 'warn';
+        return `<div class="seg ${esc(cls)}" data-phase="${esc(p.id)}" data-status="${esc(p.status)}" title="${esc(p.id)} ${esc(p.title || '')} · ${esc(PHASE_LABEL[p.status] || p.status)}">
+          <div class="pid">${esc(p.id)} <span class="tag ${esc(tagCls)}" style="font-size:10px">${esc(PHASE_LABEL[p.status] || p.status)}</span></div>
+          <div class="pname">${esc(p.title || '')}</div>
+          <div class="pmeta">${esc((span + pts).replace(/^ · /, '')) || '—'}</div></div>`;
+      }).join('') || '<div class="empty" style="flex:1">无阶段数据</div>';
+      if (MODEL.gates.length === 0) {
+        gates.innerHTML = '<span class="muted">门控：本集无 gate_held 事件</span>';
+      } else {
+        gates.innerHTML = MODEL.gates.map((gt) => {
+          const wi = Number.isInteger(gt.waypoint) ? gt.waypoint : null;
+          const wp = wi === null ? '?' : `W${wi + 1}（index ${wi}）`;
+          const kind = gt.timedOut ? '门控超时放行' : '指挥放行';
+          const tail = gt.openedT === null ? '未闭合（仍停等或录制截断）'
+            : `${kind} @${fmtT(gt.openedT)} · 等待 ${fmtT(gt.waited)}`;
+          return `门控 ${esc(gt.phase || '')} · 停等点 ${esc(wp)} · held @${fmtT(gt.heldT)} → ${esc(tail)}`;
+        }).join('<br />');
+      }
+    }
+
+    function rawOfT(t) {
+      if (!EP) return null;
+      let lo = 0, hi = EP.frames.length - 1, ans = -1;
+      while (lo <= hi) { const mid = (lo + hi) >> 1; if (EP.frames[mid].t <= t + 1e-9) { ans = mid; lo = mid + 1; } else hi = mid - 1; }
+      return ans >= 0 ? EP.frames[ans] : null;
+    }
+    function renderReadout() {
+      const el = $('frameReadout');
+      if (!EP || CURSOR === null) { el.textContent = ''; return; }
+      const fr = rawOfT(CURSOR);
+      if (!fr) { el.textContent = `游标 t=${fmtT(CURSOR)}：无对应帧`; return; }
+      const raw = fr.raw || {};
+      const pos = Array.isArray(raw.pos_enu) ? raw.pos_enu : null;
+      const vel = Array.isArray(raw.vel_e) ? raw.vel_e : null;
+      const parts = [`游标 t=${fmtT(fr.t)}（帧内 phase=${raw.phase ?? '—'}）`];
+      if (pos) parts.push(`高度 ${Number(pos[2]).toFixed(2)} m`, `ENU (${pos.map((x) => Number(x).toFixed(2)).join(', ')})`);
+      if (vel) parts.push(`地速 ${Math.hypot(vel[0], vel[1], vel[2]).toFixed(2)} m/s`);
+      if (!pos && !vel) parts.push('（该帧格式不带 pos_enu / vel_e 读数）');
+      el.textContent = parts.join(' · ');
+    }
+
+    function renderDeductions() {
+      const track = $('dedTrack'), list = $('dedList');
+      if (!MODEL) { track.innerHTML = ''; list.innerHTML = `<div class="empty">${EP ? '本集无扣分数据' : '尚未载入 episode'}</div>`; renderReadout(); return; }
+      const span = Math.max(MODEL.lastT, 1e-6);
+      const pct = (t) => Math.max(0, Math.min(100, (Number(t) || 0) / span * 100));
+      const marks = MODEL.deductions.map((d) => {
+        const cls = d.critical ? ' critical' : (d.mode === 'manual' ? ' manual' : '');
+        return `<div class="mk${esc(cls)}" style="left:${num(Number(pct(d.t).toFixed(3)))}%" title="${esc(deductionText(d))}"></div>`;
+      }).join('');
+      const ticks = [0, 0.25, 0.5, 0.75, 1].map((f) => `<div class="tick" style="left:${num(Number((f * 100).toFixed(1)))}%">${fmtT(span * f)}</div>`).join('');
+      track.innerHTML = marks + ticks;
+      if (MODEL.deductions.length === 0) {
+        list.innerHTML = `<div class="empty">— 暂无扣分记录（${baseCard() ? '评分卡 deductions[] 为空' : '帧内无 rule_deducted 事件'}）—</div>`;
+      } else {
+        list.innerHTML = MODEL.deductions.map((d) => {
+          const cls = d.critical ? ' critical' : (d.mode === 'manual' ? ' manual' : '');
+          const evTxt = d.evidence && typeof d.evidence === 'object'
+            ? Object.entries(d.evidence).map(([k, v]) => String(k) + '=' + (typeof v === 'string' ? v : JSON.stringify(v))).join(' ') : '';
+          const ev = evTxt ? `<small> · 证据 ${esc(evTxt)}</small>` : '';
+          const tForCursor = Number.isFinite(d.t) ? d.t : (Number.isFinite(d.tStart) ? d.tStart : 0);
+          return `<button class="dedRow${esc(cls)}" data-t="${num(tForCursor)}">${esc(deductionText(d))}${ev}</button>`;
+        }).join('');
+        list.querySelectorAll('.dedRow').forEach((b) => { b.onclick = () => { CURSOR = Number(b.dataset.t); renderReadout(); }; });
+      }
+      renderReadout();
+    }
+
+    function renderScore() {
+      const sum = $('scoreSummary'), tb = $('itemBody'), tbl = $('itemTable');
+      if (!EP) { sum.innerHTML = '<div class="empty">尚未载入 episode</div>'; tbl.style.display = 'none'; return; }
+      if (!MODEL) { sum.innerHTML = '<div class="empty">本集无评分卡，也无裁决事件可推导</div>'; tbl.style.display = 'none'; return; }
+      const pv = preview();
+      const card = pv.merged || pv.card;
+      if (!card) {
+        // 无评分卡：只给事件侧统计，明确标「待评分」
+        const total = MODEL.deductions.reduce((a, d) => a + (Number(d.points) || 0), 0);
+        const nDone = MODEL.phases.filter((p) => p.status === 'completed').length;
+        sum.innerHTML = `<div class="scoreGrid">
+            <div class="cell"><b>待评分</b><span>无 scorecard/v1</span></div>
+            <div class="cell"><b>${num(MODEL.deductions.length)}</b><span>rule_deducted 事件</span></div>
+            <div class="cell"><b>${num(Math.round(total * 100) / 100)}</b><span>事件侧扣分合计（仅供参考）</span></div>
+            <div class="cell"><b>${num(nDone)}/${num(MODEL.phases.length)}</b><span>事件侧完成阶段</span></div>
+          </div><div class="muted" style="font-size:12px">没有评分卡就没有总分 / 及格线 / 结论，也不能录入人工项——请按上方黄色提示用 <code>cli judge</code> 补算评分卡后再载入。</div>`;
+      } else {
+        const src = pv.merged ? '含人工项合并预览（与「合并导出评分卡」产物同一算法，尚未或不需导出）' : (card === baseCard() ? '评分卡原样（自动裁决）' : '');
+        const reasons = Array.isArray(card.fail_reasons) ? card.fail_reasons : [];
+        const verdictCls = card.verdict === 'pass' ? 'pass' : 'fail';
+        const seedTxt = card.seed === null || card.seed === undefined ? 'null' : esc(String(card.seed));
+        const reasonsHtml = reasons.length ? `<div id="failReasons">fail_reasons：${esc(reasons.map((x) => String(x)).join('；'))}</div>` : '';
+        const errHtml = pv.error ? `<div id="failReasons">合并预览失败：${esc(pv.error)}</div>` : '';
+        sum.innerHTML = `<div class="scoreGrid">
+            <div class="cell"><b>${num(card.final_points)}</b><span>终得分 / 满分 ${num(card.total_points)}</span></div>
+            <div class="cell"><b>${num(card.deducted_points)}</b><span>已扣分</span></div>
+            <div class="cell"><b><span class="tag ${esc(verdictCls)}">${esc(String(card.verdict))}</span></b><span>结论（及格线 ${num(card.pass_points)}）</span></div>
+            <div class="cell"><b>${num(card.pending_manual)}</b><span>待人工项</span></div>
+          </div>
+          <div class="mono" style="font-size:11.5px">mission_status=${esc(String(card.mission_status))} · seed=${esc(seedTxt)} · rubric=${esc(String(card.rubric_id ?? '—'))} · ${esc(src)}</div>
+          ${reasonsHtml}${errHtml}`;
+      }
+      const items = Array.isArray(card && card.items) ? card.items : MODEL.items;
+      if (!items || items.length === 0) { tbl.style.display = 'none'; return; }
+      tbl.style.display = '';
+      tb.innerHTML = items.map((it) => {
+        const rowStyle = it && it.critical === true ? ' style="color:#ff8d97"' : (it && it.mode === 'manual' ? ' style="color:#c9b0ff"' : '');
+        const critTxt = it && it.critical === true ? '是' : '';
+        return `<tr${esc(rowStyle)}>
+          <td>${esc(it && it.rule_id)}</td><td>${esc(it && it.title || '')}</td><td>${esc(MODE_LABEL[it && it.mode] || (it && it.mode))}</td>
+          <td>${esc(critTxt)}</td><td class="num">${num(it && it.points_deducted)}</td><td class="num">${num(it && it.occurrences)}</td></tr>`;
+      }).join('');
+    }
+
+    function manualStateOf(m) {
+      // 返回 {state, label}：applied（评分卡里已完成）/ pending（本页已录入待导出）/ open（待录入）
+      if (m.applied === true) return { state: 'applied', label: '已录入（评分卡）', cls: 'pass' };
+      if (ENTRIES.some((e) => e.rule_id === m.rule_id)) return { state: 'pending', label: '本页已录入 · 待导出', cls: 'manual' };
+      if ((baseCard().deductions || []).some((d) => d.rule_id === m.rule_id && d.mode === 'manual')) return { state: 'applied', label: '已合并过（deductions 已有 manual 记录）', cls: 'pass' };
+      return { state: 'open', label: '待录入', cls: 'warn' };
+    }
+
+    function renderManual() {
+      const box = $('manualCards');
+      if (!EP) { box.innerHTML = '<div class="empty">尚未载入 episode</div>'; updateButtons(); return; }
+      const card = baseCard();
+      if (!card) {
+        box.innerHTML = '<div class="empty">本集没有评分卡，<b>不能录入人工项</b>——评分卡里的 <code>manual[]</code> 定义了有哪些人工项、每项满分多少。请先按左栏黄色提示用 <code>cli judge</code> 补算评分卡。</div>';
+        updateButtons(); return;
+      }
+      const manual = Array.isArray(card.manual) ? card.manual : [];
+      if (manual.length === 0) {
+        box.innerHTML = '<div class="empty">本评分卡没有人工项（manual[] 为空）：本规则集下全部由裁决器自动计分，无需考官录入。</div>';
+        updateButtons(); return;
+      }
+      box.innerHTML = manual.map((m, i) => {
+        const st = manualStateOf(m);
+        const open = st.state === 'open';
+        const saved = ENTRIES.find((e) => e.rule_id === m.rule_id);
+        // 满分 / 已填值只认有限数值（其余显示 — / 留空）：属性里不直接插 episode 来的字段
+        const maxTxt = typeof m.points === 'number' && Number.isFinite(m.points) ? num(m.points) : '—';
+        const savedPts = saved && typeof saved.points === 'number' && Number.isFinite(saved.points) ? num(saved.points) : '';
+        const savedTs = saved && typeof saved.t_s === 'number' && Number.isFinite(saved.t_s) ? num(saved.t_s) : '';
+        const dis = open ? '' : 'disabled';
+        const curDis = open && CURSOR !== null ? '' : 'disabled';
+        const curTxt = CURSOR !== null ? '=' + fmtT(CURSOR) : '';
+        const hintHtml = m.hint ? `<div class="mhint">${esc(m.hint)}</div>` : '';
+        return `<div class="mcard${open ? '' : ' done'}" data-rule="${esc(m.rule_id)}">
+          <div class="mhead"><span class="rid">${esc(m.rule_id)}</span><span class="mtitle">${esc(m.title || '')}</span>
+            <span class="muted mono">满分 ${esc(maxTxt)} 分</span><span class="tag ${esc(st.cls)}">${esc(st.label)}</span></div>
+          ${hintHtml}
+          <div class="mrow">
+            <label>扣分 points（0–${esc(maxTxt)}）<input class="pts" id="pts_${num(i)}" type="number" min="0" max="${esc(maxTxt)}" step="0.5" value="${esc(savedPts)}" placeholder="0–${esc(maxTxt)}" ${dis} /></label>
+            <label>席位 seat<input class="seat" id="seat_${num(i)}" type="text" value="${esc(saved ? saved.seat : 'examiner-1')}" ${dis} /></label>
+            <label>时刻 t_s（可选，秒）<input class="ts" id="ts_${num(i)}" type="number" min="0" step="0.1" value="${esc(savedTs)}" placeholder="缺省 0" ${dis} /></label>
+            <label>备注 note（可选）<input class="note" id="note_${num(i)}" type="text" value="${esc(saved && saved.note !== undefined ? saved.note : '')}" placeholder="如：悬停漂移明显" ${dis} /></label>
+            <button class="btn sm" id="useCur_${num(i)}" ${curDis} title="把左侧游标时刻填进 t_s">用游标 t${esc(curTxt)}</button>
+            <button class="btn primary sm" id="add_${num(i)}" ${dis}>录入</button>
+          </div></div>`;
+      }).join('');
+      manual.forEach((m, i) => {
+        const add = $(`add_${i}`), useCur = $(`useCur_${i}`);
+        if (add) add.onclick = () => { addEntry(i); };
+        if (useCur) useCur.onclick = () => { const el = $(`ts_${i}`); if (el && CURSOR !== null) el.value = String(Number(CURSOR.toFixed(3))); };
+      });
+      updateButtons();
+    }
+
+    function updateButtons() {
+      const card = baseCard();
+      $('btnExportEntries').disabled = ENTRIES.length === 0;
+      $('btnMerge').disabled = !(card && ENTRIES.length > 0) || !!preview().error;
+      $('btnClear').disabled = ENTRIES.length === 0;
+    }
+
+    function renderEntries() {
+      const list = $('entryList');
+      $('entryCount').textContent = ENTRIES.length ? `（${ENTRIES.length} 条 · schema ${MANUAL_ENTRIES_SCHEMA}）` : '';
+      if (ENTRIES.length === 0) { list.innerHTML = '<div class="empty">— 暂无人工项 —</div>'; }
+      else {
+        list.innerHTML = ENTRIES.map((e, i) => {
+          const tPart = e.t_s !== undefined ? ` · t=${num(e.t_s)}s` : ' · t 缺省 0';
+          const notePart = e.note !== undefined ? ' · “' + esc(e.note) + '”' : '';
+          return `<div class="erow"><span class="txt">${esc(e.rule_id)} · 扣 ${num(e.points)} 分 · 席位 ${esc(e.seat)}${tPart}${notePart}</span><button class="btn sm" data-rm="${num(i)}">移除</button></div>`;
+        }).join('');
+        list.querySelectorAll('button[data-rm]').forEach((b) => { b.onclick = () => { removeEntry(Number(b.dataset.rm)); }; });
+      }
+      const pv = preview();
+      const ms = $('mergeState');
+      if (!EP) ms.textContent = '';
+      else if (!baseCard()) ms.textContent = '无评分卡：不能合并人工项。';
+      else if (ENTRIES.length === 0) ms.textContent = '录入清单为空：先录入人工项，再导出。';
+      else if (pv.error) ms.textContent = `合并校验未通过：${pv.error}`;
+      else {
+        const m = pv.merged;
+        const chk = LAST_EXPORT && LAST_EXPORT.mergedText ? `已导出：entries ${LAST_EXPORT.entriesText.length} 字节 / 合并评分卡 ${LAST_EXPORT.mergedText.length} 字节（${LAST_EXPORT.mergedAt}）` : '尚未导出（「合并预览」与导出产物同一算法、同一序列化：JSON.stringify(…, null, 2) + 换行）';
+        ms.textContent = `合并预览：deductions ${m.deductions.length} 条 · items ${m.items.length} 条 · 终得分 ${m.final_points}/${m.total_points} · 结论 ${m.verdict} · 待人工 ${m.pending_manual} 项\n${chk}`;
+      }
+    }
+
+    function render() {
+      renderInfo(); renderPhases(); renderDeductions(); renderScore(); renderManual(); renderEntries();
+      $('noCard').style.display = EP && !EP.scorecard ? '' : 'none';
+    }
+
+    // ── 载入 ──
+    function loadEpisode(text, sourceLabel) {
+      let ep;
+      try { ep = parseEpisodeText(text); }
+      catch (e) {
+        EP = null; MODEL = null; ENTRIES = []; CURSOR = null; LAST_EXPORT = null;
+        render();
+        setLoadStatus(`载入失败：${e.message}`, true);
+        throw e;
+      }
+      EP = ep;
+      MODEL = buildMissionModel(ep);
+      ENTRIES = []; CURSOR = null; LAST_EXPORT = null;
+      setEntryMsg('');
+      const cardNote = ep.scorecard ? `含评分卡（${ep.scorecard.verdict}，待人工 ${ep.scorecard.pending_manual} 项）` : '无评分卡 —— 按事件推导「待评分」视图，补算办法见左栏黄色提示';
+      setLoadStatus(`已载入${sourceLabel ? ' ' + sourceLabel : ''}：${ep.format === 'kernel-jsonl' ? 'kernel jsonl' : 'FrameRecord episode JSON'} · ${ep.frames.length} 帧 · ${cardNote}`, false);
+      render();
+      return summary();
+    }
+
+    // ── 人工项录入 / 移除 ──
+    function addEntry(idx) {
+      const card = baseCard();
+      if (!card) { const msg = '本集没有评分卡，不能录入人工项'; setEntryMsg(msg); return { ok: false, error: msg }; }
+      const m = (card.manual || [])[idx];
+      if (!m) { const msg = `评分卡 manual[${idx}] 不存在`; setEntryMsg(msg); return { ok: false, error: msg }; }
+      const ptsEl = $(`pts_${idx}`), seatEl = $(`seat_${idx}`), tsEl = $(`ts_${idx}`), noteEl = $(`note_${idx}`);
+      if (!ptsEl || !seatEl || !tsEl || !noteEl) { const msg = `表单控件缺失（manual[${idx}]）`; setEntryMsg(msg); return { ok: false, error: msg }; }
+      const seat = seatEl.value.trim();
+      const ptsRaw = ptsEl.value.trim();
+      const tsRaw = tsEl.value.trim();
+      const noteTrim = noteEl.value.trim();
+      const cand = {
+        seat, rule_id: m.rule_id,
+        points: ptsRaw === '' ? NaN : Number(ptsRaw),
+        ...(tsRaw !== '' ? { t_s: Number(tsRaw) } : {}),
+        ...(noteTrim !== '' ? { note: noteTrim } : {}),
+      };
+      // ① 形状：先用与平台仓等价的 validateManualEntries 校验单条（seat 非空 / points 有限 ≥0 / t_s ≥0 / note 字符串）
+      let norm;
+      try { norm = validateManualEntries({ schema: MANUAL_ENTRIES_SCHEMA, entries: [cand] })[0]; }
+      catch (e) { setEntryMsg(`录入被拒：${e.message}`); return { ok: false, error: e.message }; }
+      // ② 语义：与 applyManual 相同的前置条件（未知规则 / 重复录入 / 超满分 / 已合并过）
+      let semantic = null;
+      if (!card.manual.some((x) => x.rule_id === norm.rule_id)) semantic = `rule_id="${norm.rule_id}" 不在评分卡的 manual[] 中`;
+      else if (m.applied === true || ENTRIES.some((e) => e.rule_id === norm.rule_id)) semantic = `rule_id="${norm.rule_id}" 重复录入（每项只能录入一次）`;
+      else if ((card.deductions || []).some((d) => d.rule_id === norm.rule_id && d.mode === 'manual')) semantic = `rule_id="${norm.rule_id}" 在 deductions[] 中已有 manual 记录（评分卡已被合并过）`;
+      else if (norm.points > m.points) semantic = `rule_id="${norm.rule_id}" points=${norm.points} 超过该项满分 ${m.points}`;
+      if (semantic) { setEntryMsg(`录入被拒：manual entries 校验未通过: ${semantic}`); return { ok: false, error: semantic }; }
+      ENTRIES.push(norm);
+      LAST_EXPORT = null;   // 录入清单变了：之前的导出产物不再对应当前清单
+      setEntryMsg(`已录入 ${norm.rule_id}：扣 ${norm.points} 分（满分 ${m.points}）——记得导出`, true);
+      render();
+      return { ok: true, entry: { ...norm } };
+    }
+
+    function removeEntry(i) {
+      if (!(i >= 0 && i < ENTRIES.length)) return false;
+      const [gone] = ENTRIES.splice(i, 1);
+      LAST_EXPORT = null;
+      setEntryMsg(`已移除 ${gone.rule_id} 的录入`, true);
+      render();
+      return true;
+    }
+
+    // ── 导出 ──
+    function entriesText() {
+      // manualEntriesText 内部再走一遍 validateManualEntries（规范化键序 seat, rule_id, points, t_s?, note?）
+      return manualEntriesText(entriesFile());
+    }
+    function mergedText() {
+      const card = baseCard();
+      if (!card) throw new Error('本集没有评分卡（scorecard/v1），无法合并人工项——先用 cli judge 补算评分卡');
+      return JSON.stringify(applyManual(card, entriesFile()), null, 2) + '\n';
+    }
+    function downloadText(name, text, mime) {
+      const blob = new Blob([text], { type: mime || 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+      return text.length;
+    }
+    function exportEntries() {
+      if (ENTRIES.length === 0) { setEntryMsg('录入清单为空：没有可导出的 manual-entries.json'); return null; }
+      let text;
+      try { text = entriesText(); } catch (e) { setEntryMsg(`导出失败：${e.message}`); return null; }
+      downloadText('manual-entries.json', text, 'application/json');
+      LAST_EXPORT = { ...(LAST_EXPORT || {}), entriesText: text, mergedAt: LAST_EXPORT && LAST_EXPORT.mergedAt };
+      setEntryMsg(`已导出 manual-entries.json（${ENTRIES.length} 条，${text.length} 字节）`, true);
+      renderEntries();
+      return text;
+    }
+    function exportMerged() {
+      if (ENTRIES.length === 0) { setEntryMsg('录入清单为空：先录入人工项再合并导出'); return null; }
+      let text;
+      try { text = mergedText(); } catch (e) { setEntryMsg(`合并失败：${e.message}`); return null; }
+      let ent;
+      try { ent = entriesText(); } catch (e) { setEntryMsg(`合并导出中断：录入清单未通过校验：${e.message}`); return null; }
+      const merged = JSON.parse(text);
+      downloadText('scorecard-merged.json', text, 'application/json');
+      LAST_EXPORT = { ...(LAST_EXPORT || {}), mergedText: text, entriesText: ent || LAST_EXPORT && LAST_EXPORT.entriesText, mergedAt: new Date().toISOString() };
+      setEntryMsg(`已合并导出评分卡：终得分 ${merged.final_points}/${merged.total_points}，结论 ${merged.verdict}，待人工 ${merged.pending_manual} 项（${text.length} 字节）`, true);
+      render();
+      return text;
+    }
+
+    // ── 文件载入（选择框 / 拖放）──
+    async function readAndLoad(file) {
+      if (!file) return;
+      let text;
+      try { text = await file.text(); }
+      catch (e) { setLoadStatus(`读取文件失败：${e.message}`, true); return; }
+      try { loadEpisode(text, `「${file.name}」`); } catch (e) { /* 状态行已写明失败原因，页面保留空态 */ }
+    }
+    $('btnLoad').onclick = () => $('fileIn').click();
+    $('fileIn').addEventListener('change', (ev) => { const f = ev.target.files && ev.target.files[0]; void readAndLoad(f); ev.target.value = ''; });
+    let dragDepth = 0;
+    window.addEventListener('dragenter', (ev) => { ev.preventDefault(); dragDepth += 1; $('dropVeil').classList.add('on'); });
+    window.addEventListener('dragover', (ev) => { ev.preventDefault(); });
+    window.addEventListener('dragleave', () => { dragDepth = Math.max(0, dragDepth - 1); if (dragDepth === 0) $('dropVeil').classList.remove('on'); });
+    window.addEventListener('drop', (ev) => {
+      ev.preventDefault(); dragDepth = 0; $('dropVeil').classList.remove('on');
+      const f = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+      void readAndLoad(f);
+    });
+    $('btnExportEntries').onclick = () => { exportEntries(); };
+    $('btnMerge').onclick = () => { exportMerged(); };
+    $('btnClear').onclick = () => { ENTRIES = []; LAST_EXPORT = null; setEntryMsg('已清空录入清单', true); render(); };
+
+    // ── 探针 / 联调钩子（只走页面公开逻辑；探针另用 Node 调平台仓 applyManual 算期望值逐字节比对导出文本）──
+    window.__M4_EXAMINER__ = {
+      get ready() { return window.__DEMO_OK === true; },
+      loadText(text, label) {
+        try { return loadEpisode(text, label || '（钩子载入）'); }
+        catch (e) { return { ok: false, error: e.message }; }
+      },
+      async loadUrl(url) {
+        try {
+          const r = await fetch(url, { cache: 'no-store' });
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return this.loadText(await r.text(), url);
+        } catch (e) { setLoadStatus(`载入失败：${e.message}`, true); return { ok: false, error: e.message }; }
+      },
+      get state() { return EP ? summary() : { ok: false, loaded: false }; },
+      get model() { return MODEL ? { phases: MODEL.phases, gates: MODEL.gates, deductions: MODEL.deductions, items: MODEL.items, manual: MODEL.manual, failedPhase: MODEL.failedPhase, lastT: MODEL.lastT, hasCard: !!MODEL.card } : null; },
+      get card() { return baseCard(); },
+      get displayCard() { const pv = preview(); return pv.merged || pv.card || null; },
+      get entries() { return ENTRIES.map((e) => ({ ...e })); },
+      get lastExport() { return LAST_EXPORT ? { ...LAST_EXPORT } : null; },
+      addEntry(idx) { return addEntry(idx); },
+      removeEntry(i) { return removeEntry(i); },
+      entriesText() { return ENTRIES.length ? entriesText() : null; },
+      mergedText() { return mergedText(); },
+      exportEntries() { return exportEntries(); },
+      exportMerged() { return exportMerged(); },
+      downloadText,
+    };
+
+    // ── 启动：渲染空态 →（可选）按 ?episode= 载入 ──
+    render();
+    (async () => {
+      if (EPISODE_URL) await window.__M4_EXAMINER__.loadUrl(EPISODE_URL);
+      window.__DEMO_OK = true;
+    })();
+  </script>
+</body>
+</html>

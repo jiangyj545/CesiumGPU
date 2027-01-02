@@ -1,0 +1,872 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>示例 148：低空训练 · 操作席（人工操控通道） - CesiumGPU</title>
+  <link rel="icon" href="data:," /><!-- 抑制 favicon.ico 404（保持 console 零错误） -->
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #060a10; color: #d8e8ff;
+      font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif; }
+    #cesiumContainer { position: absolute; inset: 0; }
+    .panel { position: absolute; z-index: 9000; background: rgba(10, 18, 30, .86);
+      border: 1px solid rgba(120, 180, 255, .25); border-radius: 8px; color: #d8e8ff;
+      box-shadow: 0 2px 12px rgba(0, 0, 0, .45); font-size: 12px; line-height: 1.6; }
+    #seatPanel { top: 12px; left: 12px; width: 348px; padding: 12px 14px; }
+    #seatPanel h1 { font-size: 15px; font-weight: 600; color: #8ecafc; margin: 0 0 4px; }
+    #seatPanel .desc { font-size: 12px; color: #9db4d0; margin: 0 0 8px; }
+    .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin: 6px 0; }
+    .btn { background: #16233a; color: #d8e8ff; border: 1px solid rgba(120, 180, 255, .35); border-radius: 5px;
+      padding: 5px 10px; cursor: pointer; font: 12px/1.3 Consolas, Monaco, monospace; }
+    .btn:hover:not(:disabled) { background: #1f3152; }
+    .btn:disabled { opacity: .38; cursor: not-allowed; }
+    .btn.primary { background: #1f4d7a; border-color: #4cc2ff; }
+    .btn.warn { background: #5a3a17; border-color: #ffb84c; }
+    .btn.ok { background: #1d5233; border-color: #3ddc84; }
+    .btn.on { background: #2c4f8a; border-color: #8ecafc; }
+    #authBadge { display: inline-block; padding: 2px 10px; border-radius: 10px; font-weight: 600;
+      font: 12px/1.6 Consolas, Monaco, monospace; background: #1b3a55; color: #8ecafc; }
+    #authBadge.auto { background: rgba(61, 220, 132, .16); color: #3ddc84; }
+    #authBadge.manual { background: rgba(255, 184, 76, .18); color: #ffb84c; }
+    #authBadge.hold { background: rgba(180, 140, 255, .18); color: #c9b0ff; }
+    #authBadge.ended { background: rgba(122, 138, 156, .25); color: #9db4d0; }
+    #statusText { font: 11px/1.6 Consolas, Monaco, monospace; color: #b5e3a8; min-height: 18px; word-break: break-all; }
+    #statusText.err { color: #ff8d97; }
+    #keyHint { font: 11px/1.7 Consolas, Monaco, monospace; color: #9db4d0; border-top: 1px solid rgba(120, 180, 255, .14);
+      margin-top: 8px; padding-top: 6px; white-space: pre-wrap; }
+    #hudPanel { top: 12px; right: 12px; width: 392px; bottom: 12px; overflow: auto; padding: 10px 12px; }
+    #hudPanel h2 { font-size: 12px; font-weight: 600; color: #8ecafc; margin: 10px 0 4px; letter-spacing: .5px; }
+    #hudPanel h2:first-child { margin-top: 0; }
+    .kv { display: grid; grid-template-columns: 72px 1fr; gap: 2px 8px; font: 12px/1.6 Consolas, Monaco, monospace; }
+    .kv b { color: #ffe29a; font-weight: 600; }
+    .kv span { color: #b5e3a8; }
+    #phaseList { list-style: none; margin: 0; padding: 0; font: 11.5px/1.7 Consolas, Monaco, monospace; }
+    #phaseList li { padding: 1px 6px; border-left: 3px solid #7a8a9c; margin: 1px 0; background: rgba(10, 18, 32, .5); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    #phaseList li.active { border-left-color: #4cc2ff; background: rgba(76, 194, 255, .16); }
+    #phaseList li.completed { border-left-color: #3ddc84; }
+    #phaseList li.timed_out { border-left-color: #ffb84c; }
+    #phaseList li.failed { border-left-color: #ff5c6a; background: rgba(255, 92, 106, .14); }
+    #phaseList li.aborted { border-left-color: #ff8d97; }
+    #phaseList li.pending { color: #7a8a9c; }
+    #gateState, #dedList, #timeline { font: 11px/1.65 Consolas, Monaco, monospace; }
+    #gateState .held { color: #ffb84c; }
+    #gateState .opened { color: #3ddc84; }
+    #gateState .timed_out { color: #ff8d97; }
+    #dedList .ded { color: #ffd9a8; }
+    #dedList .ded.crit { color: #ff8d97; }
+    #dedList .none, #timeline .none { color: #7a8a9c; }
+    #dedTotal { color: #ffe29a; }
+    #timeline { max-height: 210px; overflow: auto; }
+    #timeline .tl { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    #timeline .tl.ext { color: #b5e3a8; }
+    #timeline .tl.auth { color: #8ecafc; }
+    #timeline .tl.ctl { color: #9db4d0; }
+    #timeline .tl b { color: #ffe29a; font-weight: 600; }
+    #resultLine { margin-top: 8px; font: 12px/1.6 Consolas, Monaco, monospace; color: #ffe29a; }
+  </style>
+</head>
+<body>
+  <div id="cesiumContainer"></div>
+
+  <div class="panel" id="seatPanel">
+    <h1>148 低空训练 · 操作席 <span style="font-weight:400;color:#9db4d0">trainingCockpit</span></h1>
+    <p class="desc">M3 人工操控通道（cmd v2）：飞手席接管 / 交还 / 续飞 / 机体系速度指令；指挥席放行（ack）。
+      每 50 ms 一拍：持权时先 <code>POST /session/:id/cmd</code> 再 <code>POST /session/:id/step</code>。</p>
+    <div class="row">
+      <button class="btn primary" id="btnStart">开始任务</button>
+      <button class="btn" id="btnTakeover">接管</button>
+      <button class="btn" id="btnRelease">交还</button>
+      <button class="btn" id="btnResume">续飞</button>
+      <button class="btn ok" id="btnAck">指挥放行</button>
+    </div>
+    <div class="row">
+      <span>控制权</span><span id="authBadge" class="auto">未开始</span>
+      <span id="seatInfo" style="color:#9db4d0;font:11px Consolas,monospace"></span>
+    </div>
+    <div class="row">
+      <button class="btn on" id="btnChase">追拍视角</button>
+      <button class="btn" id="btnOnboard">机载视角</button>
+      <button class="btn" id="btnExport" disabled>导出本集</button>
+    </div>
+    <div class="row">
+      <button class="btn warn" id="btnResumeTick" disabled title="自动步进被出错停掉后，排除故障点这里接着跑（会话仍有效，本集不丢）">恢复步进</button>
+      <button class="btn" id="btnClose" disabled title="释放仿真服务端的会话（本集结束或离开页面时自动做；自动释放失败可在这里重试）">释放会话</button>
+    </div>
+    <div id="statusText">初始化…</div>
+    <div id="keyHint">键盘（焦点在本页、不是输入框时生效）：
+  W/S 前进/后退 · A/D 左移/右移 · Q/E 逆时针/顺时针 · R(或空格) 上升 · F 下降
+手柄（Gamepad API，标准布局，第一个已连接手柄）：
+  左摇杆 前后/左右平移 · 右摇杆 纵轴 升降 / 横轴 偏航 · A 接管 · B 交还 · X 续飞 · Y 指挥放行
+机体系 = FLU（vx 前、vy 左、vz 上）；均衡参数见 COCKPIT_TUNING（手感待调）。</div>
+  </div>
+
+  <div class="panel" id="hudPanel">
+    <h2>飞行状态</h2>
+    <div class="kv">
+      <b>仿真时刻</b><span id="hudTime">—</span>
+      <b>高度 (m)</b><span id="hudAlt">—</span>
+      <b>地速 (m/s)</b><span id="hudSpeed">—</span>
+      <b>当前阶段</b><span id="hudPhase">—</span>
+      <b>已到航点</b><span id="hudWp">—</span>
+      <b>帧 / 指令</b><span id="hudFrames">—</span>
+    </div>
+    <h2>阶段清单</h2>
+    <ul id="phaseList"><li class="pending">— 尚未开始 —</li></ul>
+    <h2>门控状态</h2>
+    <div id="gateState"><span class="none">— 尚未到达门控停等点 —</span></div>
+    <h2>实时扣分 <span style="font-weight:400;color:#9db4d0">合计 <span id="dedTotal">0</span> 分</span></h2>
+    <div id="dedList"><span class="none">— 暂无扣分 —</span></div>
+    <h2>指令 / 回执时间轴（ext_cmd · control_authority）</h2>
+    <div id="timeline"><span class="none">— 暂无指令 —</span></div>
+    <div id="resultLine"></div>
+  </div>
+
+  <script src="./js/demo-utils.js"></script>
+  <script type="module">
+    import * as engine from '/src/index.ts';
+    import {
+      CockpitSession, COCKPIT_TUNING, KEY_AXES, GAMEPAD_MAP, PHASE_LABEL, MODE_LABEL,
+      axesFromKeys, axesFromGamepad, mergeAxes, attitudeFromQuat, normQuat, quatRotateVec,
+    } from './js/cockpit-session.js';
+
+    // ═══════════════════════════════════════════════════════════════════
+    // 148_trainingCockpit —— 低空训练平台 M4 操作席页（引擎仓只动示例页；渲染核心零改动）
+    // 契约：平台仓 docs/任务阶段化与扣分制评分-设计.md §6.7 / §7 M4；会话 API 见 M3 cmd v2。
+    // 逻辑层在 ./js/cockpit-session.js（纯函数 + CockpitSession，可被 vitest 直接执行）。
+    // ═══════════════════════════════════════════════════════════════════
+
+    // ── URL 参数（与 90 / 137 页同风格）──
+    const urlQ = new URLSearchParams(location.search);
+    const SIM_URL = urlQ.get('simUrl') || 'http://localhost:8895';
+    const SPEC_DIR = 'D:\\work\\仿真\\scenario\\examples\\';           // 与 137 页同款：裸文件名按平台仓示例目录解析
+    const SCENARIO_PARAM = urlQ.get('scenario') || 'mission-manual-multirotor.json';
+    const SCENARIO_PATH = (SCENARIO_PARAM.includes('/') || SCENARIO_PARAM.includes('\\'))
+      ? SCENARIO_PARAM : SPEC_DIR + SCENARIO_PARAM;
+    // 可选：场景 JSON 另从该 URL 取（http(s) / 站内路径 / data: 均可；90 页同名参数 spec= 的简化版）——
+    // 会话仍按 scenario 绝对路径建；不传时按 scenario 自己取（/@fs/）。
+    const SPEC_PARAM = urlQ.get('spec') || '';
+    const URL_SEED = urlQ.get('seed') || '';
+    const CONTROL_HZ = Number(urlQ.get('controlHz')) > 0 ? Number(urlQ.get('controlHz')) : COCKPIT_TUNING.controlHz;
+    const PILOT_SEAT = urlQ.get('pilotSeat') || 'pilot';
+    const COMMANDER_SEAT = urlQ.get('cmdSeat') || 'commander';
+    const CAM0 = urlQ.get('cam') === 'onboard' ? 'onboard' : 'chase';
+    const DRONE_SCALE = (() => { const v = Number(urlQ.get('droneScale')); return Number.isFinite(v) && v > 0 ? v : 2.2; })();
+    const RECORD_CMD_LOG = urlQ.get('recordCmdLog') || '';
+    const RECORD_EPISODE = urlQ.get('recordEpisode') || '';
+    const AUTOSTART = urlQ.get('autostart') !== '0';
+
+    const $ = (id) => document.getElementById(id);
+    const fmtT = (v) => (typeof v === 'number' && Number.isFinite(v) ? `${Number(v.toFixed(2))}s` : '—');
+    const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? String(v) : '—');   // 数值字段进 HTML 前先过这一道
+
+    // ── 世界锚点（ENU 原点）：优先跟随 scenario.origin；拿不到 spec 时由首帧 pos_ecef 反算（页面自洽）──
+    let ORIGIN = { lon: 114.39, lat: 30.5, alt: 35 };
+    let M_PER_DEG_LAT = 1;
+    let M_PER_DEG_LON = 1;
+    function setOrigin(o) {
+      ORIGIN = { lon: o.lon, lat: o.lat, alt: o.alt };
+      const sinLat0 = Math.sin(ORIGIN.lat * Math.PI / 180);
+      M_PER_DEG_LAT = 6378137 * (1 - 0.0066943799901413165) / Math.pow(1 - 0.0066943799901413165 * sinLat0 * sinLat0, 1.5) * (Math.PI / 180);
+      M_PER_DEG_LON = 6378137 / Math.sqrt(1 - 0.0066943799901413165 * sinLat0 * sinLat0) * Math.cos(ORIGIN.lat * Math.PI / 180) * (Math.PI / 180);
+    }
+    setOrigin(ORIGIN);
+    const enuToLonLat = (e, n) => ({ lon: ORIGIN.lon + e / M_PER_DEG_LON, lat: ORIGIN.lat + n / M_PER_DEG_LAT });
+    const enuToLonLatAlt = (e, n, u) => { const p = enuToLonLat(e, n); return { lon: p.lon, lat: p.lat, alt: ORIGIN.alt + u }; };
+
+    /** ENU 点 → 真椭球大地 ENU 基矩阵（East/North/Up 单位列 + 归一化平移列走 f64 原值 setExactTranslation；137 页同款） */
+    function enuFrame(e, n, u) {
+      const { lon, lat } = enuToLonLat(e, n);
+      const lonR = lon * Math.PI / 180, latR = lat * Math.PI / 180;
+      const sLon = Math.sin(lonR), cLon = Math.cos(lonR);
+      const sLat = Math.sin(latR), cLat = Math.cos(latR);
+      const t = engine.Cartesian3.fromDegreesNormalized(lon, lat, ORIGIN.alt + u);
+      const m = new engine.Matrix4();
+      const v = m.values;
+      v[0] = -sLon;         v[1] = cLon;        v[2] = 0;
+      v[4] = -sLat * cLon;  v[5] = -sLat * sLon; v[6] = cLat;
+      v[8] = cLat * cLon;   v[9] = cLat * sLon;  v[10] = sLat;
+      v[12] = t.x; v[13] = t.y; v[14] = t.z; v[15] = 1;
+      m.setExactTranslation([t.x, t.y, t.z]);
+      return m;
+    }
+
+    // ── 运行状态 ──
+    let viewer = null;
+    let spec = null;
+    let session = null;
+    let camMode = CAM0;
+    let latest = null;
+    let loopTimer = null;
+    let ticking = false;
+    let virtualAxes = null;            // 探针注入的输入轴（setInput）
+    const keysDown = new Set();
+    const padPrev = { takeover: false, release: false, resume: false, ack: false };
+    const RU = 1 / engine.Cartesian3.EARTH_RADIUS;
+    const DRONE_PARTS = [
+      // 名称, 颜色 rgb, 局部平移(米), 尺寸(米) —— 单位盒 × 平移 × 缩放；机体系 FLU（x 前 / y 左 / z 上）
+      { key: 'body', rgb: [0.14, 0.36, 0.58], t: [0, 0, 0], s: [0.46, 0.30, 0.16] },
+      { key: 'nose', rgb: [1.0, 0.62, 0.15], t: [0.24, 0, 0.035], s: [0.08, 0.20, 0.05] },
+      { key: 'r0', rgb: [0.30, 0.85, 0.96], t: [0.26, 0.26, 0.07], s: [0.30, 0.30, 0.022] },
+      { key: 'r1', rgb: [0.30, 0.85, 0.96], t: [0.26, -0.26, 0.07], s: [0.30, 0.30, 0.022] },
+      { key: 'r2', rgb: [0.30, 0.85, 0.96], t: [-0.26, 0.26, 0.07], s: [0.30, 0.30, 0.022] },
+      { key: 'r3', rgb: [0.30, 0.85, 0.96], t: [-0.26, -0.26, 0.07], s: [0.30, 0.30, 0.022] },
+    ];
+    let dronePrims = [];
+    let primCount = 0;
+
+    function setStatus(text, isErr = false) {
+      const el = $('statusText');
+      el.textContent = text;
+      el.classList.toggle('err', !!isErr);
+    }
+
+    // ── 几何：单位盒（137 页同款，绕序与 cullMode:'back' 对拍）──
+    const unitBox = (() => {
+      const faces = [
+        { n: [0, 0, 1], v: [[-.5, -.5, .5], [.5, -.5, .5], [.5, .5, .5], [-.5, .5, .5]] },
+        { n: [0, 0, -1], v: [[.5, -.5, -.5], [-.5, -.5, -.5], [-.5, .5, -.5], [.5, .5, -.5]] },
+        { n: [1, 0, 0], v: [[.5, -.5, .5], [.5, -.5, -.5], [.5, .5, -.5], [.5, .5, .5]] },
+        { n: [-1, 0, 0], v: [[-.5, -.5, -.5], [-.5, -.5, .5], [-.5, .5, .5], [-.5, .5, -.5]] },
+        { n: [0, 1, 0], v: [[-.5, .5, .5], [.5, .5, .5], [.5, .5, -.5], [-.5, .5, -.5]] },
+        { n: [0, -1, 0], v: [[-.5, -.5, -.5], [.5, -.5, -.5], [.5, -.5, .5], [-.5, -.5, .5]] },
+      ];
+      const uv = [[0, 0], [1, 0], [1, 1], [0, 1]];
+      const verts = [], idx = [];
+      faces.forEach((fc, fi) => {
+        fc.v.forEach((p, i) => verts.push(...p, ...fc.n, uv[i][0], uv[i][1]));
+        const b = fi * 4;
+        idx.push(b, b + 1, b + 2, b, b + 2, b + 3);
+      });
+      return { vertices: new Float32Array(verts), indices: new Uint32Array(idx) };
+    })();
+
+    // ── 场景 spec（可选增强：航点标注 / 阶段标题 / 致命规则；拿不到不影响会话与操控）──
+    let specRef = '';                      // spec 实际取到的地址（规则表 rubric_ref 相对它解析）
+    let criticalRuleIds = new Set();       // 规则表里的致命规则 id（扣分红标用；结束后再并入评分卡 items）
+    function specUrl() {
+      return SPEC_PARAM || (/^https?:\/\//i.test(SCENARIO_PARAM)
+        ? SCENARIO_PARAM
+        : '/@fs/' + SCENARIO_PATH.replaceAll('\\', '/'));
+    }
+    async function fetchSpec() {
+      try {
+        specRef = specUrl();
+        const r = await fetch(specRef, { cache: 'no-store' });
+        if (!r.ok) { specRef = ''; return null; }
+        return await r.json();
+      } catch (e) {
+        specRef = '';
+        console.warn('[148] 场景 spec 读取失败（不影响操控，航点标注与阶段标题缺省）：', e && e.message);
+        return null;
+      }
+    }
+    /** 场景的规则表（rubric_ref 相对场景文件解析）：只取致命规则 id。data: 场景 / 读不到时留空，结束后再按评分卡 items 回填 */
+    async function fetchCriticalRules(sp) {
+      try {
+        if (!sp || typeof sp.rubric_ref !== 'string' || sp.rubric_ref.length === 0) return [];
+        if (!/^https?:\/\//i.test(specRef)) return [];   // data: URL 解析不了相对路径
+        const r = await fetch(new URL(sp.rubric_ref, specRef).href, { cache: 'no-store' });
+        if (!r.ok) return [];
+        const rb = await r.json();
+        return Array.isArray(rb && rb.items) ? rb.items.filter((it) => it && it.critical === true && typeof it.id === 'string').map((it) => it.id) : [];
+      } catch (e) {
+        console.warn('[148] 规则表读取失败（扣分红标要等结束后的评分卡）：', e && e.message);
+        return [];
+      }
+    }
+
+    // ── 相机：追拍 / 机载（姿态四元数解 heading/pitch/roll 与 137 页同口径）──
+    const CHASE_BACK = 7.0, CHASE_UP = 3.0, CHASE_AHEAD = 4.0;
+    function chaseView(f) {
+      const q = normQuat(f.quat);
+      const fwd = quatRotateVec(q, [1, 0, 0]);
+      const mag = Math.hypot(fwd[0], fwd[1]) || 1;
+      const hdE = fwd[0] / mag, hdN = fwd[1] / mag;
+      const [e, n, u] = f.pos_enu;
+      const cam = enuToLonLatAlt(e - hdE * CHASE_BACK, n - hdN * CHASE_BACK, u + CHASE_UP);
+      return {
+        destination: { lon: cam.lon, lat: cam.lat, height: cam.alt },
+        orientation: { heading: Math.atan2(hdE, hdN), pitch: -Math.atan2(CHASE_UP, CHASE_BACK + CHASE_AHEAD), roll: 0 },
+      };
+    }
+    function onboardView(f) {
+      const a = attitudeFromQuat(f.quat);
+      const [e, n, u] = f.pos_enu;
+      const p = enuToLonLatAlt(e, n, u);
+      return {
+        destination: { lon: p.lon, lat: p.lat, height: p.alt },
+        orientation: { heading: a.headingRad, pitch: a.pitchRad, roll: a.rollRad },
+      };
+    }
+    let cameraErrorReported = false;
+    function applyCamera(f) {
+      if (!viewer || !f || !Array.isArray(f.pos_enu) || !Array.isArray(f.quat)) return;
+      try {
+        viewer.camera.setView(camMode === 'onboard' ? onboardView(f) : chaseView(f));
+      } catch (e) {
+        // 相机不影响操控通道：只报一次（console.error 让探针的「页面无异常」断言能抓到），不每帧刷屏
+        if (!cameraErrorReported) {
+          cameraErrorReported = true;
+          console.error('[148] 相机更新失败（后续同类错误不再重复报告）:', e);
+        }
+      }
+    }
+
+    // ── 飞行器图元（循环前预建；运行期只写 modelMatrix / show）──
+    function updateDrone(f) {
+      if (!f || dronePrims.length === 0) return;
+      const onboard = camMode === 'onboard';
+      for (const p of dronePrims) p.show = !onboard;   // 机载机位不画机体（挡镜头）
+      if (onboard || !Array.isArray(f.pos_enu) || !Array.isArray(f.quat)) return;
+      const M4 = engine.Matrix4, C3 = engine.Cartesian3;
+      const q = normQuat(f.quat);
+      const enu = enuFrame(f.pos_enu[0], f.pos_enu[1], f.pos_enu[2]);
+      const rq = M4.fromQuaternion(new engine.Quaternion(q[1], q[2], q[3], q[0]));
+      const Bm = M4.multiply(enu, rq, new M4());
+      const K = DRONE_SCALE * RU;
+      for (const p of dronePrims) {
+        const d = DRONE_PARTS[p.partIndex];
+        const tM = M4.fromTranslation(new C3(d.t[0] * K, d.t[1] * K, d.t[2] * K));
+        const sM = M4.fromScale(new C3(d.s[0] * K, d.s[1] * K, d.s[2] * K));
+        p.modelMatrix = M4.multiply(Bm, M4.multiply(tM, sM, new M4()), new M4());
+      }
+    }
+
+    // ── HUD 渲染（读 CockpitSession.snapshot()；spec 补阶段标题 / 未进入阶段）──
+    function phaseTitle(id) {
+      if (spec && spec.mission && Array.isArray(spec.mission.phases)) {
+        const m = spec.mission.phases.find((x) => x.id === id);
+        if (m && m.title) return m.title;
+      }
+      if (session && session.manifest && session.manifest.scorecard) {
+        const sp = (session.manifest.scorecard.phases || []).find((x) => x.id === id);
+        if (sp && sp.title) return sp.title;
+      }
+      return '';
+    }
+    function esc(s) {
+      return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    }
+    function renderHud() {
+      const snap = session ? session.snapshot() : { status: 'idle', authorityLabel: '未开始', phases: [], gates: [], deductions: [], timeline: [], deductedTotal: 0 };
+      // 控制权徽章
+      const badge = $('authBadge');
+      badge.textContent = snap.authorityLabel;
+      const stepping = loopTimer !== null;
+      let cls = 'auto';
+      if (snap.status === 'ended') cls = 'ended';
+      else if (snap.status === 'idle') cls = 'auto';
+      else if (snap.authorityStale) cls = 'hold';
+      else if (snap.authority.mode === 'manual') cls = 'manual';
+      else if (snap.authority.awaiting_resume) cls = 'hold';
+      badge.className = cls;
+      $('seatInfo').textContent = `本页飞手席 ${PILOT_SEAT} · 指挥席 ${COMMANDER_SEAT}`;
+      // 按钮可用性
+      const ready = snap.status === 'ready' && !snap.done;
+      // 开始任务：会话进行中置灰；未开始 / 建会话失败 / 已结束（已释放）都可再开新会话（旧会话若还没释放先兜底关掉）
+      $('btnStart').disabled = snap.status === 'ready';
+      // 接管：仅自动态（含交还待命，飞手可重新接管取消待命）或控制权待确认时可点；已持权时置灰（同席位重复 takeover 是幂等空操作）
+      $('btnTakeover').disabled = !(ready && (snap.authority.mode === 'auto' || snap.authorityStale === true));
+      $('btnRelease').disabled = !(ready && snap.pilotHolding);
+      $('btnResume').disabled = !(ready && snap.authority.awaiting_resume);
+      $('btnAck').disabled = !ready;
+      // 导出本集：仅在正常结束、且没有丢回执缺帧时才可点
+      $('btnExport').disabled = !(snap.done && snap.status === 'ended' && snap.exportIntact !== false && snap.lostResponse !== true);
+      // 恢复步进：会话还活着（ready）但自动节拍停了才可点 —— 出错被停节拍后的恢复入口
+      $('btnResumeTick').disabled = !(ready && !stepping);
+      // 释放会话：有会话且服务端尚未释放时可点（done / 结束回执丢失后页面会自动关；失败可在这里重试）
+      $('btnClose').disabled = !(session && !snap.closed && snap.status !== 'idle');
+      // 飞行状态
+      if (snap.status === 'idle') {
+        $('hudTime').textContent = '—'; $('hudAlt').textContent = '—'; $('hudSpeed').textContent = '—';
+        $('hudPhase').textContent = '—'; $('hudWp').textContent = '—'; $('hudFrames').textContent = '—';
+        $('resultLine').textContent = '';
+      } else {
+        $('hudTime').textContent = `${Number(snap.simT).toFixed(2)} s（seq ${snap.seq}）`;
+        $('hudAlt').textContent = Number(snap.alt).toFixed(2);
+        $('hudSpeed').textContent = Number(snap.speed).toFixed(2);
+        $('hudPhase').textContent = snap.phase ? `${snap.phase}${phaseTitle(snap.phase) ? ' ' + phaseTitle(snap.phase) : ''}` : (snap.done ? '（已结束）' : '（阶段间隙）');
+        $('hudWp').textContent = `${snap.waypointsReached} 个`;
+        const netNote = snap.networkErrors ? `（网络异常 ${snap.networkErrors} 次）` : '';
+        $('hudFrames').textContent = `${snap.frames} 帧 / ${snap.commandsSent} 条指令${snap.rejectedCommands ? `（被拒 ${snap.rejectedCommands}）` : ''}${netNote}`;
+        // 结果行：正常结束给得分；残集（结束回执丢失 / 丢回执缺帧）如实写明为什么不能导出；运行期自愈留痕
+        let resultTxt = '';
+        if (snap.lostResponse) {
+          resultTxt = `本集不完整：服务端已结束，但结束回执丢失（${snap.error || '—'}）—— 无法导出，请点「开始任务」重新开始`;
+        } else if (snap.done && snap.exportIntact === false) {
+          resultTxt = `本集不完整：步进回执丢失，缺 ${num(snap.frameGapSteps)} 步帧未收到 —— 导出已禁用（完整数据取仿真服务端 recordEpisode 落盘件）`;
+        } else if (snap.done) {
+          let txt = `已结束：${snap.endReason || '—'} · mission_status=${snap.missionStatus || '—'}`;
+          if (snap.scorecard) txt += ` · 得分 ${num(snap.scorecard.final_points)}/${num(snap.scorecard.total_points)}（${snap.scorecard.verdict}，待人工 ${num(snap.scorecard.pending_manual)} 项）`;
+          txt += snap.closed ? ' —— 点「导出本集」交给考官席' : ' —— 正在释放会话…';
+          resultTxt = txt;
+        } else if (snap.recoveries && snap.recoveries.length) {
+          resultTxt = `注意：步进序号曾错位，已按服务端回执重同步（${snap.recoveries.map((r) => `seq ${r.from}→${r.to}`).join('、')}）；本集不完整，结束时将不能导出`;
+        }
+        $('resultLine').textContent = resultTxt;
+      }
+      // 阶段清单：spec 声明的全部阶段（含未进入）+ 事件里出现过的阶段（无 spec 时）
+      const obs = new Map(snap.phases.map((p) => [p.id, p]));
+      const rows = [];
+      const declared = spec && spec.mission && Array.isArray(spec.mission.phases) ? spec.mission.phases : [];
+      const seen = new Set();
+      for (const m of declared) {
+        seen.add(m.id);
+        const o = obs.get(m.id);
+        rows.push({ id: m.id, title: m.title || '', status: o ? o.status : 'pending', enterT: o ? o.enteredT : null, endedT: o ? o.endedT : null });
+      }
+      for (const o of snap.phases) {
+        if (seen.has(o.id)) continue;
+        rows.push({ id: o.id, title: phaseTitle(o.id), status: o.status, enterT: o.enteredT, endedT: o.endedT });
+      }
+      const ul = $('phaseList');
+      if (rows.length === 0) {
+        ul.innerHTML = '<li class="pending">— 尚未开始 —</li>';
+      } else {
+        ul.innerHTML = rows.map((r) => {
+          const st = (r.status === 'active' && (snap.done || snap.phase !== r.id)) ? (snap.done ? 'aborted' : r.status) : r.status;
+          const hasSpan = r.enterT !== null && r.enterT !== undefined;
+          const endTxt = r.endedT !== null && r.endedT !== undefined ? fmtT(r.endedT) : '…';
+          const span = hasSpan ? ` [${fmtT(r.enterT)}–${endTxt}]` : '';
+          return `<li class="${esc(clsOf(st))}">${esc(r.id)} ${esc(r.title)} · ${esc(PHASE_LABEL[st] || st)}${esc(span)}</li>`;
+        }).join('');
+      }
+      // 门控
+      const gs = $('gateState');
+      if (snap.gates.length === 0) {
+        gs.innerHTML = '<span class="none">— 尚未到达门控停等点 —</span>';
+      } else {
+        gs.innerHTML = snap.gates.map((g) => {
+          const wi = Number.isInteger(g.waypoint) ? g.waypoint : null;
+          const w = wi === null ? '?' : `W${wi + 1}(index ${wi})`;
+          if (g.status === 'held') return `<div class="held">● ${esc(g.phase || '')} 停等中：${esc(w)} · 自 t=${fmtT(g.heldT)}（等指挥 ack / 超时放行）</div>`;
+          if (g.status === 'opened') return `<div class="opened">✓ ${esc(g.phase || '')} 已放行：${esc(w)} · 等待 ${fmtT(g.waitedS)}（t=${fmtT(g.openedT)}）</div>`;
+          return `<div class="timed_out">⏱ ${esc(g.phase || '')} 门控超时放行：${esc(w)} · 等待 ${fmtT(g.waitedS)}（t=${fmtT(g.openedT)}）</div>`;
+        }).join('');
+      }
+      // 扣分
+      $('dedTotal').textContent = String(snap.deductedTotal);
+      const dl = $('dedList');
+      if (snap.deductions.length === 0) {
+        dl.innerHTML = '<span class="none">— 暂无扣分 —</span>';
+      } else {
+        dl.innerHTML = snap.deductions.map((d) => {
+          const seg = d.mode === 'per_second' && typeof d.tStart === 'number' ? `${fmtT(d.tStart)}–${fmtT(d.tEnd)}` : fmtT(d.t);
+          const cls = d.critical ? ' crit' : '';   // 致命项红标取自规则里的 critical（规则表 rubric / 评分卡 items），不写死规则号
+          const phTxt = d.phase ? '，' + esc(d.phase) : '';
+          return `<div class="ded${esc(cls)}">${esc(d.rule)} ${esc(MODE_LABEL[d.mode] || d.mode)} −${num(d.points)} 分（${esc(seg)}${esc(phTxt)}）</div>`;
+        }).join('');
+      }
+      // 时间轴（同一轴上：飞手/指挥 ext_cmd 与控制权切换；control 聚合一行）
+      const tl = $('timeline');
+      if (snap.timeline.length === 0) {
+        tl.innerHTML = '<span class="none">— 暂无指令 —</span>';
+      } else {
+        const show = snap.timeline.slice(-24);
+        tl.innerHTML = show.map((r) => {
+          if (r.kind === 'control_authority') {
+            return `<div class="tl auth">t=${fmtT(r.t)} <b>control_authority</b> ${esc(r.seat || '')} → ${esc(r.mode || '')}</div>`;
+          }
+          if (r.kind === 'control') {
+            const p = r.payload || {};
+            return `<div class="tl ctl">t≈${fmtT(r.lastT)} <b>${esc(r.seat || '')}</b>(${esc(r.role || '')}) control ×${num(r.count)} · vx=${num(p.vx)} vy=${num(p.vy)} vz=${num(p.vz)} yaw_rate=${num(p.yaw_rate)}</div>`;
+          }
+          const p = r.payload || {};
+          const extra = Object.keys(p).length ? ' ' + JSON.stringify(p) : '';
+          return `<div class="tl ext">t=${fmtT(r.t)} <b>${esc(r.seat || '')}</b>(${esc(r.role || '')}) ext_cmd ${esc(r.kind)}${esc(extra)}</div>`;
+        }).join('');
+      }
+      function clsOf(st) { return { completed: 'completed', timed_out: 'timed_out', failed: 'failed', aborted: 'aborted', active: 'active', pending: 'pending' }[st] || 'pending'; }
+    }
+
+    // ── 输入：键盘 + 手柄 + 探针注入 ──
+    let gamepadErrorReported = false;
+    function readGamepad() {
+      if (typeof navigator === 'undefined' || typeof navigator.getGamepads !== 'function') return null;
+      try {
+        const pads = navigator.getGamepads();
+        for (const p of pads) if (p && p.connected !== false) return p;
+      } catch (e) {
+        // 例：iframe 没放行 gamepad 权限策略抛 SecurityError——键盘照常可用；只报一次
+        if (!gamepadErrorReported) {
+          gamepadErrorReported = true;
+          console.warn('[148] 手柄不可用（键盘不受影响）:', e && e.message);
+        }
+      }
+      return null;
+    }
+    function currentAxes() {
+      return mergeAxes(axesFromKeys(keysDown), axesFromGamepad(readGamepad()), virtualAxes);
+    }
+    function pollGamepadButtons() {
+      const pad = readGamepad();
+      if (!pad || !pad.buttons) return;
+      const m = GAMEPAD_MAP.buttons;
+      const fire = (key, fn) => {           // 上升沿触发（按住不会连发）
+        const now = !!(pad.buttons[m[key]] && pad.buttons[m[key]].pressed);
+        if (now && !padPrev[key]) fn();
+        padPrev[key] = now;
+      };
+      fire('takeover', () => { void doTakeover(); });
+      fire('release', () => { void doRelease(); });
+      fire('resume', () => { void doResume(); });
+      fire('ack', () => { void doAck(); });
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('keydown', (ev) => {
+        const tag = ev.target && ev.target.tagName ? ev.target.tagName : '';
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+        if (KEY_AXES[ev.code]) {
+          keysDown.add(ev.code);
+          ev.preventDefault();
+        }
+      });
+      window.addEventListener('keyup', (ev) => { keysDown.delete(ev.code); });
+      window.addEventListener('blur', () => keysDown.clear());
+    }
+
+    // ── 会话操作（按钮 / 手柄 / 钩子共用）──
+    /** 指令失败的状态行：有 HTTP 状态码 = 服务端明确拒绝（「被拒」）；没有 = 没拿到回执（网络 / 超时），不写成被拒 */
+    function cmdFailure(verb, e) {
+      const rejected = !!(e && e.status);
+      return `${verb}${rejected ? '被拒' : '失败（未拿到回执，控制权待确认，可重点一次）'}：${e.message}`;
+    }
+    let lastOkVerb = null;   // 最近一次成功的权属指令：连点时被幂等跳过的第二下不覆盖它的成功状态行
+    async function doTakeover() {
+      if (!session) return null;
+      if (!session.authorityStale && session.isPilotHolding()) { renderHud(); return null; }
+      try {
+        const ack = await session.takeover();
+        if (ack && ack.skipped) { if (lastOkVerb !== 'takeover') setStatus('当前无需接管'); renderHud(); return ack; }
+        lastOkVerb = 'takeover';
+        setStatus(`接管 ✓（席位 ${PILOT_SEAT}，边界 sim_step=${ack.sim_step}）`);
+        renderHud();
+        return ack;
+      } catch (e) { setStatus(cmdFailure('接管', e), true); renderHud(); return null; }
+    }
+    async function doRelease() {
+      if (!session) return null;
+      try {
+        const ack = await session.release();
+        if (ack && ack.skipped) { if (lastOkVerb !== 'release') setStatus('已是交还待命（无需重复交还）'); renderHud(); return ack; }
+        lastOkVerb = 'release';
+        setStatus('交还 ✓（原地悬停待命，等 resume）');
+        renderHud();
+        return ack;
+      } catch (e) { setStatus(cmdFailure('交还', e), true); renderHud(); return null; }
+    }
+    async function doResume() {
+      if (!session) return null;
+      try {
+        const ack = await session.resume();
+        if (ack && ack.skipped) { if (lastOkVerb !== 'resume') setStatus('当前无需续飞'); renderHud(); return ack; }
+        lastOkVerb = 'resume';
+        setStatus('续飞 ✓（恢复自动航点跟随）');
+        renderHud();
+        return ack;
+      } catch (e) { setStatus(cmdFailure('续飞', e), true); renderHud(); return null; }
+    }
+    async function doAck() {
+      if (!session) return null;
+      try {
+        const ack = await session.ack({ note: '指挥席放行（操作席页单页演示）' });
+        lastOkVerb = 'ack';
+        setStatus(`指挥放行 ✓（席位 ${COMMANDER_SEAT}）`);
+        renderHud();
+        return ack;
+      } catch (e) { setStatus(cmdFailure('放行', e), true); renderHud(); return null; }
+    }
+
+    /** 释放服务端会话（done / 结束回执丢失后自动做一次；失败时状态行写明原因，「释放会话」按钮可重试） */
+    function closeSession(reason) {
+      const s = session;
+      if (!s || s.closed) return Promise.resolve(true);
+      return s.close().then(
+        () => {
+          // 正常结束的会话：告知已释放（落盘完成是导出与服务端逐字节一致的前提）；残集保留原来的错误状态行不覆盖
+          if (reason !== 'pagehide' && !s.lostResponse && s.frameGapSteps === 0) setStatus('会话已释放（服务端已落盘 cmd_log / episode）');
+          renderHud();
+          return true;
+        },
+        (e) => {
+          setStatus(`会话释放失败：${e.message} —— 服务端还留着这个会话，点「释放会话」重试`, true);
+          renderHud();
+          return false;
+        },
+      );
+    }
+
+    function afterStep() {
+      const f = session ? session.latest : null;
+      if (f) {
+        latest = f;
+        updateDrone(f);
+        applyCamera(f);
+      }
+      renderHud();
+      if (!session) return;
+      if (session.done) {
+        setAuto(false);
+        if (session.frameGapSteps > 0) {
+          setStatus(`本集结束，但步进回执丢失、缺 ${session.frameGapSteps} 步（${session.frameGapSteps * (session.substeps || 5)} 帧）未收到 —— 本集不完整、不能导出（完整数据取仿真服务端 recordEpisode 落盘件）`, true);
+        } else {
+          setStatus(`本集结束：${session.endReason || '—'}（可导出本集交考官席）`);
+        }
+        void closeSession('done');   // 服务端只在 close 时 sessions.delete + 落盘 cmd_log / episode
+      } else if (session.status === 'ended' && session.lostResponse) {
+        setAuto(false);
+        setStatus(`结束回执丢失：${session.lastError || '—'} —— 本集不完整、无法导出，请点「开始任务」重新开始`, true);
+        void closeSession('lost');
+      }
+    }
+
+    /**
+     * 一个控制节拍：持权时先 /cmd control 再 /step；上一拍没回来就跳拍（不排队堆积）。
+     * 出错处置（2027-01-02 审查回修）：
+     *   - 有 HTTP 状态码（服务端明确回错：4xx / 5xx）→ 立刻停自动节拍、不空转，但会话仍有效（ready）——「恢复步进」按钮可续上；
+     *   - 没状态码（掉线 / 超时）→ 下一拍自动重试，连续 3 次仍失败才停（同样可「恢复步进」）；
+     *   - step 的 seq 错位 409 已在 CockpitSession 内按回执 expected_seq 重同步（缺帧留痕并禁导出），不会走到这里；
+     *   - 结束回执丢失在 tickOnce 返回后由 afterStep 判残集并释放会话。
+     */
+    let consecutiveErrors = 0;
+    async function loopBody() {
+      if (ticking || !session || session.status !== 'ready' || session.done) return null;
+      ticking = true;
+      try {
+        pollGamepadButtons();
+        const resp = await session.tickOnce(currentAxes());
+        consecutiveErrors = 0;
+        afterStep();
+        return resp;
+      } catch (e) {
+        consecutiveErrors += 1;
+        const hasStatus = !!(e && e.status);
+        const code = hasStatus ? `HTTP ${e.status}` : '网络/请求异常';
+        const stop = hasStatus || consecutiveErrors >= 3;
+        if (stop) setAuto(false);
+        setStatus(`${hasStatus ? '步进 / 指令被拒' : '步进 / 指令失败'}（${code}${stop ? '' : `，连续 ${consecutiveErrors} 次`}）：${e.message}${stop ? ' —— 已停止自动步进；排除故障后点「恢复步进」继续（会话仍有效，本集未结束）' : ' —— 下一拍自动重试'}`, true);
+        session.lastError = e.message;
+        renderHud();
+        return null;
+      } finally {
+        ticking = false;
+      }
+    }
+    function setAuto(on) {
+      if (on) {
+        if (loopTimer === null) loopTimer = setInterval(() => { void loopBody(); }, 1000 / CONTROL_HZ);
+      } else if (loopTimer !== null) {
+        clearInterval(loopTimer);
+        loopTimer = null;
+      }
+    }
+
+    async function startSession() {
+      if (session && session.status === 'ready') return session;
+      if (session && !session.closed) {
+        // 上一个会话已结束但没释放成功（如网络断）：开新会话前再兜底关一次，失败原因记在旧 session.closeError
+        session.close().catch((e) => console.warn('[148] 旧会话释放失败（不影响新会话）：', e && e.message));
+      }
+      lastOkVerb = null;
+      consecutiveErrors = 0;
+      session = new CockpitSession({
+        simUrl: SIM_URL,
+        scenarioPath: SCENARIO_PATH,
+        seed: URL_SEED || undefined,
+        controlHz: CONTROL_HZ,
+        pilotSeat: PILOT_SEAT,
+        commanderSeat: COMMANDER_SEAT,
+        ...(RECORD_CMD_LOG ? { recordCmdLog: RECORD_CMD_LOG } : {}),
+        ...(RECORD_EPISODE ? { recordEpisode: RECORD_EPISODE } : {}),
+      });
+      session.setCriticalRules([...criticalRuleIds]);
+      setStatus('正在建立会话…');
+      let created;
+      try {
+        created = await session.create();
+      } catch (e) {
+        setStatus(`会话建立失败：${e.message}`, true);
+        renderHud();
+        throw e;
+      }
+      latest = session.latest;
+      if (!spec && latest && Array.isArray(latest.pos_ecef)) {
+        // 没有 spec：由首帧米制 ECEF 反算 ENU 锚点（页面自洽，不依赖场景文件）
+        const c = engine.Cartographic.fromCartesian(new engine.Cartesian3(latest.pos_ecef[0], latest.pos_ecef[1], latest.pos_ecef[2]));
+        const hM = c.height * engine.Camera.EARTH_SCALE;
+        setOrigin({ lon: c.longitude * 180 / Math.PI, lat: c.latitude * 180 / Math.PI, alt: hM - (latest.pos_enu ? latest.pos_enu[2] : 0) });
+      }
+      updateDrone(latest);
+      applyCamera(latest);
+      setStatus(`会话已建立：seed=${created.seed ?? '—'} · 控制 ${CONTROL_HZ} Hz · 每步 ${session.substeps} 子步 · ${session.dtCtrlS} s`);
+      setAuto(true);
+      renderHud();
+      return session;
+    }
+
+    // ── 导出本集（kernel jsonl：逐帧 + 末行 manifest），交给考官席 ──
+    function downloadText(name, text, mime) {
+      const blob = new Blob([text], { type: mime || 'application/octet-stream' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    }
+    function exportEpisode() {
+      const text = session ? session.exportEpisodeText() : null;
+      if (!text) {
+        const why = session && session.frameGapSteps > 0 ? `本集缺 ${session.frameGapSteps} 步帧（步进回执丢失）、不完整，不能导出`
+          : session && session.lostResponse ? '结束回执丢失：本集不完整，无法导出'
+            : '本集尚未结束：episode 末行 manifest 要等 done 才有，暂不能导出';
+        setStatus(why, true);
+        return null;
+      }
+      const sid = (session.manifest && session.manifest.scenario_id) || 'cockpit';
+      downloadText(`episode-${sid}.jsonl`, text, 'application/x-ndjson');
+      setStatus(`已导出本集：${session.frames.length} 帧 + manifest（${text.length} 字节）`);
+      return text;
+    }
+
+    // ── 3D 场景（DemoUtils 启动模板；无 WebGPU 时降级为无画面但仍可走会话）──
+    async function demo(viewer_) {
+      viewer = viewer_;
+      const M4 = engine.Matrix4, C3 = engine.Cartesian3;
+      const mkPrim = (geom, rgb, id) => {
+        const nv = geom.vertices.length / 8;
+        const ids = new Uint32Array(nv);
+        ids.fill((0x400000 | id) >>> 0);   // 与 90 / 137 页同一实例段写法（本页不接拾取）
+        const prim = new engine.Primitive(viewer.context, {
+          vertices: geom.vertices, indices: geom.indices,
+          color: new engine.Color(rgb[0], rgb[1], rgb[2], 1.0),
+          unlit: true, transSplit: true,   // 亚米级机体系图元：transSplit 防 f32 网格打碎（137 页同款）
+          instanceIds: ids,
+        });
+        viewer.scene.addPrimitive(prim);
+        return prim;
+      };
+      dronePrims = DRONE_PARTS.map((d, i) => {
+        const p = mkPrim(unitBox, d.rgb, i);
+        p.partIndex = i;
+        return p;
+      });
+      primCount = dronePrims.length;
+      // 航点标注（spec 可用时）：与 91 页同口径 Cartesian3.fromDegreesNormalized(lon, lat, 海拔米)
+      if (spec && Array.isArray(spec.waypoints) && spec.origin) {
+        try {
+          const alt0 = Number(spec.origin.alt_m) || 0;
+          spec.waypoints.forEach((w, i) => {
+            viewer.scene.entities.add({
+              name: `WP${i + 1}`,
+              position: engine.Cartesian3.fromDegreesNormalized(w.lon, w.lat, alt0 + (Number(w.alt_m) || 0)),
+              point: { color: new engine.Color(1.0, 0.86, 0.22, 1.0), pixelSize: 9 },
+              label: { text: `WP${i + 1}`, font: '12px sans-serif', fillColor: new engine.Color(1, 0.93, 0.62, 1) },
+            });
+          });
+        } catch (e) {
+          console.warn('[148] 航点标注添加失败（不影响操控）:', e && e.message);
+        }
+      }
+      bindUi();
+      renderHud();
+      if (AUTOSTART) {
+        try { await startSession(); } catch (e) { /* 状态行已写明原因；不抛到 DemoUtils.showError（无仿真服务只影响会话，不影响页面） */ }
+      }
+    }
+
+    // ── UI 绑定（与 3D 无关：无 WebGPU 的纯会话分支也照常可点；在启动模板之前绑定）──
+    function bindUi() {
+      const setCamUi = () => {
+        $('btnChase').classList.toggle('on', camMode !== 'onboard');
+        $('btnOnboard').classList.toggle('on', camMode === 'onboard');
+      };
+      window.__setCockpitCam = (m) => { camMode = m === 'onboard' ? 'onboard' : 'chase'; setCamUi(); updateDrone(latest); applyCamera(latest); renderHud(); };
+      $('btnStart').onclick = () => { startSession().catch(() => {}); };
+      $('btnTakeover').onclick = () => { void doTakeover(); };
+      $('btnRelease').onclick = () => { void doRelease(); };
+      $('btnResume').onclick = () => { void doResume(); };
+      $('btnAck').onclick = () => { void doAck(); };
+      $('btnExport').onclick = () => { exportEpisode(); };
+      // 恢复步进：出错停节拍后的恢复入口 —— 会话还在（ready），只把 20 Hz 节拍重新拉起来
+      $('btnResumeTick').onclick = () => {
+        if (!session || session.status !== 'ready' || session.done) return;
+        consecutiveErrors = 0;
+        setAuto(true);
+        setStatus('已恢复自动步进（会话未断，本集继续）');
+        renderHud();
+      };
+      $('btnClose').onclick = () => { void closeSession('manual'); };
+      $('btnChase').onclick = () => window.__setCockpitCam('chase');
+      $('btnOnboard').onclick = () => window.__setCockpitCam('onboard');
+      setCamUi();
+    }
+
+    // 页面卸载 / 进 bfcache：会话还没结束也要关（服务端据此释放内存并落盘最小占位 manifest）。此刻已无处显示错误：
+    // 失败原因记在 session.closeError 并 console.warn 留痕。keepalive 让请求在页面销毁后仍能送达。
+    window.addEventListener('pagehide', () => {
+      const s = session;
+      if (!s || s.closed) return;
+      s.close().catch((e) => { console.warn('[148] pagehide 时释放会话失败：', e && e.message); });
+    });
+
+    // ── 探针 / 联调钩子（只走公开方法与快照；探针不依赖内部变量名）──
+    window.__M4_COCKPIT__ = {
+      get ready() { return window.__DEMO_OK === true; },
+      get cam() { return camMode; },
+      get tuning() { return { ...COCKPIT_TUNING }; },
+      get specLoaded() { return !!spec; },
+      get stepping() { return loopTimer !== null; },
+      get summary() { return { scenarioPath: SCENARIO_PATH, simUrl: SIM_URL, controlHz: CONTROL_HZ, pilotSeat: PILOT_SEAT, commanderSeat: COMMANDER_SEAT, prims: primCount, criticalRules: [...criticalRuleIds] }; },
+      get state() { return session ? session.snapshot() : { status: 'idle' }; },
+      start() { return startSession(); },
+      takeover() { return doTakeover(); },
+      release() { return doRelease(); },
+      resume() { return doResume(); },
+      ack(payload) { return session ? session.ack(payload || { note: '指挥席放行（探针）' }).then((a) => { renderHud(); return a; }, (e) => { setStatus(cmdFailure('放行', e), true); renderHud(); return null; }) : null; },
+      command(kind, payload, seat) { return session ? session.command(kind, payload, seat) : Promise.reject(new Error('会话尚未建立')); },
+      close() { return closeSession('manual'); },
+      setInput(axes) { virtualAxes = axes ? { forward: Number(axes.forward) || 0, strafe: Number(axes.strafe) || 0, up: Number(axes.up) || 0, yaw: Number(axes.yaw) || 0 } : null; },
+      setAuto(on) { setAuto(!!on); renderHud(); },
+      tick() { return loopBody(); },
+      setCam(m) { if (window.__setCockpitCam) window.__setCockpitCam(m); },
+      exportText() { return session ? session.exportEpisodeText() : null; },
+      exportEpisode() { return exportEpisode(); },
+    };
+
+    // ── 标准启动模板（与 137 页同款：spec → DemoUtils.startup → demo）──
+    (async () => {
+      spec = await fetchSpec();
+      if (spec && spec.origin && Number.isFinite(spec.origin.lat) && Number.isFinite(spec.origin.lon)) {
+        setOrigin({ lon: spec.origin.lon, lat: spec.origin.lat, alt: Number(spec.origin.alt_m) || 0 });
+      }
+      if (spec) criticalRuleIds = new Set(await fetchCriticalRules(spec));
+      bindUi();
+      let v;
+      try {
+        ({ viewer: v } = await DemoUtils.startup({
+          engine,
+          view: [ORIGIN.lon, ORIGIN.lat - 0.0005, ORIGIN.alt + 80],
+          imagery: 'tianditu',
+          title: '148 · 低空训练操作席',
+        }));
+      } catch (err) {
+        window.__DEMO_OK = false;
+        window.__M4_COCKPIT_NOGL = true;
+        return;   // 错误面板已由 DemoUtils 显示（无 WebGPU 环境属正常降级）
+      }
+      window.__VIEWER = v;
+      try {
+        await demo(v);
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        window.__DEMO_OK = true;
+      } catch (err) {
+        window.__DEMO_OK = false;
+        DemoUtils.showError('操作席页逻辑执行失败', err);
+      }
+    })();
+  </script>
+</body>
+</html>

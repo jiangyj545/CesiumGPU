@@ -95,7 +95,9 @@
     依赖:仿真内核 <code>npx tsx src/cli.ts serve --port 8895</code>(平台仓 sim-kernel) + 引擎 vite <code>13000</code>。<br>
     入口:<code>/examples/89_cityBuildings.html?mode=full</code> 全量城市白模 ·
     <code>/examples/90_sensorCam.html</code> 机载传感器页 ·
-    <code>/examples/91_episodeReplay.html</code> episode 回放。
+    <code>/examples/91_episodeReplay.html</code> episode 回放 ·
+    <code>/examples/148_trainingCockpit.html</code> 低空训练操作席 ·
+    <code>/examples/149_examinerDebrief.html</code> 考官席。
   </footer>
 </div>
 
@@ -190,6 +192,41 @@
     card.addEventListener('click', () =>
       window.open('/examples/97_dashboard.html?simUrl=' +
         encodeURIComponent($('simUrl').value || 'http://localhost:8895'), '_blank'));
+    grid.appendChild(card);
+  }
+
+  // M4 低空训练 · 操作席（148_trainingCockpit）：飞手席 + 指挥席单页演示，复用 bar 的 simUrl；场景走人工操控线示例任务
+  {
+    const card = document.createElement('div');
+    card.className = 'card';
+    card.innerHTML = `
+      <div class="row1">
+        <span class="badge">操作席</span>
+        <h3>低空训练 · 操作席</h3>
+      </div>
+      <div class="desc">M3 人工操控通道（cmd v2）单页演示:自动起飞越过 W1 后接管,WASD / 方向键 / 手柄发机体系 FLU 速度指令,抵近侦察点 W2 悬停 2 秒 → 交还 → 续飞 → W3 门控停等 → 「指挥放行」→ 返航。「导出本集」把逐帧 + 末行 manifest 交给考官席。</div>
+      <div class="meta"><span class="chip">M4</span><span class="chip">接管 / 交还 / 续飞 / 放行</span><span class="chip">追拍 / 机载视角</span><span class="chip">实时阶段 · 扣分 HUD</span></div>
+      <div class="go">▶ 进入操作席 <span class="arr">→</span></div>`;
+    card.addEventListener('click', () =>
+      window.open('/examples/148_trainingCockpit.html?simUrl=' +
+        encodeURIComponent($('simUrl').value || 'http://localhost:8895') +
+        '&scenario=' + encodeURIComponent(BASE + 'mission-manual-multirotor.json'), '_blank'));
+    grid.appendChild(card);
+  }
+
+  // M4 低空训练 · 考官席（149_examinerDebrief）：纯面板页,载入操作席导出的 episode 或 91 页 FrameRecord episode JSON
+  {
+    const card = document.createElement('div');
+    card.className = 'card';
+    card.innerHTML = `
+      <div class="row1">
+        <span class="badge">考官席</span>
+        <h3>低空训练 · 考官席</h3>
+      </div>
+      <div class="desc">载入「导出本集」的 jsonl(或 91 页吃的 episode JSON):阶段条 + 扣分明细 + 评分卡;无评分卡时给 cli judge 补算办法。按 scorecard.manual[] 录入人工扣分,导出 manual-entries.json 与合并后的评分卡(与平台仓 applyManual 同一口径)。</div>
+      <div class="meta"><span class="chip">M4</span><span class="chip">讲评</span><span class="chip">人工项录入</span><span class="chip">评分卡合并</span></div>
+      <div class="go">▶ 进入考官席 <span class="arr">→</span></div>`;
+    card.addEventListener('click', () => window.open('/examples/149_examinerDebrief.html', '_blank'));
     grid.appendChild(card);
   }
 
